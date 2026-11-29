@@ -28,7 +28,7 @@ export interface ProfileWillRecord {
   createdAt: string;
   updatedAt: string;
   sourceConversationId?: string;
-  status: "active" | "released";
+  status: "active" | "released" | "removed";
   releasedAt?: string;
 }
 
@@ -63,7 +63,7 @@ export function parseProfileWillState(raw: unknown): ProfileWillState {
     if (typeof r.id !== "string" || !r.id) continue;
     if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) continue;
     if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") continue;
-    if (r.status !== "active" && r.status !== "released") continue;
+    if (r.status !== "active" && r.status !== "released" && r.status !== "removed") continue;
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
@@ -192,9 +192,15 @@ export function releaseWillRecord(state: ProfileWillState, id: string, now: stri
   };
 }
 
-/** 記録そのものの削除（本人が意思記録自体を消す場合）。 */
-export function removeWillRecord(state: ProfileWillState, id: string): ProfileWillState {
-  return { version: 1, records: state.records.filter((r) => r.id !== id) };
+/** 記録そのものの削除（本人が意思記録自体を消す場合）。
+ * 物理的に消すと、Vault 側に残った写しとの統合（id ごとの和集合）で復活してしまうため、
+ * 削除も状態として残す（tombstone）。統合では新しい updatedAt の版が勝つので、削除が
+ * 保存先変更・復元・同期を越えて伝わる。照合は active だけを見るため、removed は効力を持たない。 */
+export function removeWillRecord(state: ProfileWillState, id: string, now: string): ProfileWillState {
+  return {
+    version: 1,
+    records: state.records.map((r) => (r.id === id && r.status !== "removed" ? { ...r, status: "removed" as const, updatedAt: now } : r)),
+  };
 }
 
 /** 同期・復元時の統合：id ごとの和集合で、新しい updatedAt の版を採る。解除が古い有効状態に巻き戻ることはない。 */

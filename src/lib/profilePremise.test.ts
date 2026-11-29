@@ -230,7 +230,7 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 
 import {
   addWillRecord, applyWillToClaims, draftBlockedByWill, mergeProfileWillStates,
-  parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, serializeProfileWillState, emptyProfileWillState,
+  parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
   type ProfileWillRecord,
 } from "./profileWill";
 
@@ -307,7 +307,7 @@ test("期限のある目標は、90日を超えても期限までは配送され
   assert.equal(facts[0].status, "planned");
   // +120日（期限は翌年5月末）でも届く
   const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-03-20T12:00:00.000Z") });
-  assert.ok(sel.relevant.some((i) => i.text === "予定：来年の春までに情報処理の資格を取得する"));
+  assert.ok(sel.relevant.some((i) => i.text === "予定：来年の春までに情報処理の資格を取得する（期限の目安：2027年5月）"), "相対的な期限には絶対的な年月が添えられる");
   // 期限を過ぎたら外れる
   const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
   assert.equal(sel2.relevant.length, 0);
@@ -347,4 +347,25 @@ test("意思の厳密な読み取り：無い場合は空、壊れている場�
   assert.equal(parseProfileWillStateStrict(42), null);
   // fail-soft な通常読み取りは従来どおり空として扱う（表示用）
   assert.deepEqual(parseProfileWillState("{壊れたJSON"), emptyProfileWillState());
+});
+
+test("意思記録の削除は tombstone として同期を越えて伝わり、復活しない", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const deviceState = { version: 1 as const, records: [rec] };
+  // 端末で削除 → 状態として残る（物理削除ではない）
+  const removed = removeWillRecord(deviceState, rec.id, "2026-11-27T00:00:00.000Z");
+  assert.equal(removed.records.length, 1);
+  assert.equal(removed.records[0].status, "removed");
+  // 削除された記録は効力を持たない
+  assert.equal(applyWillToClaims([childClaim], removed.records).length, 1);
+  // Vault 側に古い有効な写しが残っていても、統合では新しい削除が勝つ
+  const vaultState = { version: 1 as const, records: [{ ...rec }] };
+  const merged = mergeProfileWillStates(removed, vaultState);
+  assert.equal(merged.records.find((r) => r.id === rec.id)?.status, "removed");
+  // 往復（保存→読み直し）でも tombstone は保持される
+  assert.equal(parseProfileWillState(serializeProfileWillState(merged)).records[0].status, "removed");
+  // 削除の後に同じ内容を再び拒否すれば、新しい有効な記録として作られる
+  const readded = addWillRecord(merged, { kind: "refuse-use", slot: "household:child", anchorTerms: ["子ども"] }, { newId: () => "w-readded", now: "2026-11-28T00:00:00.000Z" });
+  assert.equal(readded.record.status, "active");
+  assert.equal(readded.record.id, "w-readded");
 });

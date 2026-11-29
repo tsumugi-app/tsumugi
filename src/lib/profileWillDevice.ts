@@ -7,7 +7,7 @@
 "use client";
 
 import { ulid } from "ulid";
-import { getVaultIdentityRecord, readProfileWillRaw, updateProfileWillRaw } from "./db";
+import { getVaultIdentityRecord, readProfileWillRaw, readProfileWillUnavailableRaw, updateProfileWillRaw, writeProfileWillUnavailableRaw } from "./db";
 import {
   addWillRecord,
   emptyProfileWillState,
@@ -80,6 +80,9 @@ export async function loadProfileWillRecordsStrict(): Promise<ProfileWillRecord[
   try {
     const vaultId = await currentVaultId();
     if (!vaultId) return [];
+    // Vault 側の意思記録が読めなかったことが分かっている間は、端末側に記録が無くても
+    // 「記録なし」とは扱わない（同期が成功して目印が下りるまで fail-closed）。
+    if ((await readProfileWillUnavailableRaw(vaultId)) != null) return null;
     const state = await deviceProfileWillStore(vaultId).readStateStrict();
     return state ? state.records : null;
   } catch {
@@ -119,7 +122,7 @@ export async function releaseProfileWillRecord(id: string): Promise<void> {
 export async function removeProfileWillRecord(id: string): Promise<void> {
   const vaultId = await currentVaultId();
   if (!vaultId) return;
-  await deviceProfileWillStore(vaultId).updateState((state) => ({ state: removeWillRecord(state, id), result: undefined }));
+  await deviceProfileWillStore(vaultId).updateState((state) => ({ state: removeWillRecord(state, id, new Date().toISOString()), result: undefined }));
 }
 
 interface ProfileWillVaultEnv {
@@ -187,19 +190,22 @@ export async function syncProfileWillWithVault(store: ProfileWillStoreEnv, env: 
 
 const WILL_LOCK = "tsumugi-profile-will-sync";
 
-/** 保存基盤の bootstrap の後に呼ぶ。Vault save lock の内側で、タブ間は1つだけ。例外を投げない。 */
+/** 保存基盤の bootstrap の後に呼ぶ。Vault save lock の内側で、タブ間は1つだけ。例外を投げない。
+ * 同期に失敗した場合（Vault 側・端末側いずれかの意思記録が読めない場合を含む）は、
+ * 「読み取れなかった」という目印を端末に立て、同期が成功するまで適用側を fail-closed に保つ。
+ * 目印がないと、端末側に記録がない新しい端末では、読めなかった Vault 側の拒否が無いものとして扱われてしまう。 */
 export async function syncProfileWillOnStartup(root: FileSystemDirectoryHandle): Promise<ProfileWillSyncResult | null> {
+  const vaultId = await currentVaultId().catch(() => null);
+  if (!vaultId) return null;
   const run = () =>
-    withVaultSaveLock(async () => {
-      const vaultId = await currentVaultId();
-      if (!vaultId) return null;
-      return syncProfileWillWithVault(deviceProfileWillStore(vaultId), vaultProfileWillEnv(root, vaultId));
-    });
+    withVaultSaveLock(async () => syncProfileWillWithVault(deviceProfileWillStore(vaultId), vaultProfileWillEnv(root, vaultId)));
   try {
-    if (typeof navigator !== "undefined" && navigator.locks) return await navigator.locks.request(WILL_LOCK, run);
-    return await run();
+    const result = typeof navigator !== "undefined" && navigator.locks ? await navigator.locks.request(WILL_LOCK, run) : await run();
+    await writeProfileWillUnavailableRaw(vaultId, false).catch(() => undefined);
+    return result;
   } catch (error) {
     console.error("[ProfileWill] sync with the Vault failed; the records stay on this device and are tried again at the next start", error);
+    await writeProfileWillUnavailableRaw(vaultId, true).catch(() => undefined);
     return null;
   }
 }

@@ -1137,9 +1137,13 @@ function isStalePlan(fact: ProfileFact, nowMs: number): boolean {
 }
 
 function itemOf(fact: ProfileFact): ProfileContextItem {
-  return fact.status === "planned"
-    ? { text: `予定：${fact.statement}`, category: fact.category, kind: "planned" }
-    : { text: fact.statement, category: fact.category, kind: "current" };
+  if (fact.status !== "planned") return { text: fact.statement, category: fact.category, kind: "current" };
+  // 期限句は言明に残るが、相対表現のまま渡すと、言明した時点とずれた時期に配送されたときに
+  // 生成側が現在の日付から誤って読み直す（例：2026年11月の「来年の春」が2027年3月には2028年の春に読める）。
+  // 鮮度判定と同じ見積もりで絶対的な年月を添えて、基準時点を固定する。
+  const horizon = planDeadlineHorizon(fact);
+  const anchor = horizon ? `（期限の目安：${horizon.slice(0, 4)}年${Number(horizon.slice(5, 7))}月）` : "";
+  return { text: `予定：${fact.statement}${anchor}`, category: fact.category, kind: "planned" };
 }
 
 /** core昇格の対象になる、名前のある関係のhouseholdスロット（存在の明示だけでも常時前提にする）。 */

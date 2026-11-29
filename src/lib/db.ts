@@ -1922,6 +1922,20 @@ export async function updateProfileWillRaw<T>(vaultId: string, fn: (raw: unknown
   return result!;
 }
 
+// 意思記録が「読み取れなかった」ことを端末に残す目印。Vault 側のファイルが読めない場合、
+// 端末側に記録が無くても「記録なし」とは言えないため、同期が成功するまでこの目印を立て、
+// 適用側（前提の配送・Capture）は fail-closed に倒す。
+const profileWillUnavailableKey = (vaultId: string) => `profileWillUnavailable:v1:${vaultId}`;
+export async function readProfileWillUnavailableRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", profileWillUnavailableKey(vaultId));
+}
+export async function writeProfileWillUnavailableRaw(vaultId: string, unavailable: boolean): Promise<void> {
+  const db = await getDB();
+  if (unavailable) await db.put("settings", "1", profileWillUnavailableKey(vaultId));
+  else await db.delete("settings", profileWillUnavailableKey(vaultId));
+}
+
 const REALTIME_DIARY_AUTO_SETTINGS_KEY = "realtimeDiaryAuto:settings";
 const REALTIME_DIARY_AUTO_STATE_KEY = "realtimeDiaryAuto:state";
 
