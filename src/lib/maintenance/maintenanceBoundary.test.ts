@@ -112,8 +112,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (Memory Graph P1-B): the startup sync of the confirmed names (People/) after the save-foundation bootstrap; and the chat screen passes the confirmed names (trial flag ON only). Exact lines only
   const peopleLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPeopleLines.json"), "utf8")).lines);
   const people = (l: string) => peopleLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Personal Profile premise unit, owner approval 2026-11-29): the will-record startup sync after the People sync, the premise
+  // framing text in the chat route, the Capture will filter and refusal detection, the ChatScreen will plumbing, and the one separation
+  // line in the capture route. Exact added / removed lines only (never a pattern)
+  const profilePremiseLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePremiseLines.json"), "utf8")).lines);
+  const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
+  const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
-    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
+    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || (f === "src/lib/productionBootstrap.ts" && people(l)) || profilePremise(l), `${f} must not be modified (unreviewed line): ${l}`);
   }
   // Reviewed exception (Memory Timeline trial): the chat route may only gain the optional memoryTimeline section
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
@@ -121,7 +127,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -163,13 +169,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const chatRouteDiff = git("diff", "-U0", ...range, "--", "src/app/api/chat/route.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(aiSelection(l) || errorDisplay(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(aiSelection(l) || errorDisplay(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
-  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
+  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || profilePremise(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
   // ChatScreen: the only allowed change is the reviewed swap of the three restore-from-Vault writers (never replace newer local data with an older Vault copy)
   // Third reviewed change (startup I/O reduction): the projection engine remembers reads inside ONE reconcile pass (cleared by every write; a write / hold / conflict is always decided again
   // from fresh reads), skips writes that would change nothing, and ChatScreen's fixed startup wait became completion detection. Reviewed as one unit; see vaultProjection.test.ts "Pass reuse".
@@ -197,7 +203,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // settles vaultStatus on an unexpected restore failure instead of leaving it at "checking" forever. Exact added / removed lines of vault.ts and ChatScreen.tsx only
   const startupStallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupStallLines.json"), "utf8")).lines);
   const startupStall = (l: string) => startupStallLines.has(l[0] + l.slice(1).trim());
-  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || profilePremise(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)

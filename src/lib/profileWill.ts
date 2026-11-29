@@ -86,6 +86,15 @@ export function parseProfileWillState(raw: unknown): ProfileWillState {
  * 拒否されていた前提を復活させてはならないため、こちらを使う。値が無い（未保存）場合は空の状態。
  * 個別の記録の欠けは parseProfileWillState と同じく捨てる（全体の形が壊れた場合だけ null）。
  */
+/**
+ * Vault 側の意思ファイル読み取りで、「ファイルが無い」エラーかどうかを判定する。
+ * 無い場合は「記録なし」として扱ってよいが、読み取り自体の失敗（権限・I/O 等）は
+ * 「記録なし」と取り違えてはならない（同期が空として上書きし、拒否を消してしまう）。
+ */
+export function isProfileWillMissingFileError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "NotFoundError";
+}
+
 export function parseProfileWillStateStrict(raw: unknown): ProfileWillState | null {
   if (raw === null || raw === undefined || raw === "") return emptyProfileWillState();
   let value: unknown = raw;

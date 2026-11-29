@@ -231,6 +231,7 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 import {
   addWillRecord, applyWillToClaims, draftBlockedByWill, mergeProfileWillStates,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
+  isProfileWillMissingFileError,
   type ProfileWillRecord,
 } from "./profileWill";
 
@@ -368,4 +369,38 @@ test("意思記録の削除は tombstone として同期を越えて伝わり、
   const readded = addWillRecord(merged, { kind: "refuse-use", slot: "household:child", anchorTerms: ["子ども"] }, { newId: () => "w-readded", now: "2026-11-28T00:00:00.000Z" });
   assert.equal(readded.record.status, "active");
   assert.equal(readded.record.id, "w-readded");
+});
+
+test("意思：拒否の記録がない古いバックアップと統合しても、拒否は消えない（和集合）", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const current = { version: 1 as const, records: [rec] };
+  // 意思の仕組みより前のバックアップ（記録そのものがない状態）との統合
+  const merged = mergeProfileWillStates(current, emptyProfileWillState());
+  assert.equal(merged.records.length, 1);
+  assert.equal(merged.records[0].status, "active");
+  assert.equal(applyWillToClaims([childClaim], merged.records).length, 0);
+  const mergedReverse = mergeProfileWillStates(emptyProfileWillState(), current);
+  assert.equal(mergedReverse.records.length, 1);
+  assert.equal(applyWillToClaims([childClaim], mergedReverse.records).length, 0);
+});
+
+test("意思ファイルの読み取りエラー分類：無い場合だけ「記録なし」、読み取り失敗は区別する", () => {
+  assert.equal(isProfileWillMissingFileError(new DOMException("missing", "NotFoundError")), true);
+  assert.equal(isProfileWillMissingFileError({ name: "NotFoundError" }), true);
+  assert.equal(isProfileWillMissingFileError(new DOMException("unreadable", "NotReadableError")), false);
+  assert.equal(isProfileWillMissingFileError(new DOMException("denied", "NotAllowedError")), false);
+  assert.equal(isProfileWillMissingFileError(new Error("boom")), false);
+  assert.equal(isProfileWillMissingFileError(null), false);
+  assert.equal(isProfileWillMissingFileError("NotFoundError"), false);
+});
+
+test("意思：新しい端末への取り込みで、有効な記録も tombstone もそのまま移る", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const removed = removeWillRecord({ version: 1 as const, records: [rec] }, rec.id, "2026-11-27T00:00:00.000Z");
+  const imported = mergeProfileWillStates(emptyProfileWillState(), removed);
+  assert.equal(imported.records.length, 1);
+  assert.equal(imported.records[0].status, "removed");
+  const activeImported = mergeProfileWillStates(emptyProfileWillState(), { version: 1 as const, records: [rec] });
+  assert.equal(activeImported.records[0].status, "active");
+  assert.equal(applyWillToClaims([childClaim], activeImported.records).length, 0);
 });

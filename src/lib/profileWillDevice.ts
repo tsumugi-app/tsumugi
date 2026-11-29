@@ -11,6 +11,7 @@ import { getVaultIdentityRecord, readProfileWillRaw, readProfileWillUnavailableR
 import {
   addWillRecord,
   emptyProfileWillState,
+  isProfileWillMissingFileError,
   mergeProfileWillStates,
   parseProfileWillState,
   parseProfileWillStateStrict,
@@ -137,8 +138,12 @@ export function vaultProfileWillEnv(root: FileSystemDirectoryHandle, vaultId: st
       try {
         const dir = await root.getDirectoryHandle(".tsumugi", { create: false });
         return await (await (await dir.getFileHandle(PROFILE_WILL_FILE, { create: false })).getFile()).text();
-      } catch {
-        return null;
+      } catch (error) {
+        // 「ファイルが無い」場合だけ null（記録なし）。読み取りの失敗（権限・I/O 等）を
+        // null と取り違えると、同期が既存の意思記録を空として上書きしてしまうため、
+        // それ以外のエラーは呼び出し側へ伝播させ、同期を止めて fail-closed を保つ。
+        if (isProfileWillMissingFileError(error)) return null;
+        throw error;
       }
     },
     async writeFile(text: string) {
