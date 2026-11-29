@@ -60,12 +60,12 @@ export const PROFILE_LIMITS = {
 } as const;
 
 export const PROFILE_CONTEXT_LIMITS = {
-  coreMaxItems: 2,
-  coreMaxChars: 80,
+  coreMaxItems: 3,
+  coreMaxChars: 120,
   relevantMaxItems: 4,
   relevantMaxChars: 200,
   totalMaxItems: 6,
-  totalMaxChars: 300,
+  totalMaxChars: 320,
   /** 日付の無い予定を、注入から外すまでの日数 */
   plannedStaleDays: 90,
 } as const;
@@ -125,6 +125,7 @@ export type ProfileDropReason =
   | "address"
   | "third-party"
   | "hedge"
+  | "semantic"
   | "relative-time"
   | "unsafe"
   | "shape"
@@ -134,13 +135,13 @@ export type ProfileDropReason =
 /** 機微情報の語彙（v1は保存しない）。これに一致しなかったことは、安全の根拠にしない（他の段階で狭く保つ）。 */
 const SENSITIVE_PATTERN = new RegExp(
   [
-    "病|疾患|診断|うつ|鬱|障害|障がい|癌|がん|服薬|投薬|処方|通院|入院|手術|治療|リハビリ|妊娠|不妊|流産|依存|アルコール|中毒|自殺|死にたい|自傷|虐待|ＤＶ|DV",
+    "病気|持病|病名|闘病|病状|疾患|診断|うつ|鬱|障害|障がい|癌|がん|服薬|投薬|処方|手術|治療|リハビリ|妊娠|不妊|流産|依存|アルコール|中毒|自殺|死にたい|自傷|虐待|ＤＶ|DV",
     "宗教|信仰|信者|教団|創価|統一教会|クリスチャン|仏教徒|イスラム|ムスリム",
     "性的|セクシュアル|ゲイ|レズビアン|バイセクシュアル|トランスジェンダー|LGBT|ＬＧＢＴ|同性愛|性自認",
     "年収|給料|給与|収入|貯金|貯蓄|借金|ローン|負債|破産|資産|預金|投資額|生活保護|滞納|税金",
     "逮捕|前科|犯罪|裁判|訴訟|刑務所|保釈",
     "政治|支持政党|投票|選挙|自民|民主党|共産党|公明|維新|人種|民族|国籍|在日|被差別|部落",
-    "離婚|別居|不倫|浮気|死別|亡くな|他界|介護|認知症|パスワード|暗証|マイナンバー|口座|クレジット",
+    "離婚|別居|不倫|浮気|死別|亡くな|他界|パスワード|暗証|マイナンバー|口座|クレジット",
   ].join("|")
 );
 
@@ -156,6 +157,47 @@ const HEDGE_PATTERN = /もし|仮に|たとえば|例えば|だとしたら|と�
 /** statementに含めない、相対的な時間語（statementは時間に依存しない言明にする）。 */
 const RELATIVE_TIME_PATTERN = /今日|昨日|一昨日|明日|明後日|今月|先月|来月|再来月|今週|先週|来週|今年|去年|昨年|来年|最近|さっき|今度|そのうち|近々|今は|今も|もうすぐ/;
 
+/** 文脈依存の機微語（保存される内容に現れ、本人の属性として述べられる場合だけ問題にする。根拠文に現れるだけでは落とさない）。 */
+const SENSITIVE_CONTEXT_PATTERN = /通院|入院|認知症/;
+
+/** 本人が介護の担い手である形（生活構造の事実として扱い、機微として落とさない）。 */
+const CARE_AGENTIVE = /介護(があって|のため|をしてい|をして|で通|で実家)/;
+
+/** 目標の期限句（statementに残す。期限は理解と助言に必要な情報であり、正規化で消さない）。 */
+const GOAL_DEADLINE_PATTERN = /までに|までには|年内|今年中|今月中|以内/;
+
+/**
+ * statement冒頭・期限句の相対時間表現を取り除く（原文はquoteに残る）。
+ * 取り除けない・取り除くと意味が崩れる場合は元の文を返し、呼び出し側が落選させる（fail-closed）。
+ */
+function normalizeRelativeTimeStatement(s: string): string {
+  let out = s;
+  for (let i = 0; i < 3; i++) {
+    const before = out;
+    out = out.replace(/(去年|昨年|今年|来年|先月|来月|再来月|今月|今週|先週|来週)(の(春|夏|秋|冬|初め|終わり|末))?(までに|まで)/g, "");
+    out = out.replace(/^(去年|昨年|今年|来年|先月|来月|再来月|今月|先週|来週|最近|近々|そのうち|今は|今も|もうすぐ)(から|まで|中に|中|に|は|、)?/, "");
+    out = out.trim();
+    if (out === before) break;
+  }
+  return out;
+}
+
+// 意味的整合性の決定的チェック（逐語検証だけでは防げない取り違えの底上げ。完全な意味判定ではない）。
+/** 本人属性カテゴリの根拠で、主語が第三者になっている形。 */
+const ATTR_THIRD_PARTY_SUBJECT = /(妻|夫|母|父|兄|姉|弟|妹|彼女|彼|同僚|友達|友人|先輩|後輩|上司|子ども|息子|娘)(は|が)/;
+/** household/partner の根拠で、主語が配偶者以外の人物になっている形。 */
+const PARTNER_SUBJECT_MISMATCH = /(兄|姉|弟|妹|母|父|彼女|彼)(が|は)/;
+/** 願望の標識（current の言明の根拠にはしない）。「つもり」は継続意思でも使うため含めない。 */
+const WISH_MARKER = /たい|いつか|将来は/;
+/** 過去形のみの述語（current の言明の根拠にはしない）。 */
+const PAST_ONLY_PREDICATE = /ていた|だった|ことがある/;
+const CURRENT_PREDICATE = /ている|してる|である|がいる|にいる|住んでいる|勤めている/;
+/** 抱き合わせ検出用の人物の手がかり（statementに2つ以上あれば複数事実とみなす）。 */
+const BUNDLE_PERSON_CUES = ["妻", "夫", "父", "母", "娘", "息子", "子ども", "兄", "姉", "弟", "妹"];
+
+/** 本人の明示的な訂正の標識（根拠turnにあれば、その claim は置き換えとして扱う）。 */
+const CORRECTION_MARKER = /訂正|じゃなくて|さっきの話|先ほどの話|先の話は|間違え|取り消し|撤回/;
+
 /** 人格・価値観・感情・関係状態（Profile v1に入れない）。 */
 const STATE_WORDS = /うまくいっ|不仲|仲が|喧嘩|けんか|ケンカ|大切|大事|守りたい|壊したく|つら|辛|しんどい|悩|不安|心配|嫌|苦手|愛して|尊敬|感謝|ストレス|関係|価値観|信念|生き方|人生観|性格|恐れ|承認|自己肯定|理想|願い|幸せ|後悔|寂し/;
 
@@ -165,15 +207,15 @@ const RELATION_CUES: Record<HouseholdRelation, RegExp> = {
   parent: /父|母|親|両親|お父さん|お母さん/,
   sibling: /兄|弟|姉|妹|兄弟|姉妹/,
   pet: /犬|猫|ペット|飼|うさぎ|インコ/,
-  other: /祖父|祖母|おじいちゃん|おばあちゃん|同居|叔父|叔母|甥|姪/,
+  other: /祖父|祖母|おじいちゃん|おばあちゃん|同居|叔父|叔母|甥|姪|家族/,
 };
 const NEGATIVE_EXISTENCE = /いない|いません|ない[。！!]?$|ません[。！!]?$|なかった/;
 const RESIDENCE_CUE = /住|在住|暮ら|引っ越|移住|転居/;
-const OCCUPATION_CUE = /働|勤|仕事|職|会社|勤務|転職|退職|辞め|フリーランス|経営|起業|自営|業務|従事|所属|入社|独立/;
+const OCCUPATION_CUE = /働|勤|仕事|職|会社|勤務|務め|転職|退職|辞め|フリーランス|経営|起業|自営|業務|従事|所属|入社|独立/;
 const PREFERENCE_CUE = /好き|好む|好み|苦手|嫌い|派|愛用|よく|いつも|必ず|使っている|使ってる|飲む|食べる|飲まない|食べない|聴く|読む/;
 const PERSONALITY_WORDS = /大切にして|大事にして|価値観|信念|生き方|人生観|性格|恐れ|承認欲求|自己肯定/;
 
-const BEGAN_CUE = /た(?:[。！!？?\s、,よね]|$)|ました|になった|に変わった|決まった|始めた|入った|んだ/;
+const BEGAN_CUE = /た(?:[。！!？?\s、,よね]|$)|ました|になった|になって|に変わった|決まった|決めて|始めた|始めて|入った|入って|んだ/;
 const ENDED_CUE = /(辞め|退職|やめ|終わ|卒業|引退|閉じ|廃業|解散|手放|売っ|終え)(?:た|ました|てしまった)/;
 const FORMER_CUE = /以前|昔|かつて|前は|元|これまで|以前は|前に/;
 const PLANNED_HESITATION = /たい|かな|かも|しようか|たら|なら|ば[、,]/;
@@ -212,6 +254,8 @@ export interface ProfileClaimDraft {
   validFrom?: string;
   validFromPrecision?: EventTimePrecision;
   confidence?: number;
+  /** 根拠turnに本人の明示的な訂正の標識があった（検証器が決定的に付与）。 */
+  correctionSignal?: boolean;
 }
 
 export interface ProfileValidationContext {
@@ -312,16 +356,17 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       drop("schema");
       continue;
     }
-    const statement = asTrimmedString(c.statement);
+    let statement = asTrimmedString(c.statement);
     const quote = asTrimmedString(c.quote);
     if (statement === undefined || quote === undefined) {
       drop("schema");
       continue;
     }
+    const rawStatement: string = statement;
 
     // 2. 長さ
     const value = asTrimmedString(c.value) || undefined;
-    const key = asTrimmedString(c.key) || undefined;
+    let key = asTrimmedString(c.key) || undefined;
     if (
       statement.length < PROFILE_LIMITS.statementMin ||
       statement.length > PROFILE_LIMITS.statementMax ||
@@ -344,13 +389,20 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
     }
 
     // 4〜8. 機微情報・詳細住所・第三者・仮定/伝聞・相対的な時間語
+    // 判定対象の分離：硬い機微情報は根拠を含む全体で見るが、文脈依存の語・住所・人格語・状態語は
+    // 「保存される内容」（statement・value・key）だけを見る。根拠文に現れるだけの語では落とさない。
     const all = `${quote}\n${statement}\n${value ?? ""}\n${key ?? ""}`;
     const nAll = all.normalize("NFKC");
+    const storedText = () => `${statement}\n${value ?? ""}\n${key ?? ""}`.normalize("NFKC");
     if (SENSITIVE_PATTERN.test(nAll)) {
       drop("sensitive");
       continue;
     }
-    if (ADDRESS_PATTERN.test(nAll)) {
+    if (SENSITIVE_CONTEXT_PATTERN.test(storedText()) || (/介護/.test(storedText()) && !CARE_AGENTIVE.test(statement))) {
+      drop("sensitive");
+      continue;
+    }
+    if (ADDRESS_PATTERN.test(storedText())) {
       drop("address");
       continue;
     }
@@ -362,11 +414,38 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       drop("hedge");
       continue;
     }
-    if (RELATIVE_TIME_PATTERN.test(statement.normalize("NFKC")) || (value && RELATIVE_TIME_PATTERN.test(value)) || (key && RELATIVE_TIME_PATTERN.test(key))) {
+    // 意味的整合性（決定的チェック）：quoteが存在することと、statementが支持されることは別。
+    // 主語の取り違え・関係性の誤認・願望のcurrent化・時制の不一致・複数事実の抱き合わせを落とす。
+    const rawRelation = asTrimmedString(c.relation);
+    if (
+      ((category === "occupation" || category === "preference") && ATTR_THIRD_PARTY_SUBJECT.test(nq)) ||
+      (category === "household" && rawRelation === "partner" && PARTNER_SUBJECT_MISMATCH.test(nq)) ||
+      (tense === "current" && change === "none" && (category === "occupation" || category === "project" || category === "goal") && WISH_MARKER.test(nq)) ||
+      (tense === "current" && PAST_ONLY_PREDICATE.test(nq) && !CURRENT_PREDICATE.test(nq)) ||
+      new Set(BUNDLE_PERSON_CUES.filter((w) => rawStatement.normalize("NFKC").includes(w))).size >= 2
+    ) {
+      drop("semantic");
+      continue;
+    }
+    // 相対的な時間語：言明の先頭・期限句の時間表現は取り除いて保存する（原文はquoteに残る）。
+    // ただし目標の期限句は意味を持つため、goal では取り除かず言明に残す。
+    if (RELATIVE_TIME_PATTERN.test(statement.normalize("NFKC"))) {
+      if (category === "goal" && GOAL_DEADLINE_PATTERN.test(statement.normalize("NFKC"))) {
+        // 期限を保持する（選択段の鮮度判定が期限から判断する）
+      } else {
+        const normalized = normalizeRelativeTimeStatement(statement);
+        if (normalized === statement || normalized.length < 2 || RELATIVE_TIME_PATTERN.test(normalized.normalize("NFKC"))) {
+          drop("relative-time");
+          continue;
+        }
+        statement = normalized;
+      }
+    }
+    if ((value && RELATIVE_TIME_PATTERN.test(value)) || (key && RELATIVE_TIME_PATTERN.test(key))) {
       drop("relative-time");
       continue;
     }
-    if (PERSONALITY_WORDS.test(nAll)) {
+    if (PERSONALITY_WORDS.test(storedText())) {
       drop("unsafe");
       continue;
     }
@@ -392,18 +471,18 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       }
       relation = rel as HouseholdRelation;
       // 家族構成上の明示的な事実だけ（関係の状態・感情・価値観・否定の存在は含めない）
-      if (!RELATION_CUES[relation].test(nStatement) || STATE_WORDS.test(nAll) || NEGATIVE_EXISTENCE.test(nStatement)) {
+      if (!RELATION_CUES[relation].test(nStatement) || STATE_WORDS.test(storedText()) || NEGATIVE_EXISTENCE.test(nStatement)) {
         drop("shape");
         continue;
       }
     } else if (category === "preference") {
-      if (!key || !PREFERENCE_CUE.test(nStatement) || STATE_WORDS.test(nAll.replace(/苦手|嫌い?/g, ""))) {
+      if (!key || !PREFERENCE_CUE.test(nStatement) || STATE_WORDS.test(storedText().replace(/苦手|嫌い?/g, ""))) {
         drop("shape");
         continue;
       }
     } else {
       // project / goal
-      if (!key || STATE_WORDS.test(nAll)) {
+      if (!key || STATE_WORDS.test(storedText())) {
         drop("shape");
         continue;
       }
@@ -433,6 +512,12 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
     if (change === "ended" && tense !== "former") {
       drop("shape");
       continue;
+    }
+
+    // household:other は key が無いと slot を作れないため、言明中の手がかり語から決定的に導出する
+    if (category === "household" && relation === "other" && !key) {
+      const m = statement.normalize("NFKC").match(RELATION_CUES.other);
+      if (m) key = m[0];
     }
 
     // 10. slot（決定的に付与）
@@ -469,6 +554,7 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       continue;
     }
 
+    const correctionSignal = CORRECTION_MARKER.test(normalizeText(sourceTurn.content));
     const draft: ProfileClaimDraft = {
       category,
       slot,
@@ -483,6 +569,7 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       statedAt,
       ...(validFrom !== undefined ? { validFrom, validFromPrecision } : {}),
       ...(typeof c.confidence === "number" && c.confidence >= 0 && c.confidence <= 1 ? { confidence: c.confidence } : {}),
+      ...(correctionSignal ? { correctionSignal: true } : {}),
     };
 
     // 13. 重複・件数
@@ -539,6 +626,7 @@ export function draftsToClaims(
     ...(d.validFrom !== undefined ? { validFrom: d.validFrom, validFromPrecision: d.validFromPrecision } : {}),
     recordedAt: meta.recordedAt,
     ...(d.confidence !== undefined ? { confidence: d.confidence } : {}),
+    ...(d.correctionSignal ? { correctionSignal: true } : {}),
     origin: "ai-extracted" as const,
     schemaVersion: 1 as const,
   }));
@@ -598,6 +686,7 @@ export function sanitizeStoredProfileClaims(raw: unknown): ProfileClaim[] {
       ...(validFromOk ? { validFrom: c.validFrom as string, validFromPrecision: c.validFromPrecision as EventTimePrecision } : {}),
       recordedAt: c.recordedAt as string,
       ...(typeof c.confidence === "number" ? { confidence: c.confidence } : {}),
+      ...(c.correctionSignal === true ? { correctionSignal: true } : {}),
       origin: "ai-extracted",
       schemaVersion: 1,
     });
@@ -814,7 +903,8 @@ function resolveSingle(slot: string, category: ProfileCategory, entries: Entry[]
         if (current.contested && current.contestedAt && Date.parse(c.statedAt) > Date.parse(current.contestedAt)) current.contested = false;
         continue;
       }
-      if (c.change === "began") {
+      if (c.change === "began" || c.correctionSignal === true) {
+        // 明示的な変化、または本人の明示的な訂正の標識がある言明は、置き換えとして扱う
         if (isEffectiveNotBefore(c, lastStatedAtOf(current))) {
           supersede(newHolder(entry, "current"));
         } else {
@@ -832,7 +922,13 @@ function resolveSingle(slot: string, category: ProfileCategory, entries: Entry[]
       const group = pending.get(matched) ?? [];
       group.push(entry);
       pending.set(matched, group);
+      const beforePromote = current;
       tryPromote();
+      // 置換が確定しない間は、旧値を「確定した現在の前提」として扱わない（係争中にする。どちらの値も配送しない）
+      if (current === beforePromote && current) {
+        current.contested = true;
+        current.contestedAt = c.statedAt;
+      }
       continue;
     }
     // former
@@ -999,11 +1095,43 @@ function fractionInText(fact: string, text: string): number {
 
 const RELATIVE_WORD_FOR_PLANNED = /今日|明日|明後日|今月|来月|再来月|今週|来週|今年|来年|今度|そのうち|近々/;
 
+/**
+ * 目標の期限句から、鮮度の判断基準日（JSTのYYYY-MM-DD）を決定的に見積もる。見積もれなければ null。
+ * 期限のある目標を一律の日数で切らないためのもので、固定語彙だけで判断する（eventTimeResolverと同じ考え方）。
+ */
+function planDeadlineHorizon(fact: ProfileFact): string | null {
+  const s = fact.statement.normalize("NFKC");
+  const anchorMs = Date.parse(fact.lastStatedAt);
+  if (!Number.isFinite(anchorMs)) return null;
+  const jst = new Date(anchorMs + 9 * 3600000);
+  const y = jst.getUTCFullYear();
+  const m = jst.getUTCMonth(); // 0-based
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const endOfMonth = (yy: number, mm: number) => `${yy}-${pad(mm + 1)}-${pad(new Date(Date.UTC(yy, mm + 1, 0)).getUTCDate())}`;
+  if (/今年中|年内/.test(s)) return `${y}-12-31`;
+  if (/来年の春/.test(s)) return `${y + 1}-05-31`;
+  if (/来年の夏/.test(s)) return `${y + 1}-08-31`;
+  if (/来年の秋/.test(s)) return `${y + 1}-11-30`;
+  if (/来年の冬/.test(s)) return endOfMonth(y + 2, 1);
+  if (/来年/.test(s)) return `${y + 1}-12-31`;
+  if (/再来月/.test(s)) return endOfMonth(y + Math.floor((m + 2) / 12), (m + 2) % 12);
+  if (/来月/.test(s)) return endOfMonth(y + Math.floor((m + 1) / 12), (m + 1) % 12);
+  if (/今月中|今月/.test(s)) return endOfMonth(y, m);
+  if (/半年以内/.test(s)) return endOfMonth(y + Math.floor((m + 6) / 12), (m + 6) % 12);
+  if (/(一年|1年)以内/.test(s)) return `${y + 1}-${pad(m + 1)}-${pad(jst.getUTCDate())}`;
+  return null;
+}
+
 function isStalePlan(fact: ProfileFact, nowMs: number): boolean {
   if (fact.validFrom && fact.validFromPrecision) {
     const today = toJstDate(new Date(nowMs).toISOString());
     const len = fact.validFromPrecision === "year" ? 4 : fact.validFromPrecision === "month" ? 7 : 10;
     return fact.validFrom < today.slice(0, len);
+  }
+  // 期限のある目標は、期限から鮮度を判断する（一律90日で期限前に消さない）
+  if (fact.category === "goal") {
+    const horizon = planDeadlineHorizon(fact);
+    if (horizon !== null) return toJstDate(new Date(nowMs).toISOString()) > horizon;
   }
   return nowMs - Date.parse(fact.lastStatedAt) > PROFILE_CONTEXT_LIMITS.plannedStaleDays * 86400000;
 }
@@ -1014,9 +1142,13 @@ function itemOf(fact: ProfileFact): ProfileContextItem {
     : { text: fact.statement, category: fact.category, kind: "current" };
 }
 
+/** core昇格の対象になる、名前のある関係のhouseholdスロット（存在の明示だけでも常時前提にする）。 */
+const NAMED_HOUSEHOLD_SLOTS = new Set(["household:partner", "household:child", "household:parent", "household:sibling", "household:pet"]);
+
 /**
- * 今回の会話へ渡すProfileを選ぶ。coreは、十分な根拠がある家族構成・職業だけ（最大2件・80字。条件を満たさなければ0件）。
- * relevantは、今回の話題に関連するものだけ（最大4件・200字）。合計は最大6件・300字。
+ * 今回の会話へ渡すProfileを選ぶ。coreは、名前のある関係の家族構成（存在の明示で足りる）と、
+ * 十分な根拠がある家族構成・職業だけ（最大3件・120字。条件を満たさなければ0件）。
+ * relevantは、今回の話題に関連するものだけ（最大4件・200字）。合計は最大6件・320字。
  * `userTexts[0]`は今回のユーザー発言、以降は直近のユーザー発言（重みを下げて使う）。
  */
 export function selectProfileContext(facts: ProfileFact[], input: { userTexts: string[]; nowMs?: number }): ProfileContext {
@@ -1031,13 +1163,17 @@ export function selectProfileContext(facts: ProfileFact[], input: { userTexts: s
   const eligible = facts.filter((f) => {
     if (suppressed.has(f.category)) return false;
     if (f.status === "current") return !f.contested;
-    if (f.status === "planned") return !isStalePlan(f, nowMs) && !RELATIVE_WORD_FOR_PLANNED.test(f.statement.normalize("NFKC"));
+    if (f.status === "planned") {
+      // 期限句を持つ言明は、相対語があること自体では落とさない（期限は保持される前提）
+      return !isStalePlan(f, nowMs) && (GOAL_DEADLINE_PATTERN.test(f.statement.normalize("NFKC")) || !RELATIVE_WORD_FOR_PLANNED.test(f.statement.normalize("NFKC")));
+    }
     return false; // former / superseded は注入しない
   });
 
-  // core：十分な根拠（2会話以上、または明示的な変化）を満たす家族構成・職業だけ。条件を満たさなければ0件。
+  // core：名前のある関係の家族構成は、逐語で検証された存在の明示だけでも昇格させる（1回しか言われていない配偶者を落とさない）。
+  // それ以外は、十分な根拠（2会話以上、または明示的な変化）を満たす家族構成・職業だけ。条件を満たさなければ0件。
   const coreCandidates = eligible
-    .filter((f) => f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange))
+    .filter((f) => f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && NAMED_HOUSEHOLD_SLOTS.has(f.slot))))
     .sort((a, b) => {
       const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + (RELATION_ORDER[f.slot] ?? 9);
       return rank(a) - rank(b) || Date.parse(b.lastStatedAt) - Date.parse(a.lastStatedAt);

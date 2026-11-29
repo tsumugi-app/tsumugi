@@ -28,6 +28,7 @@ import { getStoragePersistenceDiagnostics } from "./storagePersistence";
 import { debugLogEnabled } from "./generationDebugLog";
 import { APP_BUILD_ID } from "./recoveryBackgroundCheck";
 import { syncPeopleOnStartup } from "./personAliasDevice";
+import { syncProfileWillOnStartup } from "./profileWillDevice";
 
 type BootstrapFn = (root: FileSystemDirectoryHandle) => Promise<SaveFoundationBootstrapResult>;
 
@@ -37,6 +38,8 @@ const defaultBootstrapFn: BootstrapFn = async (root) => {
   // Memory Graph P1-B: the confirmed names (People/) are read into this device and the decisions made here are written, after the records' own sync,
   // under the Vault save lock. It never throws and touches nothing but People/ and its own device cache (personAliasDevice.ts).
   await syncPeopleOnStartup(root);
+  // Personal Profile 本人の意思の記録（.tsumugi/profile-will.json）も、同じ起動時同期で端末と Vault を揃える。
+  await syncProfileWillOnStartup(root);
   return result;
 };
 

@@ -1,0 +1,208 @@
+/**
+ * Personal Profile 本人の意思の管理（純粋な規則。保存先には触らない）。
+ *
+ * 意思の種類を区別する：
+ * - refuse-profile：Profileへ保存しない（会話記録そのものは残る）
+ * - refuse-use：保存はされているが、今後の会話の前提として使わない
+ * - retract：過去の事実の撤回（再抽出でも復活させない。再許可で解除できる）
+ *
+ * 記録は Memory の外に置き、読み取り時（Capture の保存前・facts 計算時）に適用する。
+ * そのため、古いデータを復元しても、現在の意思で再び濾過され、拒否が巻き戻らない。
+ * 記録に残すのは slot と照合用の anchor 断片だけで、拒否された内容の文面（statement・quote）は保持しない。
+ *
+ * 正直な範囲：refuse-profile / refuse-use は前提レイヤー（Profile）の意思であり、
+ * 会話記録の本文を読む通常の Retrieval 等の経路までは止めない。完全に消せるのは
+ * 記録そのものを残さない場合と、保存済み情報の削除だけである。
+ */
+
+export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract";
+
+export interface ProfileWillRecord {
+  id: string;
+  kind: ProfileWillKind;
+  /** 照合の主軸（例："household:child"）。 */
+  slot?: string;
+  category?: string;
+  /** 照合用の正規化キー断片のみ（文面は保持しない）。 */
+  anchorTerms: string[];
+  createdAt: string;
+  updatedAt: string;
+  sourceConversationId?: string;
+  status: "active" | "released";
+  releasedAt?: string;
+}
+
+export interface ProfileWillState {
+  version: 1;
+  records: ProfileWillRecord[];
+}
+
+export function emptyProfileWillState(): ProfileWillState {
+  return { version: 1, records: [] };
+}
+
+const KINDS: readonly string[] = ["refuse-profile", "refuse-use", "retract"];
+
+/** 保存された状態を読む（fail-soft：壊れた記録は捨て、全体は落とさない）。 */
+export function parseProfileWillState(raw: unknown): ProfileWillState {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return emptyProfileWillState();
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return emptyProfileWillState();
+  const list = (value as { records?: unknown }).records;
+  if (!Array.isArray(list)) return emptyProfileWillState();
+  const records: ProfileWillRecord[] = [];
+  for (const item of list) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== "string" || !r.id) continue;
+    if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) continue;
+    if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") continue;
+    if (r.status !== "active" && r.status !== "released") continue;
+    records.push({
+      id: r.id,
+      kind: r.kind as ProfileWillKind,
+      ...(typeof r.slot === "string" && r.slot ? { slot: r.slot } : {}),
+      ...(typeof r.category === "string" && r.category ? { category: r.category } : {}),
+      anchorTerms: Array.isArray(r.anchorTerms) ? r.anchorTerms.filter((t): t is string => typeof t === "string" && t.length > 0).slice(0, 8) : [],
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
+      status: r.status,
+      ...(typeof r.releasedAt === "string" && r.releasedAt ? { releasedAt: r.releasedAt } : {}),
+    });
+  }
+  return { version: 1, records };
+}
+
+/**
+ * 厳密な読み取り（fail-closed）：保存された値が「存在するのに読めない」場合は null を返す。
+ * 意思の適用側（前提の配送・Capture の保存判定）は、読めないことを「記録なし」と取り違えて
+ * 拒否されていた前提を復活させてはならないため、こちらを使う。値が無い（未保存）場合は空の状態。
+ * 個別の記録の欠けは parseProfileWillState と同じく捨てる（全体の形が壊れた場合だけ null）。
+ */
+export function parseProfileWillStateStrict(raw: unknown): ProfileWillState | null {
+  if (raw === null || raw === undefined || raw === "") return emptyProfileWillState();
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  if (!Array.isArray((value as { records?: unknown }).records)) return null;
+  return parseProfileWillState(value);
+}
+
+export function serializeProfileWillState(state: ProfileWillState): string {
+  return JSON.stringify({ version: 1, records: state.records });
+}
+
+// 照合（profile.ts の類似度の考え方を、このモジュール内で完結させる）
+function normalizeForMatch(s: string): string {
+  return s.normalize("NFKC").replace(/\s+/g, "");
+}
+function bigrams(s: string): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i + 2 <= s.length; i++) out.add(s.slice(i, i + 2));
+  return out;
+}
+function textSimilarity(a: string, b: string): number {
+  const sa = bigrams(a);
+  const sb = bigrams(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let common = 0;
+  for (const g of sa) if (sb.has(g)) common++;
+  return common / Math.min(sa.size, sb.size);
+}
+
+export interface WillMatchTarget {
+  slot: string;
+  category: string;
+  statement: string;
+  value?: string;
+  key?: string;
+}
+
+/**
+ * claim が意思記録に一致するか。slot 一致を主軸に、anchor 断片との一致（カテゴリを跨ぐ再抽出にも効く）も見る。
+ * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
+ */
+export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
+  if (record.status !== "active") return false;
+  if (record.slot && record.slot === target.slot) return true;
+  const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+  for (const term of record.anchorTerms) {
+    const t = normalizeForMatch(term);
+    if (t.length >= 2 && (targetText.includes(t) || textSimilarity(t, targetText) >= 0.6)) return true;
+  }
+  return false;
+}
+
+function matchesAny(records: readonly ProfileWillRecord[], kinds: readonly ProfileWillKind[], target: WillMatchTarget): boolean {
+  return records.some((r) => kinds.includes(r.kind) && willMatchesTarget(r, target));
+}
+
+/** Capture の保存前：保存拒否・撤回に一致する draft は保存しない。 */
+export function draftBlockedByWill(records: readonly ProfileWillRecord[], draft: WillMatchTarget): boolean {
+  return matchesAny(records, ["refuse-profile", "retract"], draft);
+}
+
+/** facts 計算時：利用拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。 */
+export function applyWillToClaims<T extends WillMatchTarget>(claims: readonly T[], records: readonly ProfileWillRecord[]): T[] {
+  if (records.length === 0) return [...claims];
+  return claims.filter((c) => !matchesAny(records, ["refuse-use", "retract"], c));
+}
+
+/** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
+export function addWillRecord(
+  state: ProfileWillState,
+  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string },
+  deps: { newId: () => string; now: string }
+): { state: ProfileWillState; record: ProfileWillRecord } {
+  const probe: WillMatchTarget = { slot: input.slot ?? "", category: input.category ?? "", statement: input.anchorTerms[0] ?? "" };
+  const existing = state.records.find((r) => r.kind === input.kind && r.status === "active" && willMatchesTarget(r, probe));
+  if (existing) return { state, record: existing };
+  const record: ProfileWillRecord = {
+    id: deps.newId(),
+    kind: input.kind,
+    ...(input.slot ? { slot: input.slot } : {}),
+    ...(input.category ? { category: input.category } : {}),
+    anchorTerms: input.anchorTerms.filter((t) => t.length > 0).slice(0, 8),
+    createdAt: deps.now,
+    updatedAt: deps.now,
+    ...(input.sourceConversationId ? { sourceConversationId: input.sourceConversationId } : {}),
+    status: "active",
+  };
+  return { state: { version: 1, records: [...state.records, record] }, record };
+}
+
+/** 明示的な再許可：記録を解除する（記録自体は監査のため残し、状態だけ変える）。 */
+export function releaseWillRecord(state: ProfileWillState, id: string, now: string): ProfileWillState {
+  return {
+    version: 1,
+    records: state.records.map((r) => (r.id === id && r.status === "active" ? { ...r, status: "released" as const, releasedAt: now, updatedAt: now } : r)),
+  };
+}
+
+/** 記録そのものの削除（本人が意思記録自体を消す場合）。 */
+export function removeWillRecord(state: ProfileWillState, id: string): ProfileWillState {
+  return { version: 1, records: state.records.filter((r) => r.id !== id) };
+}
+
+/** 同期・復元時の統合：id ごとの和集合で、新しい updatedAt の版を採る。解除が古い有効状態に巻き戻ることはない。 */
+export function mergeProfileWillStates(a: ProfileWillState, b: ProfileWillState): ProfileWillState {
+  const byId = new Map<string, ProfileWillRecord>();
+  for (const r of [...a.records, ...b.records]) {
+    const cur = byId.get(r.id);
+    if (!cur || r.updatedAt > cur.updatedAt) byId.set(r.id, r);
+  }
+  return { version: 1, records: [...byId.values()].sort((x, y) => (x.createdAt < y.createdAt ? -1 : 1)) };
+}

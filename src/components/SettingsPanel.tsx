@@ -1,6 +1,7 @@
 "use client";
 
 import AutoCaptureSettings from "./AutoCaptureSettings";
+import { ProfileWillPanel } from "./ProfileWillPanel";
 import RealtimeDiaryAutoSettings from "./RealtimeDiaryAutoSettings";
 import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
@@ -318,6 +319,8 @@ export default function SettingsPanel({
             </div>
           </div>
         </section>
+
+        <ProfileWillPanel />
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <p className="text-sm text-stone-500 dark:text-stone-400">保存先</p>

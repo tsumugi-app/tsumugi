@@ -1,0 +1,106 @@
+"use client";
+
+/**
+ * Personal Profile の前提と、本人の意思の管理（設定画面の1セクション）。
+ * - 現在の前提（本人が以前の会話で述べた事実）の一覧と、「会話で使わない」（利用拒否）の登録。
+ * - 意思記録の一覧と、解除（再許可）・記録自体の削除。
+ * 利用拒否は前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
+ */
+import { useCallback, useEffect, useState } from "react";
+import { getAllMemoryObjects } from "@/lib/db";
+import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
+import { applyWillToClaims, type ProfileWillRecord } from "@/lib/profileWill";
+import { addProfileWillRecord, loadProfileWillRecords, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
+
+const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
+  "refuse-profile": "前提として保存しない",
+  "refuse-use": "会話で使わない",
+  retract: "撤回",
+};
+
+export function ProfileWillPanel() {
+  const [facts, setFacts] = useState<ProfileFact[]>([]);
+  const [records, setRecords] = useState<ProfileWillRecord[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      const [memories, will] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords()]);
+      const filtered = will.length > 0 ? memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], will) })) : memories;
+      setFacts(computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
+      setRecords(will);
+    } catch {
+      // 読めない場合は空のまま（設定画面自体は止めない）
+    } finally {
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const refuseUse = async (fact: ProfileFact) => {
+    await addProfileWillRecord({
+      kind: "refuse-use",
+      slot: fact.slot,
+      category: fact.category,
+      anchorTerms: [fact.value, fact.statement].filter((x): x is string => typeof x === "string" && x.length > 0),
+    }).catch(() => undefined);
+    void reload();
+  };
+
+  const active = records.filter((r) => r.status === "active");
+
+  return (
+    <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
+      <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
+      <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+        前提は、以前の会話であなた自身が述べた事実です。「会話で使わない」にすると、その事実は今後の会話の前提として使われなくなります。
+        会話の記録そのものは残るため、通常の記憶の検索で触れられることはあります。完全に消すには、その会話の記録を削除してください。
+      </p>
+
+      {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
+      {facts.map((fact) => (
+        <div key={fact.slot} className="flex items-center justify-between gap-2">
+          <span className="text-sm text-stone-700 dark:text-stone-300">
+            {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
+          </span>
+          <button
+            className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+            onClick={() => void refuseUse(fact)}
+          >
+            会話で使わない
+          </button>
+        </div>
+      ))}
+
+      {active.length > 0 && (
+        <div className="flex flex-col gap-2 pt-2">
+          <p className="text-xs text-stone-500 dark:text-stone-400">あなたの意思の記録</p>
+          {active.map((record) => (
+            <div key={record.id} className="flex items-center justify-between gap-2">
+              <span className="text-xs text-stone-600 dark:text-stone-300">
+                {KIND_LABEL[record.kind]}：{record.anchorTerms[0] ?? record.slot ?? ""}
+              </span>
+              <span className="flex shrink-0 gap-2">
+                <button
+                  className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                  onClick={() => void releaseProfileWillRecord(record.id).then(reload)}
+                >
+                  解除する
+                </button>
+                <button
+                  className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                  onClick={() => void removeProfileWillRecord(record.id).then(reload)}
+                >
+                  記録を消す
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

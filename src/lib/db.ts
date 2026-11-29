@@ -1900,6 +1900,28 @@ export async function updatePeopleStateRaw<T>(vaultId: string, fn: (raw: unknown
   return result!;
 }
 
+// Personal Profile 本人の意思の記録（profileWill.ts）も、Peopleと同じ置き方をする：
+// 端末側は settings store に Vault ごとのキーで持ち、Vault 側は .tsumugi/profile-will.json と同期する。
+const profileWillStateKey = (vaultId: string) => `profileWill:v1:${vaultId}`;
+export async function readProfileWillRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", profileWillStateKey(vaultId));
+}
+export async function updateProfileWillRaw<T>(vaultId: string, fn: (raw: unknown) => { value: string; result: T }): Promise<T> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  let result: T;
+  try {
+    const out = fn(await tx.objectStore("settings").get(profileWillStateKey(vaultId)));
+    await tx.objectStore("settings").put(out.value, profileWillStateKey(vaultId));
+    result = out.result;
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result!;
+}
+
 const REALTIME_DIARY_AUTO_SETTINGS_KEY = "realtimeDiaryAuto:settings";
 const REALTIME_DIARY_AUTO_STATE_KEY = "realtimeDiaryAuto:state";
 
