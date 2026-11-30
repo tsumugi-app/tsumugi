@@ -255,7 +255,9 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
     kind: "refuse-profile",
     slot: c.slot,
     category: c.category,
-    anchorTerms: [c.value, c.statement].filter((x): x is string => typeof x === "string" && x.length > 0),
+    // 照合の断片は値（東京・看護師など）まで。拒否された事実の文そのものは残さない
+    // （本人が覚えてほしくない情報を、意思の記録の側に複写して保存しない）。
+    anchorTerms: [c.value].filter((x): x is string => typeof x === "string" && x.length > 0),
   });
   const quoteIn = (c: T, text: string) => {
     const q = normalizeForMatch(c.quote);

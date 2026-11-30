@@ -45,7 +45,8 @@ export function ProfileWillPanel() {
       kind: "refuse-use",
       slot: fact.slot,
       category: fact.category,
-      anchorTerms: [fact.value, fact.statement].filter((x): x is string => typeof x === "string" && x.length > 0),
+      // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
+      anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
     }).catch(() => undefined);
     void reload();
   };

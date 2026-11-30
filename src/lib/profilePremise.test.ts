@@ -590,3 +590,20 @@ test("P2-7: 「再来年3月」の期限は再来年として解決される（�
   const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2028-06-15T12:00:00.000Z") });
   assert.equal(sel2.relevant.length, 0);
 });
+
+test("P2-8: 拒否の記録には、拒否された事実の文そのものを残さない", () => {
+  const residenceClaim = {
+    id: "cl-res", category: "residence", slot: "residence:primary", statement: "東京に住んでいる", value: "東京",
+    quote: "東京に住んでいるけど覚えないで",
+  };
+  const { kept, inputs } = resolveCaptureRefusals([residenceClaim], [
+    { text: "東京に住んでいるけど覚えないで" },
+  ]);
+  assert.equal(kept.length, 0);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(inputs[0].anchorTerms, ["東京"]); // 値は断片として残るが、文は残らない
+  assert.ok(!JSON.stringify(inputs[0]).includes("住んでいる"));
+  // 値と slot だけでも、後日の同じ事実の抽出は止められる
+  const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
+  assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});
