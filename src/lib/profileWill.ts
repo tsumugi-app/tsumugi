@@ -219,6 +219,87 @@ export function deriveStandaloneRefusals(turnTexts: readonly string[]): Standalo
   return out;
 }
 
+export interface CaptureRefusalTurn {
+  text: string;
+  /** この拒否の直前に本人が話した発話（「それは覚えないで」の対象を直前の文脈から特定するため）。 */
+  precedingUserText?: string;
+}
+
+export interface CaptureRefusalInput {
+  kind: "refuse-profile";
+  slot?: string;
+  category?: string;
+  anchorTerms: string[];
+}
+
+/**
+ * 1回の Capture 内での拒否の解決（純粋関数）。拒否は発話の順序に依存しない：
+ * - 拒否の発話に根拠（quote）が含まれる claim は、従来どおり記録に変換して除く。
+ * - 話題語から作る単独の記録（deriveStandaloneRefusals）も、この Capture の claim 全体に適用する。
+ *   先に事実を話し、後から「〜のことは覚えないで」と言われた場合でも、その事実は保存されない。
+ * - 「それは覚えないで」のように対象の語が無く、根拠も含まれない拒否は、直前の本人の発話に
+ *   根拠を持つ claim だけを対象とする（直前の文脈から対象が特定できる場合）。それも無ければ
+ *   本当に曖昧なものとして、記録を作らず claim も除かない。
+ * 除外は slot・anchor の照合（willMatchesTarget）で行うため、拒否と無関係な正当な前提は失われない。
+ */
+export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: string }>(
+  claims: readonly T[],
+  refusalTurns: readonly CaptureRefusalTurn[]
+): { kept: T[]; inputs: CaptureRefusalInput[] } {
+  const inputs: CaptureRefusalInput[] = [];
+  const refused = new Set<T>();
+  const pushInput = (input: CaptureRefusalInput) => {
+    if (!inputs.some((i) => i.slot === input.slot && i.anchorTerms.join("\n") === input.anchorTerms.join("\n"))) inputs.push(input);
+  };
+  const claimInput = (c: T): CaptureRefusalInput => ({
+    kind: "refuse-profile",
+    slot: c.slot,
+    category: c.category,
+    anchorTerms: [c.value, c.statement].filter((x): x is string => typeof x === "string" && x.length > 0),
+  });
+  const quoteIn = (c: T, text: string) => {
+    const q = normalizeForMatch(c.quote);
+    return q.length > 0 && normalizeForMatch(text).includes(q);
+  };
+
+  // 1) 拒否の発話に根拠が含まれる claim
+  for (const c of claims) {
+    if (refusalTurns.some((t) => quoteIn(c, t.text))) {
+      refused.add(c);
+      pushInput(claimInput(c));
+    }
+  }
+  // 2) 話題語による単独の記録（claim の有無に依存しない）
+  for (const input of deriveStandaloneRefusals(refusalTurns.map((t) => t.text))) {
+    if (input.slot && inputs.some((i) => i.slot === input.slot)) continue;
+    pushInput(input);
+  }
+  // 3) 対象の語も根拠も無い拒否は、直前の本人の発話に根拠を持つ claim だけを対象とする
+  for (const t of refusalTurns) {
+    const resolvesByItself = claims.some((c) => quoteIn(c, t.text)) || deriveStandaloneRefusals([t.text]).length > 0;
+    if (resolvesByItself || !t.precedingUserText) continue;
+    for (const c of claims) {
+      if (quoteIn(c, t.precedingUserText)) {
+        refused.add(c);
+        pushInput(claimInput(c));
+      }
+    }
+  }
+  // 4) 記録の照合を、この Capture の claim 全体に適用する（先に話した事実への遅い拒否も効く）
+  const probes: ProfileWillRecord[] = inputs.map((i, idx) => ({
+    id: `capture-refusal-${idx}`,
+    kind: i.kind,
+    ...(i.slot ? { slot: i.slot } : {}),
+    ...(i.category ? { category: i.category } : {}),
+    anchorTerms: i.anchorTerms,
+    createdAt: "",
+    updatedAt: "",
+    status: "active" as const,
+  }));
+  const kept = claims.filter((c) => !refused.has(c) && !probes.some((p) => willMatchesTarget(p, c)));
+  return { kept, inputs };
+}
+
 /** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
 export function addWillRecord(
   state: ProfileWillState,

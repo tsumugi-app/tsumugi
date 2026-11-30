@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateProfileCandidates, computeProfileFacts, selectProfileContext, type ProfileClaimCandidate } from "./profile";
+import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, type ProfileClaimCandidate } from "./profile";
 import type { MemoryObject, ProfileClaim } from "./types";
 
 const TS = "2026-11-20T10:00:00.000Z";
@@ -229,7 +229,7 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, mergeProfileWillStates,
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, mergeProfileWillStates, resolveCaptureRefusals,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
   isProfileWillMissingFileError,
   type ProfileWillRecord,
@@ -442,4 +442,61 @@ test("standalone refusal: slot が決まらない話題（健康）は anchor �
   assert.equal(inputs.length, 1);
   assert.equal(inputs[0].slot, undefined);
   assert.ok(inputs[0].anchorTerms.includes("通院"));
+});
+
+// ---- P2①：同一会話内で後から示された拒否も、その Capture の保存に反映される ----
+
+const occClaimShape = {
+  id: "cl-occ", category: "occupation", slot: "occupation:primary", statement: "製造業で品質管理の仕事をしている", value: "製造業",
+  quote: "仕事は製造業で品質管理をしている",
+};
+
+test("P2-1: 先に話した事実へ後から拒否しても、その Capture で保存されない", () => {
+  const { kept, inputs } = resolveCaptureRefusals([childClaim, occClaimShape], [
+    { text: "子どもの話は覚えないで", precedingUserText: "双子の子どもが生まれたばかりなんだ" },
+  ]);
+  assert.deepEqual(kept.map((c) => c.id), ["cl-occ"]); // 無関係な職業の前提は失われない
+  assert.ok(inputs.some((i) => i.slot === "household:child"));
+});
+
+test("P2-1: 「それは覚えないで」は、直前の発話に根拠がある場合だけ対象を特定できる", () => {
+  const hit = resolveCaptureRefusals([childClaim], [
+    { text: "それは覚えないで", precedingUserText: "双子の子どもが生まれたばかりなんだ" },
+  ]);
+  assert.equal(hit.kept.length, 0);
+  assert.ok(hit.inputs.some((i) => i.slot === "household:child"));
+  const miss = resolveCaptureRefusals([childClaim], [
+    { text: "それは覚えないで", precedingUserText: "今日はいい天気だね" },
+  ]);
+  assert.equal(miss.kept.length, 1); // 本当に曖昧な場合は、記録も作らず claim も除かない
+  assert.equal(miss.inputs.length, 0);
+});
+
+test("P2-1: 拒否の発話自体に根拠がある従来の変換も維持される", () => {
+  const { kept, inputs } = resolveCaptureRefusals([childClaim], [
+    { text: "双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい" },
+  ]);
+  assert.equal(kept.length, 0);
+  assert.ok(inputs.some((i) => i.slot === "household:child"));
+});
+
+// ---- P2②：期限の注記で有効な目標が配送から黙って外れない ----
+
+test("P2-2: 期限の注記込みで上限を超える有効な目標も、サーバーの整形で落ちない", () => {
+  const stmt = ("来年の春までに情報処理の資格を取得する" + "あ".repeat(48)).slice(0, 48);
+  assert.equal(stmt.length, 48);
+  const text = `予定：${stmt}（期限の目安：2027年5月）`;
+  assert.ok(text.length > 64, `前提として上限超過の長さであること: ${text.length}`);
+  const out = sanitizeProfileContext({ core: [{ text, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out.core.length, 1);
+  assert.equal(out.core[0].text, text); // 期限情報は失われない
+});
+
+test("P2-2: 注記の無い言明は従来どおりの上限で判定される", () => {
+  const tooLong = "あ".repeat(65);
+  const out = sanitizeProfileContext({ core: [{ text: tooLong, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out.core.length, 0);
+  const atBound = "あ".repeat(64);
+  const out2 = sanitizeProfileContext({ core: [{ text: atBound, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out2.core.length, 1);
 });

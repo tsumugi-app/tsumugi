@@ -1249,7 +1249,11 @@ export function sanitizeProfileContext(raw: unknown): ProfileContext {
       const i = item as Record<string, unknown>;
       if (typeof i.text !== "string" || typeof i.category !== "string" || (i.kind !== "current" && i.kind !== "planned")) continue;
       const text = i.text.replace(/[\r\n]+/g, " ").trim();
-      if (text.length === 0 || text.length > PROFILE_LIMITS.statementMax + 4 || chars + text.length > maxChars) continue;
+      // itemOf が付ける期限の注記（期限の目安：YYYY年M月）は生成側の付属情報で、言明そのものではない。
+      // 注記込みの長さで上限を判定すると、有効な言明（例：48文字の目標）が注記の分だけで黙って落ちるため、
+      // 1件の上限は注記を除いた長さで測る（全体の文字数上限は注記込みで数え、プロンプト量の保護は維持する）。
+      const measuredLength = text.replace(/（期限の目安：\d{4}年\d{1,2}月）$/, "").length;
+      if (text.length === 0 || measuredLength > PROFILE_LIMITS.statementMax + 4 || chars + text.length > maxChars) continue;
       out.push({ text, category: i.category, kind: i.kind });
       chars += text.length;
     }

@@ -18,7 +18,7 @@ import { SCHEMA_VERSION } from "./types";
 import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
-import { deriveStandaloneRefusals, draftBlockedByWill, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
+import { draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -800,36 +800,34 @@ async function captureConversationImpl(
   };
 
   // 本人の保存拒否（この会話で「覚えないで」等と言われた事実）：該当 claim は保存せず、意思記録の入力として返す。
-  // 検出はコードのみ（根拠turnに拒否の標識がある claim だけが対象）。抽出AIの判断には依存しない。
+  // 検出と解決はコードのみ（resolveCaptureRefusals）。発話の順序には依存しない：先に事実を話して
+  // 後から拒否した場合も、この Capture の保存に反映される。抽出AIの判断には依存しない。
   const REFUSAL_MARKER = /覚えないで|覚えるな|記録しないで|保存しないで|忘れてほしい|忘れてください/;
   const profileWillRefusals: ProfileWillRefusalInput[] = [];
-  const refusalTurns = conversation.turns.filter((t) => t.role === "user" && REFUSAL_MARKER.test(t.content));
-  if (refusalTurns.length > 0) {
+  const refusalTurnIndexes = conversation.turns
+    .map((t, i) => ({ t, i }))
+    .filter(({ t }) => t.role === "user" && REFUSAL_MARKER.test(t.content));
+  if (refusalTurnIndexes.length > 0) {
+    const refusalTurns = refusalTurnIndexes.map(({ t, i }) => {
+      let precedingUserText: string | undefined;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (conversation.turns[j].role === "user") {
+          precedingUserText = conversation.turns[j].content;
+          break;
+        }
+      }
+      return { text: t.content, ...(precedingUserText ? { precedingUserText } : {}) };
+    });
+    const allClaims = memoryObjects.flatMap((mo) => mo.profileClaims ?? []);
+    const { kept, inputs } = resolveCaptureRefusals(allClaims, refusalTurns);
+    const keptIds = new Set(kept.map((c) => c.id));
     for (let i = 0; i < memoryObjects.length; i += 1) {
       const mo = memoryObjects[i];
       if (!mo.profileClaims || mo.profileClaims.length === 0) continue;
-      const keptClaims = mo.profileClaims.filter((c) => {
-        const refused = refusalTurns.some((t) => normalizeText(t.content).includes(normalizeText(c.quote)));
-        if (refused) {
-          profileWillRefusals.push({
-            kind: "refuse-profile",
-            slot: c.slot,
-            category: c.category,
-            anchorTerms: [c.value, c.statement].filter((x): x is string => typeof x === "string" && x.length > 0),
-            sourceConversationId: conversation.id,
-          });
-        }
-        return !refused;
-      });
-      if (keptClaims.length !== mo.profileClaims.length) memoryObjects[i] = { ...mo, profileClaims: keptClaims };
+      const filtered = mo.profileClaims.filter((c) => keptIds.has(c.id));
+      if (filtered.length !== mo.profileClaims.length) memoryObjects[i] = { ...mo, profileClaims: filtered };
     }
-    // 抽出が claim を作らなかった事実への拒否でも、意思そのものは保持する。話題語だけで記録し、
-    // 事実の内容（文・引用）は保存しない。対象が特定できない曖昧な拒否は記録を作らない。
-    const coveredSlots = new Set(profileWillRefusals.map((r) => r.slot).filter((s): s is string => typeof s === "string"));
-    for (const input of deriveStandaloneRefusals(refusalTurns.map((t) => t.content))) {
-      if (input.slot && coveredSlots.has(input.slot)) continue;
-      profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });
-    }
+    for (const input of inputs) profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });
   }
 
   bindCaptureDebug(debugId, updatedConversation, memoryObjects);
