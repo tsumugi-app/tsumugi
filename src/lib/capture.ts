@@ -18,7 +18,7 @@ import { SCHEMA_VERSION } from "./types";
 import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
-import { draftBlockedByWill, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
+import { deriveStandaloneRefusals, draftBlockedByWill, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -822,6 +822,13 @@ async function captureConversationImpl(
         return !refused;
       });
       if (keptClaims.length !== mo.profileClaims.length) memoryObjects[i] = { ...mo, profileClaims: keptClaims };
+    }
+    // 抽出が claim を作らなかった事実への拒否でも、意思そのものは保持する。話題語だけで記録し、
+    // 事実の内容（文・引用）は保存しない。対象が特定できない曖昧な拒否は記録を作らない。
+    const coveredSlots = new Set(profileWillRefusals.map((r) => r.slot).filter((s): s is string => typeof s === "string"));
+    for (const input of deriveStandaloneRefusals(refusalTurns.map((t) => t.content))) {
+      if (input.slot && coveredSlots.has(input.slot)) continue;
+      profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });
     }
   }
 

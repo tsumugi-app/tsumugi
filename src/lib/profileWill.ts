@@ -164,10 +164,59 @@ export function draftBlockedByWill(records: readonly ProfileWillRecord[], draft:
   return matchesAny(records, ["refuse-profile", "retract"], draft);
 }
 
-/** facts 計算時：利用拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。 */
+/** facts 計算時：利用拒否・保存拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。
+ * 保存拒否は「これから保存しない」だけでなく、拒否より前に保存されていた claim が前提として
+ * 使い続けられることも防ぐ（本人が「覚えないで」と言った事実を前提に出し続けるのは拒否の趣旨に反する）。 */
 export function applyWillToClaims<T extends WillMatchTarget>(claims: readonly T[], records: readonly ProfileWillRecord[]): T[] {
   if (records.length === 0) return [...claims];
-  return claims.filter((c) => !matchesAny(records, ["refuse-use", "retract"], c));
+  return claims.filter((c) => !matchesAny(records, ["refuse-use", "refuse-profile", "retract"], c));
+}
+
+/**
+ * 拒否の意思の認識は、事実の抽出と分離する（2026-11-30 の実機確認で判明した穴への対応）。
+ * 「覚えないで」と言われた会話で、抽出がその事実の claim を作らなかった場合でも、拒否そのものは保持する。
+ * そのために、拒否の発話から「話題の語」だけを取り出して記録の入力を作る。ここで保存するのは
+ * 一般的な話題語（子ども・妻・住所など）だけで、本人が覚えてほしくない事実の内容（文・引用）は保存しない。
+ * 話題語から slot が一意に決まる場合だけ slot を付け、曖昧な場合は anchor だけで照合する。
+ * 話題語が何も取れない拒否（「それは覚えないで」等、対象が特定できないもの）は記録を作らない
+ * （対象不明のまま広く効く記録は作らない。その会話で抽出された claim の変換は従来どおり効く）。
+ */
+const REFUSAL_TOPIC_LEXICON: { words: readonly string[]; slot?: string; category?: string }[] = [
+  { words: ["子ども", "子供", "息子", "娘", "双子"], slot: "household:child", category: "household" },
+  { words: ["妻", "配偶者", "旦那", "夫婦", "奥さん"], slot: "household:partner", category: "household" },
+  { words: ["父", "母", "両親"], slot: "household:parent", category: "household" },
+  { words: ["兄弟", "姉妹"], slot: "household:sibling", category: "household" },
+  { words: ["ペット", "犬", "猫"], slot: "household:pet", category: "household" },
+  { words: ["住所", "引っ越し", "引越し", "転居"], slot: "residence:primary", category: "residence" },
+  { words: ["仕事", "会社", "職業", "勤務先"], slot: "occupation:primary", category: "occupation" },
+  { words: ["病気", "通院", "入院", "持病", "介護"] },
+  { words: ["家族"] },
+  { words: ["資格", "目標"] },
+];
+
+export interface StandaloneRefusalInput {
+  kind: "refuse-profile";
+  slot?: string;
+  category?: string;
+  anchorTerms: string[];
+}
+
+/** 拒否の発話群から、claim に依存しない意思記録の入力を作る（最大3件）。 */
+export function deriveStandaloneRefusals(turnTexts: readonly string[]): StandaloneRefusalInput[] {
+  const joined = turnTexts.join("\n");
+  const out: StandaloneRefusalInput[] = [];
+  for (const entry of REFUSAL_TOPIC_LEXICON) {
+    const matched = entry.words.filter((w) => joined.includes(w));
+    if (matched.length === 0) continue;
+    out.push({
+      kind: "refuse-profile",
+      ...(entry.slot ? { slot: entry.slot } : {}),
+      ...(entry.category ? { category: entry.category } : {}),
+      anchorTerms: matched.slice(0, 4),
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
 /** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */

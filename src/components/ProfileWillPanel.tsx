@@ -2,7 +2,7 @@
 
 /**
  * Personal Profile の前提と、本人の意思の管理（設定画面の1セクション）。
- * - 現在の前提（本人が以前の会話で述べた事実）の一覧と、「会話で使わない」（利用拒否）の登録。
+ * - 現在の前提（本人が以前の会話で述べた事実）の一覧と、「個人の前提として使わない」（利用拒否）の登録。
  * - 意思記録の一覧と、解除（再許可）・記録自体の削除。
  * 利用拒否は前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
  */
@@ -13,8 +13,8 @@ import { applyWillToClaims, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
 
 const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
-  "refuse-profile": "前提として保存しない",
-  "refuse-use": "会話で使わない",
+  "refuse-profile": "個人の前提として保存しない",
+  "refuse-use": "個人の前提として使わない",
   retract: "撤回",
 };
 
@@ -56,8 +56,8 @@ export function ProfileWillPanel() {
     <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
       <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
       <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-        前提は、以前の会話であなた自身が述べた事実です。「会話で使わない」にすると、その事実は今後の会話の前提として使われなくなります。
-        会話の記録そのものは残るため、通常の記憶の検索で触れられることはあります。完全に消すには、その会話の記録を削除してください。
+        前提は、以前の会話であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。
+        会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。完全に消すには、その会話の記録を削除してください。
       </p>
 
       {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
@@ -70,7 +70,7 @@ export function ProfileWillPanel() {
             className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
             onClick={() => void refuseUse(fact)}
           >
-            会話で使わない
+            個人の前提として使わない
           </button>
         </div>
       ))}

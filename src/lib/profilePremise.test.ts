@@ -229,7 +229,7 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, draftBlockedByWill, mergeProfileWillStates,
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, mergeProfileWillStates,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
   isProfileWillMissingFileError,
   type ProfileWillRecord,
@@ -403,4 +403,43 @@ test("意思：新しい端末への取り込みで、有効な記録も tombsto
   const activeImported = mergeProfileWillStates(emptyProfileWillState(), { version: 1 as const, records: [rec] });
   assert.equal(activeImported.records[0].status, "active");
   assert.equal(applyWillToClaims([childClaim], activeImported.records).length, 0);
+});
+
+// ---- 意思の認識と抽出の分離（2026-11-30 実機確認 A-1 の穴への対応） ----
+
+test("standalone refusal: claim が無くても、拒否は話題語だけで記録の入力になる（事実の内容は含まない）", () => {
+  const inputs = deriveStandaloneRefusals(["双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい"]);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].slot, "household:child");
+  assert.ok(inputs[0].anchorTerms.includes("子ども"));
+  const json = JSON.stringify(inputs[0]);
+  assert.ok(!json.includes("生まれた") && !json.includes("statement") && !json.includes("quote"));
+});
+
+test("standalone refusal: 対象が特定できない曖昧な拒否は記録を作らない", () => {
+  assert.deepEqual(deriveStandaloneRefusals(["それは覚えないでほしい"]), []);
+  assert.deepEqual(deriveStandaloneRefusals(["なんとなく忘れて"]), []);
+});
+
+test("standalone refusal: 後日の会話で同じ事実が抽出されても、拒否が保存を止める", () => {
+  const input = deriveStandaloneRefusals(["双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい"])[0];
+  const { record } = addWillRecord(emptyProfileWillState(), input, { newId: () => "w-standalone", now: "2026-11-30T00:00:00.000Z" });
+  const laterChildDraft = { slot: "household:child", category: "household", statement: "双子の子どもがいる", value: undefined, key: undefined };
+  assert.equal(draftBlockedByWill([record], laterChildDraft), true);
+  const occupationDraft = { slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", value: "製造業", key: undefined };
+  assert.equal(draftBlockedByWill([record], occupationDraft), false);
+});
+
+test("standalone refusal: 拒否より前に保存されていた claim も、前提には使われない", () => {
+  const input = deriveStandaloneRefusals(["子どものことは覚えないでほしい"])[0];
+  const { record } = addWillRecord(emptyProfileWillState(), input, { newId: () => "w-standalone2", now: "2026-11-30T00:00:00.000Z" });
+  assert.equal(record.kind, "refuse-profile");
+  assert.equal(applyWillToClaims([childClaim], [record]).length, 0);
+});
+
+test("standalone refusal: slot が決まらない話題（健康）は anchor だけで記録する", () => {
+  const inputs = deriveStandaloneRefusals(["通院のことは覚えないでほしい"]);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].slot, undefined);
+  assert.ok(inputs[0].anchorTerms.includes("通院"));
 });

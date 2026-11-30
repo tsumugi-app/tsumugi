@@ -79,6 +79,14 @@
   "-return draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });",
   "-return { conversation: updatedConversation, memoryObjects, outcome };",
   "-これは、ユーザー自身が以前の会話で述べた、安定した前提（AIの推測は含まれない。Evidence",
-  "-書かれたものは、まだ実現していないかもしれない予定であり、現在の事実として扱わない。`;"
+  "-書かれたものは、まだ実現していないかもしれない予定であり、現在の事実として扱わない。`;",
+  "-import { draftBlockedByWill, type ProfileWillKind, type ProfileWillRecord } from \"./profileWill\";",
+  "+import { deriveStandaloneRefusals, draftBlockedByWill, type ProfileWillKind, type ProfileWillRecord } from \"./profileWill\";",
+  "+// 抽出が claim を作らなかった事実への拒否でも、意思そのものは保持する。話題語だけで記録し、",
+  "+// 事実の内容（文・引用）は保存しない。対象が特定できない曖昧な拒否は記録を作らない。",
+  "+const coveredSlots = new Set(profileWillRefusals.map((r) => r.slot).filter((s): s is string => typeof s === \"string\"));",
+  "+for (const input of deriveStandaloneRefusals(refusalTurns.map((t) => t.content))) {",
+  "+if (input.slot && coveredSlots.has(input.slot)) continue;",
+  "+profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });"
  ]
 }
