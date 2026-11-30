@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, type ProfileClaimCandidate } from "./profile";
+import { syncProfileWillWithVault } from "./profileWillDevice";
 import type { MemoryObject, ProfileClaim } from "./types";
 
 const TS = "2026-11-20T10:00:00.000Z";
@@ -499,4 +500,76 @@ test("P2-2: 注記の無い言明は従来どおりの上限で判定される",
   const atBound = "あ".repeat(64);
   const out2 = sanitizeProfileContext({ core: [{ text: atBound, category: "goal", kind: "planned" }], relevant: [] });
   assert.equal(out2.core.length, 1);
+});
+
+// ---- 再レビュー P2 3件（head 7b1a1a61）への対応 ----
+
+test("P2-3: 明示された月（来年3月）がある期限は、その月で解決される", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [goalClaim("来年3月までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-02-10T12:00:00.000Z") });
+  assert.ok(sel.relevant.some((i) => i.text.includes("（期限の目安：2027年3月）")), "注記は12月ではなく3月になる");
+  // 実際の期限（3月）を過ぎたら外れる（従来は12月まで配送され続けた）
+  const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
+  assert.equal(sel2.relevant.length, 0);
+});
+
+let willSeq = 0;
+function willRecordOf(slot: string, anchor: string, at: string) {
+  const out = addWillRecord(emptyProfileWillState(), { kind: "refuse-profile", slot, anchorTerms: [anchor] }, { newId: () => `w-p2-${++willSeq}`, now: at });
+  return out.record;
+}
+
+function fakeWillStore(initial: ReturnType<typeof emptyProfileWillState>, afterSnapshot?: () => void) {
+  let current = initial;
+  let snapshotted = false;
+  return {
+    get state() { return current; },
+    async readState() { return current; },
+    async readStateStrict() {
+      const snap = current;
+      snapshotted = true;
+      return snap;
+    },
+    async updateState<T>(fn: (s: typeof current) => { state: typeof current; result: T }): Promise<T> {
+      if (snapshotted && afterSnapshot) { afterSnapshot(); snapshotted = false; }
+      const out = fn(current);
+      current = out.state;
+      return out.result;
+    },
+    addFromAnotherTab(rec: ReturnType<typeof willRecordOf>) { current = { version: 1, records: [...current.records, rec] }; },
+  };
+}
+
+function fakeWillEnv(vaultState: ReturnType<typeof emptyProfileWillState> | null, paired = true) {
+  let written: string | null = null;
+  return {
+    get written() { return written; },
+    async readFile() { return vaultState ? serializeProfileWillState(vaultState) : null; },
+    async writeFile(text: string) { written = text; },
+    async isPairedVault() { return paired; },
+  };
+}
+
+test("P2-4: 起動時同期は、別タブで追加された意思を古い状態で上書きしない", async () => {
+  const recA = willRecordOf("household:child", "子ども", "2026-11-29T00:00:00.000Z");
+  const recB = willRecordOf("household:partner", "配偶者", "2026-11-29T01:00:00.000Z");
+  const recC = willRecordOf("occupation:primary", "職業", "2026-11-29T02:00:00.000Z");
+  const store = fakeWillStore({ version: 1, records: [recA] }, () => store.addFromAnotherTab(recC));
+  const env = fakeWillEnv({ version: 1, records: [recB] });
+  await syncProfileWillWithVault(store as never, env as never);
+  const ids = store.state.records.map((r) => r.id).sort();
+  assert.deepEqual(ids, [recA.id, recB.id, recC.id].sort()); // A（端末）・B（Vault）・C（別タブ）が全部残る
+  assert.ok(env.written && env.written.includes(recC.id)); // Vault への書き戻しも最終状態を使う
+});
+
+test("P2-5: ペアリングが確認できないフォルダからは、意思の記録を取り込まない", async () => {
+  const recA = willRecordOf("household:child", "子ども", "2026-11-29T00:00:00.000Z");
+  const recX = willRecordOf("household:partner", "配偶者", "2026-11-29T01:00:00.000Z");
+  const store = fakeWillStore({ version: 1, records: [recA] });
+  const env = fakeWillEnv({ version: 1, records: [recX] }, false);
+  await assert.rejects(() => syncProfileWillWithVault(store as never, env as never));
+  assert.deepEqual(store.state.records.map((r) => r.id), [recA.id]); // 端末の状態は変わらない
+  assert.equal(env.written, null);
 });

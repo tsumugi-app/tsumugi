@@ -177,20 +177,28 @@ export interface ProfileWillSyncResult {
 export async function syncProfileWillWithVault(store: ProfileWillStoreEnv, env: ProfileWillVaultEnv): Promise<ProfileWillSyncResult> {
   const deviceState = await store.readStateStrict();
   if (deviceState === null) throw new Error("profile will device state is unreadable; sync skipped");
+  // ペアリングが確認できたフォルダからだけ取り込む（書き戻しだけでなく取り込みも門番する）。
+  // 無関係なフォルダの記録を取り込むと、現在の利用者の前提が無関係な意思で抑えられてしまう。
+  // 確認できない場合は同期自体を止め、fail-closed の目印に委ねる（次回起動で再試行する）。
+  if (!(await env.isPairedVault())) throw new Error("profile will vault pairing is not verified; sync skipped");
   const vaultText = await env.readFile();
   const vaultState = vaultText === null ? emptyProfileWillState() : parseProfileWillStateStrict(vaultText);
   if (vaultState === null) throw new Error("profile will vault file is unreadable; sync skipped");
-  const merged = mergeProfileWillStates(deviceState, vaultState);
-  const mergedText = serializeProfileWillState(merged);
-  if (serializeProfileWillState(deviceState) !== mergedText) {
-    await store.updateState(() => ({ state: merged, result: undefined }));
-  }
+  // 統合はトランザクションの中で「現在の」端末状態に対して行う。先に読んだスナップショットで
+  // 上書きすると、Vault 読み取り待ちの間に別タブで追加・解除された意思を失わせたり、
+  // 解除済みのものを復活させたりする。Vault への書き戻しも、統合後の最終状態を使う。
+  let finalState = deviceState;
+  await store.updateState((current) => {
+    finalState = mergeProfileWillStates(current, vaultState);
+    return { state: finalState, result: undefined };
+  });
+  const finalText = serializeProfileWillState(finalState);
   let wroteVault = false;
-  if (vaultText !== mergedText && (await env.isPairedVault())) {
-    await env.writeFile(mergedText);
+  if (vaultText !== finalText) {
+    await env.writeFile(finalText);
     wroteVault = true;
   }
-  return { merged: merged.records.length, wroteVault };
+  return { merged: finalState.records.length, wroteVault };
 }
 
 const WILL_LOCK = "tsumugi-profile-will-sync";

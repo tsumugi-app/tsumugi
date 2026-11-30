@@ -1108,6 +1108,17 @@ function planDeadlineHorizon(fact: ProfileFact): string | null {
   const m = jst.getUTCMonth(); // 0-based
   const pad = (n: number) => String(n).padStart(2, "0");
   const endOfMonth = (yy: number, mm: number) => `${yy}-${pad(mm + 1)}-${pad(new Date(Date.UTC(yy, mm + 1, 0)).getUTCDate())}`;
+  // 明示された月（来年3月までに 等）は、季節や年の汎用規則より先に解決する。汎用の「来年」に
+  // 落とすと12月扱いになり、誤った注記が付くだけでなく、実際の期限を過ぎても配送され続ける。
+  const explicitMonth = (re: RegExp, yearOffset: number): string | null => {
+    const mm = s.match(re);
+    if (!mm) return null;
+    const month = Number(mm[1]);
+    if (!Number.isInteger(month) || month < 1 || month > 12) return null;
+    return endOfMonth(y + yearOffset, month - 1);
+  };
+  const explicit = explicitMonth(/来年(?:の)?(\d{1,2})月/, 1) ?? explicitMonth(/再来年(?:の)?(\d{1,2})月/, 2) ?? explicitMonth(/今年(?:の)?(\d{1,2})月/, 0);
+  if (explicit) return explicit;
   if (/今年中|年内/.test(s)) return `${y}-12-31`;
   if (/来年の春/.test(s)) return `${y + 1}-05-31`;
   if (/来年の夏/.test(s)) return `${y + 1}-08-31`;
