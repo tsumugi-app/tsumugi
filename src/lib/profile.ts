@@ -422,7 +422,8 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       (category === "household" && rawRelation === "partner" && PARTNER_SUBJECT_MISMATCH.test(nq)) ||
       (tense === "current" && change === "none" && (category === "occupation" || category === "project" || category === "goal") && WISH_MARKER.test(nq)) ||
       (tense === "current" && PAST_ONLY_PREDICATE.test(nq) && !CURRENT_PREDICATE.test(nq)) ||
-      new Set(BUNDLE_PERSON_CUES.filter((w) => rawStatement.normalize("NFKC").includes(w))).size >= 2
+      // 複合の関係語（兄弟・姉妹）は1つの関係を指す語なので、構成文字（兄と弟など）を別々の人物として数えない。
+      new Set(BUNDLE_PERSON_CUES.filter((w) => rawStatement.normalize("NFKC").replace(/兄弟|姉妹/g, "").includes(w))).size >= 2
     ) {
       drop("semantic");
       continue;
@@ -1117,14 +1118,20 @@ function planDeadlineHorizon(fact: ProfileFact): string | null {
     if (!Number.isInteger(month) || month < 1 || month > 12) return null;
     return endOfMonth(y + yearOffset, month - 1);
   };
-  const explicit = explicitMonth(/来年(?:の)?(\d{1,2})月/, 1) ?? explicitMonth(/再来年(?:の)?(\d{1,2})月/, 2) ?? explicitMonth(/今年(?:の)?(\d{1,2})月/, 0);
+  // 「再来年」を含む表現は、「来年」の部分一致より先に解決する（再来年3月・再来年の春など）。
+  const explicit = explicitMonth(/再来年(?:の)?(\d{1,2})月/, 2) ?? explicitMonth(/(?<!再)来年(?:の)?(\d{1,2})月/, 1) ?? explicitMonth(/今年(?:の)?(\d{1,2})月/, 0);
   if (explicit) return explicit;
   if (/今年中|年内/.test(s)) return `${y}-12-31`;
-  if (/来年の春/.test(s)) return `${y + 1}-05-31`;
-  if (/来年の夏/.test(s)) return `${y + 1}-08-31`;
-  if (/来年の秋/.test(s)) return `${y + 1}-11-30`;
-  if (/来年の冬/.test(s)) return endOfMonth(y + 2, 1);
-  if (/来年/.test(s)) return `${y + 1}-12-31`;
+  if (/再来年の春/.test(s)) return `${y + 2}-05-31`;
+  if (/再来年の夏/.test(s)) return `${y + 2}-08-31`;
+  if (/再来年の秋/.test(s)) return `${y + 2}-11-30`;
+  if (/再来年の冬/.test(s)) return endOfMonth(y + 3, 1);
+  if (/再来年/.test(s)) return `${y + 2}-12-31`;
+  if (/(?<!再)来年の春/.test(s)) return `${y + 1}-05-31`;
+  if (/(?<!再)来年の夏/.test(s)) return `${y + 1}-08-31`;
+  if (/(?<!再)来年の秋/.test(s)) return `${y + 1}-11-30`;
+  if (/(?<!再)来年の冬/.test(s)) return endOfMonth(y + 2, 1);
+  if (/(?<!再)来年/.test(s)) return `${y + 1}-12-31`;
   if (/再来月/.test(s)) return endOfMonth(y + Math.floor((m + 2) / 12), (m + 2) % 12);
   if (/来月/.test(s)) return endOfMonth(y + Math.floor((m + 1) / 12), (m + 1) % 12);
   if (/今月中|今月/.test(s)) return endOfMonth(y, m);

@@ -573,3 +573,20 @@ test("P2-5: ペアリングが確認できないフォルダからは、意思�
   assert.deepEqual(store.state.records.map((r) => r.id), [recA.id]); // 端末の状態は変わらない
   assert.equal(env.written, null);
 });
+
+test("P2-6: 複合の関係語（兄弟・姉妹）は抱き合わせと誤判定されず保存される", () => {
+  const r1 = run({ ...base, category: "household", relation: "sibling", statement: "兄弟がいる", quote: "兄弟がいる" }, "兄弟がいるから、実家のことは任せられる。");
+  assert.equal(r1.drafts.length, 1);
+  const r2 = run({ ...base, category: "household", relation: "sibling", statement: "姉妹がいる", quote: "姉妹がいる" }, "姉妹がいるので、たまに集まる。");
+  assert.equal(r2.drafts.length, 1);
+});
+
+test("P2-7: 「再来年3月」の期限は再来年として解決される（来年の部分一致に引っかからない）", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [goalClaim("再来年3月までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
+  assert.ok(sel.relevant.some((i) => i.text.includes("（期限の目安：2028年3月）")), "2027年6月でも届き、注記は2028年3月");
+  const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2028-06-15T12:00:00.000Z") });
+  assert.equal(sel2.relevant.length, 0);
+});
