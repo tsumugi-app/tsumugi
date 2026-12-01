@@ -534,22 +534,43 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
   if (entry.status !== "ok" || entry.contentHash !== exp.contentHash || !sameSet(memberIds, exp.memberIds)) return conflict("registry-entry-differs");
   const expectation = registryExpectation(op, ctx);
   if (entry.recordType !== expectation.recordType) return conflict("registry-recordtype-differs");
-  if (actualSize !== undefined && entry.size !== actualSize) return conflict("registry-size-differs");
+  // memory-dayのstat driftの扱い：内容の同一性が (1) contentHash（現在のファイルのLF正規化
+  // ハッシュと一致＝上のentry-differs検査を通過）と (2) 期待するmember hash全件の一致、の
+  // 両方で証明できる場合に限り、size/mtimeのずれは「内容の矛盾」ではなく「管理情報（stat）
+  // の古さ」として、Registry stepを「必要」にし、実ファイルのstatでentryを更新する。CRLF化
+  // （生sizeが1行1byte増える）や外部コピー・復元（mtimeが変わる）では内容が同じでも生statが
+  // 必ずずれるため、矛盾として保留すると、内容が証明済みの記録まで「原因を特定できない」
+  // まま出口がなくなる。証明が欠ける場合は従来どおり矛盾として保留する（H2-2のfail-closed
+  // は弱めない）。単一recordのファイルにはmemberHashesの証明が無いため、この扱いは
+  // memory-dayだけに適用する（H2-2-mtimeの判断を維持する）。
+  let memberHashConflict: string | null = null;
+  if (expectation.recordType === "memory-day") {
+    if (!isObj(entry.memberHashes)) memberHashConflict = "registry-memberhashes-missing";
+    else {
+      const expectedHashes = expectation.memberHashes ?? {};
+      for (const id of Object.keys(expectedHashes)) {
+        if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) { memberHashConflict = "registry-member-hash-differs"; break; }
+      }
+    }
+  }
+  const contentProven = expectation.recordType === "memory-day" && memberHashConflict === null;
+  let statDrift = false;
+  if (actualSize !== undefined && entry.size !== actualSize) {
+    if (!contentProven) return conflict("registry-size-differs");
+    statDrift = true;
+  }
   // Codexレビュー残課題H2-2（mtimeを確認できなかった場合）対応：以前は`stat`が取得できない
   // （＝`currentPathStat`がnullを返した）場合、mtime確認そのものを黙って素通りしていた——
   // 「確認不能」は「成功」ではない。statを取得できなければmtimeが正しいとは証明できないため、
   // ここではNEEDED/absentとは扱わず（＝存在しないと混同しない）、確認不能自体をconflict（保留）にする。
   const stat = await currentPathStat(env, op.path);
   if (!stat) return conflict("registry-stat-unavailable");
-  if (typeof entry.mtime === "number" && entry.mtime !== stat.mtime) return conflict("registry-mtime-differs");
-  if (expectation.recordType === "memory-day") {
-    if (!isObj(entry.memberHashes)) return conflict("registry-memberhashes-missing");
-    const expectedHashes = expectation.memberHashes ?? {};
-    for (const id of Object.keys(expectedHashes)) {
-      if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) return conflict("registry-member-hash-differs");
-    }
+  if (typeof entry.mtime === "number" && entry.mtime !== stat.mtime) {
+    if (!contentProven) return conflict("registry-mtime-differs");
+    statDrift = true;
   }
-  return SATISFIED;
+  if (memberHashConflict) return conflict(memberHashConflict);
+  return statDrift ? NEEDED : SATISFIED;
 }
 
 async function inspectLedger(env: RecoveryApplyEnv, op: RecoveryJournalOp): Promise<StepVerdict> {

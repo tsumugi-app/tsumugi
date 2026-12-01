@@ -1478,6 +1478,118 @@ test("H2-2-all-correct: recordType/path/contentHash/mtime/memberIds/memberHashes
   assert.equal(result.status, "nothing-to-do", "全て正しいため、補うべきものが無い");
 });
 
+// ---------------------------------------------------------------------------
+// Registry stat drift（CRLF化・外部コピー/復元）: memory-dayでは、contentHashとmemberHashesで
+// 内容の同一性が証明できる場合に限り、size/mtimeのずれは矛盾ではなくRegistry更新で直す。
+// 証明が欠ける場合と、単一recordのファイルは、従来どおり矛盾として保留する。
+// ---------------------------------------------------------------------------
+function driftDayFixture(db: FakeDb, vault: FakeVault, ids: string[]) {
+  const members = ids.map((id) => memory(id));
+  const dayPath = `Memories/${vaultMod.dayFileNameFor(T)}`;
+  const lfContent = markdownMod.serializeMemoryDayFile(members);
+  // day-fileの往復で落ちるフィールドがあるため、期待値（History行・memberHashes）は
+  // parse結果から計算する（H2-2-Eと同じ方針）。
+  const parsed = markdownMod.parseMemoryDayFile(lfContent);
+  vault.put(".tsumugi/index.json", JSON.stringify(Object.fromEntries(ids.map((id) => [id, dayPath]))));
+  const month = T.slice(0, 7), day = T.slice(0, 10);
+  vault.put(`.tsumugi/history/${month}.json`, JSON.stringify({ version: 2, month, days: { [day]: { conversations: [], normalMemories: parsed.map((m) => ({ id: m.id, types: m.types, preview: m.summary, createdAt: m.createdAt, date: m.date })), reflections: [] } } }));
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: ids.length, conversations: 0 } }, totalMemories: ids.length, totalConversations: 0 }));
+  for (const m of members) { db.memories.set(m.id, m); db.ledger.set(`memory:${m.id}`, m.updatedAt); }
+  const memberHashes = Object.fromEntries(parsed.map((m) => [m.id, vaultMod.hashVaultText(markdownMod.memoryObjectToMarkdown(m))]));
+  return { members, dayPath, lfContent, registryKey: `day:${day}`, memberHashes };
+}
+function putDayRegistry(vault: FakeVault, registryKey: string, dayPath: string, entry: Record<string, unknown>) {
+  const bucket = vaultMod.vaultRegistryBucketOf(registryKey);
+  vault.put(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`, JSON.stringify({ schemaVersion: 1, bucket, records: { [registryKey]: dayPath }, files: { [dayPath]: entry } }));
+}
+function readDayEntry(vault: FakeVault, registryKey: string, dayPath: string) {
+  const bucket = vaultMod.vaultRegistryBucketOf(registryKey);
+  return JSON.parse(vault.get(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`)!).files[dayPath];
+}
+
+test("stat drift: CRLF化されたday-file（内容は同一・RegistryはLF時代のsize）は、保留ではなくRegistry更新で直る", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = driftDayFixture(db, vault, ["m1", "m2"]);
+  const crlfContent = f.lfContent.replace(/\n/g, "\r\n");
+  vault.put(f.dayPath, crlfContent);
+  putDayRegistry(vault, f.registryKey, f.dayPath, { recordType: "memory-day", mtime: vault.mtimeOf(f.dayPath), size: f.lfContent.length, contentHash: vaultMod.hashVaultText(f.lfContent), memberIds: ["m1", "m2"], memberHashes: f.memberHashes, status: "ok" });
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.equal(plan.heldCount, 0, "内容が証明できるstat driftは保留しない（全memberが対象）");
+  const ops = plan.ops.filter((op) => op.path === f.dayPath);
+  assert.deepEqual(ops.map((op) => op.members[0].id).sort(), ["m1", "m2"]);
+  for (const op of ops) assert.equal(op.steps.registry, "pending", "Registry stepが不足として立つ");
+  const result = await applyOnce(db, vault, {}, plan.confirmed);
+  assert.equal(result.status, "completed");
+  assert.equal(result.recovered, 2);
+  const entry = readDayEntry(vault, f.registryKey, f.dayPath);
+  assert.equal(entry.size, crlfContent.length, "entryのsizeが実ファイル（CRLF）の値に更新される");
+  assert.equal(entry.mtime, vault.mtimeOf(f.dayPath));
+  assert.equal(vault.get(f.dayPath), crlfContent, "Markdown本文には一切触れない");
+});
+
+test("stat drift: LFのままmtimeだけがずれたday-file（外部コピー・復元）も、保留ではなくRegistry更新で直る", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = driftDayFixture(db, vault, ["m1"]);
+  vault.put(f.dayPath, f.lfContent);
+  putDayRegistry(vault, f.registryKey, f.dayPath, { recordType: "memory-day", mtime: vault.mtimeOf(f.dayPath) + 9999, size: f.lfContent.length, contentHash: vaultMod.hashVaultText(f.lfContent), memberIds: ["m1"], memberHashes: f.memberHashes, status: "ok" });
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.equal(plan.heldCount, 0, "mtimeだけのずれも保留しない");
+  assert.equal(plan.ops.length, 1);
+  assert.equal(plan.ops[0].steps.registry, "pending");
+  const result = await applyOnce(db, vault, {}, plan.confirmed);
+  assert.equal(result.status, "completed");
+  assert.equal(result.recovered, 1);
+  assert.equal(readDayEntry(vault, f.registryKey, f.dayPath).mtime, vault.mtimeOf(f.dayPath), "entryのmtimeが実ファイルの値に更新される");
+});
+
+test("stat drift: contentHashが現在のファイルと一致しない場合は、sizeがずれていても従来どおり保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = driftDayFixture(db, vault, ["m1"]);
+  vault.put(f.dayPath, f.lfContent);
+  putDayRegistry(vault, f.registryKey, f.dayPath, { recordType: "memory-day", mtime: vault.mtimeOf(f.dayPath), size: f.lfContent.length + 10, contentHash: "deliberately-wrong", memberIds: ["m1"], memberHashes: f.memberHashes, status: "ok" });
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["m1", "registry-entry-differs"]]);
+  assert.equal(plan.ops.length, 0);
+});
+
+test("stat drift: memberHashesが一致しない場合は、contentHashが正しくてもsizeのずれを矛盾として保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = driftDayFixture(db, vault, ["m1"]);
+  vault.put(f.dayPath, f.lfContent);
+  putDayRegistry(vault, f.registryKey, f.dayPath, { recordType: "memory-day", mtime: vault.mtimeOf(f.dayPath), size: f.lfContent.length + 10, contentHash: vaultMod.hashVaultText(f.lfContent), memberIds: ["m1"], memberHashes: { m1: "deliberately-wrong" }, status: "ok" });
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["m1", "registry-size-differs"]], "証明が欠ければ従来の矛盾のまま");
+  assert.equal(plan.ops.length, 0);
+});
+
+test("stat drift: day-fileの内容自体が端末と違う場合は、従来どおりconflictとして保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = driftDayFixture(db, vault, ["m1"]);
+  const changed = memory("m1", { summary: "書き換えられた要約", content: "書き換えられた内容" });
+  vault.put(f.dayPath, markdownMod.serializeMemoryDayFile([changed]));
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["m1", "conflict"]]);
+  assert.equal(plan.ops.length, 0);
+});
+
+test("stat drift: 単一record（Conversation）のCRLF化は対象外——memberHashesの証明が無いため従来どおり保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const c = conversation("c1");
+  const path = "Conversations/moved.md";
+  const lf = markdownMod.conversationToMarkdown(c);
+  vault.put(path, lf.replace(/\n/g, "\r\n"));
+  const bucket = vaultMod.vaultRegistryBucketOf("c1");
+  vault.put(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`, JSON.stringify({
+    schemaVersion: 1, bucket, records: { c1: path },
+    files: { [path]: { recordType: "conversation", mtime: vault.mtimeOf(path), size: lf.length, contentHash: vaultMod.hashVaultText(lf), memberIds: ["c1"], status: "ok" } },
+  }));
+  db.conversations.set("c1", c);
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-size-differs"]]);
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0, "単一recordのstat driftは従来どおりrecovered禁止（H2-2-mtimeと同じ判断）");
+});
+
 test("T16: Dry Run後に別の安全な記録が新しく増えても、確認済み集合に無い新規recordはApplyされない", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   db.conversations.set("c1", conversation("c1"));

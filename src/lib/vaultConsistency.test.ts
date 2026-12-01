@@ -138,6 +138,25 @@ test("分類：自動で直せる／対応待ち／確認が必要／再試行�
   if (view.kind === "attention") assert.deepEqual(view.sections.map((s) => s.category), ["repairable", "needsChoice", "repairLater", "retryable", "unknown"]);
 });
 
+test("Registry stat drift（day-file）: 計画側で修復opになった記録は「自動で直せる記録」、保留のままの記録は「原因を特定できない記録」になる", () => {
+  // 修正後の計画の形：memberがrepair op（Registry step不足）に載り、保留には入らない。
+  const T = "2026-10-01T00:00:00.000Z";
+  const notNeeded = { markdown: "not-needed", index: "not-needed", history: "not-needed", registry: "not-needed" };
+  const registryOnly = { kind: "repair", members: [{ id: "m1", recordType: "memory", updatedAt: T }], steps: { ...notNeeded, registry: "pending", ledger: "not-needed" } };
+  const fixed = classifyConsistency(plan({ records: [rec("memory", "m1", "equivalent-existing")], ops: [registryOnly] }), idle, idle);
+  assert.equal(fixed.counts.repairable, 1);
+  assert.equal(fixed.counts.unknown, 0);
+  assert.deepEqual(fixed.repairTargets.map((t) => `${t.action}:${t.recordType}:${t.recordId}`), ["apply:memory:m1"]);
+  // 修正前の計画の形：inspectRegistryの矛盾（registry-size-differs）で保留された記録は、
+  // 分類側に対応分岐が無いため「原因を特定できない記録」になる（だから計画側で直す必要があった）。
+  const wedged = classifyConsistency(plan({
+    records: [rec("memory", "m1", "equivalent-existing")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-size-differs" }],
+  }), idle, idle);
+  assert.equal(wedged.counts.unknown, 1);
+  assert.equal(wedged.counts.repairable, 0);
+});
+
 test("読めないファイル：一時的な読取失敗は再試行、保存中に見た形式エラーは再試行、確定した走査の形式エラーだけが原因未特定", () => {
   const records = [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["vault-scan-incomplete", "strict-read-or-parse-failure"] })];
   const held = [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }];
