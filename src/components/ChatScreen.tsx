@@ -129,7 +129,7 @@ import {
   collectRecoveryArchiveFiles,
   type LegacyHeldCleanupResult,
 } from "@/lib/vaultRecoveryLegacyCleanup";
-import { runProductionBootstrapOnce } from "@/lib/productionBootstrap";
+import { runProductionBootstrapOnce, driveOutboxReconcileInSession } from "@/lib/productionBootstrap";
 import { recoveryDoneLooksLikeSuccess } from "@/lib/vaultRecoveryUiText";
 import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserView";
 import { resolveConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
@@ -1304,6 +1304,13 @@ export default function ChatScreen() {
         setVaultHoldReasons(flushResult.heldCount > 0 ? flushResult.heldByReason : null);
         // 中断されたflushの集計は途中経過のため「測定済み」にしない（未測定と、保留0件の測定は別）。
         setVaultHoldMeasure(controller.signal.aborted ? { measured: false, count: 0 } : { measured: true, count: flushResult.heldCount });
+        // Issue #69：flushで台帳が同期済みになったentryを、このセッションのうちに
+        // outbox reconcileでも結論する（従来は次回起動のBootstrapまでpendingのまま
+        // 残った）。中断されたflushでは駆動しない。Vault切替の最終flushは対象外
+        // （切替の安全条件には触れず、新Vault側の接続後flushで駆動される）。
+        if (!controller.signal.aborted) {
+          await withVaultWorldRead(() => driveOutboxReconcileInSession(handle));
+        }
       } catch (error) {
         if (!handleStaleVaultTabError(error)) {
           console.error("[Tsumugi] background vault flush failed (will retry on next flush):", error);
@@ -2238,6 +2245,9 @@ export default function ChatScreen() {
         } catch (error) {
           console.error("Failed to flush pending vault writes on startup", error);
         }
+        // Issue #69：接続時flushでも、台帳同期済みのentryをその場で結論する
+        // （起動Bootstrapのreconcileと重なっても、実体照合ベースのため冪等）。
+        await driveOutboxReconcileInSession(result.handle);
         // 軽量「外部の変更」検知フロー（Level 1/2）：flushとは独立にfire-and-forgetで
         // 開始する（awaitしない——起動UI・Tree表示・会話開始を一切ブロックしない）。
         // full resync（`resyncVaultRegistry`）は呼ばない。
@@ -5473,6 +5483,8 @@ export default function ChatScreen() {
     const handle = vaultHandle;
     trackMemoryTask(withVaultWorldRead(() => writeConversationMarkdown(handle, saved, "interactive")).catch((error) => {
       if (!handleStaleVaultTabError(error)) console.error("[Tsumugi] diary markdown write failed (will retry on next vault flush):", error);
+      // Issue #69：次回flushを待たず、このセッションのうちに再試行を駆動する。
+      flushPendingToVaultInBackground(handle);
     }));
   }
 

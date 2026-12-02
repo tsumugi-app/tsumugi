@@ -786,3 +786,48 @@ test("Integrity 12: 多数のdone entryがあっても、integrity検証はdupli
   const members = markdownMod.parseMemoryDayFile(vault.get(memoryDayPathOf(day))!);
   assert.equal(members.length, 5, "Memory 5件がday-fileに1件ずつ、重複無く存在する");
 });
+
+// ===========================================================================
+// Issue #69：セッション中のoutbox reconcile駆動（reconcilePendingOutboxInSession）
+// ===========================================================================
+
+test("Issue69 InSession: セッション中の駆動で、ファイル着地済み・台帳同期済みのpending entryが再起動なしにdoneになる", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  await seedIdbPrepairedIdentity();
+  const c = conversation("i69-insession-1");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  // legacy writerが書いた直後の状態を再現する：ファイル実体と台帳は同期済み、
+  // Outbox entryだけがpendingのまま残っている（Issue #69の症状そのもの）。
+  vault.put(`Conversations/${vaultMod.fileNameFor(c.id, c.startedAt)}`, markdownMod.conversationToMarkdown(c));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("conversation", c.id), c.updatedAt);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.ok(result);
+  assert.equal(result.done, 1);
+  assert.equal(result.pending, 0);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "done");
+});
+
+test("Issue69 InSession: IndexedDBのidentityが未pairなら何もせずnullを返す（entryはpendingのまま）", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  const c = conversation("i69-insession-2");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.equal(result, null);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
+});
+
+test("Issue69 InSession: Vault側identityが一致しなければ何もせずnullを返す（pending entryをheldへ倒さない）", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  await seedIdbPrepairedIdentity();
+  vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "some-other-vault", createdAt: T }));
+  const c = conversation("i69-insession-3");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.equal(result, null);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
+});

@@ -23,7 +23,8 @@
  * 飲み込む。呼び出し元（ChatScreen.tsx）のUI初期表示・会話送信を一切ブロックしない
  * （req 6「bootstrap失敗でアプリ全体を起動不能にしない」）。
  */
-import { runSaveFoundationBootstrap, type SaveFoundationBootstrapResult } from "./saveFoundationBootstrap";
+import { runSaveFoundationBootstrap, reconcilePendingOutboxInSession, type SaveFoundationBootstrapResult } from "./saveFoundationBootstrap";
+import type { ReconcileAllRecordTypesResult } from "./vaultProjection";
 import { getStoragePersistenceDiagnostics } from "./storagePersistence";
 import { debugLogEnabled } from "./generationDebugLog";
 import { APP_BUILD_ID } from "./recoveryBackgroundCheck";
@@ -65,6 +66,22 @@ export async function runProductionBootstrapOnce(
 /** テスト専用：single-flightのin-flight状態をテスト間で持ち越さないためのリセット。本番コードからは呼ばない。 */
 export function __resetProductionBootstrapInFlightForTests(): void {
   inFlight = null;
+}
+
+/**
+ * Issue #69対応：セッション中のflush地点からpending outboxのreconcileを駆動する
+ * 薄いwrapper（`runProductionBootstrapOnce`と同じ「例外を投げない」契約）。
+ * 駆動条件を満たさない場合（identity未確定・Recovery中など）は内部でnullが
+ * 返るだけで、呼び出し元（ChatScreen.tsx）のflush処理は一切ブロックしない。
+ * 失敗したentryはpendingのまま残り、次のflush地点か次回起動で再試行される。
+ */
+export async function driveOutboxReconcileInSession(root: FileSystemDirectoryHandle): Promise<ReconcileAllRecordTypesResult | null> {
+  try {
+    return await reconcilePendingOutboxInSession(root);
+  } catch (error) {
+    console.error("[SaveFoundation] in-session outbox reconcile failed; entries stay pending and will be retried at the next flush point or startup", error);
+    return null;
+  }
 }
 
 async function executeBootstrap(root: FileSystemDirectoryHandle, bootstrapFn: BootstrapFn): Promise<SaveFoundationBootstrapResult | null> {

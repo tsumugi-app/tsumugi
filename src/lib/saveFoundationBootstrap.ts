@@ -49,7 +49,7 @@ import { withVaultSaveLock } from "./vaultSaveLock";
 // `runVaultWorldExclusive`（Bootstrapとは別のlock）の下で動くため、`withVaultSaveLock`
 // だけではBootstrapとRecovery Applyの同時実行を防げない——journalが`in-progress`の間は
 // ここで明示的に拒否し、Registry/History/index/MarkdownをRecoveryと同時に書かない。
-import { assertNoPendingRecovery } from "./vaultRecoveryJournal";
+import { assertNoPendingRecovery, isRecoveryBlockingNormalWrites } from "./vaultRecoveryJournal";
 
 export interface SaveFoundationBootstrapEnv {
   root: FileSystemDirectoryHandle;
@@ -145,4 +145,50 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
     // 8. summary返却。
     return { identity, migration, reconcile, heldReevaluation, integrity, finalReconcile };
   });
+}
+
+/**
+ * Issue #69対応：起動時Bootstrapだけでなく、セッション中のflush地点でも
+ * pending outboxのreconcileを駆動する。従来、`reconcilePendingVaultOutbox`の
+ * 呼び出しは起動時（`runSaveFoundationBootstrap`）の1回だけで、台帳だけが
+ * legacy writerで同期済みになったentryが次回起動までpendingのまま残った
+ * （Settingsの「保存待ち」が会話のたびに残る症状）。
+ *
+ * 安全条件（いずれか欠ければ何もせずnullを返す——書き込みは一切しない）：
+ * - Recovery journalが通常書き込みをブロックしていない
+ * - IndexedDBにvault identityのペアリング記録がある
+ * - Vault上の`.tsumugi/vault-identity.json`が読め、そのvaultIdが記録と一致する
+ *   （identity不一致のままreconcileすると、全pending entryが
+ *   `vault-identity-mismatch`でheldへ倒れてしまうため、事前確認が必須）
+ * 実行はBootstrapと同じく`withVaultSaveLock`の中で行い、内部でも
+ * `assertNoPendingRecovery`で二重に確認する。reconcile自体は実体を
+ * read/compareしてから結論するため、台帳だけ進んだentryはdoneに、
+ * 実体が伴わないentryはpending/heldのままになる（Invariant 3）。
+ * 想定外の例外は呼び出し元（`productionBootstrap.ts`のwrapper）が受ける。
+ */
+export async function reconcilePendingOutboxInSession(root: FileSystemDirectoryHandle): Promise<ReconcileAllRecordTypesResult | null> {
+  if (await isRecoveryBlockingNormalWrites()) return null;
+  const vaultIdentityRecord = await getVaultIdentityRecord();
+  if (!vaultIdentityRecord) return null;
+  const onDiskVaultId = await readOnDiskVaultId(root);
+  if (onDiskVaultId === null || onDiskVaultId !== vaultIdentityRecord.vaultId) return null;
+  return withVaultSaveLock(async () => {
+    await assertNoPendingRecovery();
+    return reconcilePendingVaultOutbox({ root, vaultIdentity: vaultIdentityRecord });
+  });
+}
+
+/** Vault上の`.tsumugi/vault-identity.json`からvaultIdを読む（読めない・壊れている場合はnull）。 */
+async function readOnDiskVaultId(root: FileSystemDirectoryHandle): Promise<string | null> {
+  try {
+    const tsumugiDir = await root.getDirectoryHandle(".tsumugi");
+    const fileHandle = await tsumugiDir.getFileHandle("vault-identity.json");
+    const text = await (await fileHandle.getFile()).text();
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const vaultId = (parsed as { vaultId?: unknown }).vaultId;
+    return typeof vaultId === "string" && vaultId.length > 0 ? vaultId : null;
+  } catch {
+    return null;
+  }
 }

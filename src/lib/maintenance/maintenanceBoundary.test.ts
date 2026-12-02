@@ -103,6 +103,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // (errorKind) and a kind-specific message, logging kind and numeric status only; the chat screen shows the kind's message. Exact lines only
   const errorDisplayLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedErrorDisplayLines.json"), "utf8")).lines);
   const errorDisplay = (l: string) => errorDisplayLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Issue #69, owner approval 2026-12-02): in-session outbox reconcile drive at the flush points, stale-entry advance
+  // gated on ledger + on-disk identity, in-session flush retry after failed direct writes, and the write-queue per-item timeout.
+  // The exact added / removed lines of vault.ts, vaultProjection.ts, capture.ts, source.ts, saveFoundationBootstrap.ts,
+  // productionBootstrap.ts and ChatScreen.tsx only (never a pattern)
+  const issue69Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedIssue69Lines.json"), "utf8")).lines);
+  const issue69 = (l: string) => issue69Lines.has(l[0] + l.slice(1).trim());
   const diffLines = (f: string) => git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
   // Reviewed exception (automatic runs never use the server key): connect.ts may gain exactly this and nothing else
   const connectKeyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedConnectKeyLines.json"), "utf8")).lines);
@@ -113,7 +119,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const peopleLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPeopleLines.json"), "utf8")).lines);
   const people = (l: string) => peopleLines.has(l[0] + l.slice(1).trim());
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
-    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
+    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
   }
   // Reviewed exception (Memory Timeline trial): the chat route may only gain the optional memoryTimeline section
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
@@ -169,7 +175,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
-  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
+  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || issue69(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
   // ChatScreen: the only allowed change is the reviewed swap of the three restore-from-Vault writers (never replace newer local data with an older Vault copy)
   // Third reviewed change (startup I/O reduction): the projection engine remembers reads inside ONE reconcile pass (cleared by every write; a write / hold / conflict is always decided again
   // from fresh reads), skips writes that would change nothing, and ChatScreen's fixed startup wait became completion detection. Reviewed as one unit; see vaultProjection.test.ts "Pass reuse".
@@ -197,7 +203,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // settles vaultStatus on an unexpected restore failure instead of leaving it at "checking" forever. Exact added / removed lines of vault.ts and ChatScreen.tsx only
   const startupStallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupStallLines.json"), "utf8")).lines);
   const startupStall = (l: string) => startupStallLines.has(l[0] + l.slice(1).trim());
-  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || issue69(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)
@@ -209,7 +215,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const autoCaptureSafetyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAutoCaptureSafetyLines.json"), "utf8")).lines);
   const autoCaptureSafety = (l: string) => autoCaptureSafetyLines.has(l[0] + l.slice(1).trim());
   // Reviewed (realtime diary, Codex on PR-C): the projection engine's History update carries the diary day, as the direct Markdown writer does. Exact lines only
-  for (const l of projDiff) assert.ok(realtimeDiary(l) || autoCaptureSafety(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
+  for (const l of projDiff) assert.ok(realtimeDiary(l) || autoCaptureSafety(l) || issue69(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
   const vaultDiff = git("diff", "-U0", ...range, "--", "src/lib/vault.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   if (!BASE) assert.ok(vaultDiff.length > 0);
   // Reviewed (Vault unreadable-file diagnostics, owner approval 2026-11-23): the light-check result additionally carries display-safe
@@ -229,6 +235,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const storageP1Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageP1Lines.json"), "utf8")).lines);
   const storageP1 = (l: string) => storageP1Lines.has(l[0] + l.slice(1).trim());
   for (let i = vaultDiff.length - 1; i >= 0; i--) if (storageP1(vaultDiff[i])) vaultDiff.splice(i, 1); // storageP1-reviewed lines are pre-approved above; the assertion below (kept identical to the startup-stall review) guards the rest
+  for (let i = vaultDiff.length - 1; i >= 0; i--) if (issue69(vaultDiff[i])) vaultDiff.splice(i, 1); // issue69-reviewed lines (write-queue timeout) are pre-approved above; the assertion below stays identical to the startup-stall review
   // Reviewed storage safety extension: exact lines only, never a blanket exemption.
   const deletionGuardLines = new Set([
     'async () => {', '},', 'hasDeletedMemoryReferences,',

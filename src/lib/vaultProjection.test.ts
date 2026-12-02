@@ -43,14 +43,21 @@ type MemoryObject = import("./types").MemoryObject;
 type VaultOutboxEntry = import("./vaultOutbox").VaultOutboxEntry;
 type VaultIdentityRecord = import("./vaultIdentity").VaultIdentityRecord;
 
-/** テスト専用：実FIFO排他ロックのfake navigator.locks（Phase 3-6 Memory G専用）。 */
+/**
+ * テスト専用：実FIFO排他ロックのfake navigator.locks（Phase 3-6 Memory G専用）。
+ * ロック名ごとに独立したFIFOチェーンを持つ（本番のWeb Locksと同じ：保存ロック・
+ * day-fileロック・Historyロック・Registryロックは互いに独立で、片方の保持が
+ * 他方を塞がない。Issue #69の遅延着地テストでは、この独立性が無いと
+ * 「タイムアウトした書き込みの残り処理がHistoryロックを待つ」といった
+ * 本番では起きないデッドロックを模してしまうため、名前別に分ける）。
+ */
 class FakeLockManager {
-  private tail: Promise<void> = Promise.resolve();
+  private tails = new Map<string, Promise<void>>();
   async request<T>(name: string, optionsOrCb: unknown, maybeCb?: (lock: { name: string } | null) => Promise<T>): Promise<T> {
     const cb = (typeof optionsOrCb === "function" ? optionsOrCb : maybeCb) as (lock: { name: string } | null) => Promise<T>;
-    const myTurn = this.tail;
+    const myTurn = this.tails.get(name) ?? Promise.resolve();
     let release!: () => void;
-    this.tail = new Promise((resolve) => { release = resolve; });
+    this.tails.set(name, new Promise((resolve) => { release = resolve; }));
     await myTurn;
     try {
       return await cb({ name });
@@ -82,6 +89,33 @@ class FakeVault {
    * （lockが無ければ両方のreadがwriteより先に完了し、lost updateが起きる）。
    */
   delayPaths = new Set<string>();
+  /** テスト専用（Issue #69）：指定pathのwritable closeが永遠にsettleしない（書き込みキューのタイムアウト検証用）。 */
+  hangPaths = new Set<string>();
+  /**
+   * テスト専用（Issue #69 遅延着地検証）：指定pathの「次の1回だけ」のwritable closeを、
+   * テストが渡したPromiseが解決するまで止める。止まっている間は内容は着地しない
+   * （本番のcreateWritableのswap fileがclose時に確定する挙動と同じ）。解放されると
+   * その書き込みが「遅れて着地」する——タイムアウトした旧版の書き込みが、新しい版の
+   * 書き込み完了後に着地する状況を決定的に再現するための仕掛け。
+   */
+  private closeGates = new Map<string, Promise<void>[]>();
+  gateNextClose(pathStr: string, gate: Promise<void>) {
+    const queue = this.closeGates.get(pathStr) ?? [];
+    queue.push(gate);
+    this.closeGates.set(pathStr, queue);
+  }
+  /**
+   * テスト専用（Issue #69 遅延着地検証）：指定pathの「次の1回だけ」の`File.text()`を、
+   * 内容を読み取った直後・呼び出し元へ返す前に、テストが渡したPromiseが解決するまで
+   * 止める。返す内容は止まる前に読み取ったもの（＝読み取り時点の版）になるため、
+   * 「検証のために読んだ後、書き込み本体の前に止まった書き込み」を再現できる。
+   */
+  private textGates = new Map<string, Promise<void>[]>();
+  gateNextText(pathStr: string, gate: Promise<void>) {
+    const queue = this.textGates.get(pathStr) ?? [];
+    queue.push(gate);
+    this.textGates.set(pathStr, queue);
+  }
   private async maybeDelay(p: string) {
     if (this.delayPaths.has(p)) await new Promise((resolve) => setTimeout(resolve, 0));
   }
@@ -136,7 +170,16 @@ class FakeVault {
       async getFile() {
         const f = self.files.get(p);
         if (!f) throw new DOMException("no such file", "NotFoundError");
-        return { size: f.content.length, lastModified: f.mtime, async text() { self.readCount += 1; return f.content; } } as unknown as File;
+        return {
+          size: f.content.length, lastModified: f.mtime,
+          async text() {
+            self.readCount += 1;
+            const captured = f.content;
+            const gates = self.textGates.get(p);
+            if (gates?.length) await gates.shift()!;
+            return captured;
+          },
+        } as unknown as File;
       },
       async createWritable() {
         let pending = "";
@@ -144,6 +187,9 @@ class FakeVault {
           async write(c: string) { pending = c; },
           async close() {
             self.writeCount += 1;
+            const closeGate = self.closeGates.get(p)?.shift();
+            if (closeGate) await closeGate;
+            if (self.hangPaths.has(p)) await new Promise<void>(() => {});
             if (self.writeShouldFail.has(p)) throw new Error("simulated write failure");
             self.clock += 1;
             self.files.set(p, new FakeFile(pending, self.clock));
@@ -2020,4 +2066,490 @@ test("Safety 14: Registryに記録の無い記録が手で編集されていた�
   const current = vault.get(memoryDayPath(day));
   assert.deepEqual(await reconcileMemory(vault, { ...a, keywords: ["架空"], updatedAt: `${day}T23:00:00.000Z` }), { status: "held", reason: "memory-member-edited-conflict" });
   assert.equal(vault.get(memoryDayPath(day)), current);
+});
+
+// ===========================================================================
+// Issue #69：stale entryの前進（台帳＋実ファイル完全一致のときだけ）／書き込みキューのタイムアウト
+// ===========================================================================
+
+const T2 = "2026-03-02T09:00:00.000Z";
+
+test("Issue69 Conversation: stale entryは、台帳が現在版を同期済みと記録し実ファイルが完全一致すればdoneへ進む", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = conversation("i69-conv-1");
+  const entry = await seedCanonical(v1);
+  // Outboxを経由しないwriter（通常のputConversation）でcanonicalだけを進める。
+  const v2 = conversation("i69-conv-1", { updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2);
+  // legacy writerが実際に書いた状態を再現する：ファイルは現在版、台帳も現在版を記録。
+  vault.put(`Conversations/${vaultMod.fileNameFor(v2.id, v2.startedAt)}`, markdownMod.conversationToMarkdown(v2));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("conversation", v2.id), T2);
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "done");
+  const saved = (await dbMod.getVaultOutboxEntry(entry.id))!;
+  assert.equal(saved.status, "done");
+  assert.equal(saved.recordUpdatedAt, T2);
+});
+
+test("Issue69 Conversation: 台帳が現在版を記録していなければ、実ファイルが一致してもstaleのままpending", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = conversation("i69-conv-2");
+  const entry = await seedCanonical(v1);
+  const v2 = conversation("i69-conv-2", { updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2);
+  vault.put(`Conversations/${vaultMod.fileNameFor(v2.id, v2.startedAt)}`, markdownMod.conversationToMarkdown(v2));
+  // 台帳は旧版のまま（legacy writerの書き込みが台帳へ届いていない状態）。
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("conversation", v2.id), v1.updatedAt);
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "pending");
+  assert.equal(result.reason, "outbox-entry-stale");
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
+});
+
+test("Issue69 Conversation: 実ファイルが現在版と一致しなければ、台帳が記録していてもstaleのままpending", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = conversation("i69-conv-3");
+  const entry = await seedCanonical(v1);
+  const v2 = conversation("i69-conv-3", { updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2);
+  // ファイルは旧版のまま（書き込みが届いていない状態）。台帳だけが現在版を記録している。
+  vault.put(`Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`, markdownMod.conversationToMarkdown(v1));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("conversation", v2.id), T2);
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "pending");
+  assert.equal(result.reason, "outbox-entry-stale");
+});
+
+test("Issue69 Memory: stale entryは、台帳が現在版を同期済みと記録しday-file memberが完全一致すればdoneへ進む", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-10";
+  const v1 = memory("i69-mem-1", day);
+  const entry = await seedMemoryCanonical(v1);
+  const iso2 = `${day}T10:00:00.000Z`;
+  const v2 = memory("i69-mem-1", day, { updatedAt: iso2, content: "更新後の内容-i69-mem-1" });
+  await dbMod.putMemoryObject(v2);
+  vault.put(memoryDayPath(day), markdownMod.serializeMemoryDayFile([v2]));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("memory", v2.id), iso2);
+  const result = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "done");
+  const saved = (await dbMod.getVaultOutboxEntry(entry.id))!;
+  assert.equal(saved.status, "done");
+  assert.equal(saved.recordUpdatedAt, iso2);
+});
+
+test("Issue69 Memory: 台帳が現在版を記録していなければstaleのままpending", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-11";
+  const v1 = memory("i69-mem-2", day);
+  const entry = await seedMemoryCanonical(v1);
+  const iso2 = `${day}T10:00:00.000Z`;
+  const v2 = memory("i69-mem-2", day, { updatedAt: iso2, content: "更新後の内容-i69-mem-2" });
+  await dbMod.putMemoryObject(v2);
+  vault.put(memoryDayPath(day), markdownMod.serializeMemoryDayFile([v2]));
+  const result = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "pending");
+  assert.equal(result.reason, "outbox-entry-stale");
+});
+
+test("Issue69 Source: stale entryは、台帳が現在版を同期済みと記録し実ファイルが完全一致すればdoneへ進む", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v2 = source("i69-src-1", { updatedAt: T2, content: "更新後の内容-i69-src-1" });
+  const seeded = await seedSourceCanonical(v2);
+  // SourceにはOutboxを経由しない単独putが無いため、stale状態はentry側の
+  // recordUpdatedAtを旧版へ戻して再現する（reconcileの入力契約としての再現）。
+  const staleEntry: VaultOutboxEntry = { ...seeded, recordUpdatedAt: T };
+  vault.put(sourcePath(v2), markdownMod.sourceToMarkdown(v2));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("source", v2.id), T2);
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), staleEntry);
+  assert.equal(result.status, "done");
+  const saved = (await dbMod.getVaultOutboxEntry(seeded.id))!;
+  assert.equal(saved.status, "done");
+  assert.equal(saved.recordUpdatedAt, T2);
+});
+
+test("Issue69 Queue: settleしない書き込みはタイムアウトで失敗になり、同じ記録への再試行は残り処理を追い越さず、無関係な記録は進む", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  // まずreconcileで実体とRegistryを確立する（まっさらなVaultへの直接書き込みは
+  // needs-resyncゲートで保留されるのが既存の仕様のため）。
+  const v1 = conversation("i69-queue-1");
+  const entry = await seedCanonical(v1);
+  assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry)).status, "done");
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+  const v2 = conversation("i69-queue-1", { updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] });
+  vault.hangPaths.add(path);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // タイムアウトした件は台帳を進めていない（未同期のまま再試行可能）。
+    assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v2.id, T2), false);
+    // 同じ記録への再試行は、終わらない残り処理を追い越さない（遅延着地の順序保証）。
+    // 残り処理が永遠に終わらないこの再現では、再試行もタイムアウトとして失敗する
+    // ——ファイルの状態が確定しないうちに同じファイルへ書く方が危険なため。
+    // （残り処理が終わる場合に再試行が成功することは、LateLandの各テストで固定する。）
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v2.id, T2), false);
+    // キュー自体は詰まっていない：無関係な記録の書き込みは通常どおり成功する。
+    const other = conversation("i69-queue-2");
+    const otherEntry = await seedCanonical(other);
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), otherEntry)).status, "done");
+    await vaultMod.writeConversationMarkdown(vault.root(), other);
+    assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", other.id, T), true);
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+// ===========================================================================
+// Issue #69 遅延着地：タイムアウトした旧版の書き込みが、新しい版の書き込み完了後に
+// 遅れて着地して新しい版を上書きしないか（所有者からの確認事項への回帰テスト）。
+// 旧版の書き込みをwritable closeの直前で止め（gate）、キュー側はタイムアウトで
+// 前へ進んだ状態を作り、その間に新しい版の書き込み／reconcileを完了させてから
+// gateを解放し、旧版が「遅れて着地」する状況を決定的に再現する。
+// ===========================================================================
+
+const T3 = "2026-03-03T09:00:00.000Z";
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+/** Promiseが観察時間内にsettleしない（＝まだ実行中／待ち）ことの確認。 */
+async function isStillPending(p: Promise<unknown>, observeMs = 90): Promise<boolean> {
+  return (await Promise.race([
+    p.then(() => "settled", () => "settled"),
+    new Promise((r) => setTimeout(() => r("pending"), observeMs)),
+  ])) === "pending";
+}
+
+test("Issue69 LateLand Conversation: タイムアウトした旧版の書き込みが遅れて着地しても、新しい版を上書きしない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = conversation("i69-late-conv");
+  const entry = await seedCanonical(v1);
+  assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry)).status, "done");
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+  assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1));
+
+  const v2 = conversation("i69-late-conv", { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2);
+  const v3 = conversation("i69-late-conv", {
+    updatedAt: T3,
+    turns: [
+      { role: "user", content: "2版目の発言", timestamp: T2 },
+      { role: "user", content: "3版目の発言", timestamp: T3 },
+    ],
+  });
+  await dbMod.putConversation(v3);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    // 旧版（v2）の書き込みがcloseの直前で止まり、タイムアウトする（裏では処理が続いている）。
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // 新しい版（v3）の書き込みは、タイムアウトしたv2の残り処理が終わるまで始まらない。
+    vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+    const p3 = vaultMod.writeConversationMarkdown(vault.root(), v3);
+    assert.equal(await isStillPending(p3), true, "v3の書き込みはv2の残り処理の完了を待つ");
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "v2はまだ着地していない");
+    // 旧版を解放する：v2が着地し、その後でのみv3が書かれる（順序が保証される）。
+    gate.release();
+    await p3;
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v3), "最終内容は最新版v3（v2の遅延着地で上書きされない）");
+    const shard = JSON.parse(vault.get(shardPath(v3.id))!);
+    assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v3)), "Registryも最新版を指す");
+    assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v3.id, T3), true);
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand Memory: タイムアウトした旧版のmember書き込みが遅れて着地しても、新しい版を上書きしない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-20";
+  const x1 = memory("i69-late-mem-x", day);
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(x1))).status, "done");
+  const path = memoryDayPath(day);
+  assert.equal(vault.get(path), markdownMod.serializeMemoryDayFile([x1]));
+
+  const iso2 = `${day}T10:00:00.000Z`;
+  const iso3 = `${day}T11:00:00.000Z`;
+  const x2 = memory("i69-late-mem-x", day, { updatedAt: iso2, content: "更新後の内容-x-2版" });
+  await dbMod.putMemoryObject(x2);
+  const x3 = memory("i69-late-mem-x", day, { updatedAt: iso3, content: "更新後の内容-x-3版" });
+  await dbMod.putMemoryObject(x3);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+    const p3 = vaultMod.writeMemoryObjectMarkdown(vault.root(), x3);
+    assert.equal(await isStillPending(p3), true, "x3の書き込みはx2の残り処理の完了を待つ");
+    assert.equal(vault.get(path), markdownMod.serializeMemoryDayFile([x1]), "x2はまだ着地していない");
+    gate.release();
+    await p3;
+    assert.equal(vault.get(path), markdownMod.serializeMemoryDayFile([x3]), "最終内容は最新版x3");
+    const shard = JSON.parse(vault.get(memoryShardPathFor(day))!);
+    assert.equal(shard.files[path].memberHashes[x3.id], vaultMod.hashVaultText(markdownMod.memoryObjectToMarkdown(x3)), "RegistryのmemberHashも最新版を指す");
+    assert.equal(await vaultMod.isAlreadySyncedToVault("memory", x3.id, iso3), true);
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand Memory CrossMember: 同じday-fileの別memberの書き込みも、タイムアウトした書き込みの残り処理を追い越さない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-21";
+  const x1 = memory("i69-late-mem2-x", day);
+  const y1 = memory("i69-late-mem2-y", day);
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(x1))).status, "done");
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(y1))).status, "done");
+  const path = memoryDayPath(day);
+  assert.equal(vault.get(path), markdownMod.serializeMemoryDayFile([x1, y1]));
+
+  const iso2 = `${day}T10:00:00.000Z`;
+  const x2 = memory("i69-late-mem2-x", day, { updatedAt: iso2, content: "更新後の内容-x2" });
+  await dbMod.putMemoryObject(x2);
+  const y2 = memory("i69-late-mem2-y", day, { updatedAt: iso2, content: "更新後の内容-y2" });
+  await dbMod.putMemoryObject(y2);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // y側の書き込み前検証を低速パス（本文を読む側）へ倒す：mtimeだけ進めると、
+    // yは「検証で読んだ本文」をmergeの基にするため、x2着地前の古い本文を掴む
+    // 経路に入る（高速パスではロック内で読み直すため事故にならない）。
+    vault.put(path, vault.get(path)!);
+    // x2の残り処理がday-fileを掴んだままなので、別member（y）の書き込みも同じ
+    // day-fileについては追い越さない（y側の検証が古いday-file本文を掴む事故を防ぐ）。
+    vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+    const pY = vaultMod.writeMemoryObjectMarkdown(vault.root(), y2);
+    assert.equal(await isStillPending(pY), true, "y2の書き込みはx2の残り処理の完了を待つ");
+    gate.release();
+    await pY;
+    const members = markdownMod.parseMemoryDayFile(vault.get(path)!);
+    assert.equal(members.find((m) => m.id === x2.id)?.content, "更新後の内容-x2", "x2が保持される");
+    assert.equal(members.find((m) => m.id === y2.id)?.content, "更新後の内容-y2", "y2が反映される");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand Reflection: タイムアウトした旧版の書き込みが遅れて着地しても、新しい版を上書きしない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-22";
+  const r1 = reflection("i69-late-refl", day);
+  assert.equal((await projectionMod.reconcileReflectionOutboxEntry(makeEnv(vault), await seedReflectionCanonical(r1))).status, "done");
+  const path = reflectionPath(r1);
+  assert.equal(vault.get(path), markdownMod.memoryObjectToMarkdown(r1));
+
+  const iso2 = `${day}T10:00:00.000Z`;
+  const iso3 = `${day}T11:00:00.000Z`;
+  const r2 = reflection("i69-late-refl", day, { updatedAt: iso2 });
+  await dbMod.putMemoryObject(r2);
+  const r3 = reflection("i69-late-refl", day, { updatedAt: iso3 });
+  await dbMod.putMemoryObject(r3);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), r2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+    const p3 = vaultMod.writeMemoryObjectMarkdown(vault.root(), r3);
+    assert.equal(await isStillPending(p3), true, "r3の書き込みはr2の残り処理の完了を待つ");
+    gate.release();
+    await p3;
+    assert.equal(vault.get(path), markdownMod.memoryObjectToMarkdown(r3), "最終内容は最新版r3");
+    assert.equal(await vaultMod.isAlreadySyncedToVault("memory", r3.id, iso3), true);
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand Reconcile Conversation: 書き込みの残り処理が終わるまでreconcileはその記録を書かず、旧版の遅延着地後に最新版へ収束する", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = conversation("i69-late-rec-conv");
+  assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(v1))).status, "done");
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+
+  const v2 = conversation("i69-late-rec-conv", {
+    updatedAt: T2,
+    turns: [
+      { role: "user", content: "ユーザー発言", timestamp: T },
+      { role: "user", content: "2版目の発言", timestamp: T2 },
+    ],
+  });
+  await dbMod.putConversation(v2);
+  const v3 = conversation("i69-late-rec-conv", {
+    updatedAt: T3,
+    turns: [
+      { role: "user", content: "ユーザー発言", timestamp: T },
+      { role: "user", content: "2版目の発言", timestamp: T2 },
+      { role: "user", content: "3版目の発言", timestamp: T3 },
+    ],
+  });
+  const entry3 = await seedCanonical(v3);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // v2の残り処理がまだ終わっていない間、reconcileはv3を書かない（書くと、
+    // 後からv2が着地してv3を上書きし、entryだけdoneになる事故になる）。
+    const during = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry3.id))!);
+    assert.equal(during.status, "pending", "書き込みの残り処理がある間はreconcileしない");
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "reconcileはまだ書いていない");
+    // 旧版が着地した後なら、reconcileは最新版へ収束させられる。
+    gate.release();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v2), "解放後はv2が着地している");
+    const after = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry3.id))!);
+    assert.equal(after.status, "done");
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v3), "最終内容は最新版v3");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand Reconcile Memory: 同じday-fileに書き込みの残り処理がある間、別memberのreconcileもそのdayを書かない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-23";
+  const x1 = memory("i69-late-rec-x", day);
+  const y1 = memory("i69-late-rec-y", day);
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(x1))).status, "done");
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(y1))).status, "done");
+  const path = memoryDayPath(day);
+  const dayBefore = vault.get(path);
+
+  const iso2 = `${day}T10:00:00.000Z`;
+  const x2 = memory("i69-late-rec-x", day, { updatedAt: iso2, content: "更新後の内容-x2" });
+  await dbMod.putMemoryObject(x2);
+  const y2 = memory("i69-late-rec-y", day, { updatedAt: iso2, content: "更新後の内容-y2" });
+  const entryY = await seedMemoryCanonical(y2);
+
+  const gate = deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // x2の残り処理がday-fileのロックを保持したまま止まっている間、y2のreconcileは
+    // そのdayを書かない（pendingのまま待つ。書いてもロックで止まるだけだが、
+    // 判定として「書かない」を固定する）。
+    const duringPromise = projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entryY.id))!);
+    const during = await Promise.race([
+      duringPromise.then((r) => r.status),
+      new Promise((r) => setTimeout(() => r("blocked"), 90)),
+    ]);
+    assert.equal(during, "pending", "残り処理がある間はreconcileしない");
+    assert.equal(vault.get(path), dayBefore, "day-fileはまだ変わっていない");
+    gate.release();
+    assert.equal((await duringPromise).status, "pending");
+    await new Promise((r) => setTimeout(r, 100));
+    // 残り処理（x2）が着地し、yはまだ旧版のまま（reconcileは書いていない）。
+    let members = markdownMod.parseMemoryDayFile(vault.get(path)!);
+    assert.equal(members.find((m) => m.id === x2.id)?.content, "更新後の内容-x2", "x2が着地している");
+    assert.equal(members.find((m) => m.id === y2.id)?.content, "内容-i69-late-rec-y", "yはまだ旧版");
+    // y2の内容変更は通常の保存経路（legacy writer）で反映され、reconcileは
+    // 実体がcanonicalと一致することを確認してdoneになる。
+    await vaultMod.writeMemoryObjectMarkdown(vault.root(), y2);
+    const after = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entryY.id))!);
+    assert.equal(after.status, "done");
+    members = markdownMod.parseMemoryDayFile(vault.get(path)!);
+    assert.equal(members.find((m) => m.id === x2.id)?.content, "更新後の内容-x2", "x2が保持される");
+    assert.equal(members.find((m) => m.id === y2.id)?.content, "更新後の内容-y2", "y2が反映される");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+test("Issue69 LateLand DayFile Moved: 書き込みの検証後にday-fileが動いていたら、古い検証結果を基に書かず保留にする", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-04-24";
+  const x1 = memory("i69-late-move-x", day);
+  const y1 = memory("i69-late-move-y", day);
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(x1))).status, "done");
+  assert.equal((await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), await seedMemoryCanonical(y1))).status, "done");
+  const path = memoryDayPath(day);
+  const dayBefore = vault.get(path)!;
+  // 次のlegacy書き込みの検証を低速パス（本文を読む側）へ倒すため、同じ内容のまま
+  // mtimeだけ進める（PR #68のCRLF/stat driftと同じ形）。
+  vault.put(path, dayBefore);
+
+  const iso2 = `${day}T10:00:00.000Z`;
+  const x2 = memory("i69-late-move-x", day, { updatedAt: iso2, content: "更新後の内容-x2" });
+  await seedMemoryCanonical(x2);
+  const y2 = memory("i69-late-move-y", day, { updatedAt: iso2, content: "更新後の内容-y2" });
+
+  const gate = deferred();
+  vault.gateNextText(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    // x2の書き込みは、検証のためにday-file本文を読んだ直後で止まり、タイムアウトする。
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    // その間にday-fileが動く（別タブの保存・外部の書き換えに相当）。
+    const moved = markdownMod.serializeMemoryDayFile([x1, y2]);
+    vault.put(path, moved);
+    // 検証時点の古い本文を基に書き戻すと、動いた側（y2）が消えてしまう。保留に倒す。
+    gate.release();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(vault.get(path), moved, "動いたday-fileを古い検証結果で上書きしない");
+    // ファイルだけが動いた状態（Registryは旧版のまま）では、再試行も既存の
+    // 書き込み前検証が「Registryと実ファイルの不一致」として拒否する——黙って
+    // 上書きせず、明示的な再同期（resync）の判断へ委ねるのが既存の設計。
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
+      (error: unknown) => error instanceof vaultMod.VaultRecordNeedsResyncError
+    );
+    assert.equal(vault.get(path), moved, "再試行でも上書きしない");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
 });

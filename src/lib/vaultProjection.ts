@@ -36,7 +36,7 @@ import {
 } from "./markdown";
 import { validStatedAt } from "./markdown";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex } from "./vault";
+import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlight, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
 // ---------------------------------------------------------------------------
 // path
@@ -415,6 +415,78 @@ export type ReconcileConversationResult =
   | { status: "pending"; reason: string }
   | { status: "held"; reason: string };
 
+// ---------------------------------------------------------------------------
+// Issue #69対応（stale entryの前進）：canonicalがOutboxを経由しないwriter
+// （通常の`putConversation`等）で進むと、entryの`recordUpdatedAt`が古いまま残り、
+// 従来は次回起動時のmigration ensureまでpendingのままだった。以下の2条件を
+// 両方満たす場合に限り、その場でentryを現在版へ進めて通常フローへ合流させる：
+//   1. 同期台帳（vaultSyncState）が、その正確な現在版を同期済みと記録している
+//   2. Vault上の実ファイルがcanonicalの内容と完全一致する（読み取り専用の照合）
+// どちらか欠ければ従来どおりpending（fail-closed）。
+// entryオブジェクト自体は差し替えない：`persistOutcome`のdry-run／quiet／
+// cached-only管理はentryの同一性（WeakMap/WeakSetのキー）に依存するため、
+// `recordUpdatedAt`プロパティだけを書き換える。書き換え自体は永続化しない——
+// 後段の通常フローが全ステップを改めて検証し、done/pending/heldのいずれかで
+// `persistOutcome`が保存する。cached-onlyパスでdone以外に傾いた場合は
+// NeedsFreshReadで捨てられ、新規読みで再判定される。
+// ---------------------------------------------------------------------------
+
+/** 台帳が「その正確な版」を同期済みと記録しているか（読み取りのみ。読めなければfalse＝安全側）。 */
+async function ledgerRecordsVersionSynced(kind: VaultSyncKind, id: string, updatedAt: string): Promise<boolean> {
+  try {
+    return await isAlreadySyncedToVault(kind, id, updatedAt);
+  } catch {
+    return false;
+  }
+}
+
+/** Conversation版：台帳＋実ファイル完全一致のときだけentryを現在版へ進める。 */
+async function tryAdvanceStaleConversationEntry(env: ProjectionEnv, entry: VaultOutboxEntry, canonical: Conversation, registryPath: string | undefined): Promise<boolean> {
+  if (!(await ledgerRecordsVersionSynced("conversation", canonical.id, canonical.updatedAt))) return false;
+  let fileMatches = false;
+  try {
+    fileMatches = (await decideMarkdown(env, canonical, registryPath)).kind === "no-op";
+  } catch {
+    fileMatches = false;
+  }
+  if (!fileMatches) return false;
+  entry.recordUpdatedAt = canonical.updatedAt;
+  return true;
+}
+
+/** Memory版：台帳＋day-file内のmemberがcanonicalと同一のときだけentryを現在版へ進める。 */
+async function tryAdvanceStaleMemoryEntry(env: ProjectionEnv, entry: VaultOutboxEntry, canonical: MemoryObject): Promise<boolean> {
+  if (!(await ledgerRecordsVersionSynced("memory", canonical.id, canonical.updatedAt))) return false;
+  let fileMatches = false;
+  try {
+    const dayRead = await readTextAt(env, memoryDayFilePath(canonical));
+    if (dayRead.state === "ok") {
+      const member = parseMemoryDayFile(dayRead.text).find((m) => m.id === canonical.id);
+      fileMatches = member !== undefined && isMemorySame(member, canonical);
+    }
+  } catch {
+    fileMatches = false;
+  }
+  if (!fileMatches) return false;
+  entry.recordUpdatedAt = canonical.updatedAt;
+  return true;
+}
+
+/** 単一ファイル版（Reflection／Source）：台帳の種別はReflection＝"memory"、Source＝"source"（`vaultSyncKindOf`の規約と同じ）。 */
+async function tryAdvanceStaleSingleFileEntry<T extends { id: string; createdAt: string; updatedAt: string }>(env: ProjectionEnv, entry: VaultOutboxEntry, canonical: T, config: SingleFileRecordConfig<T>, registryPath: string | undefined): Promise<boolean> {
+  const kind: VaultSyncKind = config.recordType === "reflection" ? "memory" : "source";
+  if (!(await ledgerRecordsVersionSynced(kind, canonical.id, canonical.updatedAt))) return false;
+  let fileMatches = false;
+  try {
+    fileMatches = (await decideSingleFileMarkdown(env, canonical, registryPath, config)).kind === "no-op";
+  } catch {
+    fileMatches = false;
+  }
+  if (!fileMatches) return false;
+  entry.recordUpdatedAt = canonical.updatedAt;
+  return true;
+}
+
 /**
  * outbox entry 1件を、実際にVaultへ収束させる（Conversationのみ対応）。
  *
@@ -441,24 +513,37 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
-  if (canonical.updatedAt !== entry.recordUpdatedAt) {
-    // 通常のwrite path（Invariant 1/2）ではcanonical更新のたびに必ずoutboxも
-    // 同時に進むため起こらないはずだが、テスト等で手動構成されたentryに備えて
-    // 安全側（pending）にする——古いentryのまま誤ってdoneにしない。
-    await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
-    return { status: "pending", reason: "outbox-entry-stale" };
+  // Issue #69対応（遅延着地）：この記録へのlegacy書き込みがタイムアウトして
+  // 裏で続いている間は書かない。ここで新しい版を書くと、後から旧版が着地して
+  // 上書きし、entryだけがdoneになる逆行が起きる（次回起動のintegrity確認まで
+  // 見えない）。entry自体は何も変えずpendingとして返し、残り処理が終わった
+  // 後のdrive／起動時bootstrapで改めて収束させる。
+  if (hasDetachedVaultWriteInFlight(vaultSyncKeyFor("conversation", canonical.id))) {
+    return { status: "pending", reason: "vault-write-in-flight" };
   }
-
   // Registryに既存entryがあれば、そのpathをMarkdownの対象にする（新しく生成する
   // 既定pathを別途作らない。Registry不在はここではまだ判定しない——decideMarkdown
   // 内部で改めてMarkdownの実在を確認し、baselineに頼らずcreate/update/no-op/
-  // conflict/heldを決める）。
+  // conflict/heldを決める）。読み取りのみのため、stale判定より前に置く。
   const bucket = vaultRegistryBucketOf(canonical.id);
   const registryPeek = await readJsonAt(env, registryShardPath(bucket));
   const registryPath =
     registryPeek.state === "ok" && isObj(registryPeek.value.records) && typeof registryPeek.value.records[canonical.id] === "string"
       ? (registryPeek.value.records[canonical.id] as string)
       : undefined;
+
+  if (canonical.updatedAt !== entry.recordUpdatedAt) {
+    // 通常のwrite path（Invariant 1/2）ではcanonical更新のたびに必ずoutboxも
+    // 同時に進むため起こらないはずだが、Outboxを経由しないwriterでcanonicalが
+    // 進んだ場合は実際に起こる。台帳が現在版を同期済みと記録し、実ファイルが
+    // canonicalと完全一致する場合に限りentryを現在版へ進めて通常フローへ合流
+    // させる（Issue #69）。それ以外は安全側（pending）にする——古いentryの
+    // まま誤ってdoneにしない。
+    if (!(await tryAdvanceStaleConversationEntry(env, entry, canonical, registryPath))) {
+      await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
+      return { status: "pending", reason: "outbox-entry-stale" };
+    }
+  }
 
   try {
     const markdownVerdict = await decideMarkdown(env, canonical, registryPath);
@@ -861,9 +946,17 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
+  // Issue #69対応（遅延着地）：同じday-fileへのlegacy書き込みの残り処理がある
+  // 間は、そのdayを書かない（Conversation版と同じ理由。対象はday-file単位）。
+  if (hasDetachedVaultWriteInFlight(`memory-day:${canonical.date.slice(0, 10)}`)) {
+    return { status: "pending", reason: "vault-write-in-flight" };
+  }
   if (canonical.updatedAt !== entry.recordUpdatedAt) {
-    await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
-    return { status: "pending", reason: "outbox-entry-stale" };
+    // Issue #69：台帳＋day-file memberの完全一致が証明できる場合に限り前進させる。
+    if (!(await tryAdvanceStaleMemoryEntry(env, entry, canonical))) {
+      await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
+      return { status: "pending", reason: "outbox-entry-stale" };
+    }
   }
 
   const path = memoryDayFilePath(canonical);
@@ -1118,11 +1211,11 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
-  if (canonical.updatedAt !== entry.recordUpdatedAt) {
-    await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
-    return { status: "pending", reason: "outbox-entry-stale" };
+  // Issue #69対応（遅延着地）：この記録へのlegacy書き込みの残り処理がある間は
+  // 書かない（Conversation版と同じ理由。Reflectionの台帳キーは"memory"側）。
+  if (hasDetachedVaultWriteInFlight(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id))) {
+    return { status: "pending", reason: "vault-write-in-flight" };
   }
-
   const registryKey = config.registryKeyFor(canonical);
   const bucket = vaultRegistryBucketOf(registryKey);
   const registryPeek = await readJsonAt(env, registryShardPath(bucket));
@@ -1130,6 +1223,14 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
     registryPeek.state === "ok" && isObj(registryPeek.value.records) && typeof registryPeek.value.records[registryKey] === "string"
       ? (registryPeek.value.records[registryKey] as string)
       : undefined;
+
+  if (canonical.updatedAt !== entry.recordUpdatedAt) {
+    // Issue #69：台帳＋実ファイルの完全一致が証明できる場合に限り前進させる。
+    if (!(await tryAdvanceStaleSingleFileEntry(env, entry, canonical, config, registryPath))) {
+      await persistOutcome(entry, steps, "pending", "outbox-entry-stale", now);
+      return { status: "pending", reason: "outbox-entry-stale" };
+    }
+  }
 
   try {
     const markdownVerdict = await decideSingleFileMarkdown(env, canonical, registryPath, config);

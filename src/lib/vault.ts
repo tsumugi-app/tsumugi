@@ -816,11 +816,113 @@ export function waitForVaultWrites(timeoutMs?: number): Promise<{ timedOut: bool
  */
 let vaultWriteSeq = 0;
 
+/**
+ * Issue #69対応（書き込みキューへの1件あたりタイムアウト）：従来、キューの1件が
+ * 永遠にsettleしないと、その件が`withVaultSaveLock`を保持したまま全ての後続書き込みが
+ * セッション中ずっと止まっていた（保存が次回起動まで進まない一因）。
+ * 実行開始（キューから取り出され、ロックの中で実際に走り始めた時点）から
+ * `VAULT_WRITE_TIMEOUT_MS`を超えた書き込みは失敗（再試行可能）としてrejectし、
+ * ロックを解放してキューを前へ進める。タイムアウトは「実行時間」だけに掛かり、
+ * キュー待ち時間は含まない。
+ *
+ * 値の根拠：実機で観測された異常遅延は20〜40秒帯。その3倍の120秒を上限とする。
+ * キューの対象は単一レコードの書き込み（会話／Memory／Source／indexキー削除等、
+ * いずれも1ファイル級）だけであり、正当な書き込みがこの上限を超えることは想定しない。
+ * 大きすぎる値にすると「詰まったまま気付けない」問題が戻るため、これ以上は伸ばさない。
+ *
+ * タイムアウト後に裏で継続した書き込み（以下「残り処理」）が遅れて着地する
+ * 場合の安全性（所有者確認への対応で追加した順序保証）：
+ * - 同じ対象（`sequenceKey`：会話／Source／Reflectionは記録単位、通常Memoryは
+ *   day-file単位）への後続の書き込みは、残り処理が完全に終わるまで実行を
+ *   開始しない（`detachedVaultWriteTails`）。そのため「旧版の書き込みが、
+ *   新しい版の書き込み完了後に着地して上書きする」逆転は、キュー経由の
+ *   書き込み同士では起きない。同一内容の再試行が冪等なのは従来どおり。
+ * - reconcile（vaultProjection）は、残り処理がある記録を書かない（pendingの
+ *   まま残す）。残り処理が着地した後のreconcileが、現在のcanonicalで収束させる。
+ * - day-fileの書き込みは、検証で読んだ本文がロック取得時点でも現在の本文と
+ *   一致することを確認してからmergeする（動いていたら書かずに保留）。
+ * - 台帳（vaultSyncState）・Outboxは成功した書き込みだけが進めるため、
+ *   タイムアウトした件は未同期のまま残り、次のflushで再試行される。
+ * この場合に限り、「同時に実行されるVault writeは常に1件」という保証は
+ * タイムアウトした件に対して緩む（ロックは解放されるが実I/Oは裏で続く）。
+ * 緩むのは対象が異なる書き込み同士の並行だけであり、同じ対象については
+ * 上記の順序保証により実行順が保たれる。
+ */
+export const VAULT_WRITE_TIMEOUT_MS = 120_000;
+
+let vaultWriteTimeoutMs = VAULT_WRITE_TIMEOUT_MS;
+
+/** テスト専用：書き込みタイムアウトを差し替える（nullで既定値に戻す）。 */
+export function __setVaultWriteTimeoutMsForTests(ms: number | null): void {
+  vaultWriteTimeoutMs = ms ?? VAULT_WRITE_TIMEOUT_MS;
+}
+
+/** 書き込みキューの1件がタイムアウトしたことを表す。呼び出し元は通常の書き込み失敗として扱う（台帳・Outboxは進んでいないため再試行可能）。 */
+export class VaultWriteTimeoutError extends Error {
+  constructor(seq: number, timeoutMs: number) {
+    super(`vault write timed out after ${timeoutMs}ms (seq=${seq})`);
+    this.name = "VaultWriteTimeoutError";
+  }
+}
+
+/**
+ * ロックの中で実行中の書き込みにタイムアウトを掛ける。レースは必ず
+ * `withVaultSaveLock`のコールバックの中で行う：ロックの外でレースすると、
+ * タイムアウトしてもゾンビ側がロックを保持し続け、キューは詰まったままになる。
+ * タイムアウトした実処理はデタッチして継続させ、遅延した失敗が
+ * unhandled rejectionにならないよう握る（結果は破棄する）。
+ * `onDetached`は、タイムアウトした時点で「まだ裏で続いている実処理」の
+ * Promiseを呼び出し元へ渡す（同じ対象への後続書き込みが順序を守るための登録用）。
+ */
+async function runVaultWriteTaskWithTimeout<T>(task: () => Promise<T>, seq: number, onDetached?: (taskPromise: Promise<T>) => void): Promise<T> {
+  const timeoutMs = vaultWriteTimeoutMs;
+  const taskPromise = (async () => task())();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      taskPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          console.error(`[Vault] write:timeout seq=${seq} timeoutMs=${timeoutMs}`);
+          logTimingEvent("Vault write:timeout", { seq, timeoutMs });
+          onDetached?.(taskPromise);
+          reject(new VaultWriteTimeoutError(seq, timeoutMs));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // タイムアウト後に遅れて失敗しても未処理rejectionにしない（成功しても結果は使わない）。
+    taskPromise.catch(() => {});
+  }
+}
+
+/**
+ * タイムアウトして裏で続いている書き込み（残り処理）のうち、最も新しいもの。
+ * `sequenceKey`（対象の同一性）ごとに1つだけ保持する。後続の書き込みは、
+ * 自分の対象の残り処理があれば、それが終わるまで実行を開始しない。
+ * 残り処理同士が連鎖した場合（後続も待ち時間込みでタイムアウトした場合）は、
+ * 新しい残り処理が古いものを指し替えるため、常に「最後尾」を待てば順序が保たれる。
+ */
+interface DetachedVaultWriteTail {
+  settled: Promise<void>;
+}
+const detachedVaultWriteTails = new Map<string, DetachedVaultWriteTail>();
+
+/** 指定した対象について、タイムアウトした書き込みの残り処理がまだ終わっていないか（reconcile側が、その記録を書かずに待つための確認）。 */
+export function hasDetachedVaultWriteInFlight(sequenceKey: string): boolean {
+  return detachedVaultWriteTails.has(sequenceKey);
+}
+
 function enqueueVaultWrite<T>(
   task: () => Promise<T>,
   priority: VaultWritePriority = "interactive",
-  conflictKey: string | null = null
+  conflictKey: string | null = null,
+  sequenceKey: string | null | undefined = undefined
 ): Promise<T> {
+  // 順序保証の対象（省略時はconflictKeyと同じ。nullは「順序保証の対象外」を明示する）。
+  // 通常Memoryだけは、記録単位ではなくday-file単位で順序を守る（呼び出し元が渡す）。
+  const effectiveSequenceKey = sequenceKey === undefined ? conflictKey : sequenceKey;
   // 完全削除が開始済みなら、新しいVault書き込みは受け付けない（消したデータの書き戻し防止）。
   if (isWipePending()) return Promise.reject(new WipeInProgressError());
   // Vault Recovery Apply：Recovery自身の書き込み（`runRecoveryVaultWrite`の同期スコープ内で積まれたもの）だけを
@@ -842,7 +944,23 @@ function enqueueVaultWrite<T>(
         // 実行直前（キューで順番が来た時点）に確認する：積んだ後にRecoveryが始まっていても、状態を変更しない。
         const result = await withVaultSaveLock(async () => {
           if (!recoveryBypass) await assertNoPendingRecovery();
-          return task();
+          return runVaultWriteTaskWithTimeout(async () => {
+            // 同じ対象の前の書き込みがタイムアウトして裏で続いている場合は、
+            // それが完全に終わるまで実行を開始しない（旧版が新しい版の後から
+            // 着地する逆転を防ぐ）。待ち時間もこの書き込み自身のタイムアウトの
+            // 対象であり、前の処理が終わらなければこの件も残り処理として
+            // 連鎖するだけで、無関係な対象の書き込みは妨げない。
+            const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
+            if (predecessor) await predecessor.settled;
+            return task();
+          }, seq, (taskPromise) => {
+            if (!effectiveSequenceKey) return;
+            const tail: DetachedVaultWriteTail = { settled: taskPromise.then(() => undefined, () => undefined) };
+            detachedVaultWriteTails.set(effectiveSequenceKey, tail);
+            void tail.settled.then(() => {
+              if (detachedVaultWriteTails.get(effectiveSequenceKey) === tail) detachedVaultWriteTails.delete(effectiveSequenceKey);
+            });
+          });
         });
         resolve(result);
       } catch (error) {
@@ -2329,6 +2447,15 @@ async function writeMemoryObjectMarkdownImpl(
   // 読んでから書くまでを同じ日のロックの中で行う。丸ごと書き直さず、対象の記録の部分だけを変える（判定は共通の安全条件）。書けないときはOutboxの保存処理が保留として残す
   const priorMemberHashes = lookup.entry?.memberHashes;
   const plan = await withMemoryDayFileLock(day, async () => {
+    // Issue #69対応（遅延着地）：検証（このロックの外）で読んだ本文をmergeの基に
+    // する場合、その後にday-fileが動いていたら（タイムアウトした書き込みの残り
+    // 処理の遅延着地・別タブの保存など）、古い本文を基に書き戻して動いた側の
+    // 記録を消してしまう。ロックの中で現在の本文と突き合わせ、動いていたら
+    // 書かずに保留へ倒す（現在の実体を基に、次回のflush／reconcileが収束させる）。
+    if (verifiedActualText !== undefined) {
+      const currentRaw = await readDayFileRawForRewrite(targetDir, fileName, undefined);
+      if (currentRaw !== verifiedActualText) throw new VaultRecordNeedsResyncError("memory-day", registryKey, "conflict", "conflict");
+    }
     const raw = await timedIOStep("memory existingRead", () => readDayFileRawForRewrite(targetDir, fileName, verifiedActualText));
     const mergeStart = Date.now();
     const decided = planDayFileMemberWrite(raw, memoryObject, {
@@ -2412,7 +2539,11 @@ export async function writeMemoryObjectMarkdown(
       await writeMemoryObjectMarkdownImpl(root, memoryObject, dirHandleCache, options);
     },
     priority,
-    vaultSyncKeyFor("memory", memoryObject.id)
+    vaultSyncKeyFor("memory", memoryObject.id),
+    // 順序保証は、Reflection（1記録1ファイル）は記録単位のまま、通常Memoryは
+    // 共有するday-file単位にする（別memberの書き込み同士でも、古い検証結果を
+    // 基にした書き戻しで新しい版を消さないため）。
+    isReflectionSummary(memoryObject) ? undefined : `memory-day:${memoryObject.date.slice(0, 10)}`
   );
   if (!options?.skipLedger) await markVaultSynced("memory", memoryObject.id, memoryObject.updatedAt);
 }

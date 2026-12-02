@@ -12,7 +12,7 @@
 
 import { ulid } from "ulid";
 import { putSourceWithOutbox } from "./db";
-import { writeSourceMarkdown } from "./vault";
+import { flushPendingToVault, writeSourceMarkdown } from "./vault";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { Source, SourceDraft } from "./types";
 
@@ -83,6 +83,12 @@ async function persistSourceImpl(
         `[Tsumugi Source] source markdown write failed for ${source.id} (will retry on next vault flush / startup bootstrap):`,
         error
       );
+      // Issue #69：次のflush／起動を待たず、このセッションのうちに再試行を駆動する。
+      try {
+        await flushPendingToVault(vaultHandle);
+      } catch (flushError) {
+        console.error(`[Tsumugi Source] vault flush retry after a failed source write also failed for ${source.id} (will retry on next flush):`, flushError);
+      }
     }
   }
 

@@ -1202,3 +1202,105 @@ test("M1+: 会話境界のCaptureは、このConversation自身のMemoryが無�
   assert.ok(all >= 1, "呼び出し元が存在する");
   assert.equal(emptyExisting, all, "captureConversationの全呼び出しで、既存Memory引数は空配列（UPDATE対象が構造的に存在しない）");
 });
+
+// ===========================================================================
+// Issue #69：直接書き込み失敗時のセッション内flush再試行（Mechanism 3）
+// `./vault`スタブへ書き込み系を追加で差し込む（capture.jsは同じexports
+// オブジェクトを参照するため、後からの追加が呼び出し時に見える）。
+// fake flushは「失敗した直接書き込みの対象が、flushで着地する」実挙動を模す。
+// ===========================================================================
+
+const capturePersist = require(path.join(ROOT, "lib/capture.js")) as {
+  persistConversation: (h: unknown, c: unknown, p?: string, a?: boolean) => Promise<{ conversationFailed: boolean; backgroundSyncPromise: Promise<void> | null }>;
+  persistCapture: (h: unknown, c: unknown, ms: unknown[], p?: string, a?: boolean) => Promise<{ conversationFailed: boolean; failedMemoryIds: string[]; backgroundSyncPromise: Promise<void> | null }>;
+};
+
+const vaultFake = {
+  files: new Map<string, unknown>(),
+  pending: new Map<string, unknown>(),
+  failConversation: 0,
+  failMemory: 0,
+  flushCalls: 0,
+  reset() {
+    this.files.clear();
+    this.pending.clear();
+    this.failConversation = 0;
+    this.failMemory = 0;
+    this.flushCalls = 0;
+  },
+};
+
+function installVaultWriteFakes() {
+  const vaultStub = stubs["./vault"] as Record<string, unknown>;
+  vaultStub.writeConversationMarkdown = async (_h: unknown, c: { id: string }) => {
+    if (vaultFake.failConversation > 0) {
+      vaultFake.failConversation -= 1;
+      vaultFake.pending.set(`conv:${c.id}`, c);
+      throw new Error("simulated direct write failure");
+    }
+    vaultFake.files.set(`conv:${c.id}`, c);
+  };
+  vaultStub.writeMemoryObjectMarkdown = async (_h: unknown, m: { id: string }) => {
+    if (vaultFake.failMemory > 0) {
+      vaultFake.failMemory -= 1;
+      vaultFake.pending.set(`mem:${m.id}`, m);
+      throw new Error("simulated direct write failure");
+    }
+    vaultFake.files.set(`mem:${m.id}`, m);
+  };
+  vaultStub.flushPendingToVault = async () => {
+    vaultFake.flushCalls += 1;
+    for (const [k, v] of vaultFake.pending) vaultFake.files.set(k, v);
+    vaultFake.pending.clear();
+    return { writtenCount: 0, failedCount: 0, heldCount: 0, heldByReason: null };
+  };
+}
+
+function i69Conversation(id: string): Json {
+  return {
+    id, persona: "companion", status: "active", startedAt: T0, endedAt: T0, createdAt: T0, updatedAt: T0,
+    turns: [user("こんにちは")], memoryObjectIds: [],
+    metadata: { id: "meta", source: "ai-capture", schemaVersion: "0.1", createdAt: T0, updatedAt: T0 },
+  };
+}
+
+test("Issue69 Capture: 会話の直接書き込みが失敗しても、セッション内のflush再試行で着地する", async () => {
+  installVaultWriteFakes();
+  vaultFake.reset();
+  vaultFake.failConversation = 1;
+  const result = await capturePersist.persistConversation({}, i69Conversation("I69-CONV-1"));
+  assert.equal(result.conversationFailed, false);
+  assert.equal(vaultFake.flushCalls, 1, "失敗を検知してflushが1回駆動される");
+  assert.ok(vaultFake.files.has("conv:I69-CONV-1"), "再試行でファイルが着地する");
+});
+
+test("Issue69 Capture: 背景sync経路でも、直接書き込みの失敗がflush再試行で着地する", async () => {
+  installVaultWriteFakes();
+  vaultFake.reset();
+  vaultFake.failConversation = 1;
+  const result = await capturePersist.persistConversation({}, i69Conversation("I69-CONV-2"), "background", false);
+  assert.ok(result.backgroundSyncPromise);
+  await result.backgroundSyncPromise;
+  assert.equal(vaultFake.flushCalls, 1);
+  assert.ok(vaultFake.files.has("conv:I69-CONV-2"));
+});
+
+test("Issue69 Capture: Memoryの直接書き込みが失敗しても、セッション内のflush再試行で着地する", async () => {
+  installVaultWriteFakes();
+  vaultFake.reset();
+  vaultFake.failMemory = 1;
+  const memory = pastMemory({ id: "I69MEM000000000000000001", content: "内容", summary: "要約", keywords: [] });
+  const result = await capturePersist.persistCapture({}, i69Conversation("I69-CONV-3"), [memory]);
+  assert.deepEqual(result.failedMemoryIds, []);
+  assert.equal(vaultFake.flushCalls, 1);
+  assert.ok(vaultFake.files.has("mem:I69MEM000000000000000001"));
+});
+
+test("Issue69 Capture: 直接書き込みが成功した場合はflushを駆動しない", async () => {
+  installVaultWriteFakes();
+  vaultFake.reset();
+  const result = await capturePersist.persistConversation({}, i69Conversation("I69-CONV-4"));
+  assert.equal(result.conversationFailed, false);
+  assert.equal(vaultFake.flushCalls, 0);
+  assert.ok(vaultFake.files.has("conv:I69-CONV-4"));
+});
