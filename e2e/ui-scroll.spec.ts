@@ -6,6 +6,9 @@
 //    NOT dragged to the end of a long streamed reply (the old behaviour). The AI is never called: /api/* are fictional stand-ins.
 //    Round 2 (FB-1): the anchor spacer is exactly the measured amount needed, so after a long reply there is no
 //    extra blank screen left to scroll into below the end-conversation link.
+//    Round 3 (Codex P2): the spacer is also re-measured when the scroll area itself resizes (a multi-line draft
+//    expanding ChatInput, rotation, window resize) via ResizeObserver — a stale fixed height must not bring
+//    the blank back below the end-conversation link.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -165,3 +168,105 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     expect(spacerCount).toBe(0);
   });
 }
+
+test("conversation anchor (round 3): the spacer is re-measured when the scroll area resizes", async ({ page }) => {
+  // a ResizeObserver feedback loop would surface as console / page errors; collect them
+  const roErrors: string[] = [];
+  page.on("console", (msg) => { if (msg.text().includes("ResizeObserver loop")) roErrors.push(msg.text()); });
+  page.on("pageerror", (err) => { if (String(err).includes("ResizeObserver loop")) roErrors.push(String(err)); });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await seed(page);
+  // a SHORT reply, so the measured spacer stays well above 0 (a long reply would need none)
+  await page.route("**/api/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/api/chat")) {
+      await route.fulfill({ status: 200, contentType: "text/plain; charset=utf-8", body: "短い返答です（架空）。\n返答の終わり" });
+    } else {
+      await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+    }
+  });
+  await openApp(page);
+  await page.getByRole("button", { name: "会話", exact: true }).click();
+  const footer = page.locator("footer");
+  const input = footer.locator("textarea");
+  const main = page.locator("main");
+  await input.fill("短い会話（架空）");
+  await footer.getByRole("button", { name: "送る" }).click();
+  await expect(page.getByText("返答の終わり")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "この会話を終える" })).toBeVisible({ timeout: 30_000 });
+
+  // the spacer is the direct child of main that carries an inline height
+  const spacerInfo = () => main.evaluate((m) => {
+    const spacer = [...m.children].map((e) => e as HTMLElement).find((e) => e.style.height !== "");
+    return spacer ? { style: spacer.style.height, height: spacer.offsetHeight } : { style: "", height: -1 };
+  });
+  // wait until the measured px height (not the calc() fallback) is in place and meaningfully tall
+  await expect.poll(async () => { const s = await spacerInfo(); return s.style.endsWith("px") && s.height > 40 ? s.height : -1; }, { timeout: 10_000 }).toBeGreaterThan(40);
+  const spacerH0 = (await spacerInfo()).height;
+
+  // how far the maximum scroll position overshoots the anchor (the latest user turn's top).
+  // With the exact spacer this is ~0 (up to the constant gap between the turn wrapper and
+  // its text); with a stale spacer after a resize it grows by the resize amount.
+  const overshoot = async () => {
+    const s = await main.evaluate((el) => ({ scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, scrollTop: el.scrollTop }));
+    const userBox = (await page.getByText("短い会話（架空）").boundingBox())!;
+    const mainBox = (await main.boundingBox())!;
+    const userTopInContent = userBox.y - mainBox.y + s.scrollTop;
+    return (s.scrollHeight - s.clientHeight) - userTopInContent;
+  };
+  await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.waitForTimeout(300);
+  const baseline = await overshoot();
+  expect(Math.abs(baseline)).toBeLessThanOrEqual(80);
+
+  // shrink the window by 120px: main shrinks with it, so the needed spacer must shrink too
+  // (it stays > 0 here, so the anchor invariant itself is what is checked). Without
+  // re-measurement the old height stays and max scroll overshoots the anchor by ~120.
+  await page.setViewportSize({ width: 1280, height: 680 });
+  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(spacerH0 - 80);
+  await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.waitForTimeout(300);
+  const afterResize = await overshoot();
+  expect(afterResize).toBeLessThanOrEqual(baseline + 8);
+  expect(afterResize).toBeGreaterThanOrEqual(baseline - 8);
+
+  // shrink much further (260px total): the reply + trailing UI now fill more than the
+  // shrunken screen below the user turn, so the needed spacer reaches 0 and max scroll
+  // legitimately passes the anchor. What must NOT happen is the stale-spacer blank:
+  // at max scroll the end link sits at the bottom of the visible area (FB-1 bounds),
+  // not a stale-spacer height above it (or scrolled out of view entirely).
+  await page.setViewportSize({ width: 1280, height: 540 });
+  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(10);
+  const endLink = page.getByRole("button", { name: "この会話を終える" });
+  await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.waitForTimeout(300);
+  const endBox = (await endLink.boundingBox())!;
+  const mainBox540 = (await main.boundingBox())!;
+  expect(endBox.y).toBeGreaterThanOrEqual(mainBox540.y - 2);
+  expect(endBox.y + endBox.height).toBeLessThanOrEqual(mainBox540.y + mainBox540.height + 2);
+  expect(mainBox540.y + mainBox540.height - (endBox.y + endBox.height)).toBeLessThanOrEqual(160);
+  const roomAtEnd = await main.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+  expect(roomAtEnd).toBeLessThanOrEqual(4);
+
+  // the re-measurement converges: the height is stable across a quiet window (no observer loop)
+  const h1 = (await spacerInfo()).height;
+  await page.waitForTimeout(700);
+  const h2 = (await spacerInfo()).height;
+  expect(h2).toBe(h1);
+  expect(roErrors).toEqual([]);
+
+  // back to the tall window (the spacer grows back), then type a multi-line draft:
+  // ChatInput grows locally (no parent re-render) and main shrinks — same re-measurement path.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeGreaterThanOrEqual(spacerH0 - 40);
+  const spacerH1 = (await spacerInfo()).height;
+  await input.fill(Array.from({ length: 10 }, (_, i) => `下書き${i + 1}行目（架空）`).join("\n"));
+  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(spacerH1 - 20);
+  await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await page.waitForTimeout(300);
+  const afterDraft = await overshoot();
+  expect(afterDraft).toBeLessThanOrEqual(baseline + 8);
+  expect(afterDraft).toBeGreaterThanOrEqual(baseline - 8);
+  expect(roErrors).toEqual([]);
+});

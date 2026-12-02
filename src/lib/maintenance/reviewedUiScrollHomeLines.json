@@ -1,5 +1,5 @@
 {
- "review": "UI fixes (owner approval 2026-12-02): (1) conversation scroll anchor — a newly sent user turn is scrolled to the top of the conversation area and streaming no longer drags the view to the end (anchor refs, one positioning effect, a spacer shown only for the sent conversation, the last-user-turn ref/scroll-margin); (2) phone home button — the header home button is PC-only (hidden on phones, header row kept) and a home button was added at the head of the bottom bar on phones only, using the existing handleGoToTop and HomeIcon. (3) Codex P2 round 1 (2026-12-02): anchor positioning runs in a second effect after the spacer has committed so the first send also reaches the top; the spacer moved before the fade overlay so the fade stays at the bottom-UI boundary at max scroll; the spacer is cleared on any conversation switch including empty conversations. (4) Device feedback round 2 (2026-12-02): the spacer height is measured exactly (useLayoutEffect over getBoundingClientRect/scrollTop; the calc(100dvh - 18rem) estimate remains only as the unmeasured first-paint fallback) so no extra blank screen scrolls below the end-conversation link, and the phone home button is separated at the left end of the bottom bar (absolute left-0 in a relative w-full row) while the other three stay a centered group. Exact +/- lines of ChatScreen.tsx; no Memory / Vault / Outbox / sync / AI change.",
+ "review": "UI fixes (owner approval 2026-12-02): (1) conversation scroll anchor — a newly sent user turn is scrolled to the top of the conversation area and streaming no longer drags the view to the end (anchor refs, one positioning effect, a spacer shown only for the sent conversation, the last-user-turn ref/scroll-margin); (2) phone home button — the header home button is PC-only (hidden on phones, header row kept) and a home button was added at the head of the bottom bar on phones only, using the existing handleGoToTop and HomeIcon. (3) Codex P2 round 1 (2026-12-02): anchor positioning runs in a second effect after the spacer has committed so the first send also reaches the top; the spacer moved before the fade overlay so the fade stays at the bottom-UI boundary at max scroll; the spacer is cleared on any conversation switch including empty conversations. (4) Device feedback round 2 (2026-12-02): the spacer height is measured exactly (useLayoutEffect over getBoundingClientRect/scrollTop; the calc(100dvh - 18rem) estimate remains only as the unmeasured first-paint fallback) so no extra blank screen scrolls below the end-conversation link, and the phone home button is separated at the left end of the bottom bar (absolute left-0 in a relative w-full row) while the other three stay a centered group. Exact +/- lines of ChatScreen.tsx; no Memory / Vault / Outbox / sync / AI change. (5) Codex P2 round 3 (2026-12-03): the measured spacer is re-measured on scroll-area resizes — the measurement is extracted into a shared useCallback and a ResizeObserver on main and its children (the spacer itself excluded) re-runs it while the spacer is active, so a multi-line draft expanding ChatInput, rotation or a window resize cannot leave a stale height that reopens the blank below the end-conversation link. The content height used by the measurement is taken from the scrollAnchorRef bottom plus the following gap and main's bottom padding instead of scrollHeight, which is clamped to clientHeight when the content is shorter than the scroll area and would under-measure exactly in the grow-back case.",
  "lines": [
   "+",
   "+)}",
@@ -184,6 +184,35 @@
   "+PC（sm以上）はホームが sm:hidden のため見た目・配置は従来どおり。",
   "-<div className=\"-mt-3 -mb-2 flex items-center justify-center gap-1.5 sm:my-0 sm:gap-3\">",
   "+<div className=\"relative -mt-3 -mb-2 flex w-full items-center justify-center gap-1.5 sm:my-0 sm:gap-3\">",
-  "+className=\"absolute top-1/2 left-0 flex h-11 min-w-11 shrink-0 -translate-y-1/2 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden\""
+  "+className=\"absolute top-1/2 left-0 flex h-11 min-w-11 shrink-0 -translate-y-1/2 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden\"",
+  "+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from \"react\";",
+  "+サイズ変更（Codex P2対応、ラウンド3）：下書き入力による入力欄の拡張・端末",
+  "+回転・ウィンドウリサイズでは計測effectの依存値が変わらず、古い高さのまま",
+  "+残って終了リンクの下の空白が再発しうるため、ResizeObserverでも再計測する",
+  "+（計測まわりのコメント参照）。",
+  "+const measureAnchorSpacer = useCallback(() => {",
+  "+measureAnchorSpacer();",
+  "+}, [anchorSpacerActive, conversation.id, conversation.turns.length, streamingText, busy, measureAnchorSpacer]);",
+  "+if (typeof ResizeObserver === \"undefined\") return;",
+  "+const mainEl = spacerEl?.closest(\"main\");",
+  "+if (!spacerEl || !mainEl) return;",
+  "+const observer = new ResizeObserver(() => {",
+  "+observer.observe(mainEl);",
+  "+for (const child of Array.from(mainEl.children)) {",
+  "+if (child !== spacerEl) observer.observe(child);",
+  "+}, [anchorSpacerActive, conversation.id, conversation.turns.length, measureAnchorSpacer]);",
+  "+const mainRect = mainEl.getBoundingClientRect();",
+  "+const userTopInContent = userEl.getBoundingClientRect().top - mainRect.top + mainEl.scrollTop;",
+  "+const anchorEl = scrollAnchorRef.current;",
+  "+let contentWithoutSpacer: number | null = null;",
+  "+if (anchorEl) {",
+  "+const mainStyle = getComputedStyle(mainEl);",
+  "+const rowGap = parseFloat(mainStyle.rowGap);",
+  "+const paddingBottom = parseFloat(mainStyle.paddingBottom);",
+  "+if (Number.isFinite(rowGap) && Number.isFinite(paddingBottom)) {",
+  "+const anchorBottom = anchorEl.getBoundingClientRect().bottom - mainRect.top + mainEl.scrollTop;",
+  "+contentWithoutSpacer = anchorBottom + rowGap + paddingBottom;",
+  "+if (contentWithoutSpacer === null) {",
+  "+contentWithoutSpacer = mainEl.scrollHeight - spacerEl.offsetHeight;"
  ]
 }

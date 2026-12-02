@@ -16,7 +16,7 @@ import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
 import { rememberContextBuilderReport } from "@/lib/contextBuilderStore";
 import { isVaultStartupInProgress } from "@/lib/vaultStartupState";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Conversation, ConversationTurn, MemoryObject, MemoryType, Persona } from "@/lib/types";
 import type { ConversationEntryKind } from "@/lib/conversationEntryKind";
 import { endsWithInterruptedReply, isBlankAiReply, isSupersededTurn, newestInterruptedConversation, retryableTurns, turnsForAi } from "@/lib/aiReplyOutcome";
@@ -2685,6 +2685,10 @@ export default function ChatScreen() {
     切り替えそのものに紐づけ、ターン数に依存させない。ターン数0の新しい会話へ
     戻ったときも、前の会話のスペーサーが入口画面や未送信の会話に残らない。
     初期位置（末尾）への移動だけをターン数で制御する。
+    サイズ変更（Codex P2対応、ラウンド3）：下書き入力による入力欄の拡張・端末
+    回転・ウィンドウリサイズでは計測effectの依存値が変わらず、古い高さのまま
+    残って終了リンクの下の空白が再発しうるため、ResizeObserverでも再計測する
+    （計測まわりのコメント参照）。
   */
   useEffect(() => {
     if (anchorPendingRef.current) {
@@ -2707,23 +2711,82 @@ export default function ChatScreen() {
   // スペーサー高さの実測（FB-1対応、ラウンド2）。必要量は「最新のuserターンの
   // コンテンツ内上端位置 + mainのclientHeight − スペーサーを除いたコンテンツ高さ」
   // で、これだけあれば最大スクロール位置がちょうどuserターンの上端になる。
-  // 返答（streamingText・後続ターン）が伸びるたびに再計測され、必要量は縮んでいく。
-  // busyも依存に入れる：生成完了でbusyが落ちると「会話をコピー」行（!busy条件）が
-  // ターンの下に現れてコンテンツ高さが変わるため、完了直後にも再計測が要る。
-  // 値が1px超変わったときだけstateを更新し、再描画のループを避ける。
-  useLayoutEffect(() => {
-    if (!anchorSpacerActive) return;
+  // 必要量はスペーサー自身の高さに依存しない量だけから決まる（userターンは
+  // スペーサーより前にあり、コンテンツ高さからはスペーサー分を差し引く）ため、
+  // 同じレイアウトで何度測っても同じ値になり、計測→高さ反映→再計測のループに
+  // なることはない。値が1px超変わったときだけstateを更新するガードもそのため。
+  // 「スペーサーを除いたコンテンツ高さ」は scrollHeight から引いて求めると、
+  // コンテンツが main より短いときに scrollHeight が clientHeight へクランプ
+  // されて過大になり、必要量が過小になる（ラウンド3で判明：小さい画面から
+  // 大きい画面へ戻した直後はコンテンツが画面より短く、再計測がアンカー位置まで
+  // 届かない高さで止まった）。スペーサーの直前にある scrollAnchorRef の下端は
+  // 矩形実測でクランプの影響を受けないため、そこへ「直後のgap + mainの下
+  // padding」を足したものをコンテンツ高さとする（scrollHeight の内訳と一致
+  // することを実測で確認済み）。取得できない場合だけ scrollHeight 方式へ戻す。
+  const measureAnchorSpacer = useCallback(() => {
     const spacerEl = anchorSpacerRef.current;
     const userEl = latestUserTurnElRef.current;
     if (!spacerEl || !userEl) return;
     const mainEl = spacerEl.closest("main");
     if (!mainEl) return;
-    const userTopInContent = userEl.getBoundingClientRect().top - mainEl.getBoundingClientRect().top + mainEl.scrollTop;
-    const contentWithoutSpacer = mainEl.scrollHeight - spacerEl.offsetHeight;
+    const mainRect = mainEl.getBoundingClientRect();
+    const userTopInContent = userEl.getBoundingClientRect().top - mainRect.top + mainEl.scrollTop;
+    const anchorEl = scrollAnchorRef.current;
+    let contentWithoutSpacer: number | null = null;
+    if (anchorEl) {
+      const mainStyle = getComputedStyle(mainEl);
+      const rowGap = parseFloat(mainStyle.rowGap);
+      const paddingBottom = parseFloat(mainStyle.paddingBottom);
+      if (Number.isFinite(rowGap) && Number.isFinite(paddingBottom)) {
+        const anchorBottom = anchorEl.getBoundingClientRect().bottom - mainRect.top + mainEl.scrollTop;
+        contentWithoutSpacer = anchorBottom + rowGap + paddingBottom;
+      }
+    }
+    if (contentWithoutSpacer === null) {
+      contentWithoutSpacer = mainEl.scrollHeight - spacerEl.offsetHeight;
+    }
     const needed = Math.max(0, Math.round(userTopInContent + mainEl.clientHeight - contentWithoutSpacer));
     anchorSpacerNeededRef.current = needed;
     setAnchorSpacerHeight((prev) => (prev !== null && Math.abs(prev - needed) <= 1 ? prev : needed));
-  }, [anchorSpacerActive, conversation.id, conversation.turns.length, streamingText, busy]);
+  }, []);
+
+  // 返答（streamingText・後続ターン）が伸びるたびに再計測され、必要量は縮んでいく。
+  // busyも依存に入れる：生成完了でbusyが落ちると「会話をコピー」行（!busy条件）が
+  // ターンの下に現れてコンテンツ高さが変わるため、完了直後にも再計測が要る。
+  useLayoutEffect(() => {
+    if (!anchorSpacerActive) return;
+    measureAnchorSpacer();
+  }, [anchorSpacerActive, conversation.id, conversation.turns.length, streamingText, busy, measureAnchorSpacer]);
+
+  // サイズ変更時の再計測（Codex P2対応、ラウンド3）。上のeffectの依存値は、短い
+  // 返答のあとで複数行の下書きを入力する（ChatInputは別コンポーネントで、textarea
+  // の拡張では親は再描画されない）・端末回転・ウィンドウリサイズでは変わらない。
+  // その場合 main の clientHeight や本文の折り返しだけが変わり、スペーサーは古い
+  // 固定px値のまま残って、入力欄が拡張して main が縮んだ分だけ終了リンクの下を
+  // 再び余分にスクロールできた（FB-1の再発）。スペーサーが有効な間は main と
+  // その子要素（スペーサー自身を除く）を ResizeObserver で監視し、サイズ変化で
+  // 再計測する。スペーサー自身は監視しない：スペーサーの高さは main の
+  // border-box を変えず、子要素の高さもスペーサーに依存しないため、高さ反映が
+  // Observer を再発火させるループにはならない（必要量自体もスペーサー高さに
+  // 依存しない。上の計測コメント参照）。再計測でスペーサーが縮んだときの
+  // スクロール位置はブラウザの自然なクランプに任せ、配置effectは再実行しない
+  // （送信直後の配置フローに影響させない）。スマホのキーボード表示/非表示も
+  // main のサイズ変化としてここで拾われる想定（実機確認事項）。
+  useEffect(() => {
+    if (!anchorSpacerActive) return;
+    if (typeof ResizeObserver === "undefined") return;
+    const spacerEl = anchorSpacerRef.current;
+    const mainEl = spacerEl?.closest("main");
+    if (!spacerEl || !mainEl) return;
+    const observer = new ResizeObserver(() => {
+      measureAnchorSpacer();
+    });
+    observer.observe(mainEl);
+    for (const child of Array.from(mainEl.children)) {
+      if (child !== spacerEl) observer.observe(child);
+    }
+    return () => observer.disconnect();
+  }, [anchorSpacerActive, conversation.id, conversation.turns.length, measureAnchorSpacer]);
 
   // 送信時のアンカー配置（スペーサー込みのDOMが描画された後に実行する）。
   // anchorSpacerActive が true になってからでないと、scrollIntoView の時点で
