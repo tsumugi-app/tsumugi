@@ -93,6 +93,14 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
       await input.fill(`メッセージ${i}（架空）`);
       await footer.getByRole("button", { name: "送る" }).click();
       await expect(page.getByText(`返答${i}の終わり`)).toBeVisible({ timeout: 30_000 });
+      if (i === 1) {
+        // P2-1: 最初の送信でも自分の発言が上端に寄る（スペーサー描画後の配置）。
+        // 以前はスペーサーがまだDOMに無い時点で配置していたため、初回だけ寄せきれなかった。
+        const firstBox = (await page.getByText("メッセージ1（架空）").boundingBox())!;
+        const mainBox1 = (await main.boundingBox())!;
+        expect(firstBox.y - mainBox1.y).toBeGreaterThanOrEqual(-2);
+        expect(firstBox.y - mainBox1.y).toBeLessThanOrEqual(48);
+      }
     }
     await input.fill("メッセージ4（架空）");
     await footer.getByRole("button", { name: "送る" }).click();
@@ -106,5 +114,35 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     // and the view was not dragged to the very end: there is still scroll room below (spacer + reply tail)
     const room = await main.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
     expect(room).toBeGreaterThan(100);
+
+    if (size.width < 640) {
+      // P2-2 (mobile only: the fade overlay is sm:hidden): even with the spacer active,
+      // scrolling to the very end must leave the fade band at the bottom-UI boundary,
+      // not floating mid-conversation. The solid layer's bottom edge sits on main's
+      // bottom edge; the gradient layer ends 24px above it.
+      await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await page.waitForTimeout(300);
+      const fade = await page.evaluate(() => {
+        const m = document.querySelector("main")!;
+        const sticky = m.querySelector(".sticky.bottom-0")!;
+        const solid = sticky.children[0].getBoundingClientRect();
+        const gradient = sticky.children[1].getBoundingClientRect();
+        return { mainBottom: m.getBoundingClientRect().bottom, solidBottom: solid.bottom, gradientBottom: gradient.bottom };
+      });
+      expect(Math.abs(fade.solidBottom - fade.mainBottom)).toBeLessThanOrEqual(3);
+      expect(Math.abs(fade.gradientBottom - (fade.mainBottom - 24))).toBeLessThanOrEqual(3);
+    }
+
+    // P2-3: going home starts a fresh empty conversation — the previous conversation's
+    // spacer must be gone (no leftover blank scroll area on the entry screen).
+    if (size.width < 640) {
+      await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "ホームへ戻る" }).click();
+    } else {
+      await page.getByRole("button", { name: "トップ画面へ戻る" }).click();
+    }
+    await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+    const spacerCount = await page.evaluate(() =>
+      [...document.querySelectorAll("main div")].filter((e) => (e as HTMLElement).style.height.includes("100dvh")).length);
+    expect(spacerCount).toBe(0);
   });
 }

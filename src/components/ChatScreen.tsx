@@ -2664,21 +2664,43 @@ export default function ChatScreen() {
     それはアンカー方式そのもの（短い返答では下が空く）と一体のものとして許容する。
     スペーサーは送信した会話の間だけ有効にし、別の会話を開いたら消す（履歴を
     開いたときに末尾の下へ大きな空白が残らないように）。
+    配置は2段階に分けている（Codex P2-1 対応、ラウンド1）。setAnchorSpacerActive(true)
+    は非同期で、同じ同期実行内の scrollIntoView の時点ではスペーサーがまだDOMに
+    無く、最初の送信で上端へ寄せるスクロール量が足りない。スペーサーを有効にする
+    effectと、スペーサー込みのDOMが描画された後に配置するeffectを分けることで、
+    最初の送信でも位置が合う。
+    会話の切り替え（Codex P2-3 対応、ラウンド1）：スペーサーの解除は会話IDの
+    切り替えそのものに紐づけ、ターン数に依存させない。ターン数0の新しい会話へ
+    戻ったときも、前の会話のスペーサーが入口画面や未送信の会話に残らない。
+    初期位置（末尾）への移動だけをターン数で制御する。
   */
   useEffect(() => {
     if (anchorPendingRef.current) {
-      anchorPendingRef.current = false;
+      // 送信時の配置は下のeffectに任せる（スペーサー描画後に配置する）。
+      // ここでは配置済み会話として記録し、スペーサーを有効にするだけ。
       positionedConversationRef.current = conversation.id;
       setAnchorSpacerActive(true);
-      latestUserTurnElRef.current?.scrollIntoView({ behavior: "auto", block: "start" });
       return;
     }
-    if (conversation.turns.length > 0 && positionedConversationRef.current !== conversation.id) {
+    if (positionedConversationRef.current !== conversation.id) {
       positionedConversationRef.current = conversation.id;
       setAnchorSpacerActive(false);
-      scrollAnchorRef.current?.scrollIntoView({ behavior: "auto" });
+      if (conversation.turns.length > 0) {
+        scrollAnchorRef.current?.scrollIntoView({ behavior: "auto" });
+      }
     }
   }, [conversation.id, conversation.turns.length]);
+
+  // 送信時のアンカー配置（スペーサー込みのDOMが描画された後に実行する）。
+  // anchorSpacerActive が true になってからでないと、scrollIntoView の時点で
+  // スペーサー分のスクロール量が無く、最初の送信で上端へ寄せきれない。
+  // スペーサーが既に有効な会話での2回目以降の送信では、turns.length の変化で
+  // このeffectが走り、スペーサーは既にDOMにあるためそのまま配置できる。
+  useEffect(() => {
+    if (!anchorPendingRef.current || !anchorSpacerActive) return;
+    anchorPendingRef.current = false;
+    latestUserTurnElRef.current?.scrollIntoView({ behavior: "auto", block: "start" });
+  }, [anchorSpacerActive, conversation.id, conversation.turns.length]);
 
   /*
     メインチャット入力欄の自動リサイズ処理（旧: `[input]`依存のuseEffect、
@@ -6407,6 +6429,22 @@ export default function ChatScreen() {
         <div ref={scrollAnchorRef} />
 
         {/*
+          アンカー方式のスペーサー（配置effectのコメント参照）。オーバーレイより前
+          （scrollAnchorRef の直後）に置く。オーバーレイを main の最後にすることで、
+          スペーサー込みでもオーバーレイの自然位置が内容の末端になり、sticky bottom-0
+          が末尾までスクロールしても入力欄との境界に留まる（後ろに置いたままだと、
+          スペーサー分だけさらにスクロールでき、オーバーレイが内容と一緒に上へ移動
+          して main の途中に背景色の帯が出る。Codex P2-2 対応、ラウンド1）。
+          scrollAnchorRef とスペーサーの間の gap-6（24px）は残り、スクロール量が
+          わずかに増えるだけ（アンカー配置の余白としては無害）。
+          スペーサーは有効時のみ描画され、初期表示では無効なため、履歴を開いた
+          直後の見え方にも影響しない（配置effectが会話の切り替え時に無効化する）。
+        */}
+        {anchorSpacerActive && (
+          <div aria-hidden="true" className="shrink-0" style={{ height: "max(0px, calc(100dvh - 18rem))" }} />
+        )}
+
+        {/*
           スマホでは、会話本文が下部の入力UIに近づいたときに、境界で唐突に切れるのではなく
           下方向へ徐々に背景へ溶け、その先は完全に不透明な背景色で覆われるようにするための
           装飾オーバーレイ。「グラデーションで薄くする層」と「完全不透明で覆う層」を分離した
@@ -6417,9 +6455,12 @@ export default function ChatScreen() {
           外側：sticky bottom-0のゼロ高さ（h-0）要素。stickyなのでスクロールしても常に
           mainのcontent box下端（＝padding-bottomの内側、main pb-12の始まる位置）に
           留まる基準点になる。h-0のため、それ自体はscrollHeightに高さを追加しない。
-          ただしflex-colの子である以上、直前の要素（scrollAnchorRef）との間にgap-6
-          （24px）が自動的に入ってしまうため、-mt-6でちょうど打ち消し、scrollHeight・
-          maxScrollTopへの影響を実質ゼロにする。
+          ただしflex-colの子である以上、直前の要素（通常はscrollAnchorRef、アンカーの
+          スペーサー有効時はスペーサー）との間にgap-6（24px）が自動的に入ってしまうため、
+          -mt-6でちょうど打ち消し、scrollHeight・maxScrollTopへの影響を実質ゼロにする。
+          この要素が main の最後の子であることが前提（スペーサーを後ろに置くと、末尾まで
+          スクロールしたときに基準点が内容と一緒に上へ移動してしまう。ラウンド1で
+          スペーサーをこの要素より前に移した）。
           （外側のbottomをbottom-0以外の値にする、つまりcontent box下端より外側で
           stickyさせようとすると、最大スクロール時にscrollAnchorRefの自然なフロー位置
           そのものがcontent box下端に来てしまい、その位置がstickyの固定先より内側に
@@ -6470,17 +6511,6 @@ export default function ChatScreen() {
           />
         </div>
 
-        {/*
-          アンカー方式のスペーサー（配置effectのコメント参照）。フェードオーバーレイの
-          sticky 2層は「直前の要素が scrollAnchorRef であること」に依存しているため、
-          スペーサーはオーバーレイより後ろ（main の最後）に置く。scrollAnchorRef への
-          scrollIntoView（初期位置＝末尾）は、後ろにこの要素があってもアンカー自体を
-          可視域下端へ寄せる動作は変わらない（スペーサーは有効時のみ描画され、初期表示
-          では無効なため、履歴を開いた直後の見え方にも影響しない）。
-        */}
-        {anchorSpacerActive && (
-          <div aria-hidden="true" className="shrink-0" style={{ height: "max(0px, calc(100dvh - 18rem))" }} />
-        )}
       </main>
 
       {/*
