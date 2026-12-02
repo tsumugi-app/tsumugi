@@ -222,6 +222,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of vault.ts only (never a pattern).
   const peopleClassifierLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPeopleClassifierLines.json"), "utf8")).lines);
   const peopleClassifier = (l: string) => peopleClassifierLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (storage P1 fixes, owner approval 2026-11-23): the six audit P1 defects — day-file dropped entries surface as
+  // conflict/counts instead of silently vanishing, CRLF files are classified like LF, native writes are verified by read-back,
+  // Registry read-modify-write refuses corrupt shards, and a completed resync rebuilds corrupt Registry buckets.
+  // Exact added / removed lines of vault.ts only (never a pattern).
+  const storageP1Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageP1Lines.json"), "utf8")).lines);
+  const storageP1 = (l: string) => storageP1Lines.has(l[0] + l.slice(1).trim());
+  for (let i = vaultDiff.length - 1; i >= 0; i--) if (storageP1(vaultDiff[i])) vaultDiff.splice(i, 1); // storageP1-reviewed lines are pre-approved above; the assertion below (kept identical to the startup-stall review) guards the rest
   // Reviewed storage safety extension: exact lines only, never a blanket exemption.
   const deletionGuardLines = new Set([
     'async () => {', '},', 'hasDeletedMemoryReferences,',
