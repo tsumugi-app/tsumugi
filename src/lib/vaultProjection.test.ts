@@ -2749,3 +2749,150 @@ test("Issue69 IndexRace Conversation: タイムアウトした書き込みのind
     restoreNavigator();
   }
 });
+
+// ===========================================================================
+// Issue #69 修正ラウンド2：同じ対象の書き込みが連続でタイムアウトしたときの
+// 自己デッドロック（Codex再レビュー[P1]、head d0cfff08）への回帰テスト。
+// 再試行が「前の残り処理を待つ間」に自件もタイムアウトすると、自件のfence保持
+// 要求が並ぶ。修正前の順序（タブ内Map待ち→probe）では、解放後に再試行のprobeが
+// 自分のfence保持の後ろに並び、保持は自件の完了待ち・完了はprobe待ちという
+// 自己デッドロックになり、その対象の保存がセッション中ずっと進まなくなる。
+// なお、probeを待ちより前に移しても、前任者の「捕捉」をawaitの後に置くと、
+// 捕捉前に自件がタイムアウトしてMapが自件の残り処理に差し替わり、自分自身を
+// 待つ形で同じく固まる。捕捉は同期的・probeは待ちより前、の両方が必要。
+// 収束の確認はすべて上限時間つき（デッドロック再現側でもテストが固まらない）。
+// ===========================================================================
+
+const T4 = "2026-03-04T09:00:00.000Z";
+const T5 = "2026-03-05T09:00:00.000Z";
+
+/** 条件が真になるまで上限時間つきで待つ（固まった場合はfalseを返し、assertで落とす）。 */
+async function waitForCondition(cond: () => boolean, timeoutMs: number, stepMs = 25): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  return cond();
+}
+
+test("Issue69 Fence SelfDeadlock: 同じ対象の書き込みが2回連続でタイムアウトしても、残り処理が自分のfenceを待って固まらず最新版へ収束する", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    const v1 = conversation("i69-fence-dbl");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(v1))).status, "done");
+    const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+
+    const v2 = conversation("i69-fence-dbl", { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+    await dbMod.putConversation(v2);
+    const v3 = conversation("i69-fence-dbl", {
+      updatedAt: T3,
+      turns: [
+        { role: "user", content: "2版目の発言", timestamp: T2 },
+        { role: "user", content: "3版目の発言", timestamp: T3 },
+      ],
+    });
+    await dbMod.putConversation(v3);
+    const v4 = conversation("i69-fence-dbl", {
+      updatedAt: T4,
+      turns: [
+        { role: "user", content: "2版目の発言", timestamp: T2 },
+        { role: "user", content: "3版目の発言", timestamp: T3 },
+        { role: "user", content: "4版目の発言", timestamp: T4 },
+      ],
+    });
+
+    const gate = deferred();
+    vault.gateNextClose(path, gate.promise);
+    vaultMod.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      // 1回目：v2の書き込みがcloseの直前で止まり、タイムアウトする（残り処理＋fence保持が残る）。
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), v2),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      // 2回目：v3の書き込み（再試行）はv2の残り処理を待つが、その待ちの間に自件も
+      // タイムアウトし、残り処理として連鎖する（自件のfence保持要求も並ぶ）。
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), v3),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      // v2を解放する。修正前はここでv3の残り処理が自己デッドロックし、v3が永遠に着地しない。
+      gate.release();
+      const landed = await waitForCondition(() => vault.get(path) === markdownMod.conversationToMarkdown(v3), 3000);
+      assert.equal(landed, true, "2回連続タイムアウトでも残り処理の連鎖がほどけてv3が着地する");
+      const shard = JSON.parse(vault.get(shardPath(v3.id))!);
+      assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v3)), "Registryもv3を指す");
+      // 対象は固まっていない：続くv4の書き込みが通常どおり完了し、台帳も進み、reconcileも収束する。
+      const entry4 = await seedCanonical(v4);
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      await vaultMod.writeConversationMarkdown(vault.root(), v4);
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v4));
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v4.id, T4), true);
+      assert.equal(await vaultMod.hasDetachedVaultWriteInFlightAnyTab(`conversation:${v4.id}`), false, "残り処理もfenceも残っていない");
+      assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry4)).status, "done", "reconcileも収束する");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
+  }
+});
+
+test("Issue69 Fence TripleTimeout: 同じ対象の書き込みが3回連続でタイムアウトしても、連鎖がほどけて最新版へ収束する", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    const v1 = conversation("i69-fence-tri");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(v1))).status, "done");
+    const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+
+    const turns = (upto: number) => [T, T2, T3, T4].slice(0, upto).map((ts, i) => ({ role: "user" as const, content: `${i + 1}版目の発言`, timestamp: ts }));
+    const v2 = conversation("i69-fence-tri", { updatedAt: T2, turns: turns(2) });
+    await dbMod.putConversation(v2);
+    const v3 = conversation("i69-fence-tri", { updatedAt: T3, turns: turns(3) });
+    await dbMod.putConversation(v3);
+    const v4 = conversation("i69-fence-tri", { updatedAt: T4, turns: turns(4) });
+    await dbMod.putConversation(v4);
+    const v5 = conversation("i69-fence-tri", { updatedAt: T5, turns: [...turns(4), { role: "user", content: "5版目の発言", timestamp: T5 }] });
+    await dbMod.putConversation(v5);
+
+    const gate = deferred();
+    vault.gateNextClose(path, gate.promise);
+    vaultMod.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      // v2（closeで停止）→v3（v2待ちで）→v4（v3待ちで）と、3回連続でタイムアウトさせる。
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), v2),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), v3),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), v4),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      // 先頭を解放すると、連鎖した残り処理が順にほどけて最新版（v4）まで着地する。
+      gate.release();
+      const landed = await waitForCondition(() => vault.get(path) === markdownMod.conversationToMarkdown(v4), 4000);
+      assert.equal(landed, true, "3回連続タイムアウトでも連鎖がほどけてv4が着地する");
+      const shard = JSON.parse(vault.get(shardPath(v4.id))!);
+      assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v4)), "Registryもv4を指す");
+      // 対象は固まっていない：続くv5の書き込みが通常どおり完了し、台帳も進む。
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      await vaultMod.writeConversationMarkdown(vault.root(), v5);
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v5));
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v5.id, T5), true);
+      assert.equal(await vaultMod.hasDetachedVaultWriteInFlightAnyTab(`conversation:${v5.id}`), false, "残り処理もfenceも残っていない");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
+  }
+});

@@ -1,5 +1,5 @@
 {
-  "note": "Issue #69 fix (owner approval 2026-12-02, full scope incl. the write-never-lands family): (a) in-session reconcile drive at the existing flush points (saveFoundationBootstrap.reconcilePendingOutboxInSession + productionBootstrap.driveOutboxReconcileInSession + ChatScreen flush hooks), (b) stale Outbox entries advance only when the sync ledger records the exact current version AND the Vault file verifies identical (vaultProjection), (c) failed direct writes drive an in-session flush retry (capture.ts, source.ts, ChatScreen diary), (d) per-item timeout on the serialized Vault write queue (vault.ts, VAULT_WRITE_TIMEOUT_MS=120s). Exact added / removed lines only (never a pattern). Follow-up (owner question 2026-12-02): late-landing safety for the (d) timeout — per-target sequencing of detached write tails (vault.ts enqueueVaultWrite sequenceKey + detachedVaultWriteTails), day-file merge-base revalidation inside the day lock, and reconcile skipping records/days with an in-flight detached write (vaultProjection 'vault-write-in-flight'). Fix round 1 (Codex re-review of PR #75 head 42a340b1, owner approval 2026-12-02): [P1] the detached-write fence is now origin-wide — a timed-out write holds a per-target Web Lock (tsumugi-vault-write-fence:<sequenceKey>) until its tail settles, queue writers probe the fence inside the save lock before starting, and reconcile checks other tabs' fences via navigator.locks.query() without blocking (vault.ts holdDetachedWriteFence/probeDetachedWriteFence/hasDetachedVaultWriteInFlightAnyTab; vaultProjection call sites). [P2] the shared .tsumugi/index.json read-modify-write is serialized by a leaf Web Lock (tsumugi-vault-index-write) inside updateIndex and removeVaultIndexJsonKey (vault.ts). E2E triage fix: the in-session reconcile drive inside the background-flush wrapper is now abort-aware — ProjectionEnv.shouldStop is checked at entry boundaries (vaultProjection.reconcileOutboxEntries), threaded through reconcilePendingOutboxInSession/driveOutboxReconcileInSession, and ChatScreen passes the flush's abort signal, so settle waits in the status check / conflict resolution are no longer stretched by an uninterruptible drive.",
+  "note": "Issue #69 fix (owner approval 2026-12-02, full scope incl. the write-never-lands family): (a) in-session reconcile drive at the existing flush points (saveFoundationBootstrap.reconcilePendingOutboxInSession + productionBootstrap.driveOutboxReconcileInSession + ChatScreen flush hooks), (b) stale Outbox entries advance only when the sync ledger records the exact current version AND the Vault file verifies identical (vaultProjection), (c) failed direct writes drive an in-session flush retry (capture.ts, source.ts, ChatScreen diary), (d) per-item timeout on the serialized Vault write queue (vault.ts, VAULT_WRITE_TIMEOUT_MS=120s). Exact added / removed lines only (never a pattern). Follow-up (owner question 2026-12-02): late-landing safety for the (d) timeout — per-target sequencing of detached write tails (vault.ts enqueueVaultWrite sequenceKey + detachedVaultWriteTails), day-file merge-base revalidation inside the day lock, and reconcile skipping records/days with an in-flight detached write (vaultProjection 'vault-write-in-flight'). Fix round 1 (Codex re-review of PR #75 head 42a340b1, owner approval 2026-12-02): [P1] the detached-write fence is now origin-wide — a timed-out write holds a per-target Web Lock (tsumugi-vault-write-fence:<sequenceKey>) until its tail settles, queue writers probe the fence inside the save lock before starting, and reconcile checks other tabs' fences via navigator.locks.query() without blocking (vault.ts holdDetachedWriteFence/probeDetachedWriteFence/hasDetachedVaultWriteInFlightAnyTab; vaultProjection call sites). [P2] the shared .tsumugi/index.json read-modify-write is serialized by a leaf Web Lock (tsumugi-vault-index-write) inside updateIndex and removeVaultIndexJsonKey (vault.ts). E2E triage fix: the in-session reconcile drive inside the background-flush wrapper is now abort-aware — ProjectionEnv.shouldStop is checked at entry boundaries (vaultProjection.reconcileOutboxEntries), threaded through reconcilePendingOutboxInSession/driveOutboxReconcileInSession, and ChatScreen passes the flush's abort signal, so settle waits in the status check / conflict resolution are no longer stretched by an uninterruptible drive. Fix round 2 (Codex re-review of PR #75 head d0cfff08, owner approval 2026-12-03): [P1] a write that times out twice for the same target deadlocked against itself — its fence probe queued behind its own fence hold, and reading the in-tab tail map after an await could return its own tail. The timed task now captures the predecessor synchronously before the first await and runs the fence probe before awaiting the predecessor, so a task never waits on its own fence or its own tail (vault.ts enqueueVaultWrite / probeDetachedWriteFence comments).",
   "lines": [
     "+",
     "+*",
@@ -462,6 +462,33 @@
     "+if (options.prefetch && !env.shouldStop?.()) await prefetchPassReads(env, entries);",
     "+// 中止はentryの境目でのみ効かせる（処理中の1件は最後まで終わらせる）。",
     "+// 止まった場合、残りのentryは数にも入れずpendingのまま残る。",
-    "+if (env.shouldStop?.()) break;"
+    "+if (env.shouldStop?.()) break;",
+    "+* fence保持も同じキューに並んでいるため、probeはその解放（＝残り処理の完了）",
+    "+* も待つことになり、後段のMap待ちと二重に守る（Web Locksが無い環境ではprobeは",
+    "+* コメント参照。Codex再レビュー[P1]・修正ラウンド2）。自タブの残り処理の",
+    "+* 何もせず、Map待ちだけが残る）。待ち時間は自件のタイムアウトの対象であり、",
+    "+* 取らないため、保存ロックを保持したまま待っても循環は生じない。",
+    "+* 呼び出し順序が自己デッドロックを防ぐ要である理由は`enqueueVaultWrite`内の",
+    "+* 呼ぶこと（前任者の捕捉自体は、最初のawaitより前に同期的に済ませる。",
+    "+* 対象のfenceが残り処理（自タブ・別タブを問わない）に保持されていれば、その",
+    "+* 相手が終わらなければ自件も残り処理として連鎖する。残り処理側は葉ロックしか",
+    "+* 解放まで待つ。呼び出しは保存ロック保持中・実処理の開始前に限る",
+    "+* （`enqueueVaultWrite`内）で、かつタブ内Mapの残り処理への「待ち」より先に",
+    "+// probeの要求はこの関数の同期的実行の中で並ぶため、自件の保持要求",
+    "+// こともない）。",
+    "+// タイムアウトしてMapが自件の残り処理に差し替わり、自分自身を",
+    "+// 保存ロック保持中（onDetached）だけであり、自件はprobeから実処理の",
+    "+// 保持されていれば解放まで待つ。probeは前任者の「待ち」より先に",
+    "+// 出すprobeが自分の保持の後ろに並んでしまう。保持は自件の完了まで",
+    "+// 割り込むこともない（probe通過後に生まれた残り処理に追い越される",
+    "+// 同期的に行う。awaitを挟んでからMapを読むと、その間に自件が",
+    "+// 完了まで保存ロックを保持し続けるため、その間に新しいfenceが",
+    "+// 実行しなければならない（逆順だと自己デッドロックする：残り処理待ちの",
+    "+// 実行開始時点の残り処理（前任者）の捕捉は、最初のawaitより前に",
+    "+// 待つ自己デッドロックになる。",
+    "+// 自分の保持を待つことは決してない。また、fence保持要求が生まれるのは",
+    "+// 解けず、完了はprobe待ちという循環になる。Codex再レビュー[P1]）。",
+    "+// 間に自件がタイムアウトすると自件のfence保持要求が並び、その解放後に",
+    "+// （自件のタイムアウト時にしか並ばない）より必ず先になり、probeが"
   ]
 }

@@ -961,12 +961,17 @@ function holdDetachedWriteFence(sequenceKey: string, settled: Promise<void>): vo
 }
 
 /**
- * 対象のfenceが別タブの残り処理に保持されていれば、その解放まで待つ。
- * 呼び出しは保存ロック保持中・実処理の開始前に限る（`enqueueVaultWrite`内）。
- * 自タブの残り処理については呼び出し元がMapで先に待っており、その場合はfenceも
- * 解放済みのため即座に返る。待ち時間は自件のタイムアウトの対象であり、相手が
- * 終わらなければ自件も残り処理として連鎖する（タブ内版と同じ意味論）。残り処理側は
- * 葉ロックしか取らないため、保存ロックを保持したまま待っても循環は生じない。
+ * 対象のfenceが残り処理（自タブ・別タブを問わない）に保持されていれば、その
+ * 解放まで待つ。呼び出しは保存ロック保持中・実処理の開始前に限る
+ * （`enqueueVaultWrite`内）で、かつタブ内Mapの残り処理への「待ち」より先に
+ * 呼ぶこと（前任者の捕捉自体は、最初のawaitより前に同期的に済ませる。
+ * 呼び出し順序が自己デッドロックを防ぐ要である理由は`enqueueVaultWrite`内の
+ * コメント参照。Codex再レビュー[P1]・修正ラウンド2）。自タブの残り処理の
+ * fence保持も同じキューに並んでいるため、probeはその解放（＝残り処理の完了）
+ * も待つことになり、後段のMap待ちと二重に守る（Web Locksが無い環境ではprobeは
+ * 何もせず、Map待ちだけが残る）。待ち時間は自件のタイムアウトの対象であり、
+ * 相手が終わらなければ自件も残り処理として連鎖する。残り処理側は葉ロックしか
+ * 取らないため、保存ロックを保持したまま待っても循環は生じない。
  */
 async function probeDetachedWriteFence(sequenceKey: string): Promise<void> {
   if (!isVaultWriteFenceSupported()) return;
@@ -1024,17 +1029,31 @@ function enqueueVaultWrite<T>(
         const result = await withVaultSaveLock(async () => {
           if (!recoveryBypass) await assertNoPendingRecovery();
           return runVaultWriteTaskWithTimeout(async () => {
+            // 実行開始時点の残り処理（前任者）の捕捉は、最初のawaitより前に
+            // 同期的に行う。awaitを挟んでからMapを読むと、その間に自件が
+            // タイムアウトしてMapが自件の残り処理に差し替わり、自分自身を
+            // 待つ自己デッドロックになる。
+            const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
+            // 別タブの残り処理はこのタブのMapには無い。origin全体のfenceを確認し、
+            // 保持されていれば解放まで待つ。probeは前任者の「待ち」より先に
+            // 実行しなければならない（逆順だと自己デッドロックする：残り処理待ちの
+            // 間に自件がタイムアウトすると自件のfence保持要求が並び、その解放後に
+            // 出すprobeが自分の保持の後ろに並んでしまう。保持は自件の完了まで
+            // 解けず、完了はprobe待ちという循環になる。Codex再レビュー[P1]）。
+            // probeの要求はこの関数の同期的実行の中で並ぶため、自件の保持要求
+            // （自件のタイムアウト時にしか並ばない）より必ず先になり、probeが
+            // 自分の保持を待つことは決してない。また、fence保持要求が生まれるのは
+            // 保存ロック保持中（onDetached）だけであり、自件はprobeから実処理の
+            // 完了まで保存ロックを保持し続けるため、その間に新しいfenceが
+            // 割り込むこともない（probe通過後に生まれた残り処理に追い越される
+            // こともない）。
+            if (effectiveSequenceKey) await probeDetachedWriteFence(effectiveSequenceKey);
             // 同じ対象の前の書き込みがタイムアウトして裏で続いている場合は、
             // それが完全に終わるまで実行を開始しない（旧版が新しい版の後から
             // 着地する逆転を防ぐ）。待ち時間もこの書き込み自身のタイムアウトの
             // 対象であり、前の処理が終わらなければこの件も残り処理として
             // 連鎖するだけで、無関係な対象の書き込みは妨げない。
-            const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
             if (predecessor) await predecessor.settled;
-            // 別タブの残り処理はこのタブのMapには無い。origin全体のfenceを確認し、
-            // 保持されていれば解放まで待つ（タブ内の待ちと同じく、自件の
-            // タイムアウトの対象。終わらなければ自件も残り処理として連鎖する）。
-            if (effectiveSequenceKey) await probeDetachedWriteFence(effectiveSequenceKey);
             return task();
           }, seq, (taskPromise) => {
             if (!effectiveSequenceKey) return;
