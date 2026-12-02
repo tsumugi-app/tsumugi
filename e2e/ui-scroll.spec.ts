@@ -4,6 +4,8 @@
 //    wheel works outside the centered column), and the header row stays fixed while the body scrolls.
 // 2. Conversation anchor: after sending, the user's own message sits at the top of the conversation area and the view is
 //    NOT dragged to the end of a long streamed reply (the old behaviour). The AI is never called: /api/* are fictional stand-ins.
+//    Round 2 (FB-1): the anchor spacer is exactly the measured amount needed, so after a long reply there is no
+//    extra blank screen left to scroll into below the end-conversation link.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -111,9 +113,26 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     const mainBox = (await main.boundingBox())!;
     expect(userBox.y - mainBox.y).toBeGreaterThanOrEqual(-2);
     expect(userBox.y - mainBox.y).toBeLessThanOrEqual(48);
-    // and the view was not dragged to the very end: there is still scroll room below (spacer + reply tail)
+    // and the view was not dragged to the very end: there is still scroll room below (the reply tail;
+    // with a reply this long the exact spacer is already 0, so the room is the reply itself)
     const room = await main.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
     expect(room).toBeGreaterThan(100);
+
+    // FB-1 (round 2): the spacer height is the measured minimum needed to anchor the user turn,
+    // not a fixed ~100dvh estimate. After a long reply it is 0, so scrolling to the very end
+    // leaves the end-conversation link at the bottom of the visible area with essentially no
+    // scroll room below it (the fixed spacer left about a full screen of blank under the link).
+    const endLink = page.getByRole("button", { name: "この会話を終える" });
+    await expect(endLink).toBeVisible({ timeout: 30_000 });
+    await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+    await page.waitForTimeout(300);
+    const endBox = (await endLink.boundingBox())!;
+    const mainBoxEnd = (await main.boundingBox())!;
+    expect(endBox.y).toBeGreaterThanOrEqual(mainBoxEnd.y - 2);
+    expect(endBox.y + endBox.height).toBeLessThanOrEqual(mainBoxEnd.y + mainBoxEnd.height + 2);
+    expect(mainBoxEnd.y + mainBoxEnd.height - (endBox.y + endBox.height)).toBeLessThanOrEqual(160);
+    const roomAtEnd = await main.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+    expect(roomAtEnd).toBeLessThanOrEqual(4);
 
     if (size.width < 640) {
       // P2-2 (mobile only: the fade overlay is sm:hidden): even with the spacer active,

@@ -3,6 +3,7 @@
 // screen moves, and returning to the same conversation after viewing the history. The AI is never called: /api/* answers are fictional stand-ins (no key, no network).
 // UI fix (2026-12-02): on phones the home button moved from the top header into the bottom bar (first position, before history), at the user's request;
 // PCs keep the header home button (shown only while the logo is out of view). The phone assertions below encode the new placement.
+// Round 2 (FB-2): on phones the home button is separated at the left end of the bar; the other three stay as a centered group.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -107,6 +108,8 @@ for (const [name, size, phone] of VIEWPORTS) {
       expect(hb.height).toBeGreaterThanOrEqual(44);
       expect(hb.y).toBeGreaterThanOrEqual(mb.y + mb.height - 1);             // the home button sits below the conversation, in the bottom bar, never over its text
       expect(hb.x).toBeLessThan(boxes[0]!.x);                                // first in the bar, left of history
+      const hist0 = (await history.boundingBox())!;
+      expect(hist0.x - (hb.x + hb.width)).toBeGreaterThanOrEqual(24);        // FB-2 (round 2): home is separated at the left end, not evenly spaced with the centered group of three
     } else {
       await expect(logo).toBeInViewport();
       expect(Math.abs((await logo.boundingBox())!.y - logoTop)).toBeLessThanOrEqual(1);   // the logo does not move when the conversation starts
@@ -133,6 +136,7 @@ for (const [name, size, phone] of VIEWPORTS) {
       if (phone) {
         expect(hb.y).toBeGreaterThanOrEqual(mb2.y + mb2.height - 1);         // in the bottom bar below the conversation: never over its text
         expect(hb.x).toBeLessThan(hist.x);                                   // first in the bar, left of history
+        expect(hist.x - (hb.x + hb.width)).toBeGreaterThanOrEqual(24);       // FB-2 (round 2): the gap to the centered group stays at any scroll position
       } else {
         expect(hb.y + hb.height).toBeLessThanOrEqual(mb2.y + 1);             // above the scrolling conversation: never over its text
         expect(Math.hypot(hist.x - hb.x, hist.y - hb.y)).toBeGreaterThan(200);  // home and history are far apart
