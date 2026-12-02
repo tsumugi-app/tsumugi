@@ -1308,8 +1308,13 @@ export default function ChatScreen() {
         // outbox reconcileでも結論する（従来は次回起動のBootstrapまでpendingのまま
         // 残った）。中断されたflushでは駆動しない。Vault切替の最終flushは対象外
         // （切替の安全条件には触れず、新Vault側の接続後flushで駆動される）。
+        // 駆動中にこのflushが中断された場合（次のflush・状態確認・競合解消が
+        // settleを待っている場合）は、reconcileをentryの境目で止めてrunPromiseを
+        // 早く終わらせる。中断に応えないと、settle待ち側の20秒予算を使い切り、
+        // 何も問題が無いのに「確認できませんでした」になる（PR #75レビュー対応）。
+        // 止めた分のentryはpendingのまま残り、次の駆動／起動で収束する。
         if (!controller.signal.aborted) {
-          await withVaultWorldRead(() => driveOutboxReconcileInSession(handle));
+          await withVaultWorldRead(() => driveOutboxReconcileInSession(handle, () => controller.signal.aborted));
         }
       } catch (error) {
         if (!handleStaleVaultTabError(error)) {

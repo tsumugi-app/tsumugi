@@ -75,9 +75,9 @@ export function __resetProductionBootstrapInFlightForTests(): void {
  * 返るだけで、呼び出し元（ChatScreen.tsx）のflush処理は一切ブロックしない。
  * 失敗したentryはpendingのまま残り、次のflush地点か次回起動で再試行される。
  */
-export async function driveOutboxReconcileInSession(root: FileSystemDirectoryHandle): Promise<ReconcileAllRecordTypesResult | null> {
+export async function driveOutboxReconcileInSession(root: FileSystemDirectoryHandle, shouldStop?: () => boolean): Promise<ReconcileAllRecordTypesResult | null> {
   try {
-    return await reconcilePendingOutboxInSession(root);
+    return await reconcilePendingOutboxInSession(root, shouldStop);
   } catch (error) {
     console.error("[SaveFoundation] in-session outbox reconcile failed; entries stay pending and will be retried at the next flush point or startup", error);
     return null;

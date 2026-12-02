@@ -53,17 +53,37 @@ type VaultIdentityRecord = import("./vaultIdentity").VaultIdentityRecord;
  */
 class FakeLockManager {
   private tails = new Map<string, Promise<void>>();
+  // `navigator.locks.query()`相当（Issue #69修正ラウンド1のCrossTab検証用）：
+  // 保持中・順番待ちのロック名を数える。本番のquery()と同じく、コールバック
+  // 実行中はheld、順番待ちはpendingとして数える。pendingの加算はrequest()の
+  // 呼び出しと同期的に行う（本番でも要求は呼び出し時点でキューへ入るため、
+  // 「保存ロック解放前にfenceの要求が並んでいる」順序をfakeでも再現できる）。
+  private heldCounts = new Map<string, number>();
+  private pendingCounts = new Map<string, number>();
+  private bump(map: Map<string, number>, name: string, delta: number) {
+    const next = (map.get(name) ?? 0) + delta;
+    if (next <= 0) map.delete(name);
+    else map.set(name, next);
+  }
   async request<T>(name: string, optionsOrCb: unknown, maybeCb?: (lock: { name: string } | null) => Promise<T>): Promise<T> {
     const cb = (typeof optionsOrCb === "function" ? optionsOrCb : maybeCb) as (lock: { name: string } | null) => Promise<T>;
+    this.bump(this.pendingCounts, name, +1);
     const myTurn = this.tails.get(name) ?? Promise.resolve();
     let release!: () => void;
     this.tails.set(name, new Promise((resolve) => { release = resolve; }));
     await myTurn;
+    this.bump(this.pendingCounts, name, -1);
+    this.bump(this.heldCounts, name, +1);
     try {
       return await cb({ name });
     } finally {
+      this.bump(this.heldCounts, name, -1);
       release();
     }
+  }
+  async query(): Promise<{ held: { name: string; mode: string }[]; pending: { name: string; mode: string }[] }> {
+    const list = (map: Map<string, number>) => [...map.keys()].map((name) => ({ name, mode: "exclusive" }));
+    return { held: list(this.heldCounts), pending: list(this.pendingCounts) };
   }
 }
 
@@ -2551,5 +2571,181 @@ test("Issue69 LateLand DayFile Moved: 書き込みの検証後にday-fileが動�
     assert.equal(vault.get(path), moved, "再試行でも上書きしない");
   } finally {
     vaultMod.__setVaultWriteTimeoutMsForTests(null);
+  }
+});
+
+// ===========================================================================
+// Issue #69 修正ラウンド1：別タブの残り処理との順序（Codex [P1]）／共有index.jsonの
+// 直列化（Codex [P2]）／セッション中reconcileの中止応答（E2Eトリアージ対応）
+// ===========================================================================
+
+/**
+ * 「別タブ」を模すための2つ目のvault.jsインスタンス。IndexedDB（db.js）・
+ * navigator.locks・FakeVaultはorigin全体で共有されるため同一のものをそのまま
+ * 使い、タブごとに異なる状態（書き込みキュー・`detachedVaultWriteTails`・
+ * タイムアウト設定）だけを持つvault.jsのモジュール状態を分ける。
+ * 読み込み後はrequireキャッシュを元のインスタンスへ戻し、他のテストへ影響させない。
+ */
+function loadSecondVaultInstance(): typeof vaultMod {
+  const vaultPath = path.join(OUT, "lib/vault.js");
+  const key = require.resolve(vaultPath);
+  const original = require.cache[key];
+  delete require.cache[key];
+  try {
+    return require(vaultPath) as typeof vaultMod;
+  } finally {
+    if (original) require.cache[key] = original;
+    else delete require.cache[key];
+  }
+}
+
+function installFakeNavigator(): () => void {
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { locks: new FakeLockManager() } });
+  return () => {
+    if (realNavigator) Object.defineProperty(globalThis, "navigator", realNavigator);
+    else delete (globalThis as { navigator?: unknown }).navigator;
+  };
+}
+
+test("Issue69 CrossTab Conversation: 別タブの新しい版の書き込みは、タイムアウトした残り処理が終わるまで開始せず、最終状態は新しい版になる", async () => {
+  const restoreNavigator = installFakeNavigator();
+  const tabA = loadSecondVaultInstance();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    const v1 = conversation("i69-xtab-conv");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(v1))).status, "done");
+    const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1));
+
+    const v2 = conversation("i69-xtab-conv", { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+    await dbMod.putConversation(v2);
+    const v3 = conversation("i69-xtab-conv", {
+      updatedAt: T3,
+      turns: [
+        { role: "user", content: "2版目の発言", timestamp: T2 },
+        { role: "user", content: "3版目の発言", timestamp: T3 },
+      ],
+    });
+    await dbMod.putConversation(v3);
+
+    const gate = deferred();
+    vault.gateNextClose(path, gate.promise);
+    tabA.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      // タブA：v2の書き込みがcloseの直前で止まり、タイムアウトする（残り処理は裏で続いている）。
+      await assert.rejects(
+        tabA.writeConversationMarkdown(vault.root(), v2),
+        (error: unknown) => error instanceof tabA.VaultWriteTimeoutError
+      );
+      // タブB（このインスタンス）：タブAの残り処理はタブBのMapには無いが、origin全体の
+      // fenceで見えるため、v3の書き込みは残り処理が終わるまで開始しない。
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      const p3 = vaultMod.writeConversationMarkdown(vault.root(), v3);
+      assert.equal(await isStillPending(p3), true, "v3の書き込みはタブAの残り処理の完了を待つ");
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "v2はまだ着地していない");
+      gate.release();
+      await p3;
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v3), "最終内容は最新版v3（タブAの遅延着地で上書きされない）");
+      const shard = JSON.parse(vault.get(shardPath(v3.id))!);
+      assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v3)), "Registryも最新版を指す");
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v3.id, T3), true);
+    } finally {
+      tabA.__setVaultWriteTimeoutMsForTests(null);
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
+  }
+});
+
+test("Issue69 CrossTab Reconcile: 別タブの残り処理が終わるまでreconcileはその記録を書かずpendingを返し、終われば最新版へ収束する", async () => {
+  const restoreNavigator = installFakeNavigator();
+  const tabA = loadSecondVaultInstance();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    const v1 = conversation("i69-xtab-rec");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(v1))).status, "done");
+    const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+
+    const v2 = conversation("i69-xtab-rec", { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+    const entry2 = await seedCanonical(v2);
+
+    const gate = deferred();
+    vault.gateNextClose(path, gate.promise);
+    tabA.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      await assert.rejects(
+        tabA.writeConversationMarkdown(vault.root(), v2),
+        (error: unknown) => error instanceof tabA.VaultWriteTimeoutError
+      );
+      // タブB側のreconcile：タブAの残り処理がfence経由で見えるため、この記録は書かずpending。
+      const during = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry2.id))!);
+      assert.equal(during.status, "pending", "別タブの残り処理がある間はreconcileしない");
+      assert.equal(during.reason, "vault-write-in-flight");
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "reconcileはまだ書いていない");
+      gate.release();
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v2), "解放後はタブAのv2が着地している");
+      const after = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry2.id))!);
+      assert.equal(after.status, "done");
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v2));
+    } finally {
+      tabA.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
+  }
+});
+
+test("Issue69 IndexRace Conversation: タイムアウトした書き込みのindex更新が遅れて着地しても、別記録のindexエントリを落とさない", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    // まず2件ともreconcileで実体・Registry・indexを確立する（直接書き込みは
+    // baseline未確立のVaultでは保留になる仕様のため、LateLand系と同じ手順）。
+    const a1 = conversation("i69-idx-a");
+    const b1 = conversation("i69-idx-b");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(a1))).status, "done");
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), await seedCanonical(b1))).status, "done");
+    const pathA = `Conversations/${vaultMod.fileNameFor(a1.id, a1.startedAt)}`;
+    const pathB = `Conversations/${vaultMod.fileNameFor(b1.id, b1.startedAt)}`;
+    const a = conversation("i69-idx-a", { updatedAt: T2, turns: [{ role: "user", content: "Aの2版目の発言", timestamp: T2 }] });
+    await dbMod.putConversation(a);
+    const b = conversation("i69-idx-b", { updatedAt: T2, turns: [{ role: "user", content: "Bの2版目の発言", timestamp: T2 }] });
+    await dbMod.putConversation(b);
+
+    // Aの書き込みは、index.jsonを読んだ直後（＝古いスナップショットを掴んだ直後）で止まり、タイムアウトする。
+    const gate = deferred();
+    vault.gateNextText(".tsumugi/index.json", gate.promise);
+    vaultMod.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      await assert.rejects(
+        vaultMod.writeConversationMarkdown(vault.root(), a),
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+      );
+      // Aの残り処理がindexの読み取り地点まで進み、そこで止まっていることを確実にする。
+      await new Promise((r) => setTimeout(r, 100));
+      // その間にBの書き込みが来ても、Bのindex更新はAの残り処理のindex更新が
+      // 終わるまで始まらない（index.jsonの読み→変更→書きが葉ロックで直列化される）。
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      const pB = vaultMod.writeConversationMarkdown(vault.root(), b);
+      assert.equal(await isStillPending(pB), true, "Bの書き込みはAの残り処理のindex更新の完了を待つ");
+      gate.release();
+      await pB;
+      const index = JSON.parse(vault.get(".tsumugi/index.json")!);
+      assert.equal(index[a.id], pathA, "Aのエントリがある");
+      assert.equal(index[b.id], pathB, "BのエントリがAの遅延着地で落ちていない");
+      assert.equal(vault.get(pathA), markdownMod.conversationToMarkdown(a));
+      assert.equal(vault.get(pathB), markdownMod.conversationToMarkdown(b));
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", b.id, b.updatedAt), true, "Bの台帳も進んでいる（それでもindexは直る）");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
   }
 });

@@ -166,7 +166,7 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
  * 実体が伴わないentryはpending/heldのままになる（Invariant 3）。
  * 想定外の例外は呼び出し元（`productionBootstrap.ts`のwrapper）が受ける。
  */
-export async function reconcilePendingOutboxInSession(root: FileSystemDirectoryHandle): Promise<ReconcileAllRecordTypesResult | null> {
+export async function reconcilePendingOutboxInSession(root: FileSystemDirectoryHandle, shouldStop?: () => boolean): Promise<ReconcileAllRecordTypesResult | null> {
   if (await isRecoveryBlockingNormalWrites()) return null;
   const vaultIdentityRecord = await getVaultIdentityRecord();
   if (!vaultIdentityRecord) return null;
@@ -174,7 +174,7 @@ export async function reconcilePendingOutboxInSession(root: FileSystemDirectoryH
   if (onDiskVaultId === null || onDiskVaultId !== vaultIdentityRecord.vaultId) return null;
   return withVaultSaveLock(async () => {
     await assertNoPendingRecovery();
-    return reconcilePendingVaultOutbox({ root, vaultIdentity: vaultIdentityRecord });
+    return reconcilePendingVaultOutbox({ root, vaultIdentity: vaultIdentityRecord, shouldStop });
   });
 }
 

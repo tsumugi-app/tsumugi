@@ -36,7 +36,7 @@ import {
 } from "./markdown";
 import { validStatedAt } from "./markdown";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlight, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
+import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
 // ---------------------------------------------------------------------------
 // path
@@ -149,6 +149,15 @@ export interface ProjectionEnv {
   /** このIndexedDBが今書き込もうとしているVaultのidentity（既にpair済みのもの）。未pairはnull。 */
   vaultIdentity: VaultIdentityRecord | null;
   now?: () => string;
+  /**
+   * 任意：trueを返したら、reconcileのpassはentryの境目で穏やかに止まる。
+   * セッション中の駆動（`reconcilePendingOutboxInSession`）がbackground flushの
+   * 中止要求に応えるためのもの。中止は「1件の処理の途中を打ち切る」のではなく
+   * 「残りのentryに手をつけない」形でのみ行う——reconcileはentry単位で冪等・
+   * 再開可能であり、未処理のentryはpendingのまま次の駆動／起動で収束する。
+   * 起動時bootstrapの駆動では渡さない（最後まで走らせる）。
+   */
+  shouldStop?: () => boolean;
 }
 
 async function vaultIdentityMatches(env: ProjectionEnv): Promise<boolean> {
@@ -518,7 +527,7 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
   // 上書きし、entryだけがdoneになる逆行が起きる（次回起動のintegrity確認まで
   // 見えない）。entry自体は何も変えずpendingとして返し、残り処理が終わった
   // 後のdrive／起動時bootstrapで改めて収束させる。
-  if (hasDetachedVaultWriteInFlight(vaultSyncKeyFor("conversation", canonical.id))) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor("conversation", canonical.id))) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   // Registryに既存entryがあれば、そのpathをMarkdownの対象にする（新しく生成する
@@ -948,7 +957,7 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
   }
   // Issue #69対応（遅延着地）：同じday-fileへのlegacy書き込みの残り処理がある
   // 間は、そのdayを書かない（Conversation版と同じ理由。対象はday-file単位）。
-  if (hasDetachedVaultWriteInFlight(`memory-day:${canonical.date.slice(0, 10)}`)) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(`memory-day:${canonical.date.slice(0, 10)}`)) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   if (canonical.updatedAt !== entry.recordUpdatedAt) {
@@ -1213,7 +1222,7 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
   }
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みの残り処理がある間は
   // 書かない（Conversation版と同じ理由。Reflectionの台帳キーは"memory"側）。
-  if (hasDetachedVaultWriteInFlight(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id))) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id))) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   const registryKey = config.registryKeyFor(canonical);
@@ -1450,8 +1459,11 @@ async function reconcileOutboxEntries(env: ProjectionEnv, entries: VaultOutboxEn
   const ownsPass = !passStates.has(env);
   if (ownsPass) passStates.set(env, { map: new Map(), gen: 0, cachedOnly: false });
   try {
-    if (options.prefetch) await prefetchPassReads(env, entries);
+    if (options.prefetch && !env.shouldStop?.()) await prefetchPassReads(env, entries);
     for (const entry of entries) {
+      // 中止はentryの境目でのみ効かせる（処理中の1件は最後まで終わらせる）。
+      // 止まった場合、残りのentryは数にも入れずpendingのまま残る。
+      if (env.shouldStop?.()) break;
       result.processed += 1;
       try {
         const outcome = await reconcileEntryInPass(env, entry);

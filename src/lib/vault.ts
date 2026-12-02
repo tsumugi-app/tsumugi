@@ -914,6 +914,85 @@ export function hasDetachedVaultWriteInFlight(sequenceKey: string): boolean {
   return detachedVaultWriteTails.has(sequenceKey);
 }
 
+// ---------------------------------------------------------------------------
+// ロックの全体順序（デッドロックを作らないための規約。新しいロックを足すときは
+// ここへ書き足し、この順序を崩さないこと）：
+//   1. Vault worldロック（`tsumugi-vault-world`、vaultWorldLock.ts）
+//   2. 保存ロック（`tsumugi-save-foundation-bootstrap`、vaultSaveLock.ts）
+//   3. 葉ロック（互いに重ねない。区間内では他のロックを取らない）：
+//      day-fileロック（vaultRewriteSafety.ts）、Historyロック、Registryロック、
+//      indexロック（いずれも本ファイル内）
+//   例外：書き込みfence（`tsumugi-vault-write-fence:<対象>`、下記）は、保持する側が
+//   タイムアウトした残り処理だけで、その処理が取るのは葉ロックまで。fenceを
+//   「待つ」のは保存ロック保持中・実処理の開始前だけであり、実処理の中でfenceを
+//   待つことはない。したがってfenceは上の順序の輪に入らない。
+// ---------------------------------------------------------------------------
+
+const VAULT_WRITE_FENCE_LOCK_PREFIX = "tsumugi-vault-write-fence:";
+
+function isVaultWriteFenceSupported(): boolean {
+  return typeof navigator !== "undefined" && !!navigator.locks && typeof navigator.locks.request === "function";
+}
+
+/**
+ * タイムアウトした書き込みの残り処理が終わるまで、対象ごとのfenceをorigin全体で
+ * 保持する（fire-and-forget）。`detachedVaultWriteTails`はタブ内限りであり、別タブは
+ * 保存ロックを取れてしまうため、旧版の残り処理が別タブの新しい版を後から上書きする
+ * 逆転はタブ内の順序保証だけでは防げなかった（Codexレビュー[P1]）。Web Locksは
+ * origin内の全タブで有効で、タブが閉じれば自動で解放されるため、残り処理の生存
+ * 範囲と一致する。
+ * 呼び出しは`onDetached`（保存ロックが解放される前に同期的に呼ばれる）の中で行う：
+ * fenceの取得要求が必ず、後続のどのタブのprobeよりも先に並ぶことが、保存ロックの
+ * 解放順序から保証される。
+ * Web Locksが使えない環境ではタブ内Mapだけが残る（従来どおり。その環境では保存
+ * ロック自体もタブ内フォールバックになるため、保証の範囲は揃っている）。
+ */
+function holdDetachedWriteFence(sequenceKey: string, settled: Promise<void>): void {
+  if (!isVaultWriteFenceSupported()) return;
+  try {
+    void navigator.locks
+      .request(`${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`, async () => {
+        await settled;
+      })
+      .catch(() => {});
+  } catch {
+    // fenceが取れなくても保存自体は止めない（タブ内の順序保証は従来どおり働く）。
+  }
+}
+
+/**
+ * 対象のfenceが別タブの残り処理に保持されていれば、その解放まで待つ。
+ * 呼び出しは保存ロック保持中・実処理の開始前に限る（`enqueueVaultWrite`内）。
+ * 自タブの残り処理については呼び出し元がMapで先に待っており、その場合はfenceも
+ * 解放済みのため即座に返る。待ち時間は自件のタイムアウトの対象であり、相手が
+ * 終わらなければ自件も残り処理として連鎖する（タブ内版と同じ意味論）。残り処理側は
+ * 葉ロックしか取らないため、保存ロックを保持したまま待っても循環は生じない。
+ */
+async function probeDetachedWriteFence(sequenceKey: string): Promise<void> {
+  if (!isVaultWriteFenceSupported()) return;
+  await navigator.locks.request(`${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`, async () => {});
+}
+
+/**
+ * 自タブ・別タブを問わず、対象への残り処理がまだ終わっていないか
+ * （`hasDetachedVaultWriteInFlight`のorigin全体版）。reconcileはこちらでは待たず、
+ * entryをpendingのまま残す判断にだけ使う。判定は`navigator.locks.query()`の
+ * スナップショットで行う：reconcileの駆動は保存ロック保持中に限られるため、判定の
+ * 瞬間に新しい残り処理が生まれることはなく、既存の残り処理のfenceは保存ロックの
+ * 解放前に登録済みである。queryが使えない環境ではタブ内の判定にフォールバックする。
+ */
+export async function hasDetachedVaultWriteInFlightAnyTab(sequenceKey: string): Promise<boolean> {
+  if (hasDetachedVaultWriteInFlight(sequenceKey)) return true;
+  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") return false;
+  try {
+    const state = await navigator.locks.query();
+    const name = `${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`;
+    return [...(state.held ?? []), ...(state.pending ?? [])].some((lock) => lock.name === name);
+  } catch {
+    return false;
+  }
+}
+
 function enqueueVaultWrite<T>(
   task: () => Promise<T>,
   priority: VaultWritePriority = "interactive",
@@ -952,11 +1031,20 @@ function enqueueVaultWrite<T>(
             // 連鎖するだけで、無関係な対象の書き込みは妨げない。
             const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
             if (predecessor) await predecessor.settled;
+            // 別タブの残り処理はこのタブのMapには無い。origin全体のfenceを確認し、
+            // 保持されていれば解放まで待つ（タブ内の待ちと同じく、自件の
+            // タイムアウトの対象。終わらなければ自件も残り処理として連鎖する）。
+            if (effectiveSequenceKey) await probeDetachedWriteFence(effectiveSequenceKey);
             return task();
           }, seq, (taskPromise) => {
             if (!effectiveSequenceKey) return;
             const tail: DetachedVaultWriteTail = { settled: taskPromise.then(() => undefined, () => undefined) };
             detachedVaultWriteTails.set(effectiveSequenceKey, tail);
+            // 残り処理の存在をorigin全体へも知らせる。onDetachedは保存ロックの
+            // 解放前に同期的に呼ばれるため、ここでfenceの取得を始めれば、後から
+            // 保存ロックを取るどのタブの書き込みも、probeで必ずこのfenceの後ろに
+            // 並ぶ（タブをまたいだ逆転の防止。Codexレビュー[P1]）。
+            holdDetachedWriteFence(effectiveSequenceKey, tail.settled);
             void tail.settled.then(() => {
               if (detachedVaultWriteTails.get(effectiveSequenceKey) === tail) detachedVaultWriteTails.delete(effectiveSequenceKey);
             });
@@ -1010,19 +1098,42 @@ export async function isAlreadySyncedToVault(kind: VaultSyncKind, id: string, up
   }
 }
 
+/**
+ * `.tsumugi/index.json`（全記録で共有する1ファイル）の読み→変更→書きを直列化する
+ * 葉ロック。異なる記録の書き込み同士は対象キーが違ってもindex.jsonは共有であり、
+ * 片方がタイムアウトして裏で続いている間に他方がindexを更新すると、先に読んだ
+ * 古いスナップショットで後から上書きし、他方のエントリを落とす事故が起きる
+ * （Codexレビュー[P2]。台帳は他方ぶんまで進んでいるため通常flushでは直らない）。
+ * 区間内はindex.jsonの読み書きだけで、他のロックは取らない（ロック全体順序の
+ * 「葉」。順序の規約は`detachedVaultWriteTails`直後のコメント参照）。Web Locksが
+ * 使えない環境ではそのまま実行する（Historyロック等と同じフォールバック）。
+ */
+const VAULT_INDEX_LOCK_NAME = "tsumugi-vault-index-write";
+
+function isVaultIndexLockSupported(): boolean {
+  return typeof navigator !== "undefined" && !!navigator.locks && typeof navigator.locks.request === "function";
+}
+
+async function withVaultIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (!isVaultIndexLockSupported()) return fn();
+  return navigator.locks.request(VAULT_INDEX_LOCK_NAME, async () => fn());
+}
+
 async function updateIndex(root: FileSystemDirectoryHandle, id: string, relativePath: string) {
-  const indexStart = Date.now();
-  console.log(`[VaultIO] index:start`);
-  logTimingEvent("VaultIO index:start");
+  return withVaultIndexLock(async () => {
+    const indexStart = Date.now();
+    console.log(`[VaultIO] index:start`);
+    logTimingEvent("VaultIO index:start");
 
-  const tsumugiDir = await timedIOStep("index dirHandle", () => root.getDirectoryHandle(".tsumugi", { create: true }));
-  const index = await readJSON<Record<string, string>>(tsumugiDir, "index.json", {}, "index read");
-  index[id] = relativePath;
-  await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
+    const tsumugiDir = await timedIOStep("index dirHandle", () => root.getDirectoryHandle(".tsumugi", { create: true }));
+    const index = await readJSON<Record<string, string>>(tsumugiDir, "index.json", {}, "index read");
+    index[id] = relativePath;
+    await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
 
-  const indexDurationMs = Date.now() - indexStart;
-  console.log(`[VaultIO] index:end durationMs=${indexDurationMs}`);
-  logTimingEvent("VaultIO index:end", { durationMs: indexDurationMs });
+    const indexDurationMs = Date.now() - indexStart;
+    console.log(`[VaultIO] index:end durationMs=${indexDurationMs}`);
+    logTimingEvent("VaultIO index:end", { durationMs: indexDurationMs });
+  });
 }
 
 /**
@@ -1703,16 +1814,20 @@ export async function isVaultHistoryMonthAggregateConsistent(root: FileSystemDir
 /** `.tsumugi/index.json`から、1件のキーを削除する。無ければ何もしない（冪等）。読み取り失敗は例外。 */
 export async function removeVaultIndexJsonKey(root: FileSystemDirectoryHandle, id: string): Promise<boolean> {
   return enqueueVaultWrite(async () => {
-    const tsumugiDir = await getDirIfExists(root, ".tsumugi");
-    if (!tsumugiDir) return false;
-    const read = await readStrictJson(tsumugiDir, "index.json");
-    if (read.status !== "ok") return false;
-    if (typeof read.value !== "object" || read.value === null || Array.isArray(read.value)) throw new Error("index.json is malformed");
-    const index = read.value as Record<string, unknown>;
-    if (!(id in index)) return false;
-    delete index[id];
-    await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
-    return true;
+    // index.jsonの読み→変更→書きは`updateIndex`と同じ葉ロックで直列化する
+    // （共有ファイルへの競合は追加・削除で対称のため）。
+    return withVaultIndexLock(async () => {
+      const tsumugiDir = await getDirIfExists(root, ".tsumugi");
+      if (!tsumugiDir) return false;
+      const read = await readStrictJson(tsumugiDir, "index.json");
+      if (read.status !== "ok") return false;
+      if (typeof read.value !== "object" || read.value === null || Array.isArray(read.value)) throw new Error("index.json is malformed");
+      const index = read.value as Record<string, unknown>;
+      if (!(id in index)) return false;
+      delete index[id];
+      await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
+      return true;
+    });
   }, "interactive", null);
 }
 

@@ -831,3 +831,30 @@ test("Issue69 InSession: Vault側identityが一致しなければ何もせずnul
   assert.equal(result, null);
   assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
 });
+
+test("Issue69 InSession Stop: shouldStopが立つと駆動はentryの境目で止まり、残りのentryはpendingのまま次の駆動で収束する", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  await seedIdbPrepairedIdentity();
+  const e1 = await dbMod.putConversationWithOutbox(conversation("i69-insession-stop-1"));
+  const e2 = await dbMod.putConversationWithOutbox(conversation("i69-insession-stop-2"));
+  // 前のテストが残したpending entryが一覧の前に並ぶため、「自分の1件目が処理された
+  // 時点で止まる」よう、shouldStopの閾値を一覧上の位置から決める。
+  const pendingList = await dbMod.getPendingVaultOutboxEntries();
+  const firstMineIdx = pendingList.findIndex((e) => e.id === e1.id || e.id === e2.id);
+  assert.ok(firstMineIdx >= 0);
+  // background flushの中断に応えるためのshouldStop：自分の1件目の境目だけ通し、次で止める。
+  let checks = 0;
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root(), () => ++checks > firstMineIdx + 1);
+  assert.ok(result);
+  assert.equal(result.processed, firstMineIdx + 1, "自分の1件目まで処理して止まる");
+  const statuses = [(await dbMod.getVaultOutboxEntry(e1.id))!.status, (await dbMod.getVaultOutboxEntry(e2.id))!.status].sort();
+  assert.deepEqual(statuses, ["done", "pending"], "処理した1件はdone、残りはpendingのまま");
+  // 止まっても壊れない：shouldStop無しで再駆動すれば残りも収束する。
+  const result2 = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.ok(result2);
+  assert.ok(result2.processed >= 1);
+  assert.equal((await dbMod.getVaultOutboxEntry(e1.id))!.status, "done");
+  assert.equal((await dbMod.getVaultOutboxEntry(e2.id))!.status, "done");
+});
