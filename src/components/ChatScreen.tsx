@@ -853,7 +853,21 @@ export default function ChatScreen() {
    */
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const scrollAnchorRef = useRef<HTMLDivElement>(null);
-  /** 会話領域の先頭のロゴ。見えていない間だけヘッダーのホームボタンを出す（PCでロゴが見えている間はロゴ自体がホームへの導線。スマホの会話中はロゴを出さないので常に出る）。 */
+  /**
+   * 会話スクロールのアンカー方式（UI修正 2026-12-02）で使う参照群。
+   * - latestUserTurnElRef: 最新のuserターンのラッパー要素（送信時の上端寄せ先）。
+   * - anchorPendingRef: handleSendが新しいuserターンを追加した直後だけtrueにし、
+   *   次の描画でそのターンをmain上端へ寄せる合図（履歴からの開き直し等と区別する）。
+   * - positionedConversationRef: 初期位置（末尾）への配置が済んだConversationのid。
+   *   AIターンの追加など、同じ会話内でのturns増加で再配置しないために使う。
+   * - anchorSpacerActive: 送信後、その会話の間だけmain末尾にスペーサーを出し、
+   *   userターンを上端まで寄せるのに必要なスクロール量を確保する。
+   */
+  const latestUserTurnElRef = useRef<HTMLDivElement | null>(null);
+  const anchorPendingRef = useRef(false);
+  const positionedConversationRef = useRef<string | null>(null);
+  const [anchorSpacerActive, setAnchorSpacerActive] = useState(false);
+  /** 会話領域の先頭のロゴ。見えていない間だけヘッダーのホームボタンを出す（PC専用。スマホのホームは下部ナビに移した＝UI修正 2026-12-02。スマホの会話中はロゴを出さない）。 */
   const logoRef = useRef<HTMLDivElement>(null);
   const [logoVisible, setLogoVisible] = useState(true);
   useEffect(() => {
@@ -2629,9 +2643,42 @@ export default function ChatScreen() {
     );
   }, [vaultStatus, vaultHandle]);
 
+  /*
+    会話の初期位置と送信時のアンカー（UI修正 2026-12-02、利用者提案の方式）。
+    以前は turns.length と streamingText の変化のたびに末尾アンカーへ smooth スクロール
+    していたため、長文の返答では生成と一緒に末尾まで流れてしまい、返答の先頭に戻す
+    手間があった。生成中に自分で上へスクロールしても、次の一文字で引き戻された。
+    現在の方式：
+    - 新しい発言を送信したら、その user ターンを main の上端に寄せる（block:"start"）。
+      AIの生成文はその下に伸びていき、生成中・生成終了時に自動スクロールはしない。
+      読み手は自分のペースで下へスクロールして読む。
+    - 会話を開いた直後（履歴からの開き直し・起動時の復元など、その会話が初めて
+      表示される時）だけは、従来どおり末尾（最新）が見える初期位置にする。
+    - 挙動は "auto"（即時）。ターンごとにページがめくれる感覚にし、長い距離の
+      smooth スクロールで酔わないようにするため。
+    スペーサー（anchorSpacerActive）は、user ターンを上端まで寄せるのに必要な
+    スクロール量を確保するためのもの。main の高さは概ね 100dvh からヘッダー・
+    入力欄・下部ナビ（合計およそ12rem）を引いたもの、user ターンの後ろに続く内容
+    （発言自体＋余白など）はおよそ6remなので、100dvh - 18rem を確保すれば
+    「寄せきれない」事態は起きない。過剰分は現在のターンの下の空白になるが、
+    それはアンカー方式そのもの（短い返答では下が空く）と一体のものとして許容する。
+    スペーサーは送信した会話の間だけ有効にし、別の会話を開いたら消す（履歴を
+    開いたときに末尾の下へ大きな空白が残らないように）。
+  */
   useEffect(() => {
-    scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [conversation.turns.length, streamingText]);
+    if (anchorPendingRef.current) {
+      anchorPendingRef.current = false;
+      positionedConversationRef.current = conversation.id;
+      setAnchorSpacerActive(true);
+      latestUserTurnElRef.current?.scrollIntoView({ behavior: "auto", block: "start" });
+      return;
+    }
+    if (conversation.turns.length > 0 && positionedConversationRef.current !== conversation.id) {
+      positionedConversationRef.current = conversation.id;
+      setAnchorSpacerActive(false);
+      scrollAnchorRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [conversation.id, conversation.turns.length]);
 
   /*
     メインチャット入力欄の自動リサイズ処理（旧: `[input]`依存のuseEffect、
@@ -5020,6 +5067,10 @@ export default function ChatScreen() {
     // もう一度試すときは、記録済みの発言をそのまま使う（発言を追加しない）。
     const providerRecorded = withChatProvider(baseConversation, chatProvider);
     let updated = retryTurns ? providerRecorded : appendTurn(providerRecorded, userTurn);
+    // アンカー方式（上記の配置effect参照）：新しい発言を追加した送信だけを対象にし、
+    // 次の描画でこのuserターンをmain上端へ寄せる。「もう一度試す」は発言を追加しない
+    // ため対象外（画面は動かさない）。
+    if (!retryTurns) anchorPendingRef.current = true;
     setConversation(updated);
     latestConversationRef.current = updated;
     const saveConversationFile = (target: Conversation) =>
@@ -5680,6 +5731,9 @@ export default function ChatScreen() {
     return <LaunchTreeScreen signals={launchTreeSignals} onProceed={() => setShowLaunchTree(false)} />;
   }
 
+  // アンカー方式：最新のuserターンの位置（描画時にrefを付けるためだけに使う）。
+  const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
+
   return (
     <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       {/*
@@ -5805,9 +5859,12 @@ export default function ChatScreen() {
       {/*
         会話中のコンパクトなヘッダー（ホームボタン）。スクロール領域（main）の外のshrink-0の行なので、会話本文や入力欄に重ならない。
         動作はロゴタップと同じhandleGoToTop（今の会話を区切って保存し、トップへ画面遷移。リロードしない・下書きは捨てる）。
-        履歴ボタン（画面下部の左）とは離して置く。
-        - スマホ：会話中はロゴを出さず、左上に「家のアイコン＋ホーム」を常に出す（スクロール位置に関係なく押せる）。上端はセーフエリアの分だけ下げる。
-        - PC：ロゴを従来どおり出し、ロゴが見えている間はロゴ自体がホームへの導線。ロゴが画面外にある間だけこのボタンを出す（両方は同時に出ない）。
+        - スマホ：このヘッダーのボタンは出さない（UI修正 2026-12-02）。ホームは下部ナビの
+          先頭に移した（親指の届く下部に置く、という利用者の要望）。ヘッダー行自体は
+          残す：行を消すと main の上余白とセーフエリア分の pt が変わり、入口画面や
+          ロゴ位置に影響するため、ボタンだけを hidden（sm:flex）で隠し、行の高さと
+          余白は従来どおりに保つ。
+        - PC：従来どおり。ロゴを出し、ロゴが見えている間はロゴ自体がホームへの導線。ロゴが画面外にある間だけこのボタンを出す（両方は同時に出ない）。
           行の高さ（h-8）は会話中のmainの上余白（従来のpt-8）の代わりなので、ロゴの位置は変わらず、ボタンの表示・非表示でレイアウトも動かない。
       */}
       {!showEntryScreen && (
@@ -5818,7 +5875,7 @@ export default function ChatScreen() {
             aria-label="ホームへ戻る"
             tabIndex={logoVisible ? -1 : 0}
             aria-hidden={logoVisible}
-            className={`flex h-11 items-center gap-1.5 rounded-full px-3 text-sm text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 sm:h-8 sm:text-xs ${
+            className={`hidden h-11 items-center gap-1.5 rounded-full px-3 text-sm text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 sm:flex sm:h-8 sm:text-xs ${
               logoVisible ? "pointer-events-none opacity-0" : "opacity-100"
             }`}
           >
@@ -5842,7 +5899,7 @@ export default function ChatScreen() {
           自体を変更せずmain内部へ移動したことによる自然な帰結であり、意図的な調整。
           ロゴ画像自体（img・button）のクラスは一切変更していない。
         */}
-        {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへはヘッダーのボタンで戻る）。トップ画面とPCは従来どおり */}
+        {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへは下部ナビのボタンで戻る）。トップ画面とPCは従来どおり */}
         <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "flex" : "hidden sm:flex"}`}>
           <button
             type="button"
@@ -6054,7 +6111,11 @@ export default function ChatScreen() {
             </div>
 
             {conversation.turns.map((turn, index) => (
-              <div key={index}>
+              <div
+                key={index}
+                ref={index === lastUserTurnIndex ? (el) => { latestUserTurnElRef.current = el; } : undefined}
+                className={index === lastUserTurnIndex ? "scroll-mt-2" : undefined}
+              >
                 {conversation.realtimeDiary && (() => {
                   const label = diaryTimeLabelAt(conversation.turns, index, conversation.realtimeDiary.date);
                   return label && <p data-testid="diary-time" className="pb-2 text-center text-xs text-stone-400 dark:text-stone-500">{label}</p>;
@@ -6408,6 +6469,18 @@ export default function ChatScreen() {
             className="pointer-events-none absolute inset-x-0 -bottom-6 h-[72px] bg-gradient-to-t from-[var(--background)] to-transparent"
           />
         </div>
+
+        {/*
+          アンカー方式のスペーサー（配置effectのコメント参照）。フェードオーバーレイの
+          sticky 2層は「直前の要素が scrollAnchorRef であること」に依存しているため、
+          スペーサーはオーバーレイより後ろ（main の最後）に置く。scrollAnchorRef への
+          scrollIntoView（初期位置＝末尾）は、後ろにこの要素があってもアンカー自体を
+          可視域下端へ寄せる動作は変わらない（スペーサーは有効時のみ描画され、初期表示
+          では無効なため、履歴を開いた直後の見え方にも影響しない）。
+        */}
+        {anchorSpacerActive && (
+          <div aria-hidden="true" className="shrink-0" style={{ height: "max(0px, calc(100dvh - 18rem))" }} />
+        )}
       </main>
 
       {/*
@@ -6564,9 +6637,24 @@ export default function ChatScreen() {
         入力欄の中にあったが、スマホと同じ位置・順序に揃えた（機能は従来どおり：履歴＝これまでの記憶、
         ＋＝読み込む、設定）。flex-colの通常フロー内に置いているため、会話本文や入力欄には重ならない。
         PCのAI・保存先の表示は、ボタン行の下の1行にまとめた。
+        UI修正（2026-12-02）：スマホでは先頭に「ホーム」を追加した（会話中のみ表示、
+        入口画面では出さない）。従来スマホのホームは上部ヘッダーにあったが、親指の
+        届く下部に置くという利用者の要望による。PCは従来どおりロゴ／ヘッダーの
+        ホーム導線を使うため、sm以上では出さない。handlerはヘッダーと同じ
+        handleGoToTop（新しい処理・stateは追加しない）。
       */}
       <nav aria-label="メインナビゲーション" className="mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500">
         <div className="-mt-3 -mb-2 flex items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
+          {!showEntryScreen && (
+            <button
+              type="button"
+              onClick={handleGoToTop}
+              aria-label="ホームへ戻る"
+              className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden"
+            >
+              <HomeIcon />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setHistoryOpen(true)}

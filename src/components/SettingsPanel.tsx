@@ -226,19 +226,29 @@ export default function SettingsPanel({
       return false;
     }
   });
+  // スクロール構造（UI修正 2026-12-02）：以前は外枠（h-dvh・中央寄せ・スクロールなし）の
+  // 中に max-w-md / max-h-[85dvh] / overflow-y-auto の箱を置き、その箱だけがスクロール
+  // していたため、PCでは (1) スクロールバーが画面右端ではなく中央カラムの右端に出る、
+  // (2) ホイールがカラムの上でしか効かない、(3)「設定／閉じる」の見出しまで流れる、
+  // という問題があった。現在は「見出し行（shrink-0で固定）＋本体（flex-1で画面全幅の
+  // スクロール領域、中に max-w-md の中央カラム）」の2層にし、スクロールバーは画面右端、
+  // ホイールは本体領域のどこでも効く。スマホでは従来も実質全画面スクロールだったため
+  // 見え方はほぼ変わらない（旧構造の縦中央寄せは、設定のように常に画面より長い内容では
+  // 実質効いていなかった）。
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
-      <div className="flex max-h-[85dvh] w-full max-w-md flex-col gap-6 overflow-y-auto">
-        <div className="flex items-center justify-between">
-          <p className="text-lg text-stone-800 dark:text-stone-100">設定</p>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-          >
-            閉じる
-          </button>
-        </div>
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">設定</p>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
+        >
+          閉じる
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto flex w-full max-w-md flex-col gap-6">
 
         <section className="flex flex-col gap-3">
           <p className="text-sm text-stone-500 dark:text-stone-400">AI</p>
@@ -1732,6 +1742,7 @@ export default function SettingsPanel({
           )}
           </div>
         </section>
+        </div>
       </div>
 
       {wipeConfirmOpen && (

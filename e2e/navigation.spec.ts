@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // Navigation: the bottom bar (history / ＋ import / settings, the same order on phones and PCs), the home button of a long conversation, the unsent draft kept across
 // screen moves, and returning to the same conversation after viewing the history. The AI is never called: /api/* answers are fictional stand-ins (no key, no network).
+// UI fix (2026-12-02): on phones the home button moved from the top header into the bottom bar (first position, before history), at the user's request;
+// PCs keep the header home button (shown only while the logo is out of view). The phone assertions below encode the new placement.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -92,7 +94,7 @@ for (const [name, size, phone] of VIEWPORTS) {
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);   // no sideways scroll
 
-    // a conversation starts: phones swap the big logo for a compact header with the home button at the top left; PCs keep the logo (home appears only when it is out of view)
+    // a conversation starts: phones swap the big logo for a home button in the bottom bar (first position); PCs keep the logo (home appears only when it is out of view)
     const logoTop = (await logo.boundingBox())!.y;
     await page.getByRole("button", { name: "会話", exact: true }).click();
     const footer = page.locator("footer");
@@ -101,10 +103,10 @@ for (const [name, size, phone] of VIEWPORTS) {
     if (phone) {
       await expect(logo).toBeHidden();
       await expect(home).toBeVisible();
-      await expect(home).toContainText("ホーム");
       const hb = (await home.boundingBox())!, mb = (await main.boundingBox())!;
-      expect(hb.x).toBeLessThan(40); expect(hb.y).toBeLessThan(20); expect(hb.height).toBeGreaterThanOrEqual(44);
-      expect(hb.y + hb.height).toBeLessThanOrEqual(mb.y + 1);                 // the header sits above the conversation, never over it
+      expect(hb.height).toBeGreaterThanOrEqual(44);
+      expect(hb.y).toBeGreaterThanOrEqual(mb.y + mb.height - 1);             // the home button sits below the conversation, in the bottom bar, never over its text
+      expect(hb.x).toBeLessThan(boxes[0]!.x);                                // first in the bar, left of history
     } else {
       await expect(logo).toBeInViewport();
       expect(Math.abs((await logo.boundingBox())!.y - logoTop)).toBeLessThanOrEqual(1);   // the logo does not move when the conversation starts
@@ -126,10 +128,15 @@ for (const [name, size, phone] of VIEWPORTS) {
       await main.evaluate((el, where) => el.scrollTo({ top: where === "bottom" ? el.scrollHeight : el.scrollHeight / 2 }), where);
       await expect(home).toBeInViewport();
       if (!phone) await expect(logo).not.toBeInViewport();
-      const hb = (await home.boundingBox())!;
-      expect(hb.y + hb.height).toBeLessThanOrEqual((await main.boundingBox())!.y + 1);   // above the scrolling conversation: never over its text
+      const hb = (await home.boundingBox())!, mb2 = (await main.boundingBox())!;
       const hist = (await history.boundingBox())!;
-      expect(Math.hypot(hist.x - hb.x, hist.y - hb.y)).toBeGreaterThan(200);  // home and history are far apart
+      if (phone) {
+        expect(hb.y).toBeGreaterThanOrEqual(mb2.y + mb2.height - 1);         // in the bottom bar below the conversation: never over its text
+        expect(hb.x).toBeLessThan(hist.x);                                   // first in the bar, left of history
+      } else {
+        expect(hb.y + hb.height).toBeLessThanOrEqual(mb2.y + 1);             // above the scrolling conversation: never over its text
+        expect(Math.hypot(hist.x - hb.x, hist.y - hb.y)).toBeGreaterThan(200);  // home and history are far apart
+      }
     }
     if (!phone) {
       await main.evaluate((el) => el.scrollTo({ top: 0 }));
