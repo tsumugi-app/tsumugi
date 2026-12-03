@@ -8,6 +8,9 @@ export class FakeVault {
   /** fail the k-th write (1-based, counted from now) to a path */
   failNth = new Map<string, number>(); private nth = new Map<string, number>();
   failNextWrites(path: string, k: number) { this.failNth.set(path, (this.nth.get(path) ?? 0) + k); }
+  /** park the next close() of a path until the given promise settles (the write stays mid-flight; content lands only after release) */
+  private closeGates = new Map<string, Promise<unknown>[]>();
+  gateNextClose(path: string, gate: Promise<unknown>) { const q = this.closeGates.get(path) ?? []; q.push(gate); this.closeGates.set(path, q); }
   /** called after every real write, e.g. to simulate an external process touching other files */
   afterWrite: ((path: string) => void) | null = null;
   perm = { read: "granted", readwrite: "granted" };
@@ -28,6 +31,8 @@ export class FakeVault {
         async close() {
           const n = (self.nth.get(p) ?? 0) + 1; self.nth.set(p, n);
           if (self.writeShouldFail.has(p) || self.failNth.get(p) === n) throw new Error("simulated write failure");
+          const gate = self.closeGates.get(p)?.shift();
+          if (gate) await gate;
           self.writeCount++; self.clock++; self.files.set(p, { content: pending, mtime: self.clock }); self.afterWrite?.(p);
         } }; } };
   }

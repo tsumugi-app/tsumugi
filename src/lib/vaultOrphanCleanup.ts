@@ -57,6 +57,7 @@ import {
 } from "./db";
 import {
   VaultRegistryEntryRemovalRefusedError,
+  assertNoDetachedVaultWriteInFlight,
   inspectVaultManagementTrace,
   isVaultHistoryMonthAggregateConsistent,
   readVaultRegistryMeta,
@@ -521,6 +522,9 @@ export async function executeOrphanCleanup(
   // 経由だが、`writeFileHandleContent`直接writeの経路も含むため、ここでも確認する（呼び出し元は既に
   // `runVaultWorldExclusive`を保持している前提。ロック取得後の再確認に相当）。
   await assertNoPendingRecovery();
+  // Issue #69 修正ラウンド4（直接書き込み共通gate）：対象の判定とarchive書き込みは
+  // スナップショットに基づくため、タイムアウトした保存の残り処理が残っている間は開始しない。
+  await assertNoDetachedVaultWriteInFlight();
   const result: OrphanCleanupResult = {
     status: "complete",
     items: [],

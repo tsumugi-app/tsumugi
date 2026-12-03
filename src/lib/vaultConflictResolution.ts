@@ -20,7 +20,7 @@ import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import { findRecordInVault } from "./dataLifecycle";
 import { conversationToMarkdown, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
 import type { Conversation, MemoryObject, Source } from "./types";
-import { dayFileNameFor, dayFileRegistryKey, fileNameFor, isReflectionSummary, vaultRegistryBucketOf } from "./vault";
+import { dayFileNameFor, dayFileRegistryKey, fileNameFor, hasAnyDetachedVaultWriteInFlightAnyTab, isReflectionSummary, vaultRegistryBucketOf } from "./vault";
 import { reverifyBackup, type AutoRepairEnv } from "./vaultAutoRepair";
 import { sha256Hex } from "./vaultBackup";
 import type { ConsistencyReport, RepairTarget } from "./vaultConsistency";
@@ -493,6 +493,10 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
     if (now.view.blockReason === "repair-in-progress") return { kind: "not-started", reason: "repair-in-progress" };
     if (!sameSnapshot(seen, now.view.snapshot)) return { kind: "not-started", reason: "changed" };
     if (!now.view.choices.includes(choice)) return { kind: "not-started", reason: "choice-unavailable" };
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：利用者が選んだ版を書き込む前に、
+    // タイムアウトした保存の残り処理が残っていると、着地側が選んだ結果を後から
+    // 巻き戻しうる。残っている間は始めない（busy＝他の操作が実行中のため、の既存文言で返る）。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) return { kind: "not-started", reason: "busy" };
     const device = now.device as LocalRecord, located = now.located as Located, vaultText = now.view.vaultText as string, deviceText = now.view.deviceText as string;
     // バックアップに今の両方の版が入っていること
     const versionKey = `${seen.recordType === "reflection" ? "memory" : seen.recordType}:${seen.recordId}`;

@@ -291,6 +291,67 @@ test("Memory write surface: only the reviewed production files write Memory reco
     "a new file names the raw memoryObjects store: review it and update the list");
 });
 
+/**
+ * Vault file write surface (Issue #69 fix round 4, owner approval 2026-12-03): every production file that can write
+ * Vault files through the low-level primitives is listed here, with its disposition. Rounds 1-3 put the ordering
+ * guarantee (detached-write tails / fences) on the write queue and reconcile only, and the physical deletion path —
+ * which writes outside the queue — silently bypassed it (Codex [P1] on PR #75 head e6a3f284: a timed-out day-file
+ * write landing after a sibling deletion resurrected the deleted record). The structural fix is ONE common gate in
+ * vault.ts (`assertNoDetachedVaultWriteInFlight` / `hasAnyDetachedVaultWriteInFlightAnyTab`): a direct writer checks
+ * it inside its lock section and refuses (never waits) while any detached tail is in flight. A NEW direct writer
+ * fails this test on purpose: gate it the same way, or record here why it cannot be rolled back by a landing tail.
+ *
+ *   vaultWriter: the primitives themselves.  vault: the queue machinery itself, plus its in-file direct writers
+ *   (resync / light-check apply — gated in-function).  vaultProjection: reconcile primitives, per-entry tail checks,
+ *   awaited writes only.  vaultRecoveryApply / memoryNarrowRepair: writes run inside recovery queue items
+ *   (sequence key "recovery").  vaultDeletion / vaultLegacyCleanup / vaultOrphanCleanup / vaultConflictResolution:
+ *   GATED (round 4).  vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
+ *   vaultIdentityAdoption: bootstrap-only write of vault-identity.json before the queue can run.
+ *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.
+ *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
+ *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
+ *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
+ *   maintenance gate/window machinery), a separate subsystem from the save queue.
+ *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
+ *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
+ */
+test("Vault file write surface: every production file that writes Vault files directly is reviewed into the detached-write gate registry", () => {
+  const TOKENS = /\b(writeFileHandleContent|writeNewFileIndependently|writeFileInDir)\s*\(|\.(createWritable|removeEntry)\s*\(/g;
+  const writers: Record<string, string[]> = {};
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      const rel = path.relative(SRC, p).split(path.sep).join("/");
+      if (!/\.(ts|tsx)$/.test(e.name) || /\.test\.ts$/.test(e.name) || rel === "lib/maintenance/testSupport.ts") continue;
+      const code = strip(fs.readFileSync(p, "utf8"));
+      const names = [...new Set([...code.matchAll(TOKENS)].map((m) => m[1] ?? m[2]))].sort();
+      if (names.length) writers[rel] = names;
+    }
+  };
+  walk(SRC);
+  assert.deepEqual(writers, {
+    "components/VaultBackupSection.tsx": ["createWritable"],
+    "lib/dataWipe.ts": ["removeEntry"],
+    "lib/maintenance/restoreGuard.ts": ["createWritable", "removeEntry"],
+    "lib/maintenance/vaultGuard.ts": ["createWritable"],
+    "lib/memoryNarrowRepair.ts": ["writeFileInDir"],
+    "lib/opfsWriteProbe.ts": ["removeEntry"],
+    "lib/personAliasDevice.ts": ["writeFileInDir"],
+    "lib/vault.ts": ["createWritable", "removeEntry", "writeFileInDir"],
+    "lib/vaultBackup.ts": ["writeNewFileIndependently"],
+    "lib/vaultConflictResolution.ts": ["writeFileHandleContent"],
+    "lib/vaultDeletion.ts": ["createWritable", "removeEntry", "writeFileHandleContent"],
+    "lib/vaultIdentityAdoption.ts": ["writeFileInDir"],
+    "lib/vaultLegacyCleanup.ts": ["removeEntry", "writeFileHandleContent"],
+    "lib/vaultOrphanCleanup.ts": ["writeFileHandleContent"],
+    "lib/vaultProjection.ts": ["writeFileInDir"],
+    "lib/vaultRecoveryApply.ts": ["removeEntry", "writeFileInDir"],
+    "lib/vaultRecoveryArchive.ts": ["writeFileHandleContent"],
+    "lib/vaultWriter.ts": ["createWritable", "removeEntry", "writeFileHandleContent", "writeNewFileIndependently"],
+  }, "a direct Vault writer was added or changed: it must pass the detached-write gate (vault.ts) inside its lock section, or be reviewed into this registry with its reason (see the comment above this test)");
+});
+
 test("the only release of a stale maintenance gate is the verified crash recovery: no exported release function, closeMaintenanceGate is used by the window only, testSupport is never imported by production code", () => {
   const files: string[] = [];
   const walk = (d: string) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (/\.(ts|tsx)$/.test(e.name) && !/\.test\.ts$/.test(e.name)) files.push(p); } };

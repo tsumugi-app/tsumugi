@@ -1005,6 +1005,65 @@ export async function hasDetachedVaultWriteInFlightAnyTab(sequenceKey: string): 
 }
 
 /**
+ * Issue #69対応（修正ラウンド4）：キューを経由しない直接書き込みのための共通gate。
+ * ラウンド1〜3の順序保証（tail／fence／reconcileの保留判定）はキューの書き込みと
+ * reconcileだけを対象にしていたため、worldロック＋保存ロック＋compare-before-writeで
+ * 書く物理削除（vaultDeletion）が対象外のまま残り、「同じ日ファイルの別メンバーの
+ * 書き込みの残り処理が、削除の後に着地して削除済みメンバーを復活させる」穴になった
+ * （Codex再レビュー[P1]、head e6a3f284）。個別の書き込み経路がそれぞれ順序チェックを
+ * 実装する形では、将来の経路追加で同じ穴が再発する。そこで「直接書き込みは、対象を
+ * 問わず、残り処理が1件でも残っている間は始めない」という単一のgateに寄せる。
+ *
+ * 対象を絞らず「どれか1件でも」で拒否する理由：直接書き込みの多くは共有ファイル
+ * （index／History／Registry）や日ファイル全体を、読み取り時点のスナップショットから
+ * 再構成する形で書くため、どのtailでも巻き戻しの原因になりうる。対象キーへの対応付けは
+ * 経路ごとに壊れやすい。拒否のコストは「保存の残り処理が終わるまで、その操作を後で
+ * やり直す」だけであり、直接書き込みはいずれも利用者起点・保守系で再試行可能なので、
+ * 待たずに拒否する（fail-closed）。待ちを入れると「終わらない書き込みが保存全体を
+ * 止める」ラウンド3の禁止事項に触れるため、ここでは一切待たない。
+ *
+ * 競合しないことの根拠：tailは保存ロック保持下で同期的に登録され（`onDetached`）、
+ * 直接書き込み側はworld排他（削除は保存ロックも）を保持したまま全体を実行する。
+ * したがってgate確認の後に新しいtailが生まれることはなく、確認時点で存在するtailは
+ * 必ずこの確認で見える。共有ファイルのロック内RMW（Registry／History／indexの
+ * deltaマージ）だけを行う経路はtailと競合しても巻き戻しにならないため対象外でよいが、
+ * スナップショット再構成型の経路はすべてこのgateを通す。
+ * 直接書き込みを行うファイルの一覧と各経路の扱いは、maintenance boundaryテストの
+ * 「Vault file write surface」レジストリが強制する（新しい直接書き込みは、gateを通すか
+ * 対象外の理由をレジストリへ登録するまでテストが失敗する）。
+ */
+export class DetachedVaultWriteInFlightError extends Error {
+  constructor() {
+    super("detached-vault-write-in-flight");
+    this.name = "DetachedVaultWriteInFlightError";
+  }
+}
+
+/** 自タブに、タイムアウトした書き込みの残り処理が1件でも残っているか。 */
+export function hasAnyDetachedVaultWriteInFlight(): boolean {
+  return detachedVaultWriteTails.size > 0;
+}
+
+/** 自タブ・別タブを問わず、残り処理が1件でも残っているか（fenceの接頭辞で判定する）。 */
+export async function hasAnyDetachedVaultWriteInFlightAnyTab(): Promise<boolean> {
+  if (hasAnyDetachedVaultWriteInFlight()) return true;
+  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") return false;
+  try {
+    const state = await navigator.locks.query();
+    return [...(state.held ?? []), ...(state.pending ?? [])].some(
+      (lock) => typeof lock.name === "string" && lock.name.startsWith(VAULT_WRITE_FENCE_LOCK_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 直接書き込み共通gate：残り処理が残っていれば DetachedVaultWriteInFlightError を投げる。 */
+export async function assertNoDetachedVaultWriteInFlight(): Promise<void> {
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) throw new DetachedVaultWriteInFlightError();
+}
+
+/**
  * Issue #69対応（修正ラウンド3）：Recovery全体を表す共有の順序キー。
  * Recoveryの書き込み（`runRecoveryVaultWrite`）は、1回のApplyが複数の記録と
  * 共有ファイル（index／History／Registry）に跨るため、記録単位のキーを持てない。
@@ -7551,6 +7610,20 @@ export async function resyncVaultRegistry(
   // いずれも再帰的に呼ばない（呼び出し元のscan/apply実装がそれを保証する）。
   const lockResult = await runVaultWorldExclusive(async () => {
     await assertNoPendingRecovery();
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：走査・分類・再構築はファイルと
+    // Registryのスナップショットに基づくため、タイムアウトした書き込みの残り処理が
+    // 着地する前に走ると、着地側の更新と競合して分類や再構築結果が巻き戻る。
+    // Step 0の無効化書き込みも含めRegistryへ一切触れる前に、残り処理が残って
+    // いる間は中止する（着地後の再実行で通常通り進む）。ラウンド3残件R2
+    // （resyncがrecovery fenceを見ない）はこのgateで閉じる。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+      return {
+        applyResult: buildAbortedVaultResyncApplyResult(
+          "a vault write that timed out is still landing; aborting resync without touching the registry (retry after it settles)"
+        ),
+        lastFullResyncUpdated: false,
+      };
+    }
     // Step 0（fail-closed invalidation contract、Codexレビュー再指摘対応）：
     // Registryへ一切触れる前に、現在の状態が「CLEAN」（owner===null かつ
     // registryGeneration確立済み）に見える場合、必ずここで無条件にinvalidateする。
@@ -8916,6 +8989,17 @@ export async function applyVaultLightCheckCandidates(
   // Codexレビュー指摘H1（gate race）対応：ロック取得前ではなく、取得直後にもう一度確認する。
   const lockResult = await runVaultWorldExclusive(async () => {
     await assertNoPendingRecovery();
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：候補の再検証と適用も分類時点の
+    // スナップショットに基づくため、タイムアウトした書き込みの残り処理が着地する前に
+    // 適用すると結果が巻き戻りうる。残っている間は全候補の適用を見送る
+    // （次回の軽量チェックで再判定される）。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+      return {
+        counts: { ...EMPTY_VAULT_LIGHT_CHECK_COUNTS },
+        applyErrors: [{ registryKey: "__registry_meta__", reason: "a vault write that timed out is still landing; skipped all candidates this run" }],
+        staleSkipped: [],
+      };
+    }
     const applicable: VaultResyncRecordResult[] = [];
     const staleSkipped: VaultLightCheckStaleCandidate[] = [];
 

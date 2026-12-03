@@ -12,7 +12,7 @@ import { withVaultSaveLock } from "./vaultSaveLock";
 import { writeFileHandleContent } from "./vaultWriter";
 import type { MemoryObject } from "./types";
 import { parseFrontmatter, parseMemoryDayFile, memoryObjectToMarkdown } from "./markdown";
-import { computeMonthAggregate, getVaultBackend, hashVaultText, dayFileRegistryKey, vaultRegistryBucketOf, type HistoryMonthIndex } from "./vault";
+import { computeMonthAggregate, getVaultBackend, hashVaultText, dayFileRegistryKey, vaultRegistryBucketOf, hasAnyDetachedVaultWriteInFlightAnyTab, type HistoryMonthIndex } from "./vault";
 
 export interface DeletionEdit { path: string; before: string | null; after: string | null }
 export interface VaultDeletionPlan {
@@ -287,6 +287,13 @@ async function locked<T>(root: FileSystemDirectoryHandle, fn: (vaultId: string, 
     clearTimeout(timer);
     if (root.queryPermission && await root.queryPermission({ mode }) !== "granted") return fail("permission-required");
     if (await isRecoveryBlockingNormalWrites()) return fail("recovery-pending");
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：削除は計画時点の内容を前提に
+    // compare-before-writeで書き換えるため、同じファイルへの保存の残り処理（タイム
+    // アウトした書き込みの遅れて着地する分）が残っていると、削除したメンバーが
+    // 残り処理の着地で復活する。world＋保存ロック保持下では新しい残り処理は
+    // 生まれないので、ここで1件でも残っていれば削除を始めずに拒否する
+    // （Codex再レビュー[P1]、head e6a3f284）。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) return fail("detached-write-in-flight");
     const epoch = await getActiveVaultEpoch(); const committed = await getCommittedVaultEpoch();
     if (committed.status !== "valid" || committed.epoch !== epoch || (await getVaultWorldJournalVersion()).status !== "current") return fail("incomplete-world");
     const identity = await getVaultIdentityRecord();
