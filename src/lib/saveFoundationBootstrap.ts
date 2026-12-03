@@ -45,6 +45,8 @@ import { reconcilePendingVaultOutbox, reconcileDoneVaultOutboxIntegrity, reevalu
 
 // legacy writerと同じ排他区間を使用し、day-fileのread/modify/write競合を防ぐ。
 import { withVaultSaveLock } from "./vaultSaveLock";
+// Issue #69 修正ラウンド5：タイムアウトした書き込みの残り処理の有無（共通ゲート）。
+import { hasAnyDetachedVaultWriteInFlightAnyTab } from "./vault";
 // legacy writer（`vault.ts`の`enqueueVaultWrite`）と同じゲート。Recovery Apply自身は
 // `runVaultWorldExclusive`（Bootstrapとは別のlock）の下で動くため、`withVaultSaveLock`
 // だけではBootstrapとRecovery Applyの同時実行を防げない——journalが`in-progress`の間は
@@ -110,12 +112,22 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
     //    実装・test済み）。
     const migration = await runProductionBootstrapMigration({ root: env.root, now: env.now });
 
+    // Issue #69 修正ラウンド5（Codex再レビュー[P1]）：タイムアウトした書き込みの
+    // 残り処理が残っている間は、reconcile系（5／5b／integrity／7）をすべて見送る。
+    // 残り処理は葉ロック（index／History／Registry）を保持したまま裏で続いている
+    // ことがあり、保存ロックを握ったまま reconcile がそのロックを待つと、起動処理
+    // 自身が止まるだけでなく後続の保存も止まりうる。葉ロックの取得待ち自体にも
+    // 上限はあるが（`requestBoundedVaultLock`）、残り処理があると分かっている間は
+    // 駆動しないのが最も穏当である。migrationは葉ロックを取らないため通常どおり
+    // 実行済み。見送った分はentryがpendingのまま残り、次回起動で収束する。
+    const detachedWriteInFlight = await hasAnyDetachedVaultWriteInFlightAnyTab();
+
     // 5. pending outboxのreconcile（Conversation/Memory/Reflection/Source全種別。
     //    1件のheld/conflictが他recordの処理を止めない。req 10）。
-    const reconcile = await reconcilePendingVaultOutbox(projectionEnv);
+    const reconcile = detachedWriteInFlight ? null : await reconcilePendingVaultOutbox(projectionEnv);
 
     // 5b. 比較ルールが変わった場合だけ、過去のルールでheldになったentryを1回再評価する（同じルールversionでは二度と行わない）。
-    const heldReevaluation = await reevaluateHeldOutboxOnce(projectionEnv);
+    const heldReevaluation = detachedWriteInFlight ? null : await reevaluateHeldOutboxOnce(projectionEnv);
 
     // Phase 3-7.1：done outboxのintegrity検証。「doneだから見ない」は禁止
     // （Phase 3-7.1 req 4）——`status`に関わらず、done entry全件についても
@@ -124,7 +136,7 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
     // 実体が既に正しいrecordは、各stepの既存no-op検出により1byteも書き込まれない
     // （Phase 3-7.1 req 3-F）。
     const now = (env.now ?? (() => new Date().toISOString()))();
-    const verifyDone = !env.doneIntegrity || doneIntegrityIsDue(await getDoneIntegrityMarker(), env.doneIntegrity.build, now, env.doneIntegrity.maxAgeMs, recordsMissingAtTheirPlace(migration)) || !(await sharedManagementFilesAreReadable(env.root));
+    const verifyDone = !detachedWriteInFlight && (!env.doneIntegrity || doneIntegrityIsDue(await getDoneIntegrityMarker(), env.doneIntegrity.build, now, env.doneIntegrity.maxAgeMs, recordsMissingAtTheirPlace(migration)) || !(await sharedManagementFilesAreReadable(env.root)));
     const integrity = verifyDone ? await reconcileDoneVaultOutboxIntegrity(projectionEnv) : null;
     if (env.doneIntegrity && integrity && integrity.failed === 0 && integrity.pending === 0) {
       // 覚えるのは照合の後にまだ足りない数（戻した記録は数えない）。次の起動で同じ数が別の記録で足りなくなっても見逃さない。足りない記録があったときだけ走査し直す
@@ -140,7 +152,7 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
     //    エラーでpendingへ落ちたrecord）を、もう一度だけ確認する。無限loopに
     //    しない（req 9）——ここでの追加はたかだか1回。それでも収束しない分は
     //    pendingのまま次回のBootstrap呼び出し（＝次回startup）へ委ねる。
-    const finalReconcile = await reconcilePendingVaultOutbox(projectionEnv);
+    const finalReconcile = detachedWriteInFlight ? null : await reconcilePendingVaultOutbox(projectionEnv);
 
     // 8. summary返却。
     return { identity, migration, reconcile, heldReevaluation, integrity, finalReconcile };
@@ -160,6 +172,11 @@ export async function runSaveFoundationBootstrap(env: SaveFoundationBootstrapEnv
  * - Vault上の`.tsumugi/vault-identity.json`が読め、そのvaultIdが記録と一致する
  *   （identity不一致のままreconcileすると、全pending entryが
  *   `vault-identity-mismatch`でheldへ倒れてしまうため、事前確認が必須）
+ * - タイムアウトした書き込みの残り処理が残っていない（修正ラウンド5）：
+ *   残り処理は葉ロックを保持したまま裏で続いていることがあり、保存ロックを
+ *   握ったままreconcileがそのロックを待つと、セッション中の後続保存が
+ *   すべて止まりうるため、残り処理がある間は駆動を見送る（Codex再レビュー
+ *   [P1]。entryはpendingのまま残り、次の駆動で収束する）
  * 実行はBootstrapと同じく`withVaultSaveLock`の中で行い、内部でも
  * `assertNoPendingRecovery`で二重に確認する。reconcile自体は実体を
  * read/compareしてから結論するため、台帳だけ進んだentryはdoneに、
@@ -174,6 +191,9 @@ export async function reconcilePendingOutboxInSession(root: FileSystemDirectoryH
   if (onDiskVaultId === null || onDiskVaultId !== vaultIdentityRecord.vaultId) return null;
   return withVaultSaveLock(async () => {
     await assertNoPendingRecovery();
+    // 保存ロックを取った後に確認する：残り処理は保存ロック保持下でしか生まれない
+    // ため、この時点で見えた残り処理が駆動中に増えることはない（自タブ）。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) return null;
     return reconcilePendingVaultOutbox({ root, vaultIdentity: vaultIdentityRecord, shouldStop });
   });
 }

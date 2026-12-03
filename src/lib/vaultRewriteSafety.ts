@@ -10,6 +10,7 @@
  * このモジュールはファイルに触れない（読み書きは呼び出し側）。
  */
 import { MEMORY_ENTRY_SEPARATOR, legacyTranscriptUpgradeForm, memoryObjectToMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown } from "./markdown";
+import { requestBoundedVaultLock } from "./vaultSaveLock";
 import type { Conversation, MemoryObject } from "./types";
 
 // ---------------------------------------------------------------------------
@@ -37,8 +38,10 @@ export async function readVaultFileText(file: Pick<File, "text"> & Partial<Pick<
 const MEMORY_DAYFILE_LOCK_PREFIX = "tsumugi-projection-memory-dayfile";
 
 export async function withMemoryDayFileLock<T>(day: string, fn: () => Promise<T>): Promise<T> {
-  if (typeof navigator === "undefined" || typeof navigator.locks === "undefined") return fn();
-  return navigator.locks.request(`${MEMORY_DAYFILE_LOCK_PREFIX}:${day}`, fn);
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、Issue #69 修正ラウンド5）：
+  // タイムアウトした書き込みの残り処理がこのロックを保持したまま裏で続いていても、
+  // 待つ側が無制限に止まることはない。Web Locksが使えない環境ではそのまま実行する。
+  return requestBoundedVaultLock(`${MEMORY_DAYFILE_LOCK_PREFIX}:${day}`, fn);
 }
 
 // ---------------------------------------------------------------------------

@@ -1104,3 +1104,57 @@ test("Issue69 Round4 ResyncGate: a full resync aborts without touching the regis
     await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
   }
 });
+
+test("Issue69 Round5 RemovalTailGate: a timed-out index-key removal registers a tail, the physical deletion refuses while it is landing, and the deleted row never resurrects", async () => {
+  const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
+  const day = "2026-09-17", dayPath = `Memories/${day}.md`;
+  const { v, root, members } = await r4World(vaultMod, day, ["r5-del-a", "r5-keep-b"]);
+  const [a, b] = members;
+  const indexBefore = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+  assert.ok(indexBefore[a.id] && indexBefore[b.id], "前提：index.jsonに両方の行がある");
+  const gate = r4Deferred();
+  v.gateNextClose(".tsumugi/index.json", gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    // The orphan cleanup's index-key removal for B parks at close and times out.
+    // Pre-fix it registered no tail (null sequence key), so nothing below could
+    // see it; post-fix it is tracked under the shared index key.
+    await assert.rejects(
+      vaultMod.removeVaultIndexJsonKey(root, b.id),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    assert.equal(vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), true, "the removal's tail is registered under the shared index key");
+    assert.equal(vaultMod.hasAnyDetachedVaultWriteInFlight(), true);
+
+    // While the removal is still landing, the physical deletion of A must refuse
+    // (pre-fix it completed, and the removal's late landing then resurrected A's
+    // index row from its stale snapshot — the Codex scenario).
+    await dbm.deleteMemoryByUser(a.id, "2026-09-17T12:00:00.000Z");
+    const seen = (await dbm.getTombstone("memory", a.id))!;
+    await assert.rejects(deletion.previewVaultDeletion(root, seen), /detached-write-in-flight/);
+    assert.ok(v.snapshot()[dayPath].includes(a.id), "nothing was deleted while the removal is in flight");
+
+    gate.release();
+    await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), "removal tail settled");
+    const indexAfterTail = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+    assert.equal(indexAfterTail[b.id], undefined, "the removal landed: B's row is gone");
+    assert.ok(indexAfterTail[a.id], "A's row is still there (the deletion has not run yet)");
+
+    // After the tail settles, the same deletion proceeds and the final index
+    // contains neither row: A's row is removed by the deletion and never
+    // resurrects, B's row stays removed.
+    const plan = await deletion.previewVaultDeletion(root, seen);
+    await deletion.confirmVaultDeletion(root, plan);
+    const finalDay = md.parseMemoryDayFile(v.snapshot()[dayPath]);
+    assert.deepEqual(finalDay.map((m: any) => m.id), [b.id], "A is gone and does not resurrect");
+    const finalIndex = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+    assert.equal(finalIndex[a.id], undefined, "A's index row stays deleted");
+    assert.equal(finalIndex[b.id], undefined, "B's index row stays deleted");
+    assert.equal((await dbm.getTombstone("memory", a.id))!.physicalDeletion, "complete");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), "cleanup settle"); } catch { /* best effort */ }
+    await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  }
+});

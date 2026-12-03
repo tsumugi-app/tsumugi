@@ -2976,3 +2976,135 @@ test("Issue69 RecoveryWrite Ordering: タイムアウトしたRecovery書き込�
     restoreNavigator();
   }
 });
+
+// ===========================================================================
+// Issue #69 修正ラウンド5（Codex再レビュー [P1]、head 50150ab5）：
+// 通常保存Aがタイムアウトし、残り処理が葉ロック（index）を保持したまま裏で
+// 続いている間に、別記録Bのセッション中reconcile駆動が保存ロックを握ったまま
+// その葉ロックを無制限に待ち続け、セッション中の全保存が止まる。
+// 修正は2層：(1) 駆動の入口で残り処理の有無を確認し、あれば駆動を見送る
+// （`reconcilePendingOutboxInSession`）。(2) 葉ロックの取得待ち自体に上限を
+// 設ける（`requestBoundedVaultLock`）ため、入口確認を経ない駆動でも待ちは
+// 有限で終わる。以下の2テストはそれぞれの層を個別に検証する。
+// ===========================================================================
+
+const bootstrapMod = require(path.join(OUT, "lib/saveFoundationBootstrap.js")) as typeof import("./saveFoundationBootstrap");
+const saveLockMod = require(path.join(OUT, "lib/vaultSaveLock.js")) as typeof import("./vaultSaveLock");
+const journalMod = require(path.join(OUT, "lib/vaultRecoveryJournal.js")) as typeof import("./vaultRecoveryJournal");
+
+/** 記録Aを「index.jsonのcloseで止まり、葉ロックを保持したままタイムアウトした残り処理」にする共通準備。 */
+async function parkConversationWriteInIndexLock(vault: FakeVault, id: string): Promise<{ gate: { promise: Promise<void>; release: () => void }; path: string }> {
+  const v1 = conversation(id);
+  const entry = await seedCanonical(v1);
+  assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry)).status, "done");
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+  const v2 = conversation(id, { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2);
+  const gate = deferred();
+  vault.gateNextClose(".tsumugi/index.json", gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  await assert.rejects(
+    vaultMod.writeConversationMarkdown(vault.root(), v2),
+    (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError,
+    "Aの書き込みはタイムアウトする"
+  );
+  assert.equal(
+    await waitForCondition(() => vaultMod.hasDetachedVaultWriteInFlight(`conversation:${id}`), 2000),
+    true,
+    "Aの残り処理が登録されている"
+  );
+  return { gate, path };
+}
+
+test("Issue69 Round5 ReconcileGate: 残り処理が葉ロックを保持している間、セッション中reconcile駆動は見送られ、後続の通常保存も止まらない", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    await dbMod.clearMemoryData();
+    await dbMod.putVaultIdentityRecord(identity());
+    assert.equal(await journalMod.isRecoveryBlockingNormalWrites(), false, "前提：Recovery journalはブロックしていない");
+    const { gate } = await parkConversationWriteInIndexLock(vault, "i69-r5-gate-a");
+    try {
+      const entryB = await seedCanonical(conversation("i69-r5-gate-b"));
+      // 修正前：駆動は保存ロックを握ったままindexロックを無制限に待ち、ここが
+      // 制限時間内に返らない。修正後：残り処理を見て即座にnullで見送る。
+      const drive = bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+      const outcome = await Promise.race([
+        drive.then((v) => ({ settled: true as const, v })),
+        new Promise<{ settled: false }>((r) => setTimeout(() => r({ settled: false }), 4000)),
+      ]);
+      assert.equal(outcome.settled, true, "駆動は制限時間内に返る（保存ロックを握ったまま葉ロックを待たない）");
+      assert.equal(outcome.settled && outcome.v, null, "残り処理がある間は駆動を見送る");
+      assert.equal((await dbMod.getVaultOutboxEntry(entryB.id))!.status, "pending", "Bはpendingのまま残る");
+      // 残り処理が終われば、Bは収束し、通常保存も通常どおり完了する。
+      // 注：このテストファイルでは「Issue69 Queue」テストが、決して終わらない
+      // 書き込みの残り処理をモジュール内に意図的に残したままにする（あの再現の
+      // 本質）。そのため全体の有無（hasAny〜）はこのプロセスでは常時trueになり、
+      // 駆動の再実行そのものはここでは検証できない（駆動が通常どおり実行される
+      // ことは、saveFoundationBootstrap.test.tsのInSessionテスト群が担保する）。
+      // ここでは対象キー単位で残り処理の解消を確認し、Bの収束は記録単位の
+      // reconcileで、保存系の健全性は通常保存の完了で確認する。
+      gate.release();
+      assert.equal(
+        await waitForCondition(() => !vaultMod.hasDetachedVaultWriteInFlight("conversation:i69-r5-gate-a"), 4000),
+        true,
+        "Aの残り処理が終わる"
+      );
+      assert.equal(await vaultMod.hasDetachedVaultWriteInFlightAnyTab("conversation:i69-r5-gate-a"), false, "Aのfenceも解放されている");
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+      const entryBAfter = (await dbMod.getVaultOutboxEntry(entryB.id))!;
+      assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entryBAfter)).status, "done", "Bがdoneになる");
+      const a3 = conversation("i69-r5-gate-a", { updatedAt: T3, turns: [{ role: "user", content: "3版目の発言", timestamp: T3 }] });
+      await dbMod.putConversation(a3);
+      await vaultMod.writeConversationMarkdown(vault.root(), a3);
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", a3.id, T3), true, "通常保存が完了し台帳も進む");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+      gate.release();
+    }
+  } finally {
+    restoreNavigator();
+  }
+});
+
+test("Issue69 Round5 LeafLockBound: 入口確認を経ないreconcileでも、葉ロックの取得待ちは上限で諦められ、駆動全体が有限時間で返る", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    await dbMod.clearMemoryData();
+    await dbMod.putVaultIdentityRecord(identity());
+    const { gate } = await parkConversationWriteInIndexLock(vault, "i69-r5-leaf-a");
+    try {
+      const entryB = await seedCanonical(conversation("i69-r5-leaf-b"));
+      saveLockMod.__setVaultLockWaitTimeoutMsForTests(50);
+      // `reconcilePendingVaultOutbox`を直接駆動する（セッション中駆動の入口確認を
+      // 経ない経路）。修正前：Bのindex更新が葉ロックを無制限に待ち、駆動全体が
+      // 返らない。修正後：取得待ちが上限で諦められ、Bはpendingのまま駆動が返る。
+      const pass = projectionMod.reconcilePendingVaultOutbox(makeEnv(vault));
+      const outcome = await Promise.race([
+        pass.then(() => ({ settled: true as const })),
+        new Promise<{ settled: false }>((r) => setTimeout(() => r({ settled: false }), 5000)),
+      ]);
+      assert.equal(outcome.settled, true, "駆動は制限時間内に返る（葉ロックの取得待ちに上限がある）");
+      assert.equal((await dbMod.getVaultOutboxEntry(entryB.id))!.status, "pending", "Bはpendingのまま残る（書かれていないため再試行可能）");
+      gate.release();
+      assert.equal(
+        await waitForCondition(() => !vaultMod.hasDetachedVaultWriteInFlight("conversation:i69-r5-leaf-a"), 4000),
+        true,
+        "Aの残り処理が終わる"
+      );
+      saveLockMod.__setVaultLockWaitTimeoutMsForTests(null);
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+      await projectionMod.reconcilePendingVaultOutbox(makeEnv(vault));
+      assert.equal((await dbMod.getVaultOutboxEntry(entryB.id))!.status, "done", "残り処理が終わればBは収束する");
+    } finally {
+      saveLockMod.__setVaultLockWaitTimeoutMsForTests(null);
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+      gate.release();
+    }
+  } finally {
+    restoreNavigator();
+  }
+});

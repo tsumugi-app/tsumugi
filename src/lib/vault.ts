@@ -64,7 +64,7 @@ import {
   validStatedAt,
 } from "./markdown";
 import { runVaultWorldExclusive } from "./vaultWorldLock";
-import { withVaultSaveLock } from "./vaultSaveLock";
+import { requestBoundedVaultLock, withVaultSaveLock } from "./vaultSaveLock";
 import { isWipePending, WipeInProgressError } from "./wipeState";
 import {
   assertNoPendingRecovery,
@@ -849,6 +849,19 @@ let vaultWriteSeq = 0;
  *   一致することを確認してからmergeする（動いていたら書かずに保留）。
  * - 台帳（vaultSyncState）・Outboxは成功した書き込みだけが進めるため、
  *   タイムアウトした件は未同期のまま残り、次のflushで再試行される。
+ * - 葉ロック（index／History／Registry／day-file）の取得待ちには上限がある
+ *   （修正ラウンド5、Codex再レビュー[P1]）：残り処理が葉ロックを保持したまま
+ *   裏で続いている間、保存ロックを握ったreconcile等がそのロックを無期限に
+ *   待ってセッション中の保存全体を止めることがないよう、取得待ちが書き込み
+ *   タイムアウトと同じ上限を超えたら諦めて失敗として扱う（保持時間には
+ *   上限を掛けない。諦めた取得要求が後から通った場合は、中身を実行せず
+ *   即座に解放する）。あわせて、セッション中reconcile駆動と起動時bootstrapの
+ *   reconcile系ステップは、残り処理がある間は駆動自体を見送る。
+ * - 順序キーは全てのキュー投入で必須（修正ラウンド5、Codex再レビュー[P2]）：
+ *   暗黙のフォールバックを廃し、共有ファイルの行削除（index／History）にも
+ *   ファイル単位の共有キー（`SHARED_INDEX_SEQUENCE_KEY`／
+ *   `SHARED_HISTORY_SEQUENCE_KEY`）を与えたため、「キー無しで残り処理が
+ *   追跡から漏れる」経路は型の上で存在しない。
  * この場合に限り、「同時に実行されるVault writeは常に1件」という保証は
  * タイムアウトした件に対して緩む（ロックは解放されるが実I/Oは裏で続く）。
  * 緩むのは対象が異なる書き込み同士の並行だけであり、同じ対象については
@@ -1081,15 +1094,34 @@ export async function assertNoDetachedVaultWriteInFlight(): Promise<void> {
  */
 export const RECOVERY_WRITE_SEQUENCE_KEY = "recovery";
 
+/**
+ * Issue #69対応（修正ラウンド5）：共有ファイルの行削除書き込みが使う順序キー。
+ * `removeVaultIndexJsonKey`／`removeVaultHistoryRecordRows`は記録単位ではなく
+ * 共有ファイル（index.json／History月ファイル）単位のRMWであり、従来は順序キー
+ * 無し（null）で投入されていたため、タイムアウトしても残り処理が登録されず、
+ * 共通ゲートから見えなかった：indexキーの削除が裏で続いている間にMemoryの
+ * 物理削除が完了し、その後で削除済み行が遅れて着地して復活する事故が起きる
+ * （Codex再レビュー[P2]、head 50150ab5）。ファイル単位の共有キーを与えることで、
+ * 残り処理は他の書き込みと同じくtail／fenceで追跡され、共通ゲートにも見える。
+ * 同じ共有ファイルへの後続の削除書き込みは前任者の残り処理を待つ（葉ロック内の
+ * RMWは現在の内容を読み直すため、この待ちは順序の保険であり、競合の防止自体は
+ * 従来どおり葉ロックが行う）。記録キーはすべて「種別:ID」形式であり衝突しない。
+ */
+export const SHARED_INDEX_SEQUENCE_KEY = "shared:index";
+export const SHARED_HISTORY_SEQUENCE_KEY = "shared:history";
+
 function enqueueVaultWrite<T>(
   task: () => Promise<T>,
   priority: VaultWritePriority = "interactive",
   conflictKey: string | null = null,
-  sequenceKey: string | null | undefined = undefined
+  sequenceKey: string | null
 ): Promise<T> {
-  // 順序保証の対象（省略時はconflictKeyと同じ。nullは「順序保証の対象外」を明示する）。
-  // 通常Memoryだけは、記録単位ではなくday-file単位で順序を守る（呼び出し元が渡す）。
-  const effectiveSequenceKey = sequenceKey === undefined ? conflictKey : sequenceKey;
+  // 順序保証の対象。呼び出し元が必ず明示する（nullは「順序保証の対象外」の明示
+  // としてのみ許す）。暗黙のフォールバックは置かない：ラウンド3・5と2度、
+  // 「キー無し」の経路から残り処理が追跡漏れしたため、型で強制する
+  // （修正ラウンド5）。通常Memoryだけは、記録単位ではなくday-file単位で
+  // 順序を守る（呼び出し元が渡す）。
+  const effectiveSequenceKey = sequenceKey;
   // 完全削除が開始済みなら、新しいVault書き込みは受け付けない（消したデータの書き戻し防止）。
   if (isWipePending()) return Promise.reject(new WipeInProgressError());
   // Vault Recovery Apply：Recovery自身の書き込み（`runRecoveryVaultWrite`の同期スコープ内で積まれたもの）だけを
@@ -1227,13 +1259,11 @@ export async function isAlreadySyncedToVault(kind: VaultSyncKind, id: string, up
  */
 const VAULT_INDEX_LOCK_NAME = "tsumugi-vault-index-write";
 
-function isVaultIndexLockSupported(): boolean {
-  return typeof navigator !== "undefined" && !!navigator.locks && typeof navigator.locks.request === "function";
-}
-
 async function withVaultIndexLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (!isVaultIndexLockSupported()) return fn();
-  return navigator.locks.request(VAULT_INDEX_LOCK_NAME, async () => fn());
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  // Web Locksが使えない環境ではそのまま実行する。
+  return requestBoundedVaultLock(VAULT_INDEX_LOCK_NAME, fn);
 }
 
 async function updateIndex(root: FileSystemDirectoryHandle, id: string, relativePath: string) {
@@ -1428,13 +1458,10 @@ const HISTORY_INDEX_LOCK_NAME = "tsumugi-history-index-write";
  * 直列化は保証されている。ロックが使えない場合はそのまま関数を実行するだけの
  * fallbackにする（新しい代替ロック機構は作らない）。
  */
-function isHistoryIndexLockSupported(): boolean {
-  return typeof navigator !== "undefined" && typeof navigator.locks !== "undefined";
-}
-
 async function withHistoryIndexLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (!isHistoryIndexLockSupported()) return fn();
-  return navigator.locks.request(HISTORY_INDEX_LOCK_NAME, fn);
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  return requestBoundedVaultLock(HISTORY_INDEX_LOCK_NAME, fn);
 }
 
 export type HistoryIndexUpdate =
@@ -1903,7 +1930,7 @@ export async function removeVaultHistoryRecordRows(
       }
     });
     return removedTotal;
-  }, "interactive", null);
+  }, "interactive", null, SHARED_HISTORY_SEQUENCE_KEY);
 }
 
 /** History Indexの月の集計（`history-meta.json`）が、月Indexの現在の状態から求めた値と一致するか。 */
@@ -1945,7 +1972,7 @@ export async function removeVaultIndexJsonKey(root: FileSystemDirectoryHandle, i
       await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
       return true;
     });
-  }, "interactive", null);
+  }, "interactive", null, SHARED_INDEX_SEQUENCE_KEY);
 }
 
 /** Registryを厳密に読む（1つでも読めないshardがあれば`completed: false`）。読み取りのみ。 */
@@ -2380,6 +2407,7 @@ export async function writeConversationMarkdown(
       await writeConversationMarkdownImpl(root, conversation, dirHandleCache, options);
     },
     priority,
+    vaultSyncKeyFor("conversation", conversation.id),
     vaultSyncKeyFor("conversation", conversation.id)
   );
   if (!options?.skipLedger) await markVaultSynced("conversation", conversation.id, conversation.updatedAt);
@@ -2472,6 +2500,7 @@ export async function writeSourceMarkdown(
   await enqueueVaultWrite(
     () => writeSourceMarkdownImpl(root, source, dirHandleCache, options),
     priority,
+    vaultSyncKeyFor("source", source.id),
     vaultSyncKeyFor("source", source.id)
   );
   await markVaultSynced("source", source.id, source.updatedAt);
@@ -2774,8 +2803,9 @@ export async function writeMemoryObjectMarkdown(
     vaultSyncKeyFor("memory", memoryObject.id),
     // 順序保証は、Reflection（1記録1ファイル）は記録単位のまま、通常Memoryは
     // 共有するday-file単位にする（別memberの書き込み同士でも、古い検証結果を
-    // 基にした書き戻しで新しい版を消さないため）。
-    isReflectionSummary(memoryObject) ? undefined : `memory-day:${memoryObject.date.slice(0, 10)}`
+    // 基にした書き戻しで新しい版を消さないため）。順序キーは必須のため、
+    // Reflectionの記録単位キーはここで明示する（修正ラウンド5）。
+    isReflectionSummary(memoryObject) ? vaultSyncKeyFor("memory", memoryObject.id) : `memory-day:${memoryObject.date.slice(0, 10)}`
   );
   if (!options?.skipLedger) await markVaultSynced("memory", memoryObject.id, memoryObject.updatedAt);
 }
@@ -3650,15 +3680,12 @@ function vaultRegistryBucketFileName(bucket: number): string {
  */
 const VAULT_REGISTRY_LOCK_NAME = "tsumugi-vault-registry-write";
 
-function isVaultRegistryLockSupported(): boolean {
-  return typeof navigator !== "undefined" && typeof navigator.locks !== "undefined";
-}
-
 /** Step 2以降（read-modify-writeを行う更新関数）が使うためのlockラッパー。
  *  Step 1時点ではまだどこからも呼ばれない。 */
 async function withVaultRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (!isVaultRegistryLockSupported()) return fn();
-  return navigator.locks.request(VAULT_REGISTRY_LOCK_NAME, fn);
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  return requestBoundedVaultLock(VAULT_REGISTRY_LOCK_NAME, fn);
 }
 
 /**
