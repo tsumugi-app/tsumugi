@@ -36,7 +36,7 @@ import {
 } from "./markdown";
 import { validStatedAt } from "./markdown";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
+import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
 // ---------------------------------------------------------------------------
 // path
@@ -497,6 +497,16 @@ async function tryAdvanceStaleSingleFileEntry<T extends { id: string; createdAt:
 }
 
 /**
+ * Issue #69対応（修正ラウンド3）：Recovery全体の残り処理が裏で続いている間は、
+ * どの記録も書かない。Recoveryは複数の記録と共有ファイルに跨るため対象を
+ * 絞れず、ここで書くと後からRecoveryの旧い内容が着地して巻き戻す事故が起きる。
+ * journalが完了扱いになった後でも、残り処理の実体が終わるまではこの確認が効く。
+ */
+async function hasRecoveryWriteInFlight(): Promise<boolean> {
+  return hasDetachedVaultWriteInFlightAnyTab(RECOVERY_WRITE_SEQUENCE_KEY);
+}
+
+/**
  * outbox entry 1件を、実際にVaultへ収束させる（Conversationのみ対応）。
  *
  * 呼び出しのたびに必ずread/compare/decideをやり直す——`entry.steps`の既存の値
@@ -527,7 +537,7 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
   // 上書きし、entryだけがdoneになる逆行が起きる（次回起動のintegrity確認まで
   // 見えない）。entry自体は何も変えずpendingとして返し、残り処理が終わった
   // 後のdrive／起動時bootstrapで改めて収束させる。
-  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor("conversation", canonical.id))) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor("conversation", canonical.id)) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   // Registryに既存entryがあれば、そのpathをMarkdownの対象にする（新しく生成する
@@ -957,7 +967,7 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
   }
   // Issue #69対応（遅延着地）：同じday-fileへのlegacy書き込みの残り処理がある
   // 間は、そのdayを書かない（Conversation版と同じ理由。対象はday-file単位）。
-  if (await hasDetachedVaultWriteInFlightAnyTab(`memory-day:${canonical.date.slice(0, 10)}`)) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(`memory-day:${canonical.date.slice(0, 10)}`) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   if (canonical.updatedAt !== entry.recordUpdatedAt) {
@@ -1222,7 +1232,7 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
   }
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みの残り処理がある間は
   // 書かない（Conversation版と同じ理由。Reflectionの台帳キーは"memory"側）。
-  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id))) {
+  if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id)) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
   const registryKey = config.registryKeyFor(canonical);

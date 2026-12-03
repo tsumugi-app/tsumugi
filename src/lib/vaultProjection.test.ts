@@ -2896,3 +2896,83 @@ test("Issue69 Fence TripleTimeout: 同じ対象の書き込みが3回連続で�
     restoreNavigator();
   }
 });
+
+// ===========================================================================
+// Issue #69 修正ラウンド3：Recovery書き込みの残り処理の追跡（Codex再レビュー
+// [P1]、head 653309bd）への回帰テスト。
+// 修正前：runRecoveryVaultWriteは順序キー無しで積まれるため、タイムアウトした
+// Recovery書き込みの残り処理はtail／fenceの追跡から漏れる。journalが完了扱いに
+// なって通常保存が再開した後で旧い内容が遅れて着地し、新しい版を巻き戻す。
+// 修正後：Recovery全体で共有する順序キーで残り処理を登録し、通常書き込みと
+// reconcileはそのキーも確認する。タイムアウト自体はRecoveryにも適用される
+// （呼び出し側の待ちは上限つきのまま）。
+// ===========================================================================
+
+test("Issue69 RecoveryWrite Ordering: タイムアウトしたRecovery書き込みの残り処理が終わるまで通常保存もreconcileも書かず、最終状態は新しい版で一致する", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    const v1 = conversation("i69-rec-write");
+    const entry1 = await seedCanonical(v1);
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry1)).status, "done");
+    const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+    assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1));
+
+    // canonicalは新しい版（v2）へ進んでいるが、まだVaultには書かれていない。
+    const v2 = conversation("i69-rec-write", { updatedAt: T2, turns: [{ role: "user", content: "2版目の発言", timestamp: T2 }] });
+    await dbMod.putConversation(v2);
+
+    const gate = deferred();
+    vault.gateNextClose(path, gate.promise);
+    vaultMod.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      // Recoveryが旧い内容（v1のMarkdown）を同じファイルへ書く途中で止まり、
+      // タイムアウトする。タイムアウト自体はRecoveryにも適用される（呼び出しは
+      // 上限つきで失敗する）が、残り処理は裏で続いている。
+      const recoveryWrite = vaultMod.runRecoveryVaultWrite(async () => {
+        const dir = await vault.root().getDirectoryHandle("Conversations", { create: true });
+        await vaultMod.vaultRecoveryPrimitives.writeFileInDir(dir, vaultMod.fileNameFor(v1.id, v1.startedAt), markdownMod.conversationToMarkdown(v1), "recovery markdown");
+      });
+      await assert.rejects(
+        recoveryWrite,
+        (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError,
+        "Recovery書き込みにもタイムアウトが適用される"
+      );
+      // 残り処理が裏で続いている間、reconcileはこの記録を書かずpendingを返す
+      // （修正前は順序キー無しで追跡から漏れるため、outbox-entry-staleとして
+      // 素通りし、通常保存も即座に完了してしまう）。
+      const during = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry1.id))!);
+      assert.equal(during.status, "pending", "Recoveryの残り処理がある間はreconcileしない");
+      assert.equal(during.reason, "vault-write-in-flight");
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "reconcileはまだ書いていない");
+      // 同じ会話の通常保存（v2）も、残り処理が終わるまで開始しない。
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      const pSave = vaultMod.writeConversationMarkdown(vault.root(), v2);
+      assert.equal(await isStillPending(pSave), true, "通常保存はRecoveryの残り処理の完了を待つ");
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "Recoveryの書き込みはまだ着地していない");
+      // 解放すると、まずRecoveryの残り処理（v1の内容）が着地し、その後に通常
+      // 保存（v2）が書くため、最終状態は新しい版で一致する（巻き戻らない）。
+      gate.release();
+      await pSave;
+      assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v2), "最終内容は新しい版v2");
+      const shard = JSON.parse(vault.get(shardPath(v2.id))!);
+      assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v2)), "Registryも新しい版を指す");
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", v2.id, T2), true, "台帳も新しい版で進んでいる");
+      // 残り処理が終わればreconcileも収束し、追跡も残らない。
+      const after = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry1.id))!);
+      assert.equal(after.status, "done");
+      let recoveryCleared = false;
+      for (let i = 0; i < 50 && !recoveryCleared; i++) {
+        // vault.tsのRECOVERY_WRITE_SEQUENCE_KEY（"recovery"）と同じ共有キー。
+        recoveryCleared = !(await vaultMod.hasDetachedVaultWriteInFlightAnyTab("recovery"));
+        if (!recoveryCleared) await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(recoveryCleared, true, "Recoveryの残り処理もfenceも残っていない");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    }
+  } finally {
+    restoreNavigator();
+  }
+});

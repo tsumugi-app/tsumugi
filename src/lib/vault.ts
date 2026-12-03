@@ -839,6 +839,12 @@ let vaultWriteSeq = 0;
  *   書き込み同士では起きない。同一内容の再試行が冪等なのは従来どおり。
  * - reconcile（vaultProjection）は、残り処理がある記録を書かない（pendingの
  *   まま残す）。残り処理が着地した後のreconcileが、現在のcanonicalで収束させる。
+ * - Recoveryの書き込みは、Recovery全体で共有する1つの順序キー
+ *   （`RECOVERY_WRITE_SEQUENCE_KEY`）で残り処理を登録する（修正ラウンド3）。
+ *   通常書き込みとreconcileはこのキーも確認するため、タイムアウトした
+ *   Recovery書き込みがjournal完了後に遅れて着地して新しい版を巻き戻す
+ *   逆転は起きない。Recovery書き込みにもタイムアウトは通常どおり適用され、
+ *   待ちはすべて自件のタイムアウトで上限が付く（無期限に待つ経路は作らない）。
  * - day-fileの書き込みは、検証で読んだ本文がロック取得時点でも現在の本文と
  *   一致することを確認してからmergeする（動いていたら書かずに保留）。
  * - 台帳（vaultSyncState）・Outboxは成功した書き込みだけが進めるため、
@@ -998,6 +1004,24 @@ export async function hasDetachedVaultWriteInFlightAnyTab(sequenceKey: string): 
   }
 }
 
+/**
+ * Issue #69対応（修正ラウンド3）：Recovery全体を表す共有の順序キー。
+ * Recoveryの書き込み（`runRecoveryVaultWrite`）は、1回のApplyが複数の記録と
+ * 共有ファイル（index／History／Registry）に跨るため、記録単位のキーを持てない。
+ * キー無しのままだと、タイムアウトしたRecovery書き込みの残り処理がtail／fenceの
+ * 追跡から漏れる：journal側はその書き込みの失敗をもってApplyを完了扱いに
+ * できてしまうため、通常保存が再開した後で旧い内容が遅れて着地し、新しい版を
+ * 巻き戻す事故が起きる（Codex再レビュー[P1]、head 653309bd）。
+ * そこでRecovery全体でこの1つのキーを共有し、残り処理をこのキーで登録する。
+ * 通常書き込みとreconcileは、自対象のキーに加えてこのキーもprobe／確認する
+ * （Recoveryの残り処理がある間は、どの記録の書き込みもそれを追い越さない）。
+ * タイムアウト自体はRecovery書き込みにも通常どおり適用される：呼び出し側への
+ * 待ちはすべて自件のタイムアウトで上限が付き、終わらなければ後続も順に
+ * タイムアウトして残り処理として連鎖する（無期限に待つ経路は作らない）。
+ * 記録キーはすべて「種別:ID」形式であり、このキーと衝突しない。
+ */
+export const RECOVERY_WRITE_SEQUENCE_KEY = "recovery";
+
 function enqueueVaultWrite<T>(
   task: () => Promise<T>,
   priority: VaultWritePriority = "interactive",
@@ -1032,8 +1056,10 @@ function enqueueVaultWrite<T>(
             // 実行開始時点の残り処理（前任者）の捕捉は、最初のawaitより前に
             // 同期的に行う。awaitを挟んでからMapを読むと、その間に自件が
             // タイムアウトしてMapが自件の残り処理に差し替わり、自分自身を
-            // 待つ自己デッドロックになる。
+            // 待つ自己デッドロックになる。Recovery共有キーの前任者の捕捉も、
+            // 同じ理由でここで同期的に行う。
             const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
+            const recoveryPredecessor = effectiveSequenceKey !== RECOVERY_WRITE_SEQUENCE_KEY ? detachedVaultWriteTails.get(RECOVERY_WRITE_SEQUENCE_KEY) : undefined;
             // 別タブの残り処理はこのタブのMapには無い。origin全体のfenceを確認し、
             // 保持されていれば解放まで待つ。probeは前任者の「待ち」より先に
             // 実行しなければならない（逆順だと自己デッドロックする：残り処理待ちの
@@ -1047,13 +1073,26 @@ function enqueueVaultWrite<T>(
             // 完了まで保存ロックを保持し続けるため、その間に新しいfenceが
             // 割り込むこともない（probe通過後に生まれた残り処理に追い越される
             // こともない）。
-            if (effectiveSequenceKey) await probeDetachedWriteFence(effectiveSequenceKey);
+            // Recovery共有キーのprobeも同じ扱いにする：自対象のprobeと並べて、
+            // どちらの要求もawaitより前に（＝この関数の同期的実行の中で）出す。
+            // Recoveryの残り処理が待つのは葉ロックだけであり、自件の保持や
+            // 保存ロックを待つことはないため、この待ちで循環は生じない。
+            const ownProbe = effectiveSequenceKey ? probeDetachedWriteFence(effectiveSequenceKey) : undefined;
+            const recoveryProbe = effectiveSequenceKey !== RECOVERY_WRITE_SEQUENCE_KEY ? probeDetachedWriteFence(RECOVERY_WRITE_SEQUENCE_KEY) : undefined;
+            if (ownProbe) await ownProbe;
+            if (recoveryProbe) await recoveryProbe;
             // 同じ対象の前の書き込みがタイムアウトして裏で続いている場合は、
             // それが完全に終わるまで実行を開始しない（旧版が新しい版の後から
             // 着地する逆転を防ぐ）。待ち時間もこの書き込み自身のタイムアウトの
             // 対象であり、前の処理が終わらなければこの件も残り処理として
             // 連鎖するだけで、無関係な対象の書き込みは妨げない。
             if (predecessor) await predecessor.settled;
+            // Recoveryの残り処理がある間は、対象を問わず書き込みを開始しない
+            // （Recoveryは複数の記録と共有ファイルに跨るため、対象を絞れない。
+            // 修正ラウンド3）。この待ちも自件のタイムアウトの対象であり、
+            // Recoveryの残り処理が終わらなければ自件も残り処理として連鎖する
+            // だけで、無期限には待たない。
+            if (recoveryPredecessor) await recoveryPredecessor.settled;
             return task();
           }, seq, (taskPromise) => {
             if (!effectiveSequenceKey) return;
@@ -8930,7 +8969,11 @@ export async function applyVaultLightCheckCandidates(
 
 /** Recovery Apply自身の書き込みをwrite queueへ積む（ゲートを通れるのはこの入口だけ）。 */
 export function runRecoveryVaultWrite<T>(task: () => Promise<T>): Promise<T> {
-  return runWithRecoveryWriteAccess(() => enqueueVaultWrite(task, "interactive", null));
+  // 順序キーはRecovery全体で共有する（`RECOVERY_WRITE_SEQUENCE_KEY`のコメント
+  // 参照）：タイムアウトしたRecovery書き込みの残り処理を、通常書き込みと
+  // reconcileから見える形で追跡し、遅延着地による巻き戻しを防ぐ。
+  // conflictKeyは従来どおりnull（キューの優先度・並び替え判定には影響させない）。
+  return runWithRecoveryWriteAccess(() => enqueueVaultWrite(task, "interactive", null, RECOVERY_WRITE_SEQUENCE_KEY));
 }
 
 export const vaultRecoveryPrimitives = {
