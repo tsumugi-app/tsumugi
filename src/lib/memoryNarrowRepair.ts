@@ -4,7 +4,7 @@ import { compareDiagnosticLinks, memoryDifferenceFields, inspectHeldMemories, ru
 import { createRecoveryApplyEnv, planRecoveryApply, type RecoveryApplyEnv, type RecoveryApplyPlan } from "./vaultRecoveryApply";
 import { parseRecoveryMemoryMarkdown, recoveryRecordsSemanticEqual } from "./vaultRecovery";
 import { parseMemoryDayFile, serializeMemoryDayFile, memoryObjectToMarkdown, inferSourceType } from "./markdown";
-import { hashVaultText, serializeVaultRegistryShard, vaultRegistryBucketOf, vaultRecoveryPrimitives, runRecoveryVaultWrite } from "./vault";
+import { hashVaultText, hasAnyDetachedVaultWriteInFlightAnyTab, serializeVaultRegistryShard, vaultRegistryBucketOf, vaultRecoveryPrimitives, runRecoveryVaultWrite } from "./vault";
 import { readRecoveryJournal, saveRecoveryJournal, type RecoveryJournal } from "./vaultRecoveryJournal";
 import { commitMemoryLinkRestoration, getVaultIdentityRecord, readMemoryRepairStorage, memoryRepairExpectation, type MemoryRepairExpectation } from "./db";
 import { memoryDayFilePath } from "./vaultProjection";
@@ -268,6 +268,16 @@ async function verifyInputs(env: NarrowRepairEnv, journal: RecoveryJournal, p: P
 
 /** Internal runner requires exclusive world ownership; production wrapper below is the only UI entry. */
 export async function executeNarrowMemoryRepair(env: NarrowRepairEnv, confirmed: RecoveryApplyPlan | null): Promise<NarrowRepairResult> {
+  // Issue #69対応（修正ラウンド6、Codex再レビュー[P1]の同型の穴）：この修復は
+  // Registry shard全体を計画時点の内容で書き換えるスナップショット型の
+  // 書き込みであり、書き込み自体はRecovery共有キーのキュー経由でも、通常保存
+  // の記録別tailは待たない。通常保存の残り処理が残っている間に開始すると、
+  // 着地した残り処理のRegistry行更新を計画時点のshard内容で上書きし得る。
+  // `applyRecovery`と同じく、共通ゲートで開始自体を拒否する（待たない・
+  // journalに触れない。再実行で通常どおり進む）。
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+    return { status: "held", failure: { phase: "start", code: "detached-write-in-flight" } };
+  }
   let journal: RecoveryJournal;
   // Diagnostic only: names the stage that stopped the run (kept in the return value, never persisted).
   let phase = "journal-read";

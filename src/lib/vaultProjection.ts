@@ -36,7 +36,7 @@ import {
 } from "./markdown";
 import { validStatedAt } from "./markdown";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
+import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, runProjectionWriteWithTimeout, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
 // ---------------------------------------------------------------------------
 // path
@@ -121,12 +121,36 @@ async function readJsonAt(env: ProjectionEnv, path: string): Promise<JsonRead> {
   }
 }
 
+/**
+ * Issue #69対応（修正ラウンド6）：このenvで現在処理中のentryの「書き込み対象
+ * キー」（キューの順序キーと同じ文字列：Conversation／Source／Reflectionは
+ * 記録単位、通常Memoryはday-file単位）。各reconcile entry関数は、canonicalを
+ * 読み終えた時点（＝最初の書き込みが起こり得るより前）で必ず設定し、開始時に
+ * 前のentryのものを消す。`writing()`はこのキーが無ければ書き込みを拒否する
+ * ——ラウンド3・5で「キー無し」が残り処理の追跡漏れになった教訓から、暗黙の
+ * フォールバックは置かない。entryの処理はenvごとに直列であり（pass内は
+ * 1件ずつawaitされる。pass外の直接呼び出しも呼び出し元が1件ずつawaitする）、
+ * 1つのenvに対して同時に2件のentryが走ることはないため、この受け渡しで
+ * 取り違えることはない。
+ */
+const writeTargetKeys = new WeakMap<ProjectionEnv, string>();
+
 /** every write the engine makes goes through here: a remembered-reads evaluation never writes (it is redone from fresh reads), and a write clears the memory */
 async function writing<T>(env: ProjectionEnv, write: () => Promise<T>): Promise<T> {
   const pass = passStates.get(env);
   if (pass?.cachedOnly) throw new NeedsFreshRead();
-  try { return await write(); }
-  finally { if (pass) { pass.map.clear(); pass.gen += 1; } }
+  try {
+    // Issue #69対応（修正ラウンド6、Codex再レビュー[P1]）：reconcileの書き込み
+    // にも、キューの書き込みと同じ上限（120秒）と残り処理の追跡を付ける。
+    // 従来は投影primitiveを直接呼んでいたため、実I/O（writableのclose等）が
+    // 止まると、保存ロックを保持したまま駆動全体が無期限に止まり得た。
+    // タイムアウトした書き込みは対象キーの残り処理として登録されてから
+    // 失敗になるため、このentryはpendingに倒れて駆動は有限時間で返り、
+    // 裏で続く実I/Oも後続の書き込み・reconcile・共通ゲートから見える。
+    const sequenceKey = writeTargetKeys.get(env);
+    if (!sequenceKey) throw new ProjectionRetryableError("projection-write-target-unregistered");
+    return await runProjectionWriteWithTimeout(sequenceKey, write);
+  } finally { if (pass) { pass.map.clear(); pass.gen += 1; } }
 }
 
 async function dirAndFileNameFor(root: FileSystemDirectoryHandle, path: string, create: boolean): Promise<{ dir: FileSystemDirectoryHandle; fileName: string }> {
@@ -519,6 +543,8 @@ async function hasRecoveryWriteInFlight(): Promise<boolean> {
 export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
   const now = (env.now ?? (() => new Date().toISOString()))();
   const steps = emptySteps();
+  // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
+  writeTargetKeys.delete(env);
 
   if (!(await vaultIdentityMatches(env))) {
     // req L：1バイトもwriteしない。ここまでの`vaultIdentityMatches`自体は
@@ -540,6 +566,8 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
   if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor("conversation", canonical.id)) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
+  // 以後の書き込みはこの記録のキーの残り処理として追跡する（ラウンド6）。
+  writeTargetKeys.set(env, vaultSyncKeyFor("conversation", canonical.id));
   // Registryに既存entryがあれば、そのpathをMarkdownの対象にする（新しく生成する
   // 既定pathを別途作らない。Registry不在はここではまだ判定しない——decideMarkdown
   // 内部で改めてMarkdownの実在を確認し、baselineに頼らずcreate/update/no-op/
@@ -954,6 +982,8 @@ async function finalVerifyMemory(env: ProjectionEnv, canonical: MemoryObject, pa
 export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
   const now = (env.now ?? (() => new Date().toISOString()))();
   const steps = emptySteps();
+  // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
+  writeTargetKeys.delete(env);
 
   if (!(await vaultIdentityMatches(env))) {
     await persistOutcome(entry, steps, "held", "vault-identity-mismatch", now);
@@ -970,6 +1000,8 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
   if (await hasDetachedVaultWriteInFlightAnyTab(`memory-day:${canonical.date.slice(0, 10)}`) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
+  // 以後の書き込みはこのday-fileのキーの残り処理として追跡する（ラウンド6）。
+  writeTargetKeys.set(env, `memory-day:${canonical.date.slice(0, 10)}`);
   if (canonical.updatedAt !== entry.recordUpdatedAt) {
     // Issue #69：台帳＋day-file memberの完全一致が証明できる場合に限り前進させる。
     if (!(await tryAdvanceStaleMemoryEntry(env, entry, canonical))) {
@@ -1219,6 +1251,8 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
 ): Promise<ReconcileConversationResult> {
   const now = (env.now ?? (() => new Date().toISOString()))();
   const steps = emptySteps();
+  // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
+  writeTargetKeys.delete(env);
 
   if (!(await vaultIdentityMatches(env))) {
     await persistOutcome(entry, steps, "held", "vault-identity-mismatch", now);
@@ -1235,6 +1269,8 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
   if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id)) || await hasRecoveryWriteInFlight()) {
     return { status: "pending", reason: "vault-write-in-flight" };
   }
+  // 以後の書き込みはこの記録のキーの残り処理として追跡する（ラウンド6）。
+  writeTargetKeys.set(env, vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id));
   const registryKey = config.registryKeyFor(canonical);
   const bucket = vaultRegistryBucketOf(registryKey);
   const registryPeek = await readJsonAt(env, registryShardPath(bucket));

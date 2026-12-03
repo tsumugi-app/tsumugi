@@ -3108,3 +3108,91 @@ test("Issue69 Round5 LeafLockBound: 入口確認を経ないreconcileでも、�
     restoreNavigator();
   }
 });
+
+// ===========================================================================
+// Issue #69 修正ラウンド6（Codex再レビュー [P1]、head 348badcc）：
+// reconcile自身の書き込みの実I/Oが止まると、保存ロックを保持したまま駆動が
+// 無期限に止まる（reconcileはキューを通らず投影primitiveを直接呼ぶため、
+// キューのタイムアウトも葉ロックの取得上限も効かない。ラウンド5で残留と
+// 明記していた件）。修正後は、reconcileの全書き込みがキューの件と同じ
+// 上限＋残り処理の追跡を通る：止まった書き込みは対象キーの残り処理として
+// 登録されてから失敗になり、entryはpendingに倒れて駆動は有限時間で返る。
+// ===========================================================================
+
+test("Issue69 Round6 ReconcileWriteBound: reconcileの書き込みが止まっても駆動は有限時間で返り、残り処理として追跡され、後続保存と収束が守られる", async () => {
+  const restoreNavigator = installFakeNavigator();
+  try {
+    const vault = new FakeVault();
+    seedVaultIdentityFile(vault);
+    await dbMod.clearMemoryData();
+    await dbMod.putVaultIdentityRecord(identity());
+    assert.equal(await journalMod.isRecoveryBlockingNormalWrites(), false, "前提：Recovery journalはブロックしていない");
+    // CとDを通常どおり確立する。
+    const turnA = { role: "user", content: "ユーザー発言", timestamp: T } as const;
+    const c1 = conversation("i69-r6-rec-c");
+    const entryC1 = await seedCanonical(c1);
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entryC1)).status, "done");
+    const d1 = conversation("i69-r6-rec-d");
+    const entryD1 = await seedCanonical(d1);
+    assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entryD1)).status, "done");
+    const pathC = `Conversations/${vaultMod.fileNameFor(c1.id, c1.startedAt)}`;
+    // Cのcanonicalをv2（v1への追記＝正当な後継）へ進め、新しいpending entryを用意する。
+    const turnB = { role: "user", content: "2版目の発言", timestamp: T2 } as const;
+    const c2 = conversation("i69-r6-rec-c", { updatedAt: T2, turns: [turnA, turnB] });
+    const entryC2 = await seedCanonical(c2);
+    // CのMarkdown書き込みのcloseを止める。駆動はセッション中駆動と同じく
+    // 保存ロックの中で行う（Codexの再現形）。
+    const gate = deferred();
+    vault.gateNextClose(pathC, gate.promise);
+    vaultMod.__setVaultWriteTimeoutMsForTests(50);
+    try {
+      const drive = saveLockMod.withVaultSaveLock(() => projectionMod.reconcilePendingVaultOutbox(makeEnv(vault)));
+      const outcome = await Promise.race([
+        drive.then(() => ({ settled: true as const })),
+        new Promise<{ settled: false }>((r) => setTimeout(() => r({ settled: false }), 4000)),
+      ]);
+      assert.equal(outcome.settled, true, "駆動は制限時間内に返る（reconcile自身のI/Oに上限がある）");
+      assert.equal((await dbMod.getVaultOutboxEntry(entryC2.id))!.status, "pending", "Cはpendingのまま残る（再試行可能）");
+      // 止まった書き込みは「見えない残り処理」にならず、対象キーで追跡される。
+      assert.equal(vaultMod.hasDetachedVaultWriteInFlight("conversation:i69-r6-rec-c"), true, "Cの残り処理が登録されている");
+      assert.equal(vault.get(pathC), markdownMod.conversationToMarkdown(c1), "Cのファイルはまだ旧版のまま（着地していない）");
+      // 後続の通常保存（別記録D）は、保存ロックが解放されているため完了する。
+      vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
+      const d2 = conversation("i69-r6-rec-d", { updatedAt: T2, turns: [{ role: "user", content: "Dの2版目", timestamp: T2 }] });
+      await dbMod.putConversation(d2);
+      await vaultMod.writeConversationMarkdown(vault.root(), d2);
+      assert.equal(await vaultMod.isAlreadySyncedToVault("conversation", d2.id, T2), true, "別記録の通常保存が完了する");
+      // 同じ記録Cへの通常保存（v3）は、残り処理を追い越さない。
+      const turnC = { role: "user", content: "3版目の発言", timestamp: T3 } as const;
+      const c3 = conversation("i69-r6-rec-c", { updatedAt: T3, turns: [turnA, turnB, turnC] });
+      await seedCanonical(c3);
+      const pSave = vaultMod.writeConversationMarkdown(vault.root(), c3);
+      // 巻き戻し防止の確認はrejectionまで含めて行うため、先に受け皿を用意する。
+      const pSaveOutcome = pSave.then(() => "saved" as const, (error: unknown) => error);
+      assert.equal(await isStillPending(pSave), true, "Cの通常保存は残り処理の完了を待つ");
+      gate.release();
+      // 残り処理（v2のMarkdown）が着地した後、通常保存は実ファイル（v2）と
+      // Registry（v1）の食い違いを検出して保留される（既存の安全機構。
+      // 旧版への巻き戻しは起きず、ファイルは着地したv2のまま）。
+      const saveError = await pSaveOutcome;
+      assert.ok(saveError instanceof vaultMod.VaultRecordNeedsResyncError, "通常保存はneeds-resyncで保留される（巻き戻しはしない）");
+      assert.equal(vault.get(pathC), markdownMod.conversationToMarkdown(c2), "ファイルは着地したv2のまま（v3でもv1でもない）");
+      assert.equal(
+        await waitForCondition(() => !vaultMod.hasDetachedVaultWriteInFlight("conversation:i69-r6-rec-c"), 4000),
+        true,
+        "Cの残り処理が終わる"
+      );
+      // 次の駆動でCは収束する：Markdownはv3へ更新され、Registryも追随し、entryはdoneになる。
+      await projectionMod.reconcilePendingVaultOutbox(makeEnv(vault));
+      assert.equal(vault.get(pathC), markdownMod.conversationToMarkdown(c3), "最終内容は最新版v3");
+      const shard = JSON.parse(vault.get(shardPath(c3.id))!);
+      assert.equal(shard.files[pathC].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(c3)), "Registryも最新版を指す");
+      assert.equal((await dbMod.getVaultOutboxEntry(entryC2.id))!.status, "done", "Cのentryが収束する");
+    } finally {
+      vaultMod.__setVaultWriteTimeoutMsForTests(null);
+      gate.release();
+    }
+  } finally {
+    restoreNavigator();
+  }
+});

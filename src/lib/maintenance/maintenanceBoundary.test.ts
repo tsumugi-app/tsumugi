@@ -302,9 +302,14 @@ test("Memory write surface: only the reviewed production files write Memory reco
  * fails this test on purpose: gate it the same way, or record here why it cannot be rolled back by a landing tail.
  *
  *   vaultWriter: the primitives themselves.  vault: the queue machinery itself, plus its in-file direct writers
- *   (resync / light-check apply — gated in-function).  vaultProjection: reconcile primitives, per-entry tail checks,
- *   awaited writes only.  vaultRecoveryApply / memoryNarrowRepair: writes run inside recovery queue items
- *   (sequence key "recovery").  vaultDeletion / vaultLegacyCleanup / vaultOrphanCleanup / vaultConflictResolution:
+ *   (resync / light-check apply — gated in-function).  vaultProjection: reconcile primitives, per-entry tail checks;
+ *   since round 6 every projection write also runs under the queue's timeout with detached-tail registration
+ *   (runProjectionWriteWithTimeout), so a stalled reconcile write cannot hold the save lock indefinitely and never
+ *   becomes an invisible tail.  vaultRecoveryApply / memoryNarrowRepair: writes run inside recovery queue items
+ *   (sequence key "recovery"), AND since round 6 both refuse to start (planning included) at their execution
+ *   entries (applyRecovery / executeNarrowMemoryRepair) while any detached tail is in flight — their plans are
+ *   whole-file/shard snapshots, so starting one while a normal save's tail could still land would roll the tail's
+ *   record back.  vaultDeletion / vaultLegacyCleanup / vaultOrphanCleanup / vaultConflictResolution:
  *   GATED (round 4).  vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
  *   vaultIdentityAdoption: bootstrap-only write of vault-identity.json before the queue can run.
  *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.

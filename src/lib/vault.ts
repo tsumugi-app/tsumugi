@@ -862,6 +862,18 @@ let vaultWriteSeq = 0;
  *   ファイル単位の共有キー（`SHARED_INDEX_SEQUENCE_KEY`／
  *   `SHARED_HISTORY_SEQUENCE_KEY`）を与えたため、「キー無しで残り処理が
  *   追跡から漏れる」経路は型の上で存在しない。
+ * - reconcile自身の書き込みにも同じ上限と追跡が付いた（修正ラウンド6、
+ *   Codex再レビュー[P1]）：reconcileはキューを通らず投影primitiveを直接
+ *   呼ぶため、その実I/Oが止まると保存ロックを無期限に保持し得た。現在は
+ *   `vaultProjection.ts`の全書き込みが`runProjectionWriteWithTimeout`を
+ *   通り、タイムアウトした書き込みは対象キーの残り処理として登録されて
+ *   から失敗になる（entryはpendingに倒れ、駆動は有限時間で返る）。
+ * - Recoveryは計画開始前に共通ゲートで拒否する（修正ラウンド6、Codex
+ *   再レビュー[P1]）：Recoveryの書き込みは共有キーで追跡されるが、Recovery
+ *   自身は通常保存の記録別tailを待たないため、残り処理がある状態で計画を
+ *   作ると、着地した旧版に計画時点の内容が巻き戻され得た。`applyRecovery`
+ *   （と狭域修復の`executeNarrowMemoryRepair`）は、残り処理が1件でも残って
+ *   いる間は計画自体を始めない。
  * この場合に限り、「同時に実行されるVault writeは常に1件」という保証は
  * タイムアウトした件に対して緩む（ロックは解放されるが実I/Oは裏で続く）。
  * 緩むのは対象が異なる書き込み同士の並行だけであり、同じ対象については
@@ -931,6 +943,50 @@ const detachedVaultWriteTails = new Map<string, DetachedVaultWriteTail>();
 /** 指定した対象について、タイムアウトした書き込みの残り処理がまだ終わっていないか（reconcile側が、その記録を書かずに待つための確認）。 */
 export function hasDetachedVaultWriteInFlight(sequenceKey: string): boolean {
   return detachedVaultWriteTails.has(sequenceKey);
+}
+
+/**
+ * タイムアウトした書き込みの実処理を、対象キーの残り処理として登録する
+ * （タブ内Map＋origin全体のfence保持＋settle後の自動削除）。キューの
+ * `onDetached`と、下の`runProjectionWriteWithTimeout`で共用する。登録は
+ * タイムアウトした瞬間に同期的に行うこと：保存ロック（reconcile駆動の場合は
+ * 駆動側が保持するロック）が解放される前に登録されることが、後続の書き込みの
+ * probe／入口確認が必ずこの残り処理を見つける根拠になる。
+ */
+function registerDetachedVaultWriteTail(sequenceKey: string, taskPromise: Promise<unknown>): void {
+  const tail: DetachedVaultWriteTail = { settled: taskPromise.then(() => undefined, () => undefined) };
+  detachedVaultWriteTails.set(sequenceKey, tail);
+  // 残り処理の存在をorigin全体へも知らせる。ここでfenceの取得を始めれば、
+  // 後から保存ロックを取るどのタブの書き込みも、probeで必ずこのfenceの
+  // 後ろに並ぶ（タブをまたいだ逆転の防止。Codexレビュー[P1]）。
+  holdDetachedWriteFence(sequenceKey, tail.settled);
+  void tail.settled.then(() => {
+    if (detachedVaultWriteTails.get(sequenceKey) === tail) detachedVaultWriteTails.delete(sequenceKey);
+  });
+}
+
+/**
+ * Issue #69対応（修正ラウンド6）：reconcile（`vaultProjection.ts`）の書き込みを、
+ * キューの書き込みと同じタイムアウト＋残り処理の追跡つきで実行する。
+ * reconcileは保存ロックを保持したまま投影primitiveを直接呼ぶため、キューの
+ * タイムアウトが効かず、1件の書き込みの実I/O（例：writableのclose）が止まると
+ * 保存ロックを無期限に保持してセッション中の保存全体を止め得た（Codex
+ * 再レビュー[P1]、head 348badcc。ラウンド5で残留として明記していた件）。
+ * ここで各書き込みをキューの件と同じ上限（`VAULT_WRITE_TIMEOUT_MS`）で
+ * レースし、タイムアウトしたらその書き込みを対象キーの残り処理として登録
+ * してから失敗として返す：呼び出し側（reconcileのentry処理）は即座に
+ * pendingへ倒れて駆動が返り、保存ロックは有限時間で解放される。裏で続く
+ * 実I/Oは残り処理として見えるため、後続のキュー書き込み（前任者待ち／
+ * fence probe）・reconcile（入口のin-flight確認）・直接書き込みの共通
+ * ゲート・Recovery（入口ゲート、ラウンド6）のすべてが順序を守れる。
+ * 「見えない残り処理」を作らないことが、ラウンド5[P2]の教訓である。
+ * 待ちはこの書き込み1件の上限だけであり、対象外の記録は妨げない。
+ */
+export async function runProjectionWriteWithTimeout<T>(sequenceKey: string, task: () => Promise<T>): Promise<T> {
+  const seq = ++vaultWriteSeq;
+  return runVaultWriteTaskWithTimeout(task, seq, (taskPromise) => {
+    registerDetachedVaultWriteTail(sequenceKey, taskPromise);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,16 +1243,10 @@ function enqueueVaultWrite<T>(
             return task();
           }, seq, (taskPromise) => {
             if (!effectiveSequenceKey) return;
-            const tail: DetachedVaultWriteTail = { settled: taskPromise.then(() => undefined, () => undefined) };
-            detachedVaultWriteTails.set(effectiveSequenceKey, tail);
-            // 残り処理の存在をorigin全体へも知らせる。onDetachedは保存ロックの
-            // 解放前に同期的に呼ばれるため、ここでfenceの取得を始めれば、後から
-            // 保存ロックを取るどのタブの書き込みも、probeで必ずこのfenceの後ろに
-            // 並ぶ（タブをまたいだ逆転の防止。Codexレビュー[P1]）。
-            holdDetachedWriteFence(effectiveSequenceKey, tail.settled);
-            void tail.settled.then(() => {
-              if (detachedVaultWriteTails.get(effectiveSequenceKey) === tail) detachedVaultWriteTails.delete(effectiveSequenceKey);
-            });
+            // 登録は保存ロックの解放前に同期的に行われる（`onDetached`は
+            // タイムアウトの瞬間に呼ばれる）。本体はラウンド6で共通化した
+            // `registerDetachedVaultWriteTail`（reconcileの書き込みと共用）。
+            registerDetachedVaultWriteTail(effectiveSequenceKey, taskPromise);
           });
         });
         resolve(result);
