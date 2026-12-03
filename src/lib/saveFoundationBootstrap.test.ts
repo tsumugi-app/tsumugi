@@ -786,3 +786,75 @@ test("Integrity 12: 多数のdone entryがあっても、integrity検証はdupli
   const members = markdownMod.parseMemoryDayFile(vault.get(memoryDayPathOf(day))!);
   assert.equal(members.length, 5, "Memory 5件がday-fileに1件ずつ、重複無く存在する");
 });
+
+// ===========================================================================
+// Issue #69：セッション中のoutbox reconcile駆動（reconcilePendingOutboxInSession）
+// ===========================================================================
+
+test("Issue69 InSession: セッション中の駆動で、ファイル着地済み・台帳同期済みのpending entryが再起動なしにdoneになる", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  await seedIdbPrepairedIdentity();
+  const c = conversation("i69-insession-1");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  // legacy writerが書いた直後の状態を再現する：ファイル実体と台帳は同期済み、
+  // Outbox entryだけがpendingのまま残っている（Issue #69の症状そのもの）。
+  vault.put(`Conversations/${vaultMod.fileNameFor(c.id, c.startedAt)}`, markdownMod.conversationToMarkdown(c));
+  await dbMod.setVaultSyncState(vaultMod.vaultSyncKeyFor("conversation", c.id), c.updatedAt);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.ok(result);
+  assert.equal(result.done, 1);
+  assert.equal(result.pending, 0);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "done");
+});
+
+test("Issue69 InSession: IndexedDBのidentityが未pairなら何もせずnullを返す（entryはpendingのまま）", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  const c = conversation("i69-insession-2");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.equal(result, null);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
+});
+
+test("Issue69 InSession: Vault側identityが一致しなければ何もせずnullを返す（pending entryをheldへ倒さない）", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  await seedIdbPrepairedIdentity();
+  vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "some-other-vault", createdAt: T }));
+  const c = conversation("i69-insession-3");
+  const entry = await dbMod.putConversationWithOutbox(c);
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.equal(result, null);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "pending");
+});
+
+test("Issue69 InSession Stop: shouldStopが立つと駆動はentryの境目で止まり、残りのentryはpendingのまま次の駆動で収束する", async () => {
+  const vault = new FakeVault();
+  await resetAll();
+  seedPrepairedIdentity(vault);
+  await seedIdbPrepairedIdentity();
+  const e1 = await dbMod.putConversationWithOutbox(conversation("i69-insession-stop-1"));
+  const e2 = await dbMod.putConversationWithOutbox(conversation("i69-insession-stop-2"));
+  // 前のテストが残したpending entryが一覧の前に並ぶため、「自分の1件目が処理された
+  // 時点で止まる」よう、shouldStopの閾値を一覧上の位置から決める。
+  const pendingList = await dbMod.getPendingVaultOutboxEntries();
+  const firstMineIdx = pendingList.findIndex((e) => e.id === e1.id || e.id === e2.id);
+  assert.ok(firstMineIdx >= 0);
+  // background flushの中断に応えるためのshouldStop：自分の1件目の境目だけ通し、次で止める。
+  let checks = 0;
+  const result = await bootstrapMod.reconcilePendingOutboxInSession(vault.root(), () => ++checks > firstMineIdx + 1);
+  assert.ok(result);
+  assert.equal(result.processed, firstMineIdx + 1, "自分の1件目まで処理して止まる");
+  const statuses = [(await dbMod.getVaultOutboxEntry(e1.id))!.status, (await dbMod.getVaultOutboxEntry(e2.id))!.status].sort();
+  assert.deepEqual(statuses, ["done", "pending"], "処理した1件はdone、残りはpendingのまま");
+  // 止まっても壊れない：shouldStop無しで再駆動すれば残りも収束する。
+  const result2 = await bootstrapMod.reconcilePendingOutboxInSession(vault.root());
+  assert.ok(result2);
+  assert.ok(result2.processed >= 1);
+  assert.equal((await dbMod.getVaultOutboxEntry(e1.id))!.status, "done");
+  assert.equal((await dbMod.getVaultOutboxEntry(e2.id))!.status, "done");
+});

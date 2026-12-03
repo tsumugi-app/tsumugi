@@ -10,7 +10,7 @@ import { beginCaptureDebug, bindCaptureDebug, captureDebugId, observeCapture, ob
 import { ulid } from "ulid";
 import { commitCaptureResult, getAllMemoryObjects, putConversation, putCapturedMemoryWithOutbox, type CaptureCommitResult } from "./db";
 import { logTimingEvent } from "./debugTimingLog";
-import { isReflectionSummary, writeConversationMarkdown, writeMemoryObjectMarkdown, type VaultWritePriority } from "./vault";
+import { flushPendingToVault, isReflectionSummary, writeConversationMarkdown, writeMemoryObjectMarkdown, type VaultWritePriority } from "./vault";
 import type { ConversationEntryKind } from "./conversationEntryKind";
 import { isSameConversation, scoreMemory, KEYWORD_WEIGHT, DEFAULT_LIMIT } from "./retrieval";
 import { withVaultWorldRead } from "./vaultWorldLock";
@@ -839,6 +839,23 @@ function scheduleBackgroundVaultSync(doSync: () => Promise<void>): () => Promise
 }
 
 /**
+ * Issue #69対応：直接書き込みが失敗したとき、「次のflushで再試行される」という
+ * ログだけでは、flushの発火点が来ない限りセッション中ずっとファイルが古いまま
+ * だった。失敗を検知した側が、その場で既存のflush機構を1回駆動して再試行する。
+ * flushは台帳（vaultSyncState）を基準に未同期分だけを書き直すため、成功済みの
+ * 記録には触れない。flush自体が失敗しても例外にしない（記録は未同期のまま残り、
+ * 次のflush地点で再試行される）。呼び出しは必ずVault World共有ロックの内側か、
+ * `scheduleBackgroundVaultSync`のサンク内から行うこと（flush自体はロックを取らない）。
+ */
+async function retryViaVaultFlush(vaultHandle: FileSystemDirectoryHandle, priority: VaultWritePriority): Promise<void> {
+  try {
+    await flushPendingToVault(vaultHandle, priority);
+  } catch (error) {
+    console.error("[Tsumugi] vault flush retry after a failed direct write also failed (will retry on next flush):", error);
+  }
+}
+
+/**
  * Conversation本文だけを保存する（Memory生成・Captureの成否とは完全に独立）。
  *
  * 設計方針（Conversation本文保存とMemory生成の責務分離）：
@@ -922,6 +939,8 @@ async function persistConversationImpl(
         await writeConversationMarkdown(vaultHandle, conversation, priority);
       } catch (error) {
         console.error("[Tsumugi] conversation markdown write failed (will retry on next vault flush):", error);
+        // Issue #69：次のflushを待たず、このセッションのうちに再試行を駆動する。
+        await retryViaVaultFlush(vaultHandle, priority);
       }
     };
     if (awaitVaultSync) {
@@ -1000,9 +1019,11 @@ export async function persistCaptureAtomically(
     observeCapture(debugId, e => { e.phase = "committed"; });
     if (!vaultHandle) return { commit, start: null };
     const sync = async () => {
+      let writeFailed = false;
       try {
         await writeConversationMarkdown(vaultHandle, commit.conversation, priority);
       } catch (error) {
+        writeFailed = true;
         console.error("[Tsumugi] conversation markdown write failed (will retry on next vault flush):", error);
       }
       for (const memory of commit.memories) {
@@ -1010,10 +1031,13 @@ export async function persistCaptureAtomically(
           await writeMemoryObjectMarkdown(vaultHandle, memory, priority);
           observeCaptureSave(debugId, memory.id, "vault", "success");
         } catch (error) {
+          writeFailed = true;
           observeCaptureSave(debugId, memory.id, "vault", error instanceof Error && error.name === "VaultRecordNeedsResyncError" ? "held" : "failed");
           console.error(`[Tsumugi Capture] memory markdown write failed for ${memory.id} (will retry on next vault flush):`, error);
         }
       }
+      // Issue #69：失敗が1件でもあれば、次のflushを待たずこのセッションで再試行する。
+      if (writeFailed) await retryViaVaultFlush(vaultHandle, priority);
     };
     if (awaitVaultSync) { await sync(); return { commit, start: null }; }
     return { commit, start: scheduleBackgroundVaultSync(sync) };
@@ -1051,6 +1075,8 @@ async function persistCaptureImpl(
   // 背景sync（サンク）をここへ集める。ここで`void`発火・awaitはしない
   // （現在のロックの内側のため。呼び出し元＝persistCaptureがロック解放後にまとめて呼ぶ）。
   const memoryStartBackgroundSyncs: (() => Promise<void>)[] = [];
+  // Issue #69：Memory直接書き込みの失敗を覚えておき、後でflush再試行を1回駆動する。
+  let memoryWriteFailed = false;
   for (const memoryObject of memoryObjects) {
     try {
       // 新保存基盤 Phase 3-9：canonical writeと同一IndexedDB transactionでvaultOutboxを
@@ -1079,6 +1105,7 @@ async function persistCaptureImpl(
           await writeMemoryObjectMarkdown(vaultHandle, memoryObject, priority);
           observeCaptureSave(debugId, memoryObject.id, "vault", "success");
         } catch (error) {
+          memoryWriteFailed = true;
           observeCaptureSave(debugId, memoryObject.id, "vault", error instanceof Error && error.name === "VaultRecordNeedsResyncError" ? "held" : "failed (write or sync bookkeeping)");
           console.error(
             `[Tsumugi Capture] memory markdown write failed for ${memoryObject.id} (will retry on next vault flush):`,
@@ -1098,6 +1125,11 @@ async function persistCaptureImpl(
     }
   }
 
+  // Issue #69：await経路では、この場（まだ共有ロックの内側）で再試行を駆動する。
+  if (awaitVaultSync && memoryWriteFailed && vaultHandle) {
+    await retryViaVaultFlush(vaultHandle, priority);
+  }
+
   const allStarts = [
     ...(conversationStartBackgroundSync ? [conversationStartBackgroundSync] : []),
     ...memoryStartBackgroundSyncs,
@@ -1105,7 +1137,16 @@ async function persistCaptureImpl(
   // conversation・memoryObjects複数件ぶんの背景syncを、呼び出し元からは1つのPromiseとして
   // 扱えるようまとめる（個々は内部でtry/catch済みのため、ここでも例外を投げない）。
   const startBackgroundSync =
-    allStarts.length > 0 ? () => Promise.all(allStarts.map((start) => start())).then(() => undefined) : null;
+    allStarts.length > 0
+      ? () =>
+          Promise.all(allStarts.map((start) => start())).then(async () => {
+            // Issue #69：背景経路では、全syncの完了後に再試行を駆動する（このサンクは
+            // ロック解放後に呼ばれるため、共有ロックを取り直す）。
+            if (memoryWriteFailed && vaultHandle) {
+              await withVaultWorldRead(() => retryViaVaultFlush(vaultHandle, priority));
+            }
+          })
+      : null;
 
   observeCapture(debugId, e => { e.phase = `persistence returned; conversation IndexedDB=${conversationFailed ? "failed" : "success"}; background=${startBackgroundSync ? "scheduled" : "none"}`; });
   return { conversationFailed, failedMemoryIds, startBackgroundSync };

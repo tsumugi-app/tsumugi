@@ -47,6 +47,18 @@ class FakeVault {
   /** path→次回そのpathへcloseされるときに書く、parse不能なgarbage文字列（failure injection、一発だけ）。 */
   corruptOnCommit = new Map<string, string>();
   /**
+   * テスト専用（Issue #69 修正ラウンド6）：指定pathの「次の1回だけ」のwritable closeを、
+   * テストが渡したPromiseが解決するまで止める。止まっている間は内容は着地しない
+   * （`vaultProjection.test.ts`のFakeVaultと同じ仕掛け）。タイムアウトした通常保存の
+   * 残り処理が裏で続いている状態を決定的に再現するために使う。
+   */
+  private closeGates = new Map<string, Promise<void>[]>();
+  gateNextClose(pathStr: string, gate: Promise<void>) {
+    const queue = this.closeGates.get(pathStr) ?? [];
+    queue.push(gate);
+    this.closeGates.set(pathStr, queue);
+  }
+  /**
    * B1-A/B/D対応：OPFSの「直接write→truncate」経路で、truncate自体は実際にファイルへ反映された
    * うえで、その後の段階（flush/close）でエラーが返る、という状況の再現（`corruptOnCommit`と違い、
    * 内容の書き換え＝garbageの反映と、closeの失敗＝action()自体のthrowが同時に起きる。一発だけ）。
@@ -118,6 +130,8 @@ class FakeVault {
           },
           async close() {
             self.writeCount += 1;
+            const closeGate = self.closeGates.get(filePath)?.shift();
+            if (closeGate) await closeGate;
             // OPFS write経路（直接write→truncate→flush）が途中で止まった場合の再現：本来書くべき内容の
             // 代わりに、parse不能なgarbageを一度だけ書き込む（failure injection。corruptOnCommitを
             // writeShouldFailより先に見ることで、「1回目のwrite（本来の書き込み）はgarbageを残して
@@ -3451,4 +3465,164 @@ test("a Memory saved normally (Outbox) with a time-of-day date is clean whether 
   const tampered = await applyMod.planRecoveryApply(makeEnv(db, vault));
   assert.ok(tampered.held.some((h) => h.recordId === m.id && h.reason === "history-row-differs"));
   assert.equal(consistency.classifyConsistency(tampered, progress, progress).state, "attention");
+});
+
+// ===========================================================================
+// Issue #69 修正ラウンド6（Codex再レビュー [P1]、head 348badcc）：
+// 通常保存がタイムアウトして残り処理（記録別fence保持）が残っている間に
+// Recoveryを開始すると、Recoveryは通常保存のfenceを待たないため追い越し、
+// 後に残り処理が着地するとMarkdown・Registryが旧版へ巻き戻る（台帳だけ新版）。
+// 修正：Recoveryは計画（読み取り）を含む開始自体を、ラウンド4の共通ゲートで
+// 拒否する。同型の穴として、Registry shard全体を書き換える狭域修復
+// （executeNarrowMemoryRepair）も同じゲートで開始を拒否する。
+// ===========================================================================
+
+const journalModR6 = require("./vaultRecoveryJournal") as typeof import("./vaultRecoveryJournal");
+
+function r6Deferred(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+async function r6WaitFor(cond: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return cond();
+}
+
+function r6ProjEnv(vault: FakeVault): import("./vaultProjection").ProjectionEnv {
+  return {
+    root: vault.root(),
+    vaultIdentity: {
+      id: "current",
+      vaultId: "r6-vault",
+      activeVaultEpoch: 0,
+      registryGeneration: "g1",
+      pairedAt: T,
+      pendingCandidateVaultId: null,
+      updatedAt: T,
+    } as import("./vaultIdentity").VaultIdentityRecord,
+  };
+}
+
+test("Issue69 Round6 RecoveryGate: 通常保存の残り処理がある間はRecoveryを開始せず、完了後は巻き戻しなく新版へ収束する", async () => {
+  const db = new FakeDb();
+  const vault = new FakeVault();
+  await repairDb.clearMemoryData();
+  assert.equal(await journalModR6.isRecoveryBlockingNormalWrites(), false, "前提：Recovery journalはブロックしていない");
+  const v1 = conversation("r6-rec-gate");
+  // Registry baselineだけを確立しておく（この記録自体はまだ保存先に無い）。
+  // baselineが無いと、台帳・Registryの無い初回保存は「真に新規」と判定できず
+  // 保留されるため。会話のcreatedAt（T）より前の時刻をbaselineにする。
+  vault.put(".tsumugi/registry-meta.json", JSON.stringify({
+    schemaVersion: 1,
+    updatedAt: "2026-09-01T00:00:00.000Z",
+    lastFullResyncAt: "2026-09-01T00:00:00.000Z",
+    baselineEstablishedAt: "2026-09-01T00:00:00.000Z",
+  }));
+  vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "r6-vault", createdAt: T }));
+  await repairDb.putConversationWithOutbox(v1);
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+  db.conversations.set(v1.id, v1);
+  // 初回保存をMarkdownのcloseで止め、タイムアウトさせる＝残り処理
+  // （Codexの再現形：この時点ではファイルもRegistryもまだ着地していない）。
+  const gate = r6Deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  const T2R = "2026-09-21T09:00:00.000Z";
+  const v2 = conversation(v1.id, {
+    updatedAt: T2R,
+    turns: [
+      { role: "user", content: "テスト発言", timestamp: T },
+      { role: "user", content: "新しい発言", timestamp: T2R },
+    ],
+  });
+  try {
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v1),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError,
+      "通常保存はタイムアウトする"
+    );
+    assert.equal(vaultMod.hasDetachedVaultWriteInFlight(`conversation:${v1.id}`), true, "残り処理が登録されている");
+    // canonicalを新版（v1への追記＝正当な後継）へ進める。
+    await repairDb.putConversation(v2);
+    db.conversations.set(v1.id, v2);
+    // 残り処理がある間、Recoveryは計画自体を始めずに拒否する（journal不変・何も書かない）。
+    // 修正が無ければ、この記録は痕跡なしの「local-only-safe」として新版（v2）で
+    // 作成されてしまい（recovered=1）、後に残り処理（v1の初回保存）が着地すると
+    // Markdown・Registryが旧版へ巻き戻る（Codexの再現）。
+    const refused = await applyOnce(db, vault);
+    assert.equal(refused.status, "unavailable");
+    assert.equal(refused.reason, "detached-write-in-flight");
+    assert.equal(refused.recovered, 0);
+    assert.equal(db.journal, undefined, "journalは作られていない");
+    assert.equal(vault.get(path), undefined, "計画・書き込みとも始まっていない");
+    // 残り処理が終われば、Recoveryは通常どおり進められる。
+    gate.release();
+    assert.equal(
+      await r6WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`conversation:${v1.id}`), 4000),
+      true,
+      "残り処理が終わる"
+    );
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+  }
+  // 残り処理は旧版（v1）を完全に着地させている。Recoveryはゲートを通過し、
+  // 実ファイル（v1）とcanonical（v2）の競合を「保留」として扱う（競合を
+  // 無言で上書きしないのがRecoveryの設計）。巻き戻しも上書きも起きない。
+  assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "残り処理が旧版を着地させたまま");
+  const proceeded = await applyOnce(db, vault);
+  assert.equal(proceeded.status, "nothing-to-do", "ゲートは通過し、競合は保留として扱われる");
+  assert.equal(proceeded.recovered, 0);
+  assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v1), "Recoveryは競合を無言で上書きしない");
+  // 通常の収束経路（reconcile：正当な前任として更新）で最終状態は新版になる。
+  await repairDb.putConversationWithOutbox(v2);
+  await projMod.reconcilePendingVaultOutbox(r6ProjEnv(vault));
+  assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v2), "最終内容は新しい版（旧版へ巻き戻らない）");
+  assert.equal((await repairDb.getVaultOutboxEntry(`conversation:${v1.id}`))!.status, "done", "Outbox entryも収束する（台帳はreconcileでは触らない設計）");
+});
+
+test("Issue69 Round6 NarrowGate: 通常保存の残り処理がある間は、狭域修復（Registry shardのスナップショット書き換え）も開始しない", async () => {
+  const vault = new FakeVault();
+  await repairDb.clearMemoryData();
+  assert.equal(await journalModR6.isRecoveryBlockingNormalWrites(), false, "前提：Recovery journalはブロックしていない");
+  const v1 = conversation("r6-narrow-gate");
+  vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "r6-vault", createdAt: T }));
+  const entry = await repairDb.putConversationWithOutbox(v1);
+  assert.equal((await projMod.reconcileConversationOutboxEntry(r6ProjEnv(vault), entry)).status, "done");
+  const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
+  const gate = r6Deferred();
+  vault.gateNextClose(path, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(vault.root(), v1),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError,
+      "通常保存はタイムアウトする"
+    );
+    assert.equal(vaultMod.hasDetachedVaultWriteInFlight(`conversation:${v1.id}`), true, "残り処理が登録されている");
+    // ゲートはenvの他の部分に触れる前に拒否するため、最小のenvでよい。
+    const env = { apply: makeEnv(new FakeDb(), vault) } as unknown as import("./memoryNarrowRepair").NarrowRepairEnv;
+    const held = await narrow.executeNarrowMemoryRepair(env, null);
+    assert.equal(held.status, "held");
+    assert.equal(held.failure?.code, "detached-write-in-flight");
+    gate.release();
+    assert.equal(
+      await r6WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`conversation:${v1.id}`), 4000),
+      true,
+      "残り処理が終わる"
+    );
+    // 残り処理が終わればゲートは素通りする（次の段階の理由で止まる）。
+    const after = await narrow.executeNarrowMemoryRepair(env, null);
+    assert.equal(after.status, "held");
+    assert.notEqual(after.failure?.code, "detached-write-in-flight");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+  }
 });

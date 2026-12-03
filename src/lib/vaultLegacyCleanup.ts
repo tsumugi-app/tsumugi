@@ -48,6 +48,7 @@ import { getAllConversations, getAllMemoryObjects, getAllSources } from "./db";
 import { parseConversationMarkdown, parseMemoryDayFile, memoryObjectToMarkdown } from "./markdown";
 import {
   VAULT_REGISTRY_BUCKET_COUNT,
+  assertNoDetachedVaultWriteInFlight,
   commitVaultRegistryMemoryDayOk,
   commitVaultRegistrySingleRecordOk,
   conversationsSemanticEqual,
@@ -786,6 +787,10 @@ export async function executeLegacyCleanup(
   // 既に`runVaultWorldExclusive`を保持している前提（ロック取得後）のため、ここでの確認がH1の「lock取得後の
   // 再確認」に相当する。未完了のRecovery journalがある間は、何も書かず開始しない。
   await assertNoPendingRecovery();
+  // Issue #69 修正ラウンド4（直接書き込み共通gate）：計画はスナップショットに基づき、
+  // archive書き込みと元ファイル削除を行うため、タイムアウトした保存の残り処理が
+  // 着地する前に実行すると対象を取り違える。残っている間は開始しない。
+  await assertNoDetachedVaultWriteInFlight();
   const before = await collectLegacyCleanupSnapshot(root);
   const planBefore = computeLegacyCleanupPlan(before);
   const result: LegacyCleanupResult = {

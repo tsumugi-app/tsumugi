@@ -53,6 +53,7 @@ import {
   fileNameFor,
   getVaultBackend,
   hashVaultText,
+  hasAnyDetachedVaultWriteInFlightAnyTab,
   isReflectionSummary,
   runRecoveryVaultWrite,
   truncateHistoryPreview,
@@ -1599,6 +1600,20 @@ export async function readRecoveryState(env: Pick<RecoveryApplyEnv, "store" | "r
  * （テスト・下位互換）の両方が使う経路であり、意図が「再開」に限定されないため。
  */
 export async function applyRecovery(env: RecoveryApplyEnv, confirmed?: RecoveryConfirmedSet, resumeOnly = false): Promise<RecoveryApplyResult> {
+  // Issue #69対応（修正ラウンド6、Codex再レビュー[P1]）：通常保存の残り処理
+  // （タイムアウトした書き込みの裏で続く実I/O）が残っている間は、計画
+  // （Planの読み取り・分類）自体を始めない。Recoveryの書き込みは共有キーで
+  // 追跡されるが、Recovery自身は通常保存の記録別tailを待たないため、残り
+  // 処理がある状態で計画→適用まで進むと、適用後に着地した旧版の書き込みが
+  // MarkdownとRegistryを旧版へ巻き戻し得た（台帳だけが新版のまま残る）。
+  // ラウンド4の共通ゲートと同じ扱いにする：ゲートは待たず、残り処理が
+  // 1件でもあれば開始自体を拒否する（fail-closed。再実行で通常どおり進む。
+  // journalには一切触れないため、再開・新規のどちらの呼び出しでも安全）。
+  // 計画の読み取りも対象に含めるのは、計画がファイルと管理情報のスナップ
+  // ショットに基づくためであり、書き込み時だけの確認では不十分なため。
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+    return { status: "unavailable", ...EMPTY_RESULT, resumed: false, reason: "detached-write-in-flight" };
+  }
   let world: RecoveryJournalWorld;
   let existing: Awaited<ReturnType<typeof readRecoveryJournal>>;
   try {
