@@ -16,7 +16,7 @@ import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
 import { rememberContextBuilderReport } from "@/lib/contextBuilderStore";
 import { isVaultStartupInProgress } from "@/lib/vaultStartupState";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Conversation, ConversationTurn, MemoryObject, MemoryType, Persona } from "@/lib/types";
 import type { ConversationEntryKind } from "@/lib/conversationEntryKind";
 import { endsWithInterruptedReply, isBlankAiReply, isSupersededTurn, newestInterruptedConversation, retryableTurns, turnsForAi } from "@/lib/aiReplyOutcome";
@@ -853,7 +853,29 @@ export default function ChatScreen() {
    */
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const scrollAnchorRef = useRef<HTMLDivElement>(null);
-  /** 会話領域の先頭のロゴ。見えていない間だけヘッダーのホームボタンを出す（PCでロゴが見えている間はロゴ自体がホームへの導線。スマホの会話中はロゴを出さないので常に出る）。 */
+  /**
+   * 会話スクロールのアンカー方式（UI修正 2026-12-02）で使う参照群。
+   * - latestUserTurnElRef: 最新のuserターンのラッパー要素（送信時の上端寄せ先）。
+   * - anchorPendingRef: handleSendが新しいuserターンを追加した直後だけtrueにし、
+   *   次の描画でそのターンをmain上端へ寄せる合図（履歴からの開き直し等と区別する）。
+   * - positionedConversationRef: 初期位置（末尾）への配置が済んだConversationのid。
+   *   AIターンの追加など、同じ会話内でのturns増加で再配置しないために使う。
+   * - anchorSpacerActive: 送信後、その会話の間だけmain末尾にスペーサーを出し、
+   *   userターンを上端まで寄せるのに必要なスクロール量を確保する。
+   * - anchorSpacerRef: スペーサー要素そのもの（高さの実測に使う）。
+   * - anchorSpacerHeight: スペーサーの実測高さ（px）。未計測（null）の間だけ
+   *   初回描画用フォールバック（calc(100dvh - 18rem)）で描く（FB-1対応、ラウンド2）。
+   * - anchorSpacerNeededRef: 直近の実測で求めた必要量。配置effectが「現在のDOMの
+   *   スペーサー高さで上端まで寄せきれるか」の判定に使う。
+   */
+  const latestUserTurnElRef = useRef<HTMLDivElement | null>(null);
+  const anchorPendingRef = useRef(false);
+  const positionedConversationRef = useRef<string | null>(null);
+  const [anchorSpacerActive, setAnchorSpacerActive] = useState(false);
+  const anchorSpacerRef = useRef<HTMLDivElement | null>(null);
+  const [anchorSpacerHeight, setAnchorSpacerHeight] = useState<number | null>(null);
+  const anchorSpacerNeededRef = useRef(0);
+  /** 会話領域の先頭のロゴ。見えていない間だけヘッダーのホームボタンを出す（PC専用。スマホのホームは下部ナビに移した＝UI修正 2026-12-02。スマホの会話中はロゴを出さない）。 */
   const logoRef = useRef<HTMLDivElement>(null);
   const [logoVisible, setLogoVisible] = useState(true);
   useEffect(() => {
@@ -2644,9 +2666,159 @@ export default function ChatScreen() {
     );
   }, [vaultStatus, vaultHandle]);
 
+  /*
+    会話の初期位置と送信時のアンカー（UI修正 2026-12-02、利用者提案の方式）。
+    以前は turns.length と streamingText の変化のたびに末尾アンカーへ smooth スクロール
+    していたため、長文の返答では生成と一緒に末尾まで流れてしまい、返答の先頭に戻す
+    手間があった。生成中に自分で上へスクロールしても、次の一文字で引き戻された。
+    現在の方式：
+    - 新しい発言を送信したら、その user ターンを main の上端に寄せる（block:"start"）。
+      AIの生成文はその下に伸びていき、生成中・生成終了時に自動スクロールはしない。
+      読み手は自分のペースで下へスクロールして読む。
+    - 会話を開いた直後（履歴からの開き直し・起動時の復元など、その会話が初めて
+      表示される時）だけは、従来どおり末尾（最新）が見える初期位置にする。
+    - 挙動は "auto"（即時）。ターンごとにページがめくれる感覚にし、長い距離の
+      smooth スクロールで酔わないようにするため。
+    スペーサー（anchorSpacerActive）は、user ターンを上端まで寄せるのに必要な
+    スクロール量を確保するためのもの。高さは見積もりではなく実測の必要量にする
+    （FB-1対応、ラウンド2）。当初は 100dvh - 18rem の固定見積もりだったが、
+    返答が終わったあとも終了リンク（「この会話を終える」等）の下に約1画面分の
+    空白がスクロールできてしまう、という実機フィードバックがあった。必要量は
+    「最新のuserターンを上端に置けるだけ」の最小限とし、返答が伸びるにつれて
+    自動で縮み、返答が十分長ければ0になる。最大までスクロールしたときは終了
+    リンクがmainの下端に来て、その下に空白は残らない。計測は下のuseLayoutEffect
+    が getBoundingClientRect と scrollTop から行う（offsetParentに依存しない）。
+    未計測の初回描画だけ、従来の calc(100dvh - 18rem) をフォールバックとして使う。
+    スペーサーは送信した会話の間だけ有効にし、別の会話を開いたら消す（履歴を
+    開いたときに末尾の下へ大きな空白が残らないように）。
+    配置は2段階に分けている（Codex P2-1 対応、ラウンド1）。setAnchorSpacerActive(true)
+    は非同期で、同じ同期実行内の scrollIntoView の時点ではスペーサーがまだDOMに
+    無く、最初の送信で上端へ寄せるスクロール量が足りない。スペーサーを有効にする
+    effectと、スペーサー込みのDOMが描画された後に配置するeffectを分けることで、
+    最初の送信でも位置が合う。
+    会話の切り替え（Codex P2-3 対応、ラウンド1）：スペーサーの解除は会話IDの
+    切り替えそのものに紐づけ、ターン数に依存させない。ターン数0の新しい会話へ
+    戻ったときも、前の会話のスペーサーが入口画面や未送信の会話に残らない。
+    初期位置（末尾）への移動だけをターン数で制御する。
+    サイズ変更（Codex P2対応、ラウンド3）：下書き入力による入力欄の拡張・端末
+    回転・ウィンドウリサイズでは計測effectの依存値が変わらず、古い高さのまま
+    残って終了リンクの下の空白が再発しうるため、ResizeObserverでも再計測する
+    （計測まわりのコメント参照）。
+  */
   useEffect(() => {
-    scrollAnchorRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [conversation.turns.length, streamingText]);
+    if (anchorPendingRef.current) {
+      // 送信時の配置は下のeffectに任せる（スペーサー描画後に配置する）。
+      // ここでは配置済み会話として記録し、スペーサーを有効にするだけ。
+      positionedConversationRef.current = conversation.id;
+      setAnchorSpacerActive(true);
+      return;
+    }
+    if (positionedConversationRef.current !== conversation.id) {
+      positionedConversationRef.current = conversation.id;
+      setAnchorSpacerActive(false);
+      setAnchorSpacerHeight(null);
+      if (conversation.turns.length > 0) {
+        scrollAnchorRef.current?.scrollIntoView({ behavior: "auto" });
+      }
+    }
+  }, [conversation.id, conversation.turns.length]);
+
+  // スペーサー高さの実測（FB-1対応、ラウンド2）。必要量は「最新のuserターンの
+  // コンテンツ内上端位置 + mainのclientHeight − スペーサーを除いたコンテンツ高さ」
+  // で、これだけあれば最大スクロール位置がちょうどuserターンの上端になる。
+  // 必要量はスペーサー自身の高さに依存しない量だけから決まる（userターンは
+  // スペーサーより前にあり、コンテンツ高さからはスペーサー分を差し引く）ため、
+  // 同じレイアウトで何度測っても同じ値になり、計測→高さ反映→再計測のループに
+  // なることはない。値が1px超変わったときだけstateを更新するガードもそのため。
+  // 「スペーサーを除いたコンテンツ高さ」は scrollHeight から引いて求めると、
+  // コンテンツが main より短いときに scrollHeight が clientHeight へクランプ
+  // されて過大になり、必要量が過小になる（ラウンド3で判明：小さい画面から
+  // 大きい画面へ戻した直後はコンテンツが画面より短く、再計測がアンカー位置まで
+  // 届かない高さで止まった）。スペーサーの直前にある scrollAnchorRef の下端は
+  // 矩形実測でクランプの影響を受けないため、そこへ「直後のgap + mainの下
+  // padding」を足したものをコンテンツ高さとする（scrollHeight の内訳と一致
+  // することを実測で確認済み）。取得できない場合だけ scrollHeight 方式へ戻す。
+  const measureAnchorSpacer = useCallback(() => {
+    const spacerEl = anchorSpacerRef.current;
+    const userEl = latestUserTurnElRef.current;
+    if (!spacerEl || !userEl) return;
+    const mainEl = spacerEl.closest("main");
+    if (!mainEl) return;
+    const mainRect = mainEl.getBoundingClientRect();
+    const userTopInContent = userEl.getBoundingClientRect().top - mainRect.top + mainEl.scrollTop;
+    const anchorEl = scrollAnchorRef.current;
+    let contentWithoutSpacer: number | null = null;
+    if (anchorEl) {
+      const mainStyle = getComputedStyle(mainEl);
+      const rowGap = parseFloat(mainStyle.rowGap);
+      const paddingBottom = parseFloat(mainStyle.paddingBottom);
+      if (Number.isFinite(rowGap) && Number.isFinite(paddingBottom)) {
+        const anchorBottom = anchorEl.getBoundingClientRect().bottom - mainRect.top + mainEl.scrollTop;
+        contentWithoutSpacer = anchorBottom + rowGap + paddingBottom;
+      }
+    }
+    if (contentWithoutSpacer === null) {
+      contentWithoutSpacer = mainEl.scrollHeight - spacerEl.offsetHeight;
+    }
+    const needed = Math.max(0, Math.round(userTopInContent + mainEl.clientHeight - contentWithoutSpacer));
+    anchorSpacerNeededRef.current = needed;
+    setAnchorSpacerHeight((prev) => (prev !== null && Math.abs(prev - needed) <= 1 ? prev : needed));
+  }, []);
+
+  // 返答（streamingText・後続ターン）が伸びるたびに再計測され、必要量は縮んでいく。
+  // busyも依存に入れる：生成完了でbusyが落ちると「会話をコピー」行（!busy条件）が
+  // ターンの下に現れてコンテンツ高さが変わるため、完了直後にも再計測が要る。
+  useLayoutEffect(() => {
+    if (!anchorSpacerActive) return;
+    measureAnchorSpacer();
+  }, [anchorSpacerActive, conversation.id, conversation.turns.length, streamingText, busy, measureAnchorSpacer]);
+
+  // サイズ変更時の再計測（Codex P2対応、ラウンド3）。上のeffectの依存値は、短い
+  // 返答のあとで複数行の下書きを入力する（ChatInputは別コンポーネントで、textarea
+  // の拡張では親は再描画されない）・端末回転・ウィンドウリサイズでは変わらない。
+  // その場合 main の clientHeight や本文の折り返しだけが変わり、スペーサーは古い
+  // 固定px値のまま残って、入力欄が拡張して main が縮んだ分だけ終了リンクの下を
+  // 再び余分にスクロールできた（FB-1の再発）。スペーサーが有効な間は main と
+  // その子要素（スペーサー自身を除く）を ResizeObserver で監視し、サイズ変化で
+  // 再計測する。スペーサー自身は監視しない：スペーサーの高さは main の
+  // border-box を変えず、子要素の高さもスペーサーに依存しないため、高さ反映が
+  // Observer を再発火させるループにはならない（必要量自体もスペーサー高さに
+  // 依存しない。上の計測コメント参照）。再計測でスペーサーが縮んだときの
+  // スクロール位置はブラウザの自然なクランプに任せ、配置effectは再実行しない
+  // （送信直後の配置フローに影響させない）。スマホのキーボード表示/非表示も
+  // main のサイズ変化としてここで拾われる想定（実機確認事項）。
+  useEffect(() => {
+    if (!anchorSpacerActive) return;
+    if (typeof ResizeObserver === "undefined") return;
+    const spacerEl = anchorSpacerRef.current;
+    const mainEl = spacerEl?.closest("main");
+    if (!spacerEl || !mainEl) return;
+    const observer = new ResizeObserver(() => {
+      measureAnchorSpacer();
+    });
+    observer.observe(mainEl);
+    for (const child of Array.from(mainEl.children)) {
+      if (child !== spacerEl) observer.observe(child);
+    }
+    return () => observer.disconnect();
+  }, [anchorSpacerActive, conversation.id, conversation.turns.length, measureAnchorSpacer]);
+
+  // 送信時のアンカー配置（スペーサー込みのDOMが描画された後に実行する）。
+  // anchorSpacerActive が true になってからでないと、scrollIntoView の時点で
+  // スペーサー分のスクロール量が無く、最初の送信で上端へ寄せきれない。
+  // スペーサーが既に有効な会話での2回目以降の送信では、turns.length の変化で
+  // このeffectが走り、スペーサーは既にDOMにあるためそのまま配置できる。
+  // 配置済みの合図（anchorPendingRef）は、現在のDOMのスペーサー高さが必要量に
+  // 足りているときだけ下ろす。初回送信ではフォールバック高さの描画→実測高さの
+  // 反映が別コミットになるため、実測が反映された再実行で寄せきる（ラウンド2）。
+  useEffect(() => {
+    if (!anchorPendingRef.current || !anchorSpacerActive) return;
+    latestUserTurnElRef.current?.scrollIntoView({ behavior: "auto", block: "start" });
+    const spacerHeight = anchorSpacerRef.current?.offsetHeight ?? 0;
+    if (spacerHeight >= anchorSpacerNeededRef.current - 1) {
+      anchorPendingRef.current = false;
+    }
+  }, [anchorSpacerActive, anchorSpacerHeight, conversation.id, conversation.turns.length]);
 
   /*
     メインチャット入力欄の自動リサイズ処理（旧: `[input]`依存のuseEffect、
@@ -5047,6 +5219,10 @@ export default function ChatScreen() {
     // もう一度試すときは、記録済みの発言をそのまま使う（発言を追加しない）。
     const providerRecorded = withChatProvider(baseConversation, chatProvider);
     let updated = retryTurns ? providerRecorded : appendTurn(providerRecorded, userTurn);
+    // アンカー方式（上記の配置effect参照）：新しい発言を追加した送信だけを対象にし、
+    // 次の描画でこのuserターンをmain上端へ寄せる。「もう一度試す」は発言を追加しない
+    // ため対象外（画面は動かさない）。
+    if (!retryTurns) anchorPendingRef.current = true;
     setConversation(updated);
     latestConversationRef.current = updated;
     const saveConversationFile = (target: Conversation) =>
@@ -5709,6 +5885,9 @@ export default function ChatScreen() {
     return <LaunchTreeScreen signals={launchTreeSignals} onProceed={() => setShowLaunchTree(false)} />;
   }
 
+  // アンカー方式：最新のuserターンの位置（描画時にrefを付けるためだけに使う）。
+  const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
+
   return (
     <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       {/*
@@ -5834,9 +6013,12 @@ export default function ChatScreen() {
       {/*
         会話中のコンパクトなヘッダー（ホームボタン）。スクロール領域（main）の外のshrink-0の行なので、会話本文や入力欄に重ならない。
         動作はロゴタップと同じhandleGoToTop（今の会話を区切って保存し、トップへ画面遷移。リロードしない・下書きは捨てる）。
-        履歴ボタン（画面下部の左）とは離して置く。
-        - スマホ：会話中はロゴを出さず、左上に「家のアイコン＋ホーム」を常に出す（スクロール位置に関係なく押せる）。上端はセーフエリアの分だけ下げる。
-        - PC：ロゴを従来どおり出し、ロゴが見えている間はロゴ自体がホームへの導線。ロゴが画面外にある間だけこのボタンを出す（両方は同時に出ない）。
+        - スマホ：このヘッダーのボタンは出さない（UI修正 2026-12-02）。ホームは下部ナビの
+          先頭に移した（親指の届く下部に置く、という利用者の要望）。ヘッダー行自体は
+          残す：行を消すと main の上余白とセーフエリア分の pt が変わり、入口画面や
+          ロゴ位置に影響するため、ボタンだけを hidden（sm:flex）で隠し、行の高さと
+          余白は従来どおりに保つ。
+        - PC：従来どおり。ロゴを出し、ロゴが見えている間はロゴ自体がホームへの導線。ロゴが画面外にある間だけこのボタンを出す（両方は同時に出ない）。
           行の高さ（h-8）は会話中のmainの上余白（従来のpt-8）の代わりなので、ロゴの位置は変わらず、ボタンの表示・非表示でレイアウトも動かない。
       */}
       {!showEntryScreen && (
@@ -5847,7 +6029,7 @@ export default function ChatScreen() {
             aria-label="ホームへ戻る"
             tabIndex={logoVisible ? -1 : 0}
             aria-hidden={logoVisible}
-            className={`flex h-11 items-center gap-1.5 rounded-full px-3 text-sm text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 sm:h-8 sm:text-xs ${
+            className={`hidden h-11 items-center gap-1.5 rounded-full px-3 text-sm text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 sm:flex sm:h-8 sm:text-xs ${
               logoVisible ? "pointer-events-none opacity-0" : "opacity-100"
             }`}
           >
@@ -5871,7 +6053,7 @@ export default function ChatScreen() {
           自体を変更せずmain内部へ移動したことによる自然な帰結であり、意図的な調整。
           ロゴ画像自体（img・button）のクラスは一切変更していない。
         */}
-        {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへはヘッダーのボタンで戻る）。トップ画面とPCは従来どおり */}
+        {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへは下部ナビのボタンで戻る）。トップ画面とPCは従来どおり */}
         <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "flex" : "hidden sm:flex"}`}>
           <button
             type="button"
@@ -6083,7 +6265,11 @@ export default function ChatScreen() {
             </div>
 
             {conversation.turns.map((turn, index) => (
-              <div key={index}>
+              <div
+                key={index}
+                ref={index === lastUserTurnIndex ? (el) => { latestUserTurnElRef.current = el; } : undefined}
+                className={index === lastUserTurnIndex ? "scroll-mt-2" : undefined}
+              >
                 {conversation.realtimeDiary && (() => {
                   const label = diaryTimeLabelAt(conversation.turns, index, conversation.realtimeDiary.date);
                   return label && <p data-testid="diary-time" className="pb-2 text-center text-xs text-stone-400 dark:text-stone-500">{label}</p>;
@@ -6375,6 +6561,26 @@ export default function ChatScreen() {
         <div ref={scrollAnchorRef} />
 
         {/*
+          アンカー方式のスペーサー（配置effectのコメント参照）。オーバーレイより前
+          （scrollAnchorRef の直後）に置く。オーバーレイを main の最後にすることで、
+          スペーサー込みでもオーバーレイの自然位置が内容の末端になり、sticky bottom-0
+          が末尾までスクロールしても入力欄との境界に留まる（後ろに置いたままだと、
+          スペーサー分だけさらにスクロールでき、オーバーレイが内容と一緒に上へ移動
+          して main の途中に背景色の帯が出る。Codex P2-2 対応、ラウンド1）。
+          高さは実測の必要量（anchorSpacerHeight、計測effect参照）。未計測の初回
+          描画だけ従来の calc(100dvh - 18rem) をフォールバックに使う（FB-1対応、
+          ラウンド2）。実測後は必要最小限になり、長い返答では0になるため、終了
+          リンクの下に余分な空白はスクロールできない。
+          scrollAnchorRef とスペーサーの間の gap-6（24px）は残り、スクロール量が
+          わずかに増えるだけ（アンカー配置の余白としては無害）。
+          スペーサーは有効時のみ描画され、初期表示では無効なため、履歴を開いた
+          直後の見え方にも影響しない（配置effectが会話の切り替え時に無効化する）。
+        */}
+        {anchorSpacerActive && (
+          <div ref={anchorSpacerRef} aria-hidden="true" className="shrink-0" style={{ height: anchorSpacerHeight !== null ? `${anchorSpacerHeight}px` : "max(0px, calc(100dvh - 18rem))" }} />
+        )}
+
+        {/*
           スマホでは、会話本文が下部の入力UIに近づいたときに、境界で唐突に切れるのではなく
           下方向へ徐々に背景へ溶け、その先は完全に不透明な背景色で覆われるようにするための
           装飾オーバーレイ。「グラデーションで薄くする層」と「完全不透明で覆う層」を分離した
@@ -6385,9 +6591,12 @@ export default function ChatScreen() {
           外側：sticky bottom-0のゼロ高さ（h-0）要素。stickyなのでスクロールしても常に
           mainのcontent box下端（＝padding-bottomの内側、main pb-12の始まる位置）に
           留まる基準点になる。h-0のため、それ自体はscrollHeightに高さを追加しない。
-          ただしflex-colの子である以上、直前の要素（scrollAnchorRef）との間にgap-6
-          （24px）が自動的に入ってしまうため、-mt-6でちょうど打ち消し、scrollHeight・
-          maxScrollTopへの影響を実質ゼロにする。
+          ただしflex-colの子である以上、直前の要素（通常はscrollAnchorRef、アンカーの
+          スペーサー有効時はスペーサー）との間にgap-6（24px）が自動的に入ってしまうため、
+          -mt-6でちょうど打ち消し、scrollHeight・maxScrollTopへの影響を実質ゼロにする。
+          この要素が main の最後の子であることが前提（スペーサーを後ろに置くと、末尾まで
+          スクロールしたときに基準点が内容と一緒に上へ移動してしまう。ラウンド1で
+          スペーサーをこの要素より前に移した）。
           （外側のbottomをbottom-0以外の値にする、つまりcontent box下端より外側で
           stickyさせようとすると、最大スクロール時にscrollAnchorRefの自然なフロー位置
           そのものがcontent box下端に来てしまい、その位置がstickyの固定先より内側に
@@ -6437,6 +6646,7 @@ export default function ChatScreen() {
             className="pointer-events-none absolute inset-x-0 -bottom-6 h-[72px] bg-gradient-to-t from-[var(--background)] to-transparent"
           />
         </div>
+
       </main>
 
       {/*
@@ -6593,9 +6803,29 @@ export default function ChatScreen() {
         入力欄の中にあったが、スマホと同じ位置・順序に揃えた（機能は従来どおり：履歴＝これまでの記憶、
         ＋＝読み込む、設定）。flex-colの通常フロー内に置いているため、会話本文や入力欄には重ならない。
         PCのAI・保存先の表示は、ボタン行の下の1行にまとめた。
+        UI修正（2026-12-02）：スマホでは先頭に「ホーム」を追加した（会話中のみ表示、
+        入口画面では出さない）。従来スマホのホームは上部ヘッダーにあったが、親指の
+        届く下部に置くという利用者の要望による。PCは従来どおりロゴ／ヘッダーの
+        ホーム導線を使うため、sm以上では出さない。handlerはヘッダーと同じ
+        handleGoToTop（新しい処理・stateは追加しない）。
+        実機フィードバック（FB-2、ラウンド2）：スマホでは4つを均等に並べず、
+        ホームだけを行の左端（absolute left-0）に離し、中央の3つ（履歴・＋・設定）
+        は従来どおり中央寄せのグループとしてまとめる。行を relative w-full にし、
+        ホームをフローから外すことで、中央グループの位置はホームの有無で動かない。
+        PC（sm以上）はホームが sm:hidden のため見た目・配置は従来どおり。
       */}
       <nav aria-label="メインナビゲーション" className="mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500">
-        <div className="-mt-3 -mb-2 flex items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
+        <div className="relative -mt-3 -mb-2 flex w-full items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
+          {!showEntryScreen && (
+            <button
+              type="button"
+              onClick={handleGoToTop}
+              aria-label="ホームへ戻る"
+              className="absolute top-1/2 left-0 flex h-11 min-w-11 shrink-0 -translate-y-1/2 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden"
+            >
+              <HomeIcon />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setHistoryOpen(true)}

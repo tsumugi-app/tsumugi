@@ -113,19 +113,25 @@ export default function ImportPanel({
     }
   }
 
+  // スクロール構造は SettingsPanel と同じ（UI修正 2026-12-02）：見出し行を固定し、
+  // 本体を画面全幅のスクロール領域にする。以前は中央カラムの箱だけがスクロールし、
+  // PCでスクロールバーの位置とホイールの効く範囲がおかしかった。なお旧構造では
+  // 内容が短いとき縦中央に寄っていたが、新構造では上寄せになる（メニュー表示時の
+  // 見え方が少し変わる。スクロール可能な構造を優先した）。
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
-      <div className="flex max-h-[85dvh] w-full max-w-md flex-col gap-6 overflow-y-auto">
-        <div className="flex items-center justify-between">
-          <p className="text-lg text-stone-800 dark:text-stone-100">Import</p>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-          >
-            閉じる
-          </button>
-        </div>
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">Import</p>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
+        >
+          閉じる
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto flex w-full max-w-md flex-col gap-6">
 
         {view === "menu" && (
           <div className="flex flex-col gap-3">
@@ -228,6 +234,7 @@ export default function ImportPanel({
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );
