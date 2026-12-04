@@ -363,7 +363,7 @@ export class CaptureRequestError extends Error {
   constructor(public readonly status: number) { super(`capture request failed with status ${status}`); this.name = "CaptureRequestError"; }
 }
 
-type ExtractionResult = { memories: ExtractedMemory[]; diagnostics?: CaptureDiagnostics; /** the AI that made them */ aiProvider?: string };
+type ExtractionResult = { memories: ExtractedMemory[]; diagnostics?: CaptureDiagnostics; /** the AI that made them */ aiProvider?: string; /** サーバー側の門の集計（診断オプトイン時のみサーバーが返す。件数と理由だけ） */ serverProfile?: { proposed: number; dropped: Partial<Record<ProfileDropReason, number>> } };
 
 async function extractMemories(
   persona: Persona,
@@ -424,7 +424,13 @@ async function extractMemories(
     d && typeof d.proposed === "number" && typeof d.accepted === "number"
       ? { proposed: d.proposed, accepted: d.accepted, dropped: typeof d.dropped === "number" ? d.dropped : 0 }
       : undefined;
-  return { memories: data.memories ?? [], diagnostics, aiProvider };
+  // サーバー側の門の集計は、診断（captureDebug）に含まれるときだけ拾う。形が想定外なら観測なし（従来どおり）。
+  const serverProfileRaw = data.captureDebug?.profile;
+  const serverProfile =
+    serverProfileRaw && typeof serverProfileRaw.proposed === "number" && serverProfileRaw.dropped && typeof serverProfileRaw.dropped === "object"
+      ? { proposed: serverProfileRaw.proposed, dropped: Object.fromEntries(Object.entries(serverProfileRaw.dropped).filter(([, v]) => typeof v === "number")) as Partial<Record<ProfileDropReason, number>> }
+      : undefined;
+  return { memories: data.memories ?? [], diagnostics, aiProvider, ...(serverProfile ? { serverProfile } : {}) };
 }
 
 /** Capture が検出した、本人の保存拒否（「覚えないで」等）から作る意思記録の入力。永続化は呼び出し元の責務。 */
@@ -582,6 +588,10 @@ async function captureConversationImpl(
   // 観測用（デバッグ記録にだけ使う集計。claim の本文・quote は集めない）
   const profileGateDropped: Partial<Record<ProfileDropReason, number>> = {};
   let profileWillBlocked = 0;
+  // 観測用：この Capture で新たに受理した claim の id と、そのうち同じ会話の保存拒否で外れた件数。
+  // 拒否の解決はデバッグ記録より後に走るため、受理件数の確定はそちらに合わせる（下の記録箇所を参照）。
+  const profileAcceptedClaimIds = new Set<string>();
+  let profileRefusalRemoved = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
@@ -598,10 +608,14 @@ async function captureConversationImpl(
     }
     const claims = draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
     // 本人の意思（保存拒否・撤回）：一致する claim は保存しない（読み取り時適用と合わせて二重に守る）
-    if (profileWillRecords.length === 0) return claims;
+    if (profileWillRecords.length === 0) {
+      for (const c of claims) profileAcceptedClaimIds.add(c.id);
+      return claims;
+    }
     const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c, profileWillGroupContext));
     profileWillBlocked += claims.length - kept.length;
     profileAccepted -= claims.length - kept.length;
+    for (const c of kept) profileAcceptedClaimIds.add(c.id);
     return kept;
   }
 
@@ -777,13 +791,6 @@ async function captureConversationImpl(
     }
   }
 
-  // 診断（?debugLog=1）のときだけ：門の落ち理由の内訳と、意思で止めた件数を Capture デバッグ記録の Profile 節へ残す。
-  // 記録するのは件数と理由だけ（claim の本文・quote は残さない）。デバッグ無効時は observeCapture が何もしない。
-  if (profileProposed > 0) {
-    observeCapture(debugId, (e) => {
-      e.profile = { proposed: profileProposed, accepted: profileAccepted, gateDropped: { ...profileGateDropped }, willBlocked: profileWillBlocked };
-    });
-  }
   // 品質の観測用（件数のみ。会話・claimの内容は含めない）
   if (profileProposed > 0) logTimingEvent("Capture profileClaims", { proposed: profileProposed, accepted: profileAccepted });
   // 品質の観測用（件数のみ。会話・mention内容は含めない）
@@ -842,9 +849,24 @@ async function captureConversationImpl(
       const mo = memoryObjects[i];
       if (!mo.profileClaims || mo.profileClaims.length === 0) continue;
       const filtered = mo.profileClaims.filter((c) => keptIds.has(c.id));
-      if (filtered.length !== mo.profileClaims.length) memoryObjects[i] = { ...mo, profileClaims: filtered };
+      if (filtered.length !== mo.profileClaims.length) {
+        // 観測用：この拒否で外れた分のうち、この Capture で新たに受理した claim だけを数える（既存 claim の取り下げは受理件数に含めない）
+        profileRefusalRemoved += mo.profileClaims.filter((c) => !keptIds.has(c.id) && profileAcceptedClaimIds.has(c.id)).length;
+        memoryObjects[i] = { ...mo, profileClaims: filtered };
+      }
     }
     for (const input of inputs) profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });
+  }
+
+  // 診断（?debugLog=1）のときだけ：門の落ち理由の内訳と、意思で止めた件数を Capture デバッグ記録の Profile 節へ残す。
+  // 記録するのは件数と理由だけ（claim の本文・quote は残さない）。デバッグ無効時は observeCapture が何もしない。
+  // 同じ会話の保存拒否（上の解決）まで確定してから書く：拒否で外れた新規 claim は受理に数えず、意思で止めた件数に数える。
+  // サーバー側の門で全て落ちた場合はクライアントに候補が届かないため、サーバーの集計だけでも節を残す。
+  const serverProfile = extraction.serverProfile;
+  if (profileProposed > 0 || (serverProfile !== undefined && serverProfile.proposed > 0)) {
+    observeCapture(debugId, (e) => {
+      e.profile = { proposed: profileProposed, accepted: profileAccepted - profileRefusalRemoved, gateDropped: { ...profileGateDropped }, willBlocked: profileWillBlocked + profileRefusalRemoved, ...(serverProfile ? { serverProposed: serverProfile.proposed, serverGateDropped: { ...serverProfile.dropped } } : {}) };
+    });
   }
 
   bindCaptureDebug(debugId, updatedConversation, memoryObjects);
