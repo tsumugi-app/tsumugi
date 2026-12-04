@@ -745,6 +745,21 @@ test("refusal notice: 対象が言葉だけでは特定できない拒否は tar
   assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], true), { status: "target-unclear" });
 });
 
+test("refusal notice: 状態は直近の拒否で判定する（前の拒否の対象が後の曖昧な拒否に効かない）", () => {
+  const identifiableFirst = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "それとは別のことだけど、それは覚えないで" },
+  ];
+  assert.deepEqual(detectRefusalNotice(identifiableFirst, true), { status: "target-unclear" });
+  const ambiguousFirst = [
+    { role: "user", content: "それは覚えないで" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "やっぱり子どものことは覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(ambiguousFirst, true), { status: "recordable" });
+});
+
 test("refusal notice: 意思記録が読み取れない場合は will-unavailable（前提は倒れるが記録は約束できない）", () => {
   assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どものことは覚えないでほしい" }], false), { status: "will-unavailable" });
   assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], false), { status: "will-unavailable" });

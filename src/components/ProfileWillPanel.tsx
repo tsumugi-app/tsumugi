@@ -61,7 +61,7 @@ export function ProfileWillPanel() {
       <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
       <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
         前提は、以前の会話であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。
-        会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。完全に消すには、その会話の記録を削除してください。
+        会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
       </p>
 
       {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}

@@ -540,6 +540,10 @@ test("refusal notice: a refusal in this conversation reaches the prompt as a sco
       assert.deepEqual(unclear.refusalNotice, { status: "target-unclear" });
       const unavailable = await asm.assembleChatContext(input, { ...sources, loadProfileWill: async () => null }, f);
       assert.deepEqual(unavailable.refusalNotice, { status: "will-unavailable" });
+      const up = await prompt(bodyOf(c.persona, refusalTurns, asm.chatContextRequestFields(unavailable, { contextDedupe: false })));
+      assert.ok(up.systemInstruction.includes("この応答では前提を使わない側に倒れている"), "the unavailable status withholds this turn's premises");
+      assert.ok(up.systemInstruction.includes("この会話の前提が保存されないことまでは約束できない"), "the unavailable status leaves the conversation-end saving to Capture's own read");
+      assert.ok(!up.systemInstruction.includes("この会話から前提は保存されない側に倒れている"), "the unavailable status never assures the whole conversation's saving");
       const noLoader = await asm.assembleChatContext(input, sources, f);
       assert.deepEqual(noLoader.refusalNotice, { status: "will-unavailable" }, "without a will reader the recording is never promised");
     } finally {
@@ -554,4 +558,11 @@ test("refusal notice: a refusal in this conversation reaches the prompt as a sco
   } finally {
     mock.timers.reset();
   }
+});
+
+test("settings copy: the will panel states the same deletion scope as the refusal section", () => {
+  const panel = fs.readFileSync(path.join(ROOT, "../src/components/ProfileWillPanel.tsx"), "utf8");
+  assert.ok(!panel.includes("完全に消すには"), "the panel never claims that deleting the record erases the topic completely");
+  assert.ok(panel.includes("そこから作られた記憶・前提は消えます"), "the panel states what deleting the record removes");
+  assert.ok(panel.includes("別の会話で触れた同じ話題"), "the panel states what deleting the record does not remove");
 });

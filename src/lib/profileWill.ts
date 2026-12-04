@@ -352,12 +352,15 @@ export interface RefusalNotice {
  * 保証範囲を超えて約束しないために使う。Capture の検出と同じマーカー・同じ単独解決
  * （deriveStandaloneRefusals）で判定する純粋関数。実際に記録が作られたかどうかは、
  * 会話終了時の Capture と永続化が終わるまで確定しないため、ここでは見込みだけを返す：
- * - recordable：拒否を検出し、対象が話題語から特定でき、意思記録も読み取れている。
+ * - recordable：直近の拒否の発話について、対象が話題語から特定でき、意思記録も読み取れている。
  *   会話終了時の Capture で意思記録の入力が作られる見込み。
- * - target-unclear：拒否は検出したが、対象が言葉だけでは特定できない。Capture の claim 照合で
- *   解決される可能性はあるが、この時点では記録を約束できない。
- * - will-unavailable：意思記録が読み取れなかった。この会話の前提は保存しない側に倒れるが、
- *   拒否そのものが記録として残ることは約束できない。
+ * - target-unclear：直近の拒否は検出したが、対象がその発話の言葉だけでは特定できない。Capture の
+ *   claim 照合で解決される可能性はあるが、この時点では記録を約束できない。
+ * - will-unavailable：意思記録が読み取れなかった。この応答では前提を使わない側に倒れるが、
+ *   会話終了時の保存はその時点の読み取り結果で決まるため、この会話の前提が保存されないこと
+ *   までは言えない。拒否そのものが記録として残ることも約束できない。
+ * 状態は「応答が答える直近の拒否」について判定する：前に特定できた拒否があっても、直近の
+ * 拒否の対象が特定できなければ、その見込みで recordable にはしない（逆も同じ）。
  * 拒否が無ければ null。
  */
 export function detectRefusalNotice(
@@ -367,7 +370,10 @@ export function detectRefusalNotice(
   const refusalTexts = turns.filter((t) => t.role === "user" && REFUSAL_MARKER.test(t.content)).map((t) => t.content);
   if (refusalTexts.length === 0) return null;
   if (!willReadable) return { status: "will-unavailable" };
-  return { status: deriveStandaloneRefusals(refusalTexts).length > 0 ? "recordable" : "target-unclear" };
+  // 状態は直近の拒否について判定する。会話全体で解決すると、前に特定できた拒否の対象が、
+  // 直近の曖昧な拒否にも「特定できた」見込みを与えてしまう。
+  const latest = refusalTexts[refusalTexts.length - 1];
+  return { status: deriveStandaloneRefusals([latest]).length > 0 ? "recordable" : "target-unclear" };
 }
 
 export interface CaptureRefusalTurn {
