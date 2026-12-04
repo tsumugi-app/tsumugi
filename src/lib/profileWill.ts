@@ -1,0 +1,361 @@
+/**
+ * Personal Profile 本人の意思の管理（純粋な規則。保存先には触らない）。
+ *
+ * 意思の種類を区別する：
+ * - refuse-profile：Profileへ保存しない（会話記録そのものは残る）
+ * - refuse-use：保存はされているが、今後の会話の前提として使わない
+ * - retract：過去の事実の撤回（再抽出でも復活させない。再許可で解除できる）
+ *
+ * 記録は Memory の外に置き、読み取り時（Capture の保存前・facts 計算時）に適用する。
+ * そのため、古いデータを復元しても、現在の意思で再び濾過され、拒否が巻き戻らない。
+ * 記録に残すのは slot と照合用の anchor 断片だけで、拒否された内容の文面（statement・quote）は保持しない。
+ *
+ * 正直な範囲：refuse-profile / refuse-use は前提レイヤー（Profile）の意思であり、
+ * 会話記録の本文を読む通常の Retrieval 等の経路までは止めない。完全に消せるのは
+ * 記録そのものを残さない場合と、保存済み情報の削除だけである。
+ */
+
+// slot の統合判定だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
+import { slotsMergeTogether } from "./profile";
+
+export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract";
+
+export interface ProfileWillRecord {
+  id: string;
+  kind: ProfileWillKind;
+  /** 照合の主軸（例："household:child"）。 */
+  slot?: string;
+  category?: string;
+  /** 照合用の正規化キー断片のみ（文面は保持しない）。 */
+  anchorTerms: string[];
+  createdAt: string;
+  updatedAt: string;
+  sourceConversationId?: string;
+  status: "active" | "released" | "removed";
+  releasedAt?: string;
+}
+
+export interface ProfileWillState {
+  version: 1;
+  records: ProfileWillRecord[];
+}
+
+export function emptyProfileWillState(): ProfileWillState {
+  return { version: 1, records: [] };
+}
+
+const KINDS: readonly string[] = ["refuse-profile", "refuse-use", "retract"];
+
+/** 保存された状態を読む（fail-soft：壊れた記録は捨て、全体は落とさない）。 */
+export function parseProfileWillState(raw: unknown): ProfileWillState {
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return emptyProfileWillState();
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return emptyProfileWillState();
+  const list = (value as { records?: unknown }).records;
+  if (!Array.isArray(list)) return emptyProfileWillState();
+  const records: ProfileWillRecord[] = [];
+  for (const item of list) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    if (typeof r.id !== "string" || !r.id) continue;
+    if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) continue;
+    if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") continue;
+    if (r.status !== "active" && r.status !== "released" && r.status !== "removed") continue;
+    records.push({
+      id: r.id,
+      kind: r.kind as ProfileWillKind,
+      ...(typeof r.slot === "string" && r.slot ? { slot: r.slot } : {}),
+      ...(typeof r.category === "string" && r.category ? { category: r.category } : {}),
+      anchorTerms: Array.isArray(r.anchorTerms) ? r.anchorTerms.filter((t): t is string => typeof t === "string" && t.length > 0).slice(0, 8) : [],
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
+      status: r.status,
+      ...(typeof r.releasedAt === "string" && r.releasedAt ? { releasedAt: r.releasedAt } : {}),
+    });
+  }
+  return { version: 1, records };
+}
+
+/**
+ * 厳密な読み取り（fail-closed）：保存された値が「存在するのに読めない」場合は null を返す。
+ * 意思の適用側（前提の配送・Capture の保存判定）は、読めないことを「記録なし」と取り違えて
+ * 拒否されていた前提を復活させてはならないため、こちらを使う。値が無い（未保存）場合は空の状態。
+ * 個別の記録の欠けは parseProfileWillState と同じく捨てる（全体の形が壊れた場合だけ null）。
+ */
+/**
+ * Vault 側の意思ファイル読み取りで、「ファイルが無い」エラーかどうかを判定する。
+ * 無い場合は「記録なし」として扱ってよいが、読み取り自体の失敗（権限・I/O 等）は
+ * 「記録なし」と取り違えてはならない（同期が空として上書きし、拒否を消してしまう）。
+ */
+export function isProfileWillMissingFileError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "NotFoundError";
+}
+
+export function parseProfileWillStateStrict(raw: unknown): ProfileWillState | null {
+  if (raw === null || raw === undefined || raw === "") return emptyProfileWillState();
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  if (!Array.isArray((value as { records?: unknown }).records)) return null;
+  return parseProfileWillState(value);
+}
+
+export function serializeProfileWillState(state: ProfileWillState): string {
+  return JSON.stringify({ version: 1, records: state.records });
+}
+
+// 照合（anchor の類似度は、このモジュール内で完結させる）
+function normalizeForMatch(s: string): string {
+  return s.normalize("NFKC").replace(/\s+/g, "");
+}
+function bigrams(s: string): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i + 2 <= s.length; i++) out.add(s.slice(i, i + 2));
+  return out;
+}
+function textSimilarity(a: string, b: string): number {
+  const sa = bigrams(a);
+  const sb = bigrams(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let common = 0;
+  for (const g of sa) if (sb.has(g)) common++;
+  return common / Math.min(sa.size, sb.size);
+}
+
+export interface WillMatchTarget {
+  slot: string;
+  category: string;
+  statement: string;
+  value?: string;
+  key?: string;
+}
+
+/**
+ * claim が意思記録に一致するか。slot 一致を主軸に、anchor 断片との一致（カテゴリを跨ぐ再抽出にも効く）も見る。
+ * 多値カテゴリでは、computeProfileFacts が表記ゆれで統合する slot 同士も一致とみなす
+ * （slotsMergeTogether を共有）。統合される前提には意思が届き、統合されない別の前提には届かない。
+ * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
+ */
+export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
+  if (record.status !== "active") return false;
+  if (record.slot && record.slot === target.slot) return true;
+  if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
+  const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+  for (const term of record.anchorTerms) {
+    const t = normalizeForMatch(term);
+    if (t.length >= 2 && (targetText.includes(t) || textSimilarity(t, targetText) >= 0.6)) return true;
+  }
+  return false;
+}
+
+function matchesAny(records: readonly ProfileWillRecord[], kinds: readonly ProfileWillKind[], target: WillMatchTarget): boolean {
+  return records.some((r) => kinds.includes(r.kind) && willMatchesTarget(r, target));
+}
+
+/** Capture の保存前：保存拒否・撤回に一致する draft は保存しない。 */
+export function draftBlockedByWill(records: readonly ProfileWillRecord[], draft: WillMatchTarget): boolean {
+  return matchesAny(records, ["refuse-profile", "retract"], draft);
+}
+
+/** facts 計算時：利用拒否・保存拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。
+ * 保存拒否は「これから保存しない」だけでなく、拒否より前に保存されていた claim が前提として
+ * 使い続けられることも防ぐ（本人が「覚えないで」と言った事実を前提に出し続けるのは拒否の趣旨に反する）。 */
+export function applyWillToClaims<T extends WillMatchTarget>(claims: readonly T[], records: readonly ProfileWillRecord[]): T[] {
+  if (records.length === 0) return [...claims];
+  return claims.filter((c) => !matchesAny(records, ["refuse-use", "refuse-profile", "retract"], c));
+}
+
+/**
+ * 拒否の意思の認識は、事実の抽出と分離する（2026-11-30 の実機確認で判明した穴への対応）。
+ * 「覚えないで」と言われた会話で、抽出がその事実の claim を作らなかった場合でも、拒否そのものは保持する。
+ * そのために、拒否の発話から「話題の語」だけを取り出して記録の入力を作る。ここで保存するのは
+ * 一般的な話題語（子ども・妻・住所など）だけで、本人が覚えてほしくない事実の内容（文・引用）は保存しない。
+ * 話題語から slot が一意に決まる場合だけ slot を付け、曖昧な場合は anchor だけで照合する。
+ * 話題語が何も取れない拒否（「それは覚えないで」等、対象が特定できないもの）は記録を作らない
+ * （対象不明のまま広く効く記録は作らない。その会話で抽出された claim の変換は従来どおり効く）。
+ */
+const REFUSAL_TOPIC_LEXICON: { words: readonly string[]; slot?: string; category?: string }[] = [
+  { words: ["子ども", "子供", "息子", "娘", "双子"], slot: "household:child", category: "household" },
+  { words: ["妻", "配偶者", "旦那", "夫婦", "奥さん"], slot: "household:partner", category: "household" },
+  { words: ["父", "母", "両親"], slot: "household:parent", category: "household" },
+  { words: ["兄弟", "姉妹"], slot: "household:sibling", category: "household" },
+  { words: ["ペット", "犬", "猫"], slot: "household:pet", category: "household" },
+  { words: ["住所", "引っ越し", "引越し", "転居"], slot: "residence:primary", category: "residence" },
+  { words: ["仕事", "会社", "職業", "勤務先"], slot: "occupation:primary", category: "occupation" },
+  { words: ["病気", "通院", "入院", "持病", "介護"] },
+  { words: ["家族"] },
+  { words: ["資格", "目標"] },
+];
+
+export interface StandaloneRefusalInput {
+  kind: "refuse-profile";
+  slot?: string;
+  category?: string;
+  anchorTerms: string[];
+}
+
+/** 拒否の発話群から、claim に依存しない意思記録の入力を作る（最大3件）。 */
+export function deriveStandaloneRefusals(turnTexts: readonly string[]): StandaloneRefusalInput[] {
+  const joined = turnTexts.join("\n");
+  const out: StandaloneRefusalInput[] = [];
+  for (const entry of REFUSAL_TOPIC_LEXICON) {
+    const matched = entry.words.filter((w) => joined.includes(w));
+    if (matched.length === 0) continue;
+    out.push({
+      kind: "refuse-profile",
+      ...(entry.slot ? { slot: entry.slot } : {}),
+      ...(entry.category ? { category: entry.category } : {}),
+      anchorTerms: matched.slice(0, 4),
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+export interface CaptureRefusalTurn {
+  text: string;
+  /** この拒否の直前に本人が話した発話（「それは覚えないで」の対象を直前の文脈から特定するため）。 */
+  precedingUserText?: string;
+}
+
+export interface CaptureRefusalInput {
+  kind: "refuse-profile";
+  slot?: string;
+  category?: string;
+  anchorTerms: string[];
+}
+
+/**
+ * 1回の Capture 内での拒否の解決（純粋関数）。拒否は発話の順序に依存しない：
+ * - 拒否の発話に根拠（quote）が含まれる claim は、従来どおり記録に変換して除く。
+ * - 話題語から作る単独の記録（deriveStandaloneRefusals）も、この Capture の claim 全体に適用する。
+ *   先に事実を話し、後から「〜のことは覚えないで」と言われた場合でも、その事実は保存されない。
+ * - 「それは覚えないで」のように対象の語が無く、根拠も含まれない拒否は、直前の本人の発話に
+ *   根拠を持つ claim だけを対象とする（直前の文脈から対象が特定できる場合）。それも無ければ
+ *   本当に曖昧なものとして、記録を作らず claim も除かない。
+ * 除外は slot・anchor の照合（willMatchesTarget）で行うため、拒否と無関係な正当な前提は失われない。
+ */
+export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: string }>(
+  claims: readonly T[],
+  refusalTurns: readonly CaptureRefusalTurn[]
+): { kept: T[]; inputs: CaptureRefusalInput[] } {
+  const inputs: CaptureRefusalInput[] = [];
+  const refused = new Set<T>();
+  const pushInput = (input: CaptureRefusalInput) => {
+    if (!inputs.some((i) => i.slot === input.slot && i.anchorTerms.join("\n") === input.anchorTerms.join("\n"))) inputs.push(input);
+  };
+  const claimInput = (c: T): CaptureRefusalInput => ({
+    kind: "refuse-profile",
+    slot: c.slot,
+    category: c.category,
+    // 照合の断片は値（東京・看護師など）まで。拒否された事実の文そのものは残さない
+    // （本人が覚えてほしくない情報を、意思の記録の側に複写して保存しない）。
+    anchorTerms: [c.value].filter((x): x is string => typeof x === "string" && x.length > 0),
+  });
+  const quoteIn = (c: T, text: string) => {
+    const q = normalizeForMatch(c.quote);
+    return q.length > 0 && normalizeForMatch(text).includes(q);
+  };
+
+  // 1) 拒否の発話に根拠が含まれる claim
+  for (const c of claims) {
+    if (refusalTurns.some((t) => quoteIn(c, t.text))) {
+      refused.add(c);
+      pushInput(claimInput(c));
+    }
+  }
+  // 2) 話題語による単独の記録（claim の有無に依存しない）
+  for (const input of deriveStandaloneRefusals(refusalTurns.map((t) => t.text))) {
+    if (input.slot && inputs.some((i) => i.slot === input.slot)) continue;
+    pushInput(input);
+  }
+  // 3) 対象の語も根拠も無い拒否は、直前の本人の発話に根拠を持つ claim だけを対象とする
+  for (const t of refusalTurns) {
+    const resolvesByItself = claims.some((c) => quoteIn(c, t.text)) || deriveStandaloneRefusals([t.text]).length > 0;
+    if (resolvesByItself || !t.precedingUserText) continue;
+    for (const c of claims) {
+      if (quoteIn(c, t.precedingUserText)) {
+        refused.add(c);
+        pushInput(claimInput(c));
+      }
+    }
+  }
+  // 4) 記録の照合を、この Capture の claim 全体に適用する（先に話した事実への遅い拒否も効く）
+  const probes: ProfileWillRecord[] = inputs.map((i, idx) => ({
+    id: `capture-refusal-${idx}`,
+    kind: i.kind,
+    ...(i.slot ? { slot: i.slot } : {}),
+    ...(i.category ? { category: i.category } : {}),
+    anchorTerms: i.anchorTerms,
+    createdAt: "",
+    updatedAt: "",
+    status: "active" as const,
+  }));
+  const kept = claims.filter((c) => !refused.has(c) && !probes.some((p) => willMatchesTarget(p, c)));
+  return { kept, inputs };
+}
+
+/** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
+export function addWillRecord(
+  state: ProfileWillState,
+  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string },
+  deps: { newId: () => string; now: string }
+): { state: ProfileWillState; record: ProfileWillRecord } {
+  const probe: WillMatchTarget = { slot: input.slot ?? "", category: input.category ?? "", statement: input.anchorTerms[0] ?? "" };
+  const existing = state.records.find((r) => r.kind === input.kind && r.status === "active" && willMatchesTarget(r, probe));
+  if (existing) return { state, record: existing };
+  const record: ProfileWillRecord = {
+    id: deps.newId(),
+    kind: input.kind,
+    ...(input.slot ? { slot: input.slot } : {}),
+    ...(input.category ? { category: input.category } : {}),
+    anchorTerms: input.anchorTerms.filter((t) => t.length > 0).slice(0, 8),
+    createdAt: deps.now,
+    updatedAt: deps.now,
+    ...(input.sourceConversationId ? { sourceConversationId: input.sourceConversationId } : {}),
+    status: "active",
+  };
+  return { state: { version: 1, records: [...state.records, record] }, record };
+}
+
+/** 明示的な再許可：記録を解除する（記録自体は監査のため残し、状態だけ変える）。 */
+export function releaseWillRecord(state: ProfileWillState, id: string, now: string): ProfileWillState {
+  return {
+    version: 1,
+    records: state.records.map((r) => (r.id === id && r.status === "active" ? { ...r, status: "released" as const, releasedAt: now, updatedAt: now } : r)),
+  };
+}
+
+/** 記録そのものの削除（本人が意思記録自体を消す場合）。
+ * 物理的に消すと、Vault 側に残った写しとの統合（id ごとの和集合）で復活してしまうため、
+ * 削除も状態として残す（tombstone）。統合では新しい updatedAt の版が勝つので、削除が
+ * 保存先変更・復元・同期を越えて伝わる。照合は active だけを見るため、removed は効力を持たない。 */
+export function removeWillRecord(state: ProfileWillState, id: string, now: string): ProfileWillState {
+  return {
+    version: 1,
+    records: state.records.map((r) => (r.id === id && r.status !== "removed" ? { ...r, status: "removed" as const, updatedAt: now } : r)),
+  };
+}
+
+/** 同期・復元時の統合：id ごとの和集合で、新しい updatedAt の版を採る。解除が古い有効状態に巻き戻ることはない。 */
+export function mergeProfileWillStates(a: ProfileWillState, b: ProfileWillState): ProfileWillState {
+  const byId = new Map<string, ProfileWillRecord>();
+  for (const r of [...a.records, ...b.records]) {
+    const cur = byId.get(r.id);
+    if (!cur || r.updatedAt > cur.updatedAt) byId.set(r.id, r);
+  }
+  return { version: 1, records: [...byId.values()].sort((x, y) => (x.createdAt < y.createdAt ? -1 : 1)) };
+}

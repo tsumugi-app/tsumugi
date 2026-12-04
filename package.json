@@ -54,7 +54,8 @@
     "test:recovery-memory-diagnostic": "tsc -p tsconfig.recovery-memory-diagnostic.json && node --test .test-out/lib/recoveryMemoryDiagnostic.test.js",
     "test:correction": "tsc -p tsconfig.correction.json && node --test .test-out/lib/correction.test.js",
     "test:correction-delivery": "tsc -p tsconfig.correction-delivery.json && node --test .test-out/lib/correctionDelivery.test.js",
-    "test:vault-permission": "tsc -p tsconfig.vault-permission.json && node --test .test-out/lib/vaultPermission.test.js"
+    "test:vault-permission": "tsc -p tsconfig.vault-permission.json && node --test .test-out/lib/vaultPermission.test.js",
+    "test:profile-premise": "tsc -p tsconfig.profile-premise.json && node --test .test-out/lib/profilePremise.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",

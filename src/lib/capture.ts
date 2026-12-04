@@ -17,7 +17,8 @@ import { withVaultWorldRead } from "./vaultWorldLock";
 import { SCHEMA_VERSION } from "./types";
 import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
-import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
+import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
+import { draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -426,12 +427,23 @@ async function extractMemories(
   return { memories: data.memories ?? [], diagnostics, aiProvider };
 }
 
+/** Capture が検出した、本人の保存拒否（「覚えないで」等）から作る意思記録の入力。永続化は呼び出し元の責務。 */
+export interface ProfileWillRefusalInput {
+  kind: ProfileWillKind;
+  slot?: string;
+  category?: string;
+  anchorTerms: string[];
+  sourceConversationId?: string;
+}
+
 export interface CaptureResult {
   conversation: Conversation;
   /** 今回のCaptureで新規作成 or 更新されたMemoryのみ（既存Memoryのうち触れられなかったものは含まない）。 */
   memoryObjects: MemoryObject[];
   /** 正常0件／候補が全dropされた、を区別するための結果（呼び出し元UIの表示・statusの判断用）。 */
   outcome: CaptureOutcome;
+  /** 今回の会話で検出した保存拒否（該当 claim は保存されていない）。呼び出し元が意思記録として永続化する。 */
+  profileWillRefusals?: ProfileWillRefusalInput[];
 }
 
 /**
@@ -455,7 +467,7 @@ export interface CaptureResult {
 export async function captureConversation(
   conversation: Conversation,
   existingMemoryObjects: MemoryObject[],
-  options?: { signal?: AbortSignal; onRequestSent?: () => void } & AiRequestOptions
+  options?: { signal?: AbortSignal; onRequestSent?: () => void; profileWill?: ProfileWillRecord[]; profileWillUnavailable?: boolean } & AiRequestOptions
 ): Promise<CaptureResult> {
   const debugId = beginCaptureDebug(conversation);
   try {
@@ -464,7 +476,7 @@ export async function captureConversation(
     const ownMemoryObjects = existingMemoryObjects.filter((memory) => isSameConversation(memory.conversationId, conversation.id));
     const relatedMemoryObjects = await withVaultWorldRead(() => findRelatedMemoriesFromOtherConversations(conversation, ownMemoryObjects));
     const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedMemoryObjects, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
-    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedMemoryObjects, extraction, debugId));
+    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedMemoryObjects, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? [])));
   } catch (error) {
     observeCapture(debugId, e => { e.phase += "; capture-failed"; });
     throw error;
@@ -476,7 +488,9 @@ async function captureConversationImpl(
   existingMemoryObjectsArg: MemoryObject[],
   relatedMemoryObjects: MemoryObject[],
   extraction: ExtractionResult,
-  debugId?: string
+  debugId?: string,
+  // null は「意思記録が読み取れなかった」：Profile claim を保存しない側に倒す（fail-closed）
+  profileWillRecords: ProfileWillRecord[] | null = []
 ): Promise<CaptureResult> {
   // 契約の強制（M1の三重目の防御）：existingMemoryObjectsは「このConversation自身から既に生成済みのMemory」だけ。
   // 現在の唯一の呼び出し元は空配列を渡す（会話境界のCaptureは1回だけ）ため通常は何も除外されないが、将来の呼び出し元が
@@ -563,6 +577,7 @@ async function captureConversationImpl(
   let profileProposed = 0;
   let profileAccepted = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
+    if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
     const validated = validateProfileCandidates(item.profileClaims, {
       turns: conversation.turns,
@@ -572,7 +587,12 @@ async function captureConversationImpl(
     profileProposed += validated.proposed;
     profileAccepted += validated.drafts.length;
     profileBudget -= validated.drafts.length;
-    return draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
+    const claims = draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
+    // 本人の意思（保存拒否・撤回）：一致する claim は保存しない（読み取り時適用と合わせて二重に守る）
+    if (profileWillRecords.length === 0) return claims;
+    const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c));
+    profileAccepted -= claims.length - kept.length;
+    return kept;
   }
 
   // Person Memory v1：Profileと同じ二重検証パターン（サーバーの検証結果を、クライアントで
@@ -779,8 +799,39 @@ async function captureConversationImpl(
     updatedAt: timestamp,
   };
 
+  // 本人の保存拒否（この会話で「覚えないで」等と言われた事実）：該当 claim は保存せず、意思記録の入力として返す。
+  // 検出と解決はコードのみ（resolveCaptureRefusals）。発話の順序には依存しない：先に事実を話して
+  // 後から拒否した場合も、この Capture の保存に反映される。抽出AIの判断には依存しない。
+  const REFUSAL_MARKER = /覚えないで|覚えるな|記録しないで|保存しないで|忘れてほしい|忘れてください/;
+  const profileWillRefusals: ProfileWillRefusalInput[] = [];
+  const refusalTurnIndexes = conversation.turns
+    .map((t, i) => ({ t, i }))
+    .filter(({ t }) => t.role === "user" && REFUSAL_MARKER.test(t.content));
+  if (refusalTurnIndexes.length > 0) {
+    const refusalTurns = refusalTurnIndexes.map(({ t, i }) => {
+      let precedingUserText: string | undefined;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        if (conversation.turns[j].role === "user") {
+          precedingUserText = conversation.turns[j].content;
+          break;
+        }
+      }
+      return { text: t.content, ...(precedingUserText ? { precedingUserText } : {}) };
+    });
+    const allClaims = memoryObjects.flatMap((mo) => mo.profileClaims ?? []);
+    const { kept, inputs } = resolveCaptureRefusals(allClaims, refusalTurns);
+    const keptIds = new Set(kept.map((c) => c.id));
+    for (let i = 0; i < memoryObjects.length; i += 1) {
+      const mo = memoryObjects[i];
+      if (!mo.profileClaims || mo.profileClaims.length === 0) continue;
+      const filtered = mo.profileClaims.filter((c) => keptIds.has(c.id));
+      if (filtered.length !== mo.profileClaims.length) memoryObjects[i] = { ...mo, profileClaims: filtered };
+    }
+    for (const input of inputs) profileWillRefusals.push({ ...input, sourceConversationId: conversation.id });
+  }
+
   bindCaptureDebug(debugId, updatedConversation, memoryObjects);
-  return { conversation: updatedConversation, memoryObjects, outcome };
+  return { conversation: updatedConversation, memoryObjects, outcome, ...(profileWillRefusals.length > 0 ? { profileWillRefusals } : {}) };
 }
 
 export interface PersistCaptureResult {

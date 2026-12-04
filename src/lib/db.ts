@@ -1900,6 +1900,42 @@ export async function updatePeopleStateRaw<T>(vaultId: string, fn: (raw: unknown
   return result!;
 }
 
+// Personal Profile 本人の意思の記録（profileWill.ts）も、Peopleと同じ置き方をする：
+// 端末側は settings store に Vault ごとのキーで持ち、Vault 側は .tsumugi/profile-will.json と同期する。
+const profileWillStateKey = (vaultId: string) => `profileWill:v1:${vaultId}`;
+export async function readProfileWillRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", profileWillStateKey(vaultId));
+}
+export async function updateProfileWillRaw<T>(vaultId: string, fn: (raw: unknown) => { value: string; result: T }): Promise<T> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  let result: T;
+  try {
+    const out = fn(await tx.objectStore("settings").get(profileWillStateKey(vaultId)));
+    await tx.objectStore("settings").put(out.value, profileWillStateKey(vaultId));
+    result = out.result;
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result!;
+}
+
+// 意思記録が「読み取れなかった」ことを端末に残す目印。Vault 側のファイルが読めない場合、
+// 端末側に記録が無くても「記録なし」とは言えないため、同期が成功するまでこの目印を立て、
+// 適用側（前提の配送・Capture）は fail-closed に倒す。
+const profileWillUnavailableKey = (vaultId: string) => `profileWillUnavailable:v1:${vaultId}`;
+export async function readProfileWillUnavailableRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", profileWillUnavailableKey(vaultId));
+}
+export async function writeProfileWillUnavailableRaw(vaultId: string, unavailable: boolean): Promise<void> {
+  const db = await getDB();
+  if (unavailable) await db.put("settings", "1", profileWillUnavailableKey(vaultId));
+  else await db.delete("settings", profileWillUnavailableKey(vaultId));
+}
+
 const REALTIME_DIARY_AUTO_SETTINGS_KEY = "realtimeDiaryAuto:settings";
 const REALTIME_DIARY_AUTO_STATE_KEY = "realtimeDiaryAuto:state";
 
