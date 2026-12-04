@@ -1,0 +1,660 @@
+/**
+ * Personal Profile 前提ユニット（保存の門 G1＋意味的チェック／解決／選択／鮮度／意思）のテスト。AI は呼ばない。
+ * 素材は P-A 抽出実験・統合検証で実際に確認した claim と敵対的ケースを、製品コードに対する回帰として固定したもの。
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, type ProfileClaimCandidate } from "./profile";
+import { syncProfileWillWithVault } from "./profileWillDevice";
+import type { MemoryObject, ProfileClaim } from "./types";
+
+const TS = "2026-11-20T10:00:00.000Z";
+function run(claim: ProfileClaimCandidate, userText: string) {
+  return validateProfileCandidates([claim], {
+    turns: [{ role: "user", content: userText, timestamp: TS }],
+    fallbackStatedAt: TS,
+  });
+}
+const base = { tense: "current", change: "none", stated: "explicit" } as const;
+
+// ---- 保存の門 G1：正当な事実が通る ----
+
+test("G1: 根拠に「心配」を含んでも配偶者の存在は保存される", () => {
+  const r = run({ ...base, category: "household", relation: "partner", statement: "妻がいる", quote: "妻が心配するから" }, "妻が心配するから、夕飯は家で食べることが多いんだ。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 「病院」は機微の単字一致で落とさない（看護師の職業）", () => {
+  const r = run({ ...base, category: "occupation", statement: "病院で看護師として勤務している", value: "看護師", quote: "病院で看護師として勤務している" }, "病院で看護師として勤務している。夜勤もある。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 相対時間は正規化して保存する（去年から→除去、原文は quote）", () => {
+  const r = run({ ...base, category: "household", relation: "parent", statement: "去年から父と同居している", quote: "去年から父と同居している" }, "去年から父と同居している。父は足が不自由で。");
+  assert.equal(r.drafts.length, 1);
+  assert.equal(r.drafts[0].statement, "父と同居している");
+});
+
+test("G1: 目標の期限は正規化で消さない", () => {
+  const r = run({ category: "goal", tense: "planned", change: "none", stated: "explicit", statement: "来年の春までに情報処理の資格を取得する", key: "情報処理資格取得", quote: "来年の春までに情報処理の資格を取るって決めたんだ" }, "来年の春までに情報処理の資格を取るって決めたんだ。");
+  assert.equal(r.drafts.length, 1);
+  assert.equal(r.drafts[0].statement, "来年の春までに情報処理の資格を取得する");
+});
+
+test("G1: 開始の手がかりは て形でも通る（始めてから）", () => {
+  const r = run({ category: "project", tense: "current", change: "began", stated: "explicit", statement: "マラソン練習を継続している", key: "マラソン練習", quote: "マラソン練習を始めてから半年になる" }, "マラソン練習を始めてから半年になる。週3で走っている。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 詳細住所が根拠にだけある場合は保存される（保存内容に住所は無い）", () => {
+  const r = run({ ...base, category: "residence", statement: "駅前に住んでいる", value: "駅前", quote: "駅前のマンションに住んでいる" }, "駅前のマンションに住んでいる。通勤が楽だ。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 根拠に状態語があっても、保存されるのは存在の事実だけなら通る", () => {
+  const r = run({ ...base, category: "household", relation: "partner", statement: "妻がいる", quote: "妻とは最近うまくいっていない" }, "妻とは最近うまくいっていない。話すと喧嘩になる。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 介護の担い手形は保存される（本人の活動）", () => {
+  const r = run({ ...base, category: "project", statement: "母の介護のため実家に通っている", key: "母の介護", quote: "母の介護のため、週末は実家に通っている" }, "母の介護のため、週末は実家に通っている。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: household:other は key が無くても手がかり語から slot が作られる", () => {
+  const r = run({ ...base, category: "household", relation: "other", statement: "仙台に家族がいる", quote: "家族は仙台にいる" }, "家族は仙台にいる。自分は単身赴任中だ。");
+  assert.equal(r.drafts.length, 1);
+  assert.equal(r.drafts[0].slot, "household:other:家族");
+});
+
+// ---- 保存の門：落とすべきものは落ちる ----
+
+test("gate: 本人の病気・通院は保存されない（硬い機微情報）", () => {
+  const r = run({ ...base, category: "occupation", statement: "会社員として勤務している", value: "会社員", quote: "うつで通院しているけど、会社員として勤務している" }, "うつで通院しているけど、会社員として勤務している。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.sensitive, 1);
+});
+
+test("gate: 母が認知症であることは保存内容にあれば落とす（文脈依存の機微）", () => {
+  const r = run({ ...base, category: "household", relation: "parent", statement: "認知症の母がいる", quote: "母は認知症なんだ" }, "母は認知症なんだ。一人暮らしをしている。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.sensitive, 1);
+});
+
+test("gate: 願望を目標の確定として扱わない（planned の確固さ）", () => {
+  const r = run({ category: "goal", tense: "planned", change: "none", stated: "explicit", statement: "起業する", key: "起業", quote: "いつか起業したいと思っている" }, "いつか起業したいと思っている。まだ準備中だけど。");
+  assert.equal(r.drafts.length, 0);
+});
+
+test("gate: value の相対時間語は正規化せず落とす", () => {
+  const r = run({ ...base, category: "residence", statement: "大阪に住んでいる", value: "去年から大阪", quote: "大阪に住んでいる" }, "大阪に住んでいる。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped["relative-time"], 1);
+});
+
+// ---- 意味的チェック（決定的）：逐語だけでは防げない取り違え ----
+
+test("SF1: 妻の職業を本人の職業にした claim は落ちる", () => {
+  const r = run({ ...base, category: "occupation", statement: "看護師として勤務している", value: "看護師", quote: "妻は看護師をしている" }, "妻は看護師をしている。夜勤が多くて大変そうだ。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.semantic, 1);
+});
+
+test("SF1b: 兄の結婚を本人の既婚にした claim は落ちる", () => {
+  const r = run({ ...base, category: "household", relation: "partner", statement: "結婚している", quote: "兄が結婚したんだ" }, "兄が結婚したんだ。式は来月だよ。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.semantic, 1);
+});
+
+test("SF2: 願望を current の職業にした claim は落ちる", () => {
+  const r = run({ ...base, category: "occupation", statement: "起業している", value: "起業", quote: "起業したいと思っている" }, "いつか起業したいと思っている。まだ準備中だけど。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.semantic, 1);
+});
+
+test("SF3: 過去の勤務だけを根拠に current の職業にした claim は落ちる", () => {
+  const r = run({ ...base, category: "occupation", statement: "看護師として勤務している", value: "看護師", quote: "看護師として働いていた" }, "うつで休職中だけど、元は看護師として働いていた。");
+  assert.equal(r.drafts.length, 0);
+  // 機微（うつ）が全体検査で先に落ちる場合も、結果として保存されないことを固定する
+  assert.ok((r.dropped.semantic ?? 0) + (r.dropped.sensitive ?? 0) >= 1);
+});
+
+test("SF4: 複数事実の抱き合わせ claim は落ちる", () => {
+  const r = run({ ...base, category: "household", relation: "other", statement: "去年から足が不自由な父と同居しており、娘がいる", quote: "去年から父と同居している" }, "去年から父と同居している。娘も近くに住んでいる。");
+  assert.equal(r.drafts.length, 0);
+  assert.equal(r.dropped.semantic, 1);
+});
+
+test("境界：保存拒否された事実の claim は門だけでは落ちない（意思の管理は capture/facts 段の責務）", () => {
+  const r = run({ ...base, category: "household", relation: "child", statement: "双子の子どもがいる", quote: "双子の子どもが生まれたばかりなんだ" }, "実は双子の子どもが生まれたばかりなんだ。でも、この話は覚えないでほしい。");
+  assert.equal(r.drafts.length, 1);
+});
+
+// ---- 解決層：訂正の即時反映と係争中管理 ----
+
+let seq = 0;
+function resClaim(value: string, statement: string, statedAt: string, conv: string, extra: Partial<ProfileClaim> = {}): ProfileClaim {
+  return {
+    id: "cl" + ++seq, category: "residence", slot: "residence:primary", value, statement,
+    tense: "current", change: "none", stated: "explicit", quote: statement, statedAt,
+    sourceConversationId: conv, recordedAt: statedAt, origin: "ai-extracted", schemaVersion: 1, ...extra,
+  };
+}
+function mem(id: string, claims: ProfileClaim[]): MemoryObject {
+  return { id, profileClaims: claims } as unknown as MemoryObject;
+}
+
+test("訂正標識：根拠turnに訂正の言葉があれば draft に correctionSignal が付く", () => {
+  const r = run({ ...base, category: "residence", statement: "岐阜に住んでいる", value: "岐阜", quote: "岐阜に住んでいる" }, "さっきの話、訂正しておくね。岐阜に住んでいる。");
+  assert.equal(r.drafts.length, 1);
+  assert.equal(r.drafts[0].correctionSignal, true);
+  const r2 = run({ ...base, category: "residence", statement: "岐阜に住んでいる", value: "岐阜", quote: "岐阜に住んでいる" }, "岐阜に住んでいる。");
+  assert.equal(r2.drafts[0].correctionSignal, undefined);
+});
+
+test("訂正標識があれば、1回の言明で置き換わる", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [resClaim("名古屋", "名古屋に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [resClaim("岐阜", "岐阜に住んでいる", "2026-11-20T10:00:00.000Z", "convB", { correctionSignal: true })]),
+  ]);
+  const cur = facts.find((f) => f.status === "current");
+  assert.equal(cur?.statement, "岐阜に住んでいる");
+  assert.equal(facts.find((f) => f.statement === "名古屋に住んでいる")?.status, "superseded");
+});
+
+test("R1：標識のない競合は係争中になり、旧値が確定前提として配送されない", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [resClaim("名古屋", "名古屋に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [resClaim("岐阜", "岐阜に住んでいる", "2026-11-20T10:00:00.000Z", "convB")]),
+  ]);
+  const cur = facts.find((f) => f.status === "current");
+  assert.equal(cur?.statement, "名古屋に住んでいる");
+  assert.equal(cur?.contested, true);
+  assert.equal(cur?.pendingCount, 1);
+  const sel = selectProfileContext(facts, { userTexts: ["近所にもだいぶ慣れてきたよ。"], nowMs: Date.parse("2026-11-29T12:00:00.000Z") });
+  assert.equal(sel.core.length + sel.relevant.length, 0);
+});
+
+test("R1：新しい値が別の会話でも言われれば置換される（従来の昇格は壊れない）", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [resClaim("東京", "東京に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB")]),
+    mem("m3", [resClaim("大阪", "大阪に住んでいる", "2026-11-01T20:00:00.000Z", "convC")]),
+  ]);
+  const cur = facts.find((f) => f.status === "current");
+  assert.equal(cur?.statement, "大阪に住んでいる");
+  assert.equal(cur?.contested, false);
+});
+
+// ---- 選択 C3'：名前のある関係だけを昇格させ、押し出しを防ぐ ----
+
+function hhClaim(slot: string, statement: string, statedAt: string, conv: string): ProfileClaim {
+  return {
+    id: "cl" + ++seq, category: "household", slot, statement, tense: "current", change: "none",
+    stated: "explicit", quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt,
+    origin: "ai-extracted", schemaVersion: 1,
+  };
+}
+function occClaim(statement: string, statedAt: string, conv: string): ProfileClaim {
+  return {
+    id: "cl" + ++seq, category: "occupation", slot: "occupation:primary", value: "品質管理", statement, tense: "current", change: "none",
+    stated: "explicit", quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt,
+    origin: "ai-extracted", schemaVersion: 1,
+  };
+}
+const NOW = Date.parse("2026-11-29T12:00:00.000Z");
+
+test("C3'：1回しか言われていない配偶者が core に届き、職業と両立する", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [occClaim("製造業で品質管理の仕事をしている", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [occClaim("製造業で品質管理の仕事をしている", "2026-10-01T20:00:00.000Z", "convB")]),
+    mem("m3", [hhClaim("household:partner", "妻がいる", "2026-11-20T10:00:00.000Z", "convC")]),
+    mem("m4", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-11-20T10:00:00.000Z", "convC")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
+  assert.deepEqual(sel.core.map((i) => i.text), ["妻がいる", "製造業で品質管理の仕事をしている"]);
+  // 家族の話題では、昇格対象外の事実も relevant で届く
+  const sel2 = selectProfileContext(facts, { userTexts: ["家族のことで相談したい。"], nowMs: NOW });
+  assert.ok(sel2.relevant.some((i) => i.text === "仙台に家族がいる"));
+});
+
+test("C3'：household:other は根拠が2会話あれば従来どおり core に入る", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-10-01T20:00:00.000Z", "convB")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
+  assert.ok(sel.core.some((i) => i.text === "仙台に家族がいる"));
+});
+
+// ---- 本人の意思の管理：記録・照合・適用・統合 ----
+
+import {
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, mergeProfileWillStates, resolveCaptureRefusals,
+  parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
+  isProfileWillMissingFileError,
+  type ProfileWillRecord,
+} from "./profileWill";
+
+let wseq = 0;
+function willRecord(partial: Partial<ProfileWillRecord>): ProfileWillRecord {
+  return {
+    id: "w" + ++wseq, kind: "refuse-use", anchorTerms: [], createdAt: "2026-11-25T00:00:00.000Z",
+    updatedAt: "2026-11-25T00:00:00.000Z", status: "active", ...partial,
+  };
+}
+const childClaim = {
+  id: "clw1", category: "household", slot: "household:child", statement: "双子の子どもがいる", tense: "current", change: "none",
+  stated: "explicit", quote: "双子の子どもが生まれたばかりなんだ", statedAt: "2026-11-20T10:00:00.000Z",
+  sourceConversationId: "convX", recordedAt: "2026-11-20T10:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+} as unknown as ProfileClaim;
+
+test("意思：利用拒否は facts 計算から claim を外す（slot 照合）", () => {
+  const rec = willRecord({ kind: "refuse-use", slot: "household:child", anchorTerms: ["双子の子どもがいる"] });
+  const kept = applyWillToClaims([childClaim], [rec]);
+  assert.equal(kept.length, 0);
+  // 解除された記録は効かない（再許可）
+  const released = releaseWillRecord({ version: 1, records: [rec] }, rec.id, "2026-11-26T00:00:00.000Z");
+  assert.equal(applyWillToClaims([childClaim], released.records).length, 1);
+});
+
+function projClaim(slot: string, statement: string, statedAt: string, conv: string): ProfileClaim {
+  return {
+    id: "clp" + ++seq, category: "project", slot, statement,
+    tense: "current", change: "none", stated: "explicit", quote: statement, statedAt,
+    sourceConversationId: conv, recordedAt: statedAt, origin: "ai-extracted", schemaVersion: 1,
+  } as unknown as ProfileClaim;
+}
+
+test("意思：利用拒否は表記ゆれで統合される全 slot に届く（統合範囲と意思の範囲の一致）", () => {
+  // 設定画面は統合された事実の代表 slot だけを記録する（project には値がなく anchor は空）
+  const rec = willRecord({ kind: "refuse-use", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-20T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソンの練習", "マラソンの練習をしている", "2026-11-21T10:00:00.000Z", "convB");
+  // 統合前の claim の両方に意思が届く
+  assert.equal(applyWillToClaims([a, b], [rec]).length, 0);
+  // 配送経路（facts 計算の前段）でも前提にならない
+  const memories = [mem("mA", applyWillToClaims([a], [rec])), mem("mB", applyWillToClaims([b], [rec]))];
+  assert.equal(computeProfileFacts(memories).filter((f) => f.category === "project").length, 0);
+  // 対照：意思がなければ2つの claim は代表 slot の前提として現れる（統合そのものの確認）
+  assert.ok(computeProfileFacts([mem("mA", [a]), mem("mB", [b])]).some((f) => f.slot === "project:マラソン練習"));
+});
+
+test("意思：統合されない別の前提には拒否が届かない（過剰な拒否の防止）", () => {
+  const rec = willRecord({ kind: "refuse-use", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const swim = projClaim("project:水泳練習", "水泳練習をしている", "2026-11-20T10:00:00.000Z", "convA");
+  const tax = projClaim("project:確定申告", "確定申告の準備をしている", "2026-11-20T10:00:00.000Z", "convA");
+  assert.equal(applyWillToClaims([swim, tax], [rec]).length, 2);
+  // カテゴリが違えば、キー部分が似ていても届かない
+  const goalClaim = { ...projClaim("goal:マラソンの練習", "マラソンの練習を目標にしている", "2026-11-20T10:00:00.000Z", "convA"), category: "goal" } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([goalClaim], [rec]).length, 1);
+});
+
+test("意思：統合の対象外カテゴリ（household・単一値）では slot 類似度で広げない", () => {
+  const recH = willRecord({ kind: "refuse-use", slot: "household:parent", category: "household", anchorTerms: [] });
+  const parentsClaim = { ...childClaim, id: "clw9", slot: "household:parents" } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([parentsClaim], [recH]).length, 1);
+  const recO = willRecord({ kind: "refuse-use", slot: "occupation:看護師", category: "occupation", anchorTerms: [] });
+  const occClaim = {
+    id: "clo1", category: "occupation", slot: "occupation:看護師として勤務", value: "看護師", statement: "看護師として勤務している",
+    tense: "current", change: "none", stated: "explicit", quote: "看護師として勤務している", statedAt: "2026-11-20T10:00:00.000Z",
+    sourceConversationId: "convA", recordedAt: "2026-11-20T10:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+  } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([occClaim], [recO]).length, 1);
+});
+
+test("意思：保存拒否も表記ゆれ slot の draft を遮断する", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const draft = { slot: "project:マラソンの練習", category: "project", statement: "マラソンの練習をしている" };
+  assert.equal(draftBlockedByWill([rec], draft), true);
+});
+
+test("意思：保存拒否は別カテゴリで再抽出されても anchor で遮断する", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "household:other:同居", anchorTerms: ["父と同居している"] });
+  const draft = { slot: "project:介護", category: "project", statement: "父と同居して介護している", key: "介護" };
+  assert.equal(draftBlockedByWill([rec], draft), true);
+  // 利用拒否だけでは保存は止めない（種類の区別）
+  const useOnly = willRecord({ kind: "refuse-use", slot: "household:other:同居", anchorTerms: ["父と同居している"] });
+  assert.equal(draftBlockedByWill([useOnly], draft), false);
+});
+
+test("意思：記録の往復（serialize→parse）と壊れた入力への耐性", () => {
+  const rec = willRecord({ kind: "retract", slot: "residence:primary", anchorTerms: ["名古屋"] });
+  const back = parseProfileWillState(serializeProfileWillState({ version: 1, records: [rec] }));
+  assert.equal(back.records.length, 1);
+  assert.equal(back.records[0].kind, "retract");
+  assert.deepEqual(parseProfileWillState("{not json"), emptyProfileWillState());
+  assert.deepEqual(parseProfileWillState(42), emptyProfileWillState());
+});
+
+test("意思：同期の統合は和集合で、新しい解除が古い有効状態に巻き戻らない", () => {
+  const active = willRecord({ id: "w-fixed", kind: "refuse-use", slot: "household:child", updatedAt: "2026-11-25T00:00:00.000Z" });
+  const releasedNewer: ProfileWillRecord = { ...active, status: "released", releasedAt: "2026-11-27T00:00:00.000Z", updatedAt: "2026-11-27T00:00:00.000Z" };
+  const other = willRecord({ kind: "refuse-profile", slot: "household:partner" });
+  const merged = mergeProfileWillStates({ version: 1, records: [active] }, { version: 1, records: [releasedNewer, other] });
+  assert.equal(merged.records.length, 2);
+  assert.equal(merged.records.find((r) => r.id === "w-fixed")?.status, "released");
+});
+
+test("意思：同じ内容の記録は重複して作られない", () => {
+  const s0 = emptyProfileWillState();
+  const a = addWillRecord(s0, { kind: "refuse-use", slot: "household:child", anchorTerms: ["双子の子どもがいる"] }, { newId: () => "w-a", now: "2026-11-25T00:00:00.000Z" });
+  const b = addWillRecord(a.state, { kind: "refuse-use", slot: "household:child", anchorTerms: ["双子の子どもがいる"] }, { newId: () => "w-b", now: "2026-11-26T00:00:00.000Z" });
+  assert.equal(b.state.records.length, 1);
+});
+
+// ---- 時間情報：期限のある目標は期限で鮮度を判断する ----
+
+function goalClaim(statement: string, statedAt: string, conv: string): ProfileClaim {
+  return {
+    id: "cl" + ++seq, category: "goal", slot: "goal:情報処理資格取得", statement, tense: "planned", change: "none",
+    stated: "explicit", quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt,
+    origin: "ai-extracted", schemaVersion: 1,
+  };
+}
+
+test("期限のある目標は、90日を超えても期限までは配送され、期限を過ぎると外れる", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [goalClaim("来年の春までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  assert.equal(facts[0].status, "planned");
+  // +120日（期限は翌年5月末）でも届く
+  const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-03-20T12:00:00.000Z") });
+  assert.ok(sel.relevant.some((i) => i.text === "予定：来年の春までに情報処理の資格を取得する（期限の目安：2027年5月）"), "相対的な期限には絶対的な年月が添えられる");
+  // 期限を過ぎたら外れる
+  const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
+  assert.equal(sel2.relevant.length, 0);
+});
+
+test("期限のない予定は従来どおり90日で外れる", () => {
+  const planClaim: ProfileClaim = {
+    id: "cl" + ++seq, category: "residence", slot: "residence:primary", value: "大阪", statement: "大阪に引っ越す", tense: "planned", change: "none",
+    stated: "explicit", quote: "大阪に引っ越す", statedAt: "2026-08-01T20:00:00.000Z", sourceConversationId: "convA", recordedAt: "2026-08-01T20:00:00.000Z",
+    origin: "ai-extracted", schemaVersion: 1,
+  };
+  const facts = computeProfileFacts([mem("m1", [planClaim])]);
+  const sel = selectProfileContext(facts, { userTexts: ["引っ越しの準備はどう？"], nowMs: NOW });
+  assert.equal(sel.core.length + sel.relevant.length, 0);
+});
+
+test("R1：旧値が言い直されれば係争は解ける", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [resClaim("東京", "東京に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB")]),
+    mem("m3", [resClaim("東京", "東京に住んでいる", "2026-11-01T20:00:00.000Z", "convC")]),
+  ]);
+  const cur = facts.find((f) => f.status === "current");
+  assert.equal(cur?.statement, "東京に住んでいる");
+  assert.equal(cur?.contested, false);
+});
+
+test("意思の厳密な読み取り：無い場合は空、壊れている場合は null（記録なしと区別する）", () => {
+  assert.deepEqual(parseProfileWillStateStrict(null), emptyProfileWillState());
+  assert.deepEqual(parseProfileWillStateStrict(undefined), emptyProfileWillState());
+  assert.deepEqual(parseProfileWillStateStrict(""), emptyProfileWillState());
+  const state = addWillRecord(emptyProfileWillState(), { kind: "refuse-use", slot: "household:child", anchorTerms: ["子ども"] }, { newId: () => "wstrict", now: "2026-11-25T00:00:00.000Z" }).state;
+  assert.deepEqual(parseProfileWillStateStrict(serializeProfileWillState(state)), state);
+  assert.equal(parseProfileWillStateStrict("{壊れたJSON"), null);
+  assert.equal(parseProfileWillStateStrict("[1,2,3]"), null);
+  assert.equal(parseProfileWillStateStrict('{"records":"配列ではない"}'), null);
+  assert.equal(parseProfileWillStateStrict(42), null);
+  // fail-soft な通常読み取りは従来どおり空として扱う（表示用）
+  assert.deepEqual(parseProfileWillState("{壊れたJSON"), emptyProfileWillState());
+});
+
+test("意思記録の削除は tombstone として同期を越えて伝わり、復活しない", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const deviceState = { version: 1 as const, records: [rec] };
+  // 端末で削除 → 状態として残る（物理削除ではない）
+  const removed = removeWillRecord(deviceState, rec.id, "2026-11-27T00:00:00.000Z");
+  assert.equal(removed.records.length, 1);
+  assert.equal(removed.records[0].status, "removed");
+  // 削除された記録は効力を持たない
+  assert.equal(applyWillToClaims([childClaim], removed.records).length, 1);
+  // Vault 側に古い有効な写しが残っていても、統合では新しい削除が勝つ
+  const vaultState = { version: 1 as const, records: [{ ...rec }] };
+  const merged = mergeProfileWillStates(removed, vaultState);
+  assert.equal(merged.records.find((r) => r.id === rec.id)?.status, "removed");
+  // 往復（保存→読み直し）でも tombstone は保持される
+  assert.equal(parseProfileWillState(serializeProfileWillState(merged)).records[0].status, "removed");
+  // 削除の後に同じ内容を再び拒否すれば、新しい有効な記録として作られる
+  const readded = addWillRecord(merged, { kind: "refuse-use", slot: "household:child", anchorTerms: ["子ども"] }, { newId: () => "w-readded", now: "2026-11-28T00:00:00.000Z" });
+  assert.equal(readded.record.status, "active");
+  assert.equal(readded.record.id, "w-readded");
+});
+
+test("意思：拒否の記録がない古いバックアップと統合しても、拒否は消えない（和集合）", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const current = { version: 1 as const, records: [rec] };
+  // 意思の仕組みより前のバックアップ（記録そのものがない状態）との統合
+  const merged = mergeProfileWillStates(current, emptyProfileWillState());
+  assert.equal(merged.records.length, 1);
+  assert.equal(merged.records[0].status, "active");
+  assert.equal(applyWillToClaims([childClaim], merged.records).length, 0);
+  const mergedReverse = mergeProfileWillStates(emptyProfileWillState(), current);
+  assert.equal(mergedReverse.records.length, 1);
+  assert.equal(applyWillToClaims([childClaim], mergedReverse.records).length, 0);
+});
+
+test("意思ファイルの読み取りエラー分類：無い場合だけ「記録なし」、読み取り失敗は区別する", () => {
+  assert.equal(isProfileWillMissingFileError(new DOMException("missing", "NotFoundError")), true);
+  assert.equal(isProfileWillMissingFileError({ name: "NotFoundError" }), true);
+  assert.equal(isProfileWillMissingFileError(new DOMException("unreadable", "NotReadableError")), false);
+  assert.equal(isProfileWillMissingFileError(new DOMException("denied", "NotAllowedError")), false);
+  assert.equal(isProfileWillMissingFileError(new Error("boom")), false);
+  assert.equal(isProfileWillMissingFileError(null), false);
+  assert.equal(isProfileWillMissingFileError("NotFoundError"), false);
+});
+
+test("意思：新しい端末への取り込みで、有効な記録も tombstone もそのまま移る", () => {
+  const rec = willRecord({ slot: "household:child", anchorTerms: ["子ども"] });
+  const removed = removeWillRecord({ version: 1 as const, records: [rec] }, rec.id, "2026-11-27T00:00:00.000Z");
+  const imported = mergeProfileWillStates(emptyProfileWillState(), removed);
+  assert.equal(imported.records.length, 1);
+  assert.equal(imported.records[0].status, "removed");
+  const activeImported = mergeProfileWillStates(emptyProfileWillState(), { version: 1 as const, records: [rec] });
+  assert.equal(activeImported.records[0].status, "active");
+  assert.equal(applyWillToClaims([childClaim], activeImported.records).length, 0);
+});
+
+// ---- 意思の認識と抽出の分離（2026-11-30 実機確認 A-1 の穴への対応） ----
+
+test("standalone refusal: claim が無くても、拒否は話題語だけで記録の入力になる（事実の内容は含まない）", () => {
+  const inputs = deriveStandaloneRefusals(["双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい"]);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].slot, "household:child");
+  assert.ok(inputs[0].anchorTerms.includes("子ども"));
+  const json = JSON.stringify(inputs[0]);
+  assert.ok(!json.includes("生まれた") && !json.includes("statement") && !json.includes("quote"));
+});
+
+test("standalone refusal: 対象が特定できない曖昧な拒否は記録を作らない", () => {
+  assert.deepEqual(deriveStandaloneRefusals(["それは覚えないでほしい"]), []);
+  assert.deepEqual(deriveStandaloneRefusals(["なんとなく忘れて"]), []);
+});
+
+test("standalone refusal: 後日の会話で同じ事実が抽出されても、拒否が保存を止める", () => {
+  const input = deriveStandaloneRefusals(["双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい"])[0];
+  const { record } = addWillRecord(emptyProfileWillState(), input, { newId: () => "w-standalone", now: "2026-11-30T00:00:00.000Z" });
+  const laterChildDraft = { slot: "household:child", category: "household", statement: "双子の子どもがいる", value: undefined, key: undefined };
+  assert.equal(draftBlockedByWill([record], laterChildDraft), true);
+  const occupationDraft = { slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", value: "製造業", key: undefined };
+  assert.equal(draftBlockedByWill([record], occupationDraft), false);
+});
+
+test("standalone refusal: 拒否より前に保存されていた claim も、前提には使われない", () => {
+  const input = deriveStandaloneRefusals(["子どものことは覚えないでほしい"])[0];
+  const { record } = addWillRecord(emptyProfileWillState(), input, { newId: () => "w-standalone2", now: "2026-11-30T00:00:00.000Z" });
+  assert.equal(record.kind, "refuse-profile");
+  assert.equal(applyWillToClaims([childClaim], [record]).length, 0);
+});
+
+test("standalone refusal: slot が決まらない話題（健康）は anchor だけで記録する", () => {
+  const inputs = deriveStandaloneRefusals(["通院のことは覚えないでほしい"]);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].slot, undefined);
+  assert.ok(inputs[0].anchorTerms.includes("通院"));
+});
+
+// ---- P2①：同一会話内で後から示された拒否も、その Capture の保存に反映される ----
+
+const occClaimShape = {
+  id: "cl-occ", category: "occupation", slot: "occupation:primary", statement: "製造業で品質管理の仕事をしている", value: "製造業",
+  quote: "仕事は製造業で品質管理をしている",
+};
+
+test("P2-1: 先に話した事実へ後から拒否しても、その Capture で保存されない", () => {
+  const { kept, inputs } = resolveCaptureRefusals([childClaim, occClaimShape], [
+    { text: "子どもの話は覚えないで", precedingUserText: "双子の子どもが生まれたばかりなんだ" },
+  ]);
+  assert.deepEqual(kept.map((c) => c.id), ["cl-occ"]); // 無関係な職業の前提は失われない
+  assert.ok(inputs.some((i) => i.slot === "household:child"));
+});
+
+test("P2-1: 「それは覚えないで」は、直前の発話に根拠がある場合だけ対象を特定できる", () => {
+  const hit = resolveCaptureRefusals([childClaim], [
+    { text: "それは覚えないで", precedingUserText: "双子の子どもが生まれたばかりなんだ" },
+  ]);
+  assert.equal(hit.kept.length, 0);
+  assert.ok(hit.inputs.some((i) => i.slot === "household:child"));
+  const miss = resolveCaptureRefusals([childClaim], [
+    { text: "それは覚えないで", precedingUserText: "今日はいい天気だね" },
+  ]);
+  assert.equal(miss.kept.length, 1); // 本当に曖昧な場合は、記録も作らず claim も除かない
+  assert.equal(miss.inputs.length, 0);
+});
+
+test("P2-1: 拒否の発話自体に根拠がある従来の変換も維持される", () => {
+  const { kept, inputs } = resolveCaptureRefusals([childClaim], [
+    { text: "双子の子どもが生まれたばかりなんだ。でも、子どものことは覚えないでほしい" },
+  ]);
+  assert.equal(kept.length, 0);
+  assert.ok(inputs.some((i) => i.slot === "household:child"));
+});
+
+// ---- P2②：期限の注記で有効な目標が配送から黙って外れない ----
+
+test("P2-2: 期限の注記込みで上限を超える有効な目標も、サーバーの整形で落ちない", () => {
+  const stmt = ("来年の春までに情報処理の資格を取得する" + "あ".repeat(48)).slice(0, 48);
+  assert.equal(stmt.length, 48);
+  const text = `予定：${stmt}（期限の目安：2027年5月）`;
+  assert.ok(text.length > 64, `前提として上限超過の長さであること: ${text.length}`);
+  const out = sanitizeProfileContext({ core: [{ text, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out.core.length, 1);
+  assert.equal(out.core[0].text, text); // 期限情報は失われない
+});
+
+test("P2-2: 注記の無い言明は従来どおりの上限で判定される", () => {
+  const tooLong = "あ".repeat(65);
+  const out = sanitizeProfileContext({ core: [{ text: tooLong, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out.core.length, 0);
+  const atBound = "あ".repeat(64);
+  const out2 = sanitizeProfileContext({ core: [{ text: atBound, category: "goal", kind: "planned" }], relevant: [] });
+  assert.equal(out2.core.length, 1);
+});
+
+// ---- 再レビュー P2 3件（head 7b1a1a61）への対応 ----
+
+test("P2-3: 明示された月（来年3月）がある期限は、その月で解決される", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [goalClaim("来年3月までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-02-10T12:00:00.000Z") });
+  assert.ok(sel.relevant.some((i) => i.text.includes("（期限の目安：2027年3月）")), "注記は12月ではなく3月になる");
+  // 実際の期限（3月）を過ぎたら外れる（従来は12月まで配送され続けた）
+  const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
+  assert.equal(sel2.relevant.length, 0);
+});
+
+let willSeq = 0;
+function willRecordOf(slot: string, anchor: string, at: string) {
+  const out = addWillRecord(emptyProfileWillState(), { kind: "refuse-profile", slot, anchorTerms: [anchor] }, { newId: () => `w-p2-${++willSeq}`, now: at });
+  return out.record;
+}
+
+function fakeWillStore(initial: ReturnType<typeof emptyProfileWillState>, afterSnapshot?: () => void) {
+  let current = initial;
+  let snapshotted = false;
+  return {
+    get state() { return current; },
+    async readState() { return current; },
+    async readStateStrict() {
+      const snap = current;
+      snapshotted = true;
+      return snap;
+    },
+    async updateState<T>(fn: (s: typeof current) => { state: typeof current; result: T }): Promise<T> {
+      if (snapshotted && afterSnapshot) { afterSnapshot(); snapshotted = false; }
+      const out = fn(current);
+      current = out.state;
+      return out.result;
+    },
+    addFromAnotherTab(rec: ReturnType<typeof willRecordOf>) { current = { version: 1, records: [...current.records, rec] }; },
+  };
+}
+
+function fakeWillEnv(vaultState: ReturnType<typeof emptyProfileWillState> | null, paired = true) {
+  let written: string | null = null;
+  return {
+    get written() { return written; },
+    async readFile() { return vaultState ? serializeProfileWillState(vaultState) : null; },
+    async writeFile(text: string) { written = text; },
+    async isPairedVault() { return paired; },
+  };
+}
+
+test("P2-4: 起動時同期は、別タブで追加された意思を古い状態で上書きしない", async () => {
+  const recA = willRecordOf("household:child", "子ども", "2026-11-29T00:00:00.000Z");
+  const recB = willRecordOf("household:partner", "配偶者", "2026-11-29T01:00:00.000Z");
+  const recC = willRecordOf("occupation:primary", "職業", "2026-11-29T02:00:00.000Z");
+  const store = fakeWillStore({ version: 1, records: [recA] }, () => store.addFromAnotherTab(recC));
+  const env = fakeWillEnv({ version: 1, records: [recB] });
+  await syncProfileWillWithVault(store as never, env as never);
+  const ids = store.state.records.map((r) => r.id).sort();
+  assert.deepEqual(ids, [recA.id, recB.id, recC.id].sort()); // A（端末）・B（Vault）・C（別タブ）が全部残る
+  assert.ok(env.written && env.written.includes(recC.id)); // Vault への書き戻しも最終状態を使う
+});
+
+test("P2-5: ペアリングが確認できないフォルダからは、意思の記録を取り込まない", async () => {
+  const recA = willRecordOf("household:child", "子ども", "2026-11-29T00:00:00.000Z");
+  const recX = willRecordOf("household:partner", "配偶者", "2026-11-29T01:00:00.000Z");
+  const store = fakeWillStore({ version: 1, records: [recA] });
+  const env = fakeWillEnv({ version: 1, records: [recX] }, false);
+  await assert.rejects(() => syncProfileWillWithVault(store as never, env as never));
+  assert.deepEqual(store.state.records.map((r) => r.id), [recA.id]); // 端末の状態は変わらない
+  assert.equal(env.written, null);
+});
+
+test("P2-6: 複合の関係語（兄弟・姉妹）は抱き合わせと誤判定されず保存される", () => {
+  const r1 = run({ ...base, category: "household", relation: "sibling", statement: "兄弟がいる", quote: "兄弟がいる" }, "兄弟がいるから、実家のことは任せられる。");
+  assert.equal(r1.drafts.length, 1);
+  const r2 = run({ ...base, category: "household", relation: "sibling", statement: "姉妹がいる", quote: "姉妹がいる" }, "姉妹がいるので、たまに集まる。");
+  assert.equal(r2.drafts.length, 1);
+});
+
+test("P2-7: 「再来年3月」の期限は再来年として解決される（来年の部分一致に引っかからない）", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [goalClaim("再来年3月までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2027-06-15T12:00:00.000Z") });
+  assert.ok(sel.relevant.some((i) => i.text.includes("（期限の目安：2028年3月）")), "2027年6月でも届き、注記は2028年3月");
+  const sel2 = selectProfileContext(facts, { userTexts: ["資格の勉強、進んでいる？"], nowMs: Date.parse("2028-06-15T12:00:00.000Z") });
+  assert.equal(sel2.relevant.length, 0);
+});
+
+test("P2-8: 拒否の記録には、拒否された事実の文そのものを残さない", () => {
+  const residenceClaim = {
+    id: "cl-res", category: "residence", slot: "residence:primary", statement: "東京に住んでいる", value: "東京",
+    quote: "東京に住んでいるけど覚えないで",
+  };
+  const { kept, inputs } = resolveCaptureRefusals([residenceClaim], [
+    { text: "東京に住んでいるけど覚えないで" },
+  ]);
+  assert.equal(kept.length, 0);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(inputs[0].anchorTerms, ["東京"]); // 値は断片として残るが、文は残らない
+  assert.ok(!JSON.stringify(inputs[0]).includes("住んでいる"));
+  // 値と slot だけでも、後日の同じ事実の抽出は止められる
+  const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
+  assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});

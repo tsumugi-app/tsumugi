@@ -13,6 +13,7 @@ import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, t
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, selectProfileContext, type ProfileContext } from "./profile";
+import { applyWillToClaims, type ProfileWillRecord } from "./profileWill";
 import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "./person";
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
@@ -37,6 +38,9 @@ export interface ChatContextSources {
   synthesisContextForTurn(memories: MemoryObject[], turn: { userText: string; retrievedMemoryIds: string[] }): Promise<{ contexts: SynthesisThemeContext[]; shownIds: string[] }>;
   /** 仮説を見せた記録（synthesisChat.ts の recordSynthesisShown） */
   recordSynthesisShown(hypothesisIds: string[], conversationId: string): void;
+  /** 本人の意思の記録（Personal Profile の利用拒否・撤回）。任意：無い場合は前提の濾過をしない */
+  /** null は「読み取りに失敗して分からない」：前提を出さない側に倒す（fail-closed）。 */
+  loadProfileWill?: () => Promise<ProfileWillRecord[] | null>;
 }
 
 /**
@@ -183,8 +187,20 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     topicContext = buildTopicContinuityPayload(allMemoriesForTopicContinuity, text);
     try {
       const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
-      const selected = selectProfileContext(computeProfileFacts(allMemoriesForTopicContinuity), { userTexts: recentUserTexts.length > 0 ? recentUserTexts : [text] });
-      if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
+      // 本人の意思（利用拒否・撤回）は読み取り時に適用する：保存された claim 自体は消さず、前提の計算からだけ外す。
+      // そのため、古いデータを復元しても現在の意思で再び濾過され、拒否が巻き戻らない。
+      // 意思記録が読み取れない場合は「記録なし」と取り違えず、このターンは前提自体を出さない
+      // （拒否されていた前提が読み取り失敗で復活しないようにする fail-closed）。
+      const willRecords = sources.loadProfileWill ? await sources.loadProfileWill().catch(() => null) : [];
+      if (willRecords === null) {
+        console.error("Profile will records could not be read; profile premises are withheld for this turn");
+      } else {
+        const factsMemories = willRecords.length > 0
+          ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], willRecords) }))
+          : allMemoriesForTopicContinuity;
+        const selected = selectProfileContext(computeProfileFacts(factsMemories), { userTexts: recentUserTexts.length > 0 ? recentUserTexts : [text] });
+        if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
+      }
     } catch (profileError) {
       console.error("Failed to build profile context", profileError);
     }

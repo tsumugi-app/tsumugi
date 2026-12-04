@@ -118,8 +118,16 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (Memory Graph P1-B): the startup sync of the confirmed names (People/) after the save-foundation bootstrap; and the chat screen passes the confirmed names (trial flag ON only). Exact lines only
   const peopleLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPeopleLines.json"), "utf8")).lines);
   const people = (l: string) => peopleLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Personal Profile premise unit, owner approval 2026-11-29): the will-record startup sync after the People sync, the premise
+  // framing text in the chat route, the Capture will filter and refusal detection, the ChatScreen will plumbing, and the one separation
+  // line in the capture route. Exact added / removed lines only (never a pattern)
+  const profilePremiseLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePremiseLines.json"), "utf8")).lines);
+  const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
+  const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
-    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
+    const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
+    for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
+    for (const l of bootDiff) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
   }
   // Reviewed exception (Memory Timeline trial): the chat route may only gain the optional memoryTimeline section
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
@@ -127,7 +135,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -169,9 +177,10 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const chatRouteDiff = git("diff", "-U0", ...range, "--", "src/app/api/chat/route.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(aiSelection(l) || errorDisplay(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(aiSelection(l) || errorDisplay(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
@@ -194,6 +203,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (navigation UI): the bottom bar, the history icon, the home button and the kept draft — the exact added / removed lines only (never a pattern)
   const navigationUiLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNavigationUiLines.json"), "utf8")).lines);
   const navigationUi = (l: string) => navigationUiLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
@@ -319,6 +329,8 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   GATED (round 4).  vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
  *   vaultIdentityAdoption: bootstrap-only write of vault-identity.json before the queue can run.
  *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.
+ *   profileWillDevice: .tsumugi/profile-will.json is not a queue target and has no other writer, so no tail can
+ *   roll it back; the startup sync writes it inside the save lock (same shape as personAliasDevice).
  *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
  *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
  *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
@@ -349,6 +361,7 @@ test("Vault file write surface: every production file that writes Vault files di
     "lib/memoryNarrowRepair.ts": ["writeFileInDir"],
     "lib/opfsWriteProbe.ts": ["removeEntry"],
     "lib/personAliasDevice.ts": ["writeFileInDir"],
+    "lib/profileWillDevice.ts": ["writeFileInDir"],
     "lib/vault.ts": ["createWritable", "removeEntry", "writeFileInDir"],
     "lib/vaultBackup.ts": ["writeNewFileIndependently"],
     "lib/vaultConflictResolution.ts": ["writeFileHandleContent"],

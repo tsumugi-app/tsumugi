@@ -458,6 +458,41 @@ test("a failed read keeps the message going as before; a stale tab stops it", as
   }
 });
 
+test("profile will: an unreadable will withholds premises; an empty will changes nothing; a use-refusal filters its claim", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    pool = world();
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    let found: { input: { text: string; turns: ConversationTurn[]; conversationId: string; persona: Persona; now: () => number }; baseline: ProfileContext } | null = null;
+    for (const c of CASES) {
+      const input = { text: c.turns[0], turns: turnsOf(c), conversationId: "conv-now", persona: c.persona, now: () => Date.now() };
+      const ctx = await asm.assembleChatContext(input, sources, f);
+      if (ctx.profileContext) { found = { input, baseline: ctx.profileContext }; break; }
+    }
+    assert.ok(found, "the fictional world delivers a profile premise in at least one case");
+    const quiet = mock.method(console, "error", () => {});
+    try {
+      const withheld = await asm.assembleChatContext(found.input, { ...sources, loadProfileWill: async () => null }, f);
+      assert.equal(withheld.profileContext, null, "an unreadable will withholds all premises for the turn (fail-closed)");
+      const rejected = await asm.assembleChatContext(found.input, { ...sources, loadProfileWill: async () => { throw new Error("read failed"); } }, f);
+      assert.equal(rejected.profileContext, null, "a failed will read also withholds premises");
+    } finally {
+      quiet.mock.restore();
+    }
+    const empty = await asm.assembleChatContext(found.input, { ...sources, loadProfileWill: async () => [] }, f);
+    assert.deepEqual(empty.profileContext, found.baseline, "an empty will leaves delivery unchanged");
+    const refusal = [{ id: "w-test", kind: "refuse-use", slot: "residence:primary", anchorTerms: ["駅に近い部屋に住んでいる"], createdAt: "2026-10-20T00:00:00.000Z", updatedAt: "2026-10-20T00:00:00.000Z", status: "active" }] as unknown as import("./profileWill").ProfileWillRecord[];
+    const filtered = await asm.assembleChatContext(found.input, { ...sources, loadProfileWill: async () => refusal }, f);
+    const delivered = [...(filtered.profileContext?.core ?? []), ...(filtered.profileContext?.relevant ?? [])].map((i) => i.text);
+    assert.ok(!delivered.some((t) => t.includes("駅に近い部屋")), "the refused residence premise is not delivered");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 test("the chat screen uses the assembly with the device's reads and flags; nothing else calls it; no new setting or button", () => {
   const screen = fs.readFileSync(path.join(ROOT, "../src/components/ChatScreen.tsx"), "utf8");
   assert.equal(screen.split("await assembleChatContext(").length - 1, 1);

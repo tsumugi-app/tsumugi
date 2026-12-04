@@ -34,6 +34,7 @@ import { NoUserKeyError, isUsableUserKey } from "@/lib/apiKeyHeader";
 import { writeRealtimeDiaryText } from "@/lib/realtimeDiaryText";
 import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture } from "@/lib/conversationLocks";
 import { appendTurn, captureConversation, createConversation, persistCapture, persistCaptureAtomically, persistConversation } from "@/lib/capture";
+import { addProfileWillRecords, loadProfileWillRecordsStrict } from "@/lib/profileWillDevice";
 import {
   applyVaultLightCheckCandidates,
   checkVaultIdentity,
@@ -1787,11 +1788,20 @@ export default function ChatScreen() {
       // 境界Captureは会話ごとに1回だけなので、このConversation自身からの
       // 既存Memory（existingMemoryObjects）は常に空でよい（前のターンでのCaptureが
       // 無いため、このConversation発の既存Memoryはまだ存在しない）。
-      const { conversation: capturedDelta, memoryObjects: touchedMemoryObjects, outcome: captureOutcome } = await captureConversation(
+      // 意思記録が読み取れない場合は、Profile claim を保存しない側に倒す（fail-closed）
+      const willRecords = await loadProfileWillRecordsStrict();
+      const willOption = willRecords === null ? { profileWillUnavailable: true as const } : { profileWill: willRecords };
+      const { conversation: capturedDelta, memoryObjects: touchedMemoryObjects, outcome: captureOutcome, profileWillRefusals } = await captureConversation(
         target,
         [],
-        auto ? { signal: auto.signal, onRequestSent: auto.onRequestSent, ...ai } : ai
+        auto
+          ? { signal: auto.signal, onRequestSent: auto.onRequestSent, ...ai, ...willOption }
+          : { ...ai, ...willOption }
       );
+      // 会話の中で検出した保存拒否は、意思記録として端末に残す（次回以降の Capture・前提計算で効く）
+      if (profileWillRefusals && profileWillRefusals.length > 0) {
+        await addProfileWillRecords(profileWillRefusals).catch(() => undefined);
+      }
       if (await stoppedByVaultEdit()) return [];
       // 会話の状態とMemoryは1つのtransactionで保存する。失敗すれば何も変わらず、会話は次の機会にもう一度処理できる。
       let saved: Awaited<ReturnType<typeof persistCaptureAtomically>>;

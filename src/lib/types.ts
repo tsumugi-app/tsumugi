@@ -281,6 +281,8 @@ export interface ProfileClaim {
   /** Tsumugiがclaimを保存した時刻。 */
   recordedAt: ISODateString;
   confidence?: number;
+  /** 根拠turnに本人の明示的な訂正の標識があった（Tsumugiが決定的に付与する。LLMは付けない）。解決層で置き換えの根拠になる。 */
+  correctionSignal?: boolean;
   /** 将来"user-authored"（ユーザーが直接追加・修正）を足せる。 */
   origin: "ai-extracted";
   schemaVersion: 1;
