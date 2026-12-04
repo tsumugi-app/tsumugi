@@ -195,8 +195,10 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       if (willRecords === null) {
         console.error("Profile will records could not be read; profile premises are withheld for this turn");
       } else {
+        // グループ化は Memory をまたいで行うため、照合の文脈には保存済み claim 全体を渡す（Issue #77）
+        const allProfileClaims = allMemoriesForTopicContinuity.flatMap((m) => m.profileClaims ?? []);
         const factsMemories = willRecords.length > 0
-          ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], willRecords) }))
+          ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], willRecords, allProfileClaims) }))
           : allMemoriesForTopicContinuity;
         const selected = selectProfileContext(computeProfileFacts(factsMemories), { userTexts: recentUserTexts.length > 0 ? recentUserTexts : [text] });
         if (selected.core.length + selected.relevant.length > 0) profileContext = selected;

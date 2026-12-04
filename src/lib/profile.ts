@@ -131,6 +131,34 @@ export function slotsMergeTogether(slotA: string, slotB: string): boolean {
   return keySimilarity(normalizeKey(slotKeyPart(slotA)), normalizeKey(slotKeyPart(slotB))) >= SAME_SLOT_SIMILARITY;
 }
 
+/**
+ * 統合のグループ化の共有部品：slot の並び（computeProfileFacts と同じ順序＝statedAt 昇順で渡すこと）から、
+ * 各 slot の代表 slot を決める。多値カテゴリでは、既出の代表のうち最初に統合されるものへ寄せ、
+ * どれとも統合されなければ、その slot 自身が新しい代表になる。単一値カテゴリと household は
+ * グループ化の対象外で、常に自分自身が代表。
+ * computeProfileFacts の統合と、本人の意思のグループ単位の適用（profileWill）が同じグループ化を
+ * 共有するための部品（片方だけがずれないように、グループ化の定義はここにだけ置く）。
+ */
+export function assignCanonicalSlots(items: readonly { slot: string; category: string }[]): Map<string, string> {
+  const canonical = new Map<string, string[]>();
+  const assigned = new Map<string, string>();
+  for (const item of items) {
+    if (assigned.has(item.slot)) continue;
+    let slot = item.slot;
+    if (!SINGLE_VALUED.includes(item.category) && item.category !== "household") {
+      const list = canonical.get(item.category) ?? [];
+      const found = list.find((s) => slotsMergeTogether(s, item.slot));
+      if (found) slot = found;
+      else {
+        list.push(item.slot);
+        canonical.set(item.category, list);
+      }
+    }
+    assigned.set(item.slot, slot);
+  }
+  return assigned;
+}
+
 // ---------------------------------------------------------------------------
 // 検証（LLMの候補 → 決定的に検証済みのdraft）
 // ---------------------------------------------------------------------------
@@ -1048,20 +1076,12 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
   }
   entries.sort((a, b) => Date.parse(a.claim.statedAt) - Date.parse(b.claim.statedAt) || (a.claim.id < b.claim.id ? -1 : a.claim.id > b.claim.id ? 1 : 0));
 
-  // 多値categoryの表記ゆれは、slotのキー部分の類似度で同じslotにまとめる
-  const canonical = new Map<string, string[]>();
+  // 多値categoryの表記ゆれは、slotのキー部分の類似度で同じslotにまとめる（グループ化は共有部品を使う）
+  const canonicalBySlot = assignCanonicalSlots(entries.map((e) => ({ slot: e.claim.slot, category: e.claim.category })));
   const groups = new Map<string, { category: ProfileCategory; entries: Entry[] }>();
   for (const e of entries) {
-    const category = e.claim.category;
-    let slot = e.claim.slot;
-    if (!SINGLE_VALUED.includes(category) && category !== "household") {
-      const list = canonical.get(category) ?? [];
-      const found = list.find((s) => slotsMergeTogether(s, slot));
-      if (found) slot = found;
-      else list.push(slot);
-      canonical.set(category, list);
-    }
-    const g = groups.get(slot) ?? { category, entries: [] };
+    const slot = canonicalBySlot.get(e.claim.slot) ?? e.claim.slot;
+    const g = groups.get(slot) ?? { category: e.claim.category, entries: [] };
     g.entries.push(e);
     groups.set(slot, g);
   }

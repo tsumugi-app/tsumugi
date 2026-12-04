@@ -15,8 +15,8 @@
  * 記録そのものを残さない場合と、保存済み情報の削除だけである。
  */
 
-// slot の統合判定だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
-import { slotsMergeTogether } from "./profile";
+// slot の統合判定とグループ化だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
+import { assignCanonicalSlots, slotsMergeTogether } from "./profile";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract";
 
@@ -165,17 +165,96 @@ function matchesAny(records: readonly ProfileWillRecord[], kinds: readonly Profi
   return records.some((r) => kinds.includes(r.kind) && willMatchesTarget(r, target));
 }
 
-/** Capture の保存前：保存拒否・撤回に一致する draft は保存しない。 */
-export function draftBlockedByWill(records: readonly ProfileWillRecord[], draft: WillMatchTarget): boolean {
-  return matchesAny(records, ["refuse-profile", "retract"], draft);
+// ---------------------------------------------------------------------------
+// グループ単位の照合（Issue #77）
+// ---------------------------------------------------------------------------
+
+/** グループ化の順序付けに使う、claim の任意項目（computeProfileFacts と同じ順序で並べるため）。 */
+type GroupOrderable = { statedAt?: unknown; id?: unknown };
+
+function compareForGrouping(a: GroupOrderable, b: GroupOrderable): number {
+  const ta = typeof a.statedAt === "string" ? Date.parse(a.statedAt) : NaN;
+  const tb = typeof b.statedAt === "string" ? Date.parse(b.statedAt) : NaN;
+  if (Number.isFinite(ta) && Number.isFinite(tb)) {
+    if (ta !== tb) return ta - tb;
+    const ia = typeof a.id === "string" ? a.id : "";
+    const ib = typeof b.id === "string" ? b.id : "";
+    if (ia !== ib) return ia < ib ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * claim 群の代表 slot の割り当て（統合のグループ化を profile.ts と共有）。
+ * 照合対象の claim だけでなく、グループ化の文脈（保存済み claim 全体など）も一緒に渡せる。
+ * 代表はこの割り当てで毎回決まるため、代表 slot やグループ構成が変化しても、意思は新しい代表に追随する。
+ */
+function canonicalMapFor(claims: readonly WillMatchTarget[], groupContext?: readonly WillMatchTarget[]): Map<string, string> {
+  const universe = [...(groupContext ?? []), ...claims];
+  const ordered = universe
+    .map((c, i) => ({ c, i }))
+    .sort((x, y) => compareForGrouping(x.c as unknown as GroupOrderable, y.c as unknown as GroupOrderable) || x.i - y.i)
+    .map((x) => x.c);
+  return assignCanonicalSlots(ordered.map((c) => ({ slot: c.slot, category: c.category })));
+}
+
+/**
+ * 記録が対象とする代表 slot の集合。記録の slot が、ある前提グループの成員のいずれかと
+ * 統合される（または一致する）場合、そのグループ全体（代表 slot）が対象になる。
+ * 統合の定義（slotsMergeTogether・類似度のしきい値・対象カテゴリ）は変えていないため、
+ * 届く範囲は「統合される前提グループ」までに限られ、統合されない別の前提には届かない。
+ */
+function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, string>): ReadonlySet<string> {
+  const targets = new Set<string>();
+  if (!record.slot || record.status !== "active") return targets;
+  for (const [slot, canonical] of canonicalBySlot) {
+    if (record.slot === slot || slotsMergeTogether(record.slot, slot)) targets.add(canonical);
+  }
+  return targets;
+}
+
+/** Capture の保存前：保存拒否・撤回に一致する draft は保存しない。
+ * groupContext（保存済み claim など）を渡すと、前提グループ単位でも照合する（Issue #77）：
+ * 記録の slot と draft の slot が1対1では届かなくても、同じ前提グループなら遮断する。 */
+export function draftBlockedByWill(
+  records: readonly ProfileWillRecord[],
+  draft: WillMatchTarget,
+  groupContext?: readonly WillMatchTarget[]
+): boolean {
+  if (matchesAny(records, ["refuse-profile", "retract"], draft)) return true;
+  if (!groupContext || groupContext.length === 0) return false;
+  const canonicalBySlot = canonicalMapFor([draft], groupContext);
+  const draftCanonical = canonicalBySlot.get(draft.slot);
+  if (draftCanonical === undefined) return false;
+  return records.some(
+    (r) => (r.kind === "refuse-profile" || r.kind === "retract") && groupTargetsOf(r, canonicalBySlot).has(draftCanonical)
+  );
 }
 
 /** facts 計算時：利用拒否・保存拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。
  * 保存拒否は「これから保存しない」だけでなく、拒否より前に保存されていた claim が前提として
- * 使い続けられることも防ぐ（本人が「覚えないで」と言った事実を前提に出し続けるのは拒否の趣旨に反する）。 */
-export function applyWillToClaims<T extends WillMatchTarget>(claims: readonly T[], records: readonly ProfileWillRecord[]): T[] {
+ * 使い続けられることも防ぐ（本人が「覚えないで」と言った事実を前提に出し続けるのは拒否の趣旨に反する）。
+ * 照合は1対1（willMatchesTarget）に加えて前提グループ単位でも行う（Issue #77）。グループ化の文脈は
+ * 既定では claims 自身だが、Memory をまたいだグループを正しく扱うため、呼び出し側は保存済み claim
+ * 全体を groupContext として渡すこと。 */
+export function applyWillToClaims<T extends WillMatchTarget>(
+  claims: readonly T[],
+  records: readonly ProfileWillRecord[],
+  groupContext?: readonly WillMatchTarget[]
+): T[] {
   if (records.length === 0) return [...claims];
-  return claims.filter((c) => !matchesAny(records, ["refuse-use", "refuse-profile", "retract"], c));
+  const canonicalBySlot = canonicalMapFor(claims, groupContext);
+  const groupTargets = records.map((r) => groupTargetsOf(r, canonicalBySlot));
+  return claims.filter((c) => {
+    const canonical = canonicalBySlot.get(c.slot);
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (r.kind !== "refuse-use" && r.kind !== "refuse-profile" && r.kind !== "retract") continue;
+      if (canonical !== undefined && groupTargets[i].has(canonical)) return false;
+      if (willMatchesTarget(r, c)) return false;
+    }
+    return true;
+  });
 }
 
 /**
@@ -304,7 +383,18 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
     updatedAt: "",
     status: "active" as const,
   }));
-  const kept = claims.filter((c) => !refused.has(c) && !probes.some((p) => willMatchesTarget(p, c)));
+  // 照合は前提グループ単位でも行う（Issue #77）：拒否された表記と claim の表記が末尾で分岐していても、
+  // 同じ前提グループの claim は保存しない（配送時の適用と同じ届き方にする）。
+  const canonicalBySlot = canonicalMapFor(claims);
+  const probeTargets = probes.map((p) => groupTargetsOf(p, canonicalBySlot));
+  const kept = claims.filter(
+    (c) =>
+      !refused.has(c) &&
+      !probes.some((p, i) => {
+        const canonical = canonicalBySlot.get(c.slot);
+        return (canonical !== undefined && probeTargets[i].has(canonical)) || willMatchesTarget(p, c);
+      })
+  );
   return { kept, inputs };
 }
 

@@ -309,6 +309,70 @@ test("意思：保存拒否も表記ゆれ slot の draft を遮断する", () =
   assert.equal(draftBlockedByWill([rec], draft), true);
 });
 
+test("意思：会話中の拒否（代表でない表記）は、同じ前提グループの別表記 claim にも届く（Issue #77 の再現ケース）", () => {
+  // 保存済み claim：マラソン練習（代表、11/18）とマラソン練習メニュー（11/20）が1つの前提に統合されている
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "convB");
+  // 会話中の保存拒否で作られる記録：拒否された claim 自身の slot（代表ではない）。project には値がなく anchor は空
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] });
+  // 対照：1対1の照合だけでは b に届かない（記録↔b の類似度は 0.44）
+  assert.equal(draftBlockedByWill([rec], b), false);
+  // グループ単位では、claim が別々の Memory に分かれていても前提ごと外れる
+  const keptA = applyWillToClaims([a], [rec], [a, b]);
+  const keptB = applyWillToClaims([b], [rec], [a, b]);
+  assert.equal(keptA.length + keptB.length, 0);
+  assert.equal(computeProfileFacts([mem("mA", keptA), mem("mB", keptB)]).filter((f) => f.category === "project").length, 0);
+  // 対照：意思がなければ2つの claim は代表 slot の前提として現れる
+  assert.ok(computeProfileFacts([mem("mA", [a]), mem("mB", [b])]).some((f) => f.slot === "project:マラソン練習"));
+});
+
+test("意思：同じ会話で拒否と別表記の claim が同時に出ても、グループ単位で保存しない（Issue #77）", () => {
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "convA");
+  const refusedClaim = projClaim("project:マラソンの練習の記録", "マラソンの練習の記録をつけている", "2026-11-21T10:00:00.000Z", "convA");
+  const { kept, inputs } = resolveCaptureRefusals([a, b, refusedClaim], [{ text: "マラソンの練習の記録をつけている。でも覚えないで" }]);
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].slot, "project:マラソンの練習の記録");
+  // 拒否された claim 本人だけでなく、同じ前提グループの別表記（マラソン練習メニュー）も保存されない
+  assert.equal(kept.length, 0);
+});
+
+test("意思：保存拒否は、文脈のグループを介して別表記の新しい draft も遮断する（Issue #77）", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] });
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "convB");
+  const draft = {
+    slot: "project:マラソン練習メニュー", category: "project", statement: "マラソン練習メニューを作った",
+    statedAt: "2026-12-01T10:00:00.000Z", id: "draft-i77",
+  };
+  // 文脈がなければ1対1では届かない（類似度 0.44）
+  assert.equal(draftBlockedByWill([rec], draft), false);
+  // 保存済み claim の文脈があれば、同じ前提グループとして遮断する
+  assert.equal(draftBlockedByWill([rec], draft, [a, b]), true);
+});
+
+test("意思：代表 slot が変わっても、意思は前提グループに追随する（Issue #77）", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] });
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "convB");
+  // より古い claim が現れて代表が「マラソン練習会」に変わっても、グループごと外れ続ける
+  const a0 = projClaim("project:マラソン練習会", "マラソン練習会に出ている", "2026-11-17T10:00:00.000Z", "convA0");
+  assert.equal(applyWillToClaims([a0, a, b], [rec]).length, 0);
+  // 代表と記録が直接は統合されなくても（類似度 0.57）、成員との統合（0.80）を介してグループ全体に届く
+  const a0b = projClaim("project:マラソン本番練習", "マラソン本番練習をしている", "2026-11-17T10:00:00.000Z", "convA0");
+  assert.equal(applyWillToClaims([a0b, a], [rec]).length, 0);
+});
+
+test("意思：グループ単位でも、統合されない別の前提・別カテゴリには届かない（Issue #77）", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] });
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const swim = projClaim("project:水泳練習", "水泳練習をしている", "2026-11-19T10:00:00.000Z", "convA");
+  assert.equal(applyWillToClaims([swim], [rec], [a, swim]).length, 1);
+  // カテゴリが違えば、キー部分が記録と似ていても届かない
+  const goalClaim = { ...projClaim("goal:マラソンの練習", "マラソンの練習を目標にしている", "2026-11-19T10:00:00.000Z", "convA"), category: "goal" } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([goalClaim], [rec], [a, goalClaim]).length, 1);
+});
+
 test("意思：保存拒否は別カテゴリで再抽出されても anchor で遮断する", () => {
   const rec = willRecord({ kind: "refuse-profile", slot: "household:other:同居", anchorTerms: ["父と同居している"] });
   const draft = { slot: "project:介護", category: "project", statement: "父と同居して介護している", key: "介護" };

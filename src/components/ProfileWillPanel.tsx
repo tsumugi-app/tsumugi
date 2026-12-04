@@ -26,7 +26,8 @@ export function ProfileWillPanel() {
   const reload = useCallback(async () => {
     try {
       const [memories, will] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords()]);
-      const filtered = will.length > 0 ? memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], will) })) : memories;
+      const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
+      const filtered = will.length > 0 ? memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], will, allClaims) })) : memories;
       setFacts(computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
       setRecords(will);
     } catch {

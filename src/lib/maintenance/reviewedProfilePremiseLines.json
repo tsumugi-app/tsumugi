@@ -136,6 +136,11 @@
   "+// 注記込みの長さで上限を判定すると、有効な言明（例：48文字の目標）が注記の分だけで黙って落ちるため、",
   "+// 1件の上限は注記を除いた長さで測る（全体の文字数上限は注記込みで数え、プロンプト量の保護は維持する）。",
   "+const measuredLength = text.replace(/（期限の目安：\\d{4}年\\d{1,2}月）$/, \"\").length;",
-  "+if (text.length === 0 || measuredLength > PROFILE_LIMITS.statementMax + 4 || chars + text.length > maxChars) continue;"
+  "+if (text.length === 0 || measuredLength > PROFILE_LIMITS.statementMax + 4 || chars + text.length > maxChars) continue;",
+  "+// 意思のグループ単位の照合（Issue #77）の文脈：この Capture から見える保存済み claim（自分の会話の既存 Memory と関連 Memory）。",
+  "+// 保存時の遮断も、配送時の適用と同じ前提グループ単位で届くようにするためのもの（見える範囲外のグループは配送時に塞ぐ）。",
+  "+const profileWillGroupContext = [...existingMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);",
+  "+const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c, profileWillGroupContext));",
+  "-const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c));"
  ]
 }
