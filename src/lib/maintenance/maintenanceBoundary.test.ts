@@ -334,7 +334,10 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
  *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
  *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
- *   maintenance gate/window machinery), a separate subsystem from the save queue.
+ *   maintenance gate/window machinery), a separate subsystem from the save queue; since the Issue #69
+ *   residual-risk-3 fix, their execution entries pass the same common gate — executeRestore refuses before
+ *   planning, and the sync body shared by executeSync / executeSyncLocked refuses at its top, while any
+ *   detached tail is in flight (never waits).
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */
