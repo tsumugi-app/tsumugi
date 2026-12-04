@@ -23,6 +23,7 @@ import {
 import { hashRecord, sha256Hex } from "./hash";
 import { idbSnapshot } from "./scopedVaultSync";
 import { RestoreGuard, readTextOrNull, removeDirectory, removeFile, writeText } from "./restoreGuard";
+import { hasAnyDetachedVaultWriteInFlightAnyTab } from "../vault";
 import {
   captureRestorePoint, inTsumugiArea, parseRestorePoint, readVaultId, summarizeVaultTree,
   type RestoreEnv, type RestoreIdbAccess, type RestorePoint,
@@ -205,6 +206,19 @@ export interface RestoreReport { status: RestoreStatus; plan: RestorePlan; vault
  * Restores. Re-running after any interruption is safe: the plan is rebuilt from the real state. `stopped` means NOTHING was written.
  */
 export async function executeRestore(rp: RestorePoint, expectation: RestoreExpectation, env: RestoreEnv, options: { allowCollateral?: boolean } = {}): Promise<RestoreReport> {
+  // Issue #69 fix (PR #75 residual risk 3): refuse to start while a normal save's detached tail
+  // (the real I/O still running behind a timed-out write) is in flight. The restore writes back
+  // ONLY the enumerated paths, from the classification made at planning time; a tail landing after
+  // the restore would overwrite a written-back file with the tail's content and partly undo the
+  // restore's result. Round 4's common gate was never applied to this maintenance facade's
+  // (restoreGuard's) execution entry. Same treatment as applyRecovery (round 6): refuse, never
+  // wait, and do not even plan (fail-closed; re-running after the tail settles proceeds as usual).
+  // No plan is built, so the report carries an empty plan holding only the stop reason, with
+  // status "stopped" (nothing was written).
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+    const plan: RestorePlan = { status: "stopped", stopReasons: ["detached-write-in-flight"], vault: [], records: [], collateral: [], work: { writes: [], deletes: [], tx: emptyTx(), createdDirs: [] } };
+    return { plan, vaultWritten: [], vaultDeleted: [], blocked: [], status: "stopped" };
+  }
   const plan = await planRestore(rp, expectation, env, options);
   const base = { plan, vaultWritten: [] as string[], vaultDeleted: [] as string[], blocked: [] as string[] };
   if (plan.status === "nothing-to-restore") return { ...base, status: "nothing-to-restore" };

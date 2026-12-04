@@ -12,7 +12,7 @@ import {
   getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries,
 } from "../db";
 import {
-  VaultRecordNeedsResyncError, dayFileRegistryKey, dayFileNameFor, hashVaultText, isReflectionSummary, normalizedSourceType, truncateHistoryPreview, vaultRegistryBucketOf,
+  VaultRecordNeedsResyncError, dayFileRegistryKey, dayFileNameFor, hashVaultText, hasAnyDetachedVaultWriteInFlightAnyTab, isReflectionSummary, normalizedSourceType, truncateHistoryPreview, vaultRegistryBucketOf,
   writeConversationMarkdown, writeMemoryObjectMarkdown,
 } from "../vault";
 import { isMemorySame, memoryDayFilePath, reconcileConversationOutboxEntry, reconcileMemoryOutboxEntry, registerProjectionDryRun } from "../vaultProjection";
@@ -388,6 +388,16 @@ async function executeBody(input: ExecuteInput): Promise<ExecuteReport> {
   const now = input.now ?? (() => new Date().toISOString());
   const base: ExecuteReport = { ok: false, steps: [], verification: emptyVerification(), fileProgress: [], states: [], diagnosis: [] };
   const refuse = (why: string): ExecuteReport => ({ ...base, refused: why });
+  // Issue #69 fix (PR #75 residual risk 3): refuse to start while a normal save's detached tail
+  // (the real I/O still running behind a timed-out write) is in flight. The sync rewrites files
+  // from the dry run's snapshot; a tail landing after the sync would overwrite a rewritten file
+  // with the tail's content and partly undo the sync's result. Round 4's common gate was never
+  // applied to this maintenance facade's (vaultGuard's) execution entries. This body is shared by
+  // executeSync (takes the Vault-world lock itself) and executeSyncLocked (the caller holds it),
+  // so on both paths the world lock is held here and the set of in-flight tails cannot grow during
+  // the run. Same treatment as the round-4 common gate: refuse, never wait (re-running after the
+  // tail settles proceeds as usual).
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) return refuse("detached-write-in-flight");
   {
     {
       // the world must be exactly what the dry run saw: re-run it UNDER the lock (any change anywhere, including other records, refuses)
