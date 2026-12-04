@@ -390,3 +390,32 @@ test("16 a nameless candidate in the Graph is not listed as the user's reason fo
   assert.equal(p.explanations.length, 0);
   assert.ok(p.entries.some((e) => e.memoryIds.includes("nameless") && e.candidate === true));
 });
+
+test("17 the profile selection explanation masks the user-derived slot key of the multi-valued categories; fixed slots and every measured value stay", () => {
+  type Exp = import("./profile").ProfileFactExplanation;
+  const base: Exp = { slot: "project:マラソン練習", category: "project", status: "planned", delivered: null, dropReason: "no-match", coreCandidate: false, trigger: false, lex: 0.12 };
+  const exps: Exp[] = [
+    base,
+    { ...base, slot: "goal:英語の資格", category: "goal", status: "planned", delivered: "relevant", dropReason: undefined, trigger: true, lex: 0.5 },
+    { ...base, slot: "preference:静かな店", category: "preference", status: "current", delivered: null, dropReason: "cap-overflow", coreCandidate: false, trigger: true, lex: 0.9 },
+    { ...base, slot: "household:partner", category: "household", status: "current", delivered: "core", dropReason: undefined, coreCandidate: true, lex: 0 },
+    { ...base, slot: "residence:primary", category: "residence", status: "current", delivered: null, dropReason: "contested", coreCandidate: false, lex: 0 },
+    { ...base, slot: "occupation:primary", category: "occupation", status: "current", delivered: "core", dropReason: undefined, coreCandidate: true, lex: 0 },
+  ];
+  const text = prov.formatProfileSelectionExplanation(exps);
+  // the user-derived keys never reach the debug text
+  for (const secret of ["マラソン練習", "英語の資格", "静かな店"]) assert.ok(!text.includes(secret), `masked: ${secret}`);
+  // the masked heads keep category and status
+  assert.ok(text.includes("- project:…［project・planned］"), text);
+  assert.ok(text.includes("- goal:…［goal・planned］：relevant に配送"), text);
+  assert.ok(text.includes("- preference:…［preference・current］"), text);
+  // reasons and measured values survive the masking
+  assert.ok(text.includes("話題との一致が無いため落選／語彙一致 0.12（閾値 0.34）／トリガーなし／core候補でない"), text);
+  assert.ok(text.includes("上限（件数・文字数・slot）で落選／語彙一致 0.90（閾値 0.34）／トリガーあり／core候補でない"), text);
+  // fixed-vocabulary slots render unchanged
+  assert.ok(text.includes("- household:partner［household・current］：core に配送"), text);
+  assert.ok(text.includes("- residence:primary［residence・current］：落ちた（係争中のため除外"), text);
+  assert.ok(text.includes("- occupation:primary［occupation・current］：core に配送"), text);
+  // the explanations themselves are untouched (display only): the internal slot keeps its key
+  assert.equal(exps[0].slot, "project:マラソン練習");
+});

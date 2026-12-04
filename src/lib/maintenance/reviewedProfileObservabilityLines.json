@@ -1,0 +1,26 @@
+{
+ "lines": [
+  "-import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from \"./profile\";",
+  "+import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from \"./profile\";",
+  "+// 観測用（デバッグ記録にだけ使う集計。claim の本文・quote は集めない）",
+  "+const profileGateDropped: Partial<Record<ProfileDropReason, number>> = {};",
+  "+let profileWillBlocked = 0;",
+  "+for (const reason of Object.keys(validated.dropped) as ProfileDropReason[]) {",
+  "+profileGateDropped[reason] = (profileGateDropped[reason] ?? 0) + (validated.dropped[reason] ?? 0);",
+  "+}",
+  "+profileWillBlocked += claims.length - kept.length;",
+  "+// 診断（?debugLog=1）のときだけ：門の落ち理由の内訳と、意思で止めた件数を Capture デバッグ記録の Profile 節へ残す。",
+  "+// 記録するのは件数と理由だけ（claim の本文・quote は残さない）。デバッグ無効時は observeCapture が何もしない。",
+  "+if (profileProposed > 0) {",
+  "+observeCapture(debugId, (e) => {",
+  "+e.profile = { proposed: profileProposed, accepted: profileAccepted, gateDropped: { ...profileGateDropped }, willBlocked: profileWillBlocked };",
+  "+});",
+  "+import type { ProfileFactExplanation } from \"@/lib/profile\";",
+  "+// Profile 選択の説明（診断 ?debugLog=1 のときだけ組み立て側から受け取る。このターンの [D] 表示にだけ使う）",
+  "+let profileSelectionExplanation: ProfileFactExplanation[] | null = null;",
+  "-{ text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, now: Date.now },",
+  "+{ text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },",
+  "-if (sentProvenance) rememberContextProvenance(aiTurn.timestamp, { sent: sentProvenance, accepted: debugEnvelope.provenance ?? null, reflection: reflectionTrace });",
+  "+if (sentProvenance) rememberContextProvenance(aiTurn.timestamp, { sent: sentProvenance, accepted: debugEnvelope.provenance ?? null, reflection: reflectionTrace, profileSelection: profileSelectionExplanation });"
+ ]
+}

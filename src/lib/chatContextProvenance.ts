@@ -14,6 +14,7 @@ import type { TopicContinuityMemoryRef } from "./topicContinuity";
 import type { SynthesisThemeContext } from "./memorySynthesis";
 import type { PersonContext } from "./personContextPrompt";
 import type { ExplicitSearchContext } from "./memorySearch";
+import type { ProfileFactExplanation, ProfileSelectionDropReason } from "./profile";
 import { CORRECTION_FORM, REASON_FORM } from "./personStance";
 
 export type ProvenancePath =
@@ -208,6 +209,40 @@ export interface ReflectionTrace {
   /** reflections given after the user's own records (a slot was left) */
   deferred: string[];
   dropped: { memoryId: string; why: string }[];
+}
+
+const PROFILE_DROP_REASON_LABEL: Record<ProfileSelectionDropReason, string> = {
+  "change-suppressed": "今回の発言がその項目自体の変化を述べているため除外",
+  contested: "係争中のため除外",
+  "status-ineligible": "現在の前提ではない（過去・置き換え済み）ため除外",
+  "stale-plan": "予定の鮮度が切れたため除外",
+  "planned-relative": "期限の無い相対表現の予定のため除外",
+  "no-match": "話題との一致が無いため落選",
+  "cap-overflow": "上限（件数・文字数・slot）で落選",
+};
+
+/**
+ * 多値カテゴリ（project / goal / preference）の slot のキー部分は、本人の言葉から作られた固有の名称
+ * （例：プロジェクト名）。[D] 表示ではキー部分を伏せ、カテゴリ・状態・理由・実測値だけを出す。
+ * 内部の slot・選択・保存には触れない（表示だけの加工）。household と単一値カテゴリ
+ * （residence / occupation）の slot は固定語彙なので、そのまま出す。
+ */
+const USER_KEYED_SLOT_CATEGORIES: ReadonlySet<string> = new Set(["project", "goal", "preference"]);
+const displaySlotOf = (e: ProfileFactExplanation): string => (USER_KEYED_SLOT_CATEGORIES.has(e.category) ? `${e.category}:…` : e.slot);
+
+/** the debug badge's text for the Profile selection explanation: slot, category, verdict and measured values only (never the statement text) */
+export function formatProfileSelectionExplanation(explanations: ProfileFactExplanation[]): string {
+  const lines: string[] = ["■ Personal Profile の前提の選択（診断：届いたか／なぜ落ちたか）"];
+  if (explanations.length === 0) {
+    lines.push("- 保存済みの前提は無い");
+    return lines.join("\n");
+  }
+  for (const e of explanations) {
+    const head = `- ${displaySlotOf(e)}［${e.category}・${e.status}］`;
+    if (e.delivered) lines.push(`${head}：${e.delivered} に配送`);
+    else lines.push(`${head}：落ちた（${e.dropReason ? PROFILE_DROP_REASON_LABEL[e.dropReason] : "理由不明"}／語彙一致 ${e.lex.toFixed(2)}（閾値 0.34）／トリガー${e.trigger ? "あり" : "なし"}／core候補${e.coreCandidate ? "だった" : "でない"}）`);
+  }
+  return lines.join("\n");
 }
 
 /** the debug badge's text: one line per item, grouped by route */

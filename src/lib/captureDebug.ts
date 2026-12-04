@@ -1,6 +1,7 @@
 /** Opt-in Capture observations only. No disk persistence, no raw errors/headers/keys.
  * Kept for the last 5 captures in this tab; reload discards them. */
 import type { Conversation, MemoryObject } from "./types";
+import type { ProfileDropReason } from "./profile";
 import { getTabVaultEpoch, withVaultWorldRead } from "./vaultWorldLock";
 
 export interface CaptureDebugAttempt {
@@ -15,6 +16,17 @@ export interface CaptureDebugServer {
   selectedAttempt: number;
   finalized: unknown[];
 }
+/** Personal Profile の観測（件数と落ち理由だけ。本文・quote は記録しない）。 */
+export interface CaptureDebugProfile {
+  /** Profile 候補の件数（Memory 候補とは別に数える） */
+  proposed: number;
+  /** 最終的に保存された claim の件数（意思で止めた分を除く） */
+  accepted: number;
+  /** 保存の門で落ちた理由別の件数（validateProfileCandidates の内訳の集計） */
+  gateDropped: Partial<Record<ProfileDropReason, number>>;
+  /** 本人の意思で止めた件数（独立の理由として数える） */
+  willBlocked: number;
+}
 interface CaptureDebugEntry {
   captureId: string;
   epoch: number;
@@ -24,6 +36,7 @@ interface CaptureDebugEntry {
   userMessageCount: number;
   assistantMessageCount: number;
   userMessages: string[];
+  profile?: CaptureDebugProfile;
   server?: CaptureDebugServer;
   phase: string;
   memories: Array<{ finalizedIndex: number; proposedIndex?: number; memoryId: string; conversationId?: string; summary: string; content: string; evidenceQuotes?: string[]; indexedDB: string; vault: string }>;

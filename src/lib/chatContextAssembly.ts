@@ -12,7 +12,7 @@
 import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, type RetrieveRelevantMemoriesOptions } from "./retrieval";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
-import { computeProfileFacts, selectProfileContext, type ProfileContext } from "./profile";
+import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
 import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "./profileWill";
 import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "./person";
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
@@ -65,6 +65,8 @@ export interface ChatContextInput {
   persona: Persona;
   /** 現在時刻（ミリ秒）を返す。直前の会話の判定に使う（切り出す前と同じく、会話の一覧を読み終えた時点で1回だけ呼ぶ）。会話の画面は Date.now */
   now: () => number;
+  /** 診断（?debugLog=1）のときだけ：Profile 選択の事実ごとの判定（届いたか／なぜ落ちたか）を受け取る。送る内容・選択結果は変えない */
+  onProfileSelectionExplanation?: (explanation: ProfileFactExplanation[]) => void;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -171,7 +173,8 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   let memoriesForProvenance: MemoryObject[] = [];
   try {
     const allMemoriesForTopicContinuity = await sources.loadMemories();
-    if (flags.diagnostics()) memoriesForProvenance = allMemoriesForTopicContinuity;
+    const diagnosticsOn = flags.diagnostics();
+    if (diagnosticsOn) memoriesForProvenance = allMemoriesForTopicContinuity;
     try {
       memoryAnalyticsContext = buildMemoryAnalyticsContext(allMemoriesForTopicContinuity, text, { excludeConversationId: input.conversationId });
     } catch (analyticsError) {
@@ -202,8 +205,18 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         const factsMemories = willPlan
           ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) }))
           : allMemoriesForTopicContinuity;
-        const selected = selectProfileContext(computeProfileFacts(factsMemories), { userTexts: recentUserTexts.length > 0 ? recentUserTexts : [text] });
+        const facts = computeProfileFacts(factsMemories);
+        const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
+        const selected = selectProfileContext(facts, { userTexts });
         if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
+        // 診断のときだけ：選択と同じ入力から、事実ごとに届いたか／なぜ落ちたかを説明する（選択自体・送る内容は変えない）
+        if (diagnosticsOn && input.onProfileSelectionExplanation) {
+          try {
+            input.onProfileSelectionExplanation(explainProfileSelection(facts, { userTexts }));
+          } catch (explanationError) {
+            console.error("Failed to explain profile selection", explanationError);
+          }
+        }
       }
     } catch (profileError) {
       console.error("Failed to build profile context", profileError);

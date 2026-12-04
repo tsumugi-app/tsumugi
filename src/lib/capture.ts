@@ -17,7 +17,7 @@ import { withVaultWorldRead } from "./vaultWorldLock";
 import { SCHEMA_VERSION } from "./types";
 import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
-import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
+import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
 import {
   PERSON_MEMORY_LIMITS,
@@ -579,6 +579,9 @@ async function captureConversationImpl(
   let profileBudget = PROFILE_LIMITS.perCapture;
   let profileProposed = 0;
   let profileAccepted = 0;
+  // 観測用（デバッグ記録にだけ使う集計。claim の本文・quote は集めない）
+  const profileGateDropped: Partial<Record<ProfileDropReason, number>> = {};
+  let profileWillBlocked = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
@@ -590,10 +593,14 @@ async function captureConversationImpl(
     profileProposed += validated.proposed;
     profileAccepted += validated.drafts.length;
     profileBudget -= validated.drafts.length;
+    for (const reason of Object.keys(validated.dropped) as ProfileDropReason[]) {
+      profileGateDropped[reason] = (profileGateDropped[reason] ?? 0) + (validated.dropped[reason] ?? 0);
+    }
     const claims = draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
     // 本人の意思（保存拒否・撤回）：一致する claim は保存しない（読み取り時適用と合わせて二重に守る）
     if (profileWillRecords.length === 0) return claims;
     const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c, profileWillGroupContext));
+    profileWillBlocked += claims.length - kept.length;
     profileAccepted -= claims.length - kept.length;
     return kept;
   }
@@ -770,6 +777,13 @@ async function captureConversationImpl(
     }
   }
 
+  // 診断（?debugLog=1）のときだけ：門の落ち理由の内訳と、意思で止めた件数を Capture デバッグ記録の Profile 節へ残す。
+  // 記録するのは件数と理由だけ（claim の本文・quote は残さない）。デバッグ無効時は observeCapture が何もしない。
+  if (profileProposed > 0) {
+    observeCapture(debugId, (e) => {
+      e.profile = { proposed: profileProposed, accepted: profileAccepted, gateDropped: { ...profileGateDropped }, willBlocked: profileWillBlocked };
+    });
+  }
   // 品質の観測用（件数のみ。会話・claimの内容は含めない）
   if (profileProposed > 0) logTimingEvent("Capture profileClaims", { proposed: profileProposed, accepted: profileAccepted });
   // 品質の観測用（件数のみ。会話・mention内容は含めない）

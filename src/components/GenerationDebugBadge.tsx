@@ -12,7 +12,7 @@
  */
 import { useEffect, useState } from "react";
 import { debugLogEnabled, getGenerationDebugLog, type StoredGenerationDebugEntry } from "@/lib/generationDebugLog";
-import { formatContextProvenance } from "@/lib/chatContextProvenance";
+import { formatContextProvenance, formatProfileSelectionExplanation } from "@/lib/chatContextProvenance";
 import { contextProvenanceFor } from "@/lib/contextProvenanceStore";
 import { formatContextBuilderReport } from "@/lib/contextBuilder";
 import { contextBuilderReportFor } from "@/lib/contextBuilderStore";
@@ -107,6 +107,7 @@ export default function GenerationDebugBadge({ turnTimestamp, question = "", ans
         >
           {builderReport ? `${safeBuilderText(builderReport)}\n\n――― 以下、経路ごとの由来（P1-F） ―――\n` : ""}
           {provenance ? `${formatContextProvenance(provenance)}\n\n――― 以下、従来の記録 ―――\n` : open ? "（経路ごとの由来は、このタブで送ったターンだけ表示できる。再読み込みの後は無い）\n\n" : ""}
+          {provenance?.profileSelection ? `${formatProfileSelectionExplanation(provenance.profileSelection)}\n\n` : ""}
           {JSON.stringify(
             {
               generationId: entry.generationId,
