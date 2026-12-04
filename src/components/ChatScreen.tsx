@@ -178,6 +178,7 @@ import { appendExplicitSearchAcceptanceNote, appendMemoryAnalyticsAcceptanceNote
 import ApiKeySetup from "./ApiKeySetup";
 import SettingsPanel from "./SettingsPanel";
 import ImportPanel from "./ImportPanel";
+import { ProfileWillPanel } from "./ProfileWillPanel";
 // TEMP-TEST：20〜40秒の異常遅延の原因切り分け用診断パネル。`?debugLog=1`以外では何も描画しない。
 import DebugTimingPanel from "./DebugTimingPanel";
 // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用診断パネル。
@@ -836,6 +837,8 @@ export default function ChatScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 入力欄の＋ボタンで開閉するImportPanelの開閉状態。 */
   const [importOpen, setImportOpen] = useState(false);
+  /** 設定の「前提と記憶の意思」の入口から開くProfileWillPanel（前提・意思の管理画面）の開閉状態。ApiKeySetupと同じく設定の上に重ねて表示し、閉じると設定へ戻る。 */
+  const [profileWillOpen, setProfileWillOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
   /**
@@ -6892,6 +6895,7 @@ export default function ChatScreen() {
             }}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
+            onOpenProfileWill={() => setProfileWillOpen(true)}
             onSelectChatProvider={handleSelectChatProvider}
             onConnectVault={() => void handleConnectVault()}
             onReauthorizeVault={() => void handleReauthorizeVault()}
@@ -6992,6 +6996,12 @@ export default function ChatScreen() {
               if (savedProvider === "openai") handleSelectChatProvider("openai");
             }}
           />
+        </div>
+      )}
+
+      {profileWillOpen && (
+        <div className="fixed inset-0 z-50">
+          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} />
         </div>
       )}
       <DebugTimingPanel />
