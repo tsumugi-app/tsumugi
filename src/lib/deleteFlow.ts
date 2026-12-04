@@ -66,6 +66,7 @@ export function explainDeletionError(error: unknown): string {
     case "locks-unavailable": return "このブラウザでは、保存先を安全に操作できません。別のブラウザで開いてください。";
     case "permission-required": return "保存先への書き込みの許可がありません。もう一度「削除を続ける」を押して、許可してください。";
     case "recovery-pending": return "復旧またはメンテナンスの処理中のため、いまは削除できません。完了してからもう一度お試しください。";
+    case "detached-write-in-flight": return "保存中の書き込みがまだ終わっていないため、いまは削除できません。少し待ってからもう一度お試しください。";
     case "incomplete-world": return "保存先の切り替えが完了していません。アプリを開き直し、少し待ってからもう一度お試しください。";
     case "unpaired-vault": return "この端末と保存先の紐づけが、まだ完了していません。トップ画面を開いて、同期が終わるまでしばらく待ってから、もう一度お試しください。それでも進まない場合は、保存先に別のデータが入っている可能性があります。";
     case "vault-handle-changed": return "いま接続している保存先が、削除を始めたときの保存先と違います。元の保存先を接続し直してから、もう一度お試しください。";

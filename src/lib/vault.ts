@@ -56,6 +56,7 @@ import {
   parseConversationMarkdown,
   parseFrontmatter,
   parseMemoryDayFile,
+  parseMemoryDayFileWithDiagnostics,
   parseMemoryObjectMarkdown,
   parseSourceMarkdown,
   serializeMemoryDayFile,
@@ -63,7 +64,7 @@ import {
   validStatedAt,
 } from "./markdown";
 import { runVaultWorldExclusive } from "./vaultWorldLock";
-import { withVaultSaveLock } from "./vaultSaveLock";
+import { requestBoundedVaultLock, withVaultSaveLock } from "./vaultSaveLock";
 import { isWipePending, WipeInProgressError } from "./wipeState";
 import {
   assertNoPendingRecovery,
@@ -76,6 +77,7 @@ import {
   checkOpfsWriter,
   getOpfsWriterState,
   hasNativeWritable,
+  verifyWrittenFileContent,
   writeViaWorker,
 } from "./vaultWriter";
 import { diagnosePersonMarkdown, type PersonMarkdownFailure } from "./personAlias";
@@ -663,10 +665,15 @@ function logSyncStep(label: string, durationMs: number): void {
 async function writeFileInDir(dir: FileSystemDirectoryHandle, name: string, content: string, label = "file") {
   const fileHandle = await timedIOStep(`${label} fileHandle`, () => dir.getFileHandle(name, { create: true }));
   if (hasNativeWritable(fileHandle)) {
-    // Android・PC・createWritableのあるSafari：従来どおり（Worker・読み戻し・ロックは使わない）。
+    // Android・PC・createWritableのあるSafari：Worker・ロックは使わない。
     const writable = await timedIOStep(`${label} createWritable`, () => fileHandle.createWritable());
     await timedIOStep(`${label} write`, () => writable.write(content));
     await timedIOStep(`${label} close`, () => writable.close());
+    // A-04（保存・復旧システム監査P1）：native書き込みは例外が出なくても部分的にしか
+    // 着地していないことがある（監査で再現）。読み戻して実体を検証し、一致しない・
+    // 読み戻せない場合は例外にする——呼び出し元がledger／Registryを「成功」として
+    // 確定させず、Outbox等の再試行可能な状態を残すため。
+    await timedIOStep(`${label} verify`, () => verifyWrittenFileContent(fileHandle, content));
     return;
   }
   // createWritableが無いOPFS（iPhone Safari等）：Dedicated Worker + createSyncAccessHandle（vaultWriter.ts）。
@@ -809,11 +816,368 @@ export function waitForVaultWrites(timeoutMs?: number): Promise<{ timedOut: bool
  */
 let vaultWriteSeq = 0;
 
+/**
+ * Issue #69対応（書き込みキューへの1件あたりタイムアウト）：従来、キューの1件が
+ * 永遠にsettleしないと、その件が`withVaultSaveLock`を保持したまま全ての後続書き込みが
+ * セッション中ずっと止まっていた（保存が次回起動まで進まない一因）。
+ * 実行開始（キューから取り出され、ロックの中で実際に走り始めた時点）から
+ * `VAULT_WRITE_TIMEOUT_MS`を超えた書き込みは失敗（再試行可能）としてrejectし、
+ * ロックを解放してキューを前へ進める。タイムアウトは「実行時間」だけに掛かり、
+ * キュー待ち時間は含まない。
+ *
+ * 値の根拠：実機で観測された異常遅延は20〜40秒帯。その3倍の120秒を上限とする。
+ * キューの対象は単一レコードの書き込み（会話／Memory／Source／indexキー削除等、
+ * いずれも1ファイル級）だけであり、正当な書き込みがこの上限を超えることは想定しない。
+ * 大きすぎる値にすると「詰まったまま気付けない」問題が戻るため、これ以上は伸ばさない。
+ *
+ * タイムアウト後に裏で継続した書き込み（以下「残り処理」）が遅れて着地する
+ * 場合の安全性（所有者確認への対応で追加した順序保証）：
+ * - 同じ対象（`sequenceKey`：会話／Source／Reflectionは記録単位、通常Memoryは
+ *   day-file単位）への後続の書き込みは、残り処理が完全に終わるまで実行を
+ *   開始しない（`detachedVaultWriteTails`）。そのため「旧版の書き込みが、
+ *   新しい版の書き込み完了後に着地して上書きする」逆転は、キュー経由の
+ *   書き込み同士では起きない。同一内容の再試行が冪等なのは従来どおり。
+ * - reconcile（vaultProjection）は、残り処理がある記録を書かない（pendingの
+ *   まま残す）。残り処理が着地した後のreconcileが、現在のcanonicalで収束させる。
+ * - Recoveryの書き込みは、Recovery全体で共有する1つの順序キー
+ *   （`RECOVERY_WRITE_SEQUENCE_KEY`）で残り処理を登録する（修正ラウンド3）。
+ *   通常書き込みとreconcileはこのキーも確認するため、タイムアウトした
+ *   Recovery書き込みがjournal完了後に遅れて着地して新しい版を巻き戻す
+ *   逆転は起きない。Recovery書き込みにもタイムアウトは通常どおり適用され、
+ *   待ちはすべて自件のタイムアウトで上限が付く（無期限に待つ経路は作らない）。
+ * - day-fileの書き込みは、検証で読んだ本文がロック取得時点でも現在の本文と
+ *   一致することを確認してからmergeする（動いていたら書かずに保留）。
+ * - 台帳（vaultSyncState）・Outboxは成功した書き込みだけが進めるため、
+ *   タイムアウトした件は未同期のまま残り、次のflushで再試行される。
+ * - 葉ロック（index／History／Registry／day-file）の取得待ちには上限がある
+ *   （修正ラウンド5、Codex再レビュー[P1]）：残り処理が葉ロックを保持したまま
+ *   裏で続いている間、保存ロックを握ったreconcile等がそのロックを無期限に
+ *   待ってセッション中の保存全体を止めることがないよう、取得待ちが書き込み
+ *   タイムアウトと同じ上限を超えたら諦めて失敗として扱う（保持時間には
+ *   上限を掛けない。諦めた取得要求が後から通った場合は、中身を実行せず
+ *   即座に解放する）。あわせて、セッション中reconcile駆動と起動時bootstrapの
+ *   reconcile系ステップは、残り処理がある間は駆動自体を見送る。
+ * - 順序キーは全てのキュー投入で必須（修正ラウンド5、Codex再レビュー[P2]）：
+ *   暗黙のフォールバックを廃し、共有ファイルの行削除（index／History）にも
+ *   ファイル単位の共有キー（`SHARED_INDEX_SEQUENCE_KEY`／
+ *   `SHARED_HISTORY_SEQUENCE_KEY`）を与えたため、「キー無しで残り処理が
+ *   追跡から漏れる」経路は型の上で存在しない。
+ * - reconcile自身の書き込みにも同じ上限と追跡が付いた（修正ラウンド6、
+ *   Codex再レビュー[P1]）：reconcileはキューを通らず投影primitiveを直接
+ *   呼ぶため、その実I/Oが止まると保存ロックを無期限に保持し得た。現在は
+ *   `vaultProjection.ts`の全書き込みが`runProjectionWriteWithTimeout`を
+ *   通り、タイムアウトした書き込みは対象キーの残り処理として登録されて
+ *   から失敗になる（entryはpendingに倒れ、駆動は有限時間で返る）。
+ * - Recoveryは計画開始前に共通ゲートで拒否する（修正ラウンド6、Codex
+ *   再レビュー[P1]）：Recoveryの書き込みは共有キーで追跡されるが、Recovery
+ *   自身は通常保存の記録別tailを待たないため、残り処理がある状態で計画を
+ *   作ると、着地した旧版に計画時点の内容が巻き戻され得た。`applyRecovery`
+ *   （と狭域修復の`executeNarrowMemoryRepair`）は、残り処理が1件でも残って
+ *   いる間は計画自体を始めない。
+ * この場合に限り、「同時に実行されるVault writeは常に1件」という保証は
+ * タイムアウトした件に対して緩む（ロックは解放されるが実I/Oは裏で続く）。
+ * 緩むのは対象が異なる書き込み同士の並行だけであり、同じ対象については
+ * 上記の順序保証により実行順が保たれる。
+ */
+export const VAULT_WRITE_TIMEOUT_MS = 120_000;
+
+let vaultWriteTimeoutMs = VAULT_WRITE_TIMEOUT_MS;
+
+/** テスト専用：書き込みタイムアウトを差し替える（nullで既定値に戻す）。 */
+export function __setVaultWriteTimeoutMsForTests(ms: number | null): void {
+  vaultWriteTimeoutMs = ms ?? VAULT_WRITE_TIMEOUT_MS;
+}
+
+/** 書き込みキューの1件がタイムアウトしたことを表す。呼び出し元は通常の書き込み失敗として扱う（台帳・Outboxは進んでいないため再試行可能）。 */
+export class VaultWriteTimeoutError extends Error {
+  constructor(seq: number, timeoutMs: number) {
+    super(`vault write timed out after ${timeoutMs}ms (seq=${seq})`);
+    this.name = "VaultWriteTimeoutError";
+  }
+}
+
+/**
+ * ロックの中で実行中の書き込みにタイムアウトを掛ける。レースは必ず
+ * `withVaultSaveLock`のコールバックの中で行う：ロックの外でレースすると、
+ * タイムアウトしてもゾンビ側がロックを保持し続け、キューは詰まったままになる。
+ * タイムアウトした実処理はデタッチして継続させ、遅延した失敗が
+ * unhandled rejectionにならないよう握る（結果は破棄する）。
+ * `onDetached`は、タイムアウトした時点で「まだ裏で続いている実処理」の
+ * Promiseを呼び出し元へ渡す（同じ対象への後続書き込みが順序を守るための登録用）。
+ */
+async function runVaultWriteTaskWithTimeout<T>(task: () => Promise<T>, seq: number, onDetached?: (taskPromise: Promise<T>) => void): Promise<T> {
+  const timeoutMs = vaultWriteTimeoutMs;
+  const taskPromise = (async () => task())();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      taskPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          console.error(`[Vault] write:timeout seq=${seq} timeoutMs=${timeoutMs}`);
+          logTimingEvent("Vault write:timeout", { seq, timeoutMs });
+          onDetached?.(taskPromise);
+          reject(new VaultWriteTimeoutError(seq, timeoutMs));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // タイムアウト後に遅れて失敗しても未処理rejectionにしない（成功しても結果は使わない）。
+    taskPromise.catch(() => {});
+  }
+}
+
+/**
+ * タイムアウトして裏で続いている書き込み（残り処理）のうち、最も新しいもの。
+ * `sequenceKey`（対象の同一性）ごとに1つだけ保持する。後続の書き込みは、
+ * 自分の対象の残り処理があれば、それが終わるまで実行を開始しない。
+ * 残り処理同士が連鎖した場合（後続も待ち時間込みでタイムアウトした場合）は、
+ * 新しい残り処理が古いものを指し替えるため、常に「最後尾」を待てば順序が保たれる。
+ */
+interface DetachedVaultWriteTail {
+  settled: Promise<void>;
+}
+const detachedVaultWriteTails = new Map<string, DetachedVaultWriteTail>();
+
+/** 指定した対象について、タイムアウトした書き込みの残り処理がまだ終わっていないか（reconcile側が、その記録を書かずに待つための確認）。 */
+export function hasDetachedVaultWriteInFlight(sequenceKey: string): boolean {
+  return detachedVaultWriteTails.has(sequenceKey);
+}
+
+/**
+ * タイムアウトした書き込みの実処理を、対象キーの残り処理として登録する
+ * （タブ内Map＋origin全体のfence保持＋settle後の自動削除）。キューの
+ * `onDetached`と、下の`runProjectionWriteWithTimeout`で共用する。登録は
+ * タイムアウトした瞬間に同期的に行うこと：保存ロック（reconcile駆動の場合は
+ * 駆動側が保持するロック）が解放される前に登録されることが、後続の書き込みの
+ * probe／入口確認が必ずこの残り処理を見つける根拠になる。
+ */
+function registerDetachedVaultWriteTail(sequenceKey: string, taskPromise: Promise<unknown>): void {
+  const tail: DetachedVaultWriteTail = { settled: taskPromise.then(() => undefined, () => undefined) };
+  detachedVaultWriteTails.set(sequenceKey, tail);
+  // 残り処理の存在をorigin全体へも知らせる。ここでfenceの取得を始めれば、
+  // 後から保存ロックを取るどのタブの書き込みも、probeで必ずこのfenceの
+  // 後ろに並ぶ（タブをまたいだ逆転の防止。Codexレビュー[P1]）。
+  holdDetachedWriteFence(sequenceKey, tail.settled);
+  void tail.settled.then(() => {
+    if (detachedVaultWriteTails.get(sequenceKey) === tail) detachedVaultWriteTails.delete(sequenceKey);
+  });
+}
+
+/**
+ * Issue #69対応（修正ラウンド6）：reconcile（`vaultProjection.ts`）の書き込みを、
+ * キューの書き込みと同じタイムアウト＋残り処理の追跡つきで実行する。
+ * reconcileは保存ロックを保持したまま投影primitiveを直接呼ぶため、キューの
+ * タイムアウトが効かず、1件の書き込みの実I/O（例：writableのclose）が止まると
+ * 保存ロックを無期限に保持してセッション中の保存全体を止め得た（Codex
+ * 再レビュー[P1]、head 348badcc。ラウンド5で残留として明記していた件）。
+ * ここで各書き込みをキューの件と同じ上限（`VAULT_WRITE_TIMEOUT_MS`）で
+ * レースし、タイムアウトしたらその書き込みを対象キーの残り処理として登録
+ * してから失敗として返す：呼び出し側（reconcileのentry処理）は即座に
+ * pendingへ倒れて駆動が返り、保存ロックは有限時間で解放される。裏で続く
+ * 実I/Oは残り処理として見えるため、後続のキュー書き込み（前任者待ち／
+ * fence probe）・reconcile（入口のin-flight確認）・直接書き込みの共通
+ * ゲート・Recovery（入口ゲート、ラウンド6）のすべてが順序を守れる。
+ * 「見えない残り処理」を作らないことが、ラウンド5[P2]の教訓である。
+ * 待ちはこの書き込み1件の上限だけであり、対象外の記録は妨げない。
+ */
+export async function runProjectionWriteWithTimeout<T>(sequenceKey: string, task: () => Promise<T>): Promise<T> {
+  const seq = ++vaultWriteSeq;
+  return runVaultWriteTaskWithTimeout(task, seq, (taskPromise) => {
+    registerDetachedVaultWriteTail(sequenceKey, taskPromise);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ロックの全体順序（デッドロックを作らないための規約。新しいロックを足すときは
+// ここへ書き足し、この順序を崩さないこと）：
+//   1. Vault worldロック（`tsumugi-vault-world`、vaultWorldLock.ts）
+//   2. 保存ロック（`tsumugi-save-foundation-bootstrap`、vaultSaveLock.ts）
+//   3. 葉ロック（互いに重ねない。区間内では他のロックを取らない）：
+//      day-fileロック（vaultRewriteSafety.ts）、Historyロック、Registryロック、
+//      indexロック（いずれも本ファイル内）
+//   例外：書き込みfence（`tsumugi-vault-write-fence:<対象>`、下記）は、保持する側が
+//   タイムアウトした残り処理だけで、その処理が取るのは葉ロックまで。fenceを
+//   「待つ」のは保存ロック保持中・実処理の開始前だけであり、実処理の中でfenceを
+//   待つことはない。したがってfenceは上の順序の輪に入らない。
+// ---------------------------------------------------------------------------
+
+const VAULT_WRITE_FENCE_LOCK_PREFIX = "tsumugi-vault-write-fence:";
+
+function isVaultWriteFenceSupported(): boolean {
+  return typeof navigator !== "undefined" && !!navigator.locks && typeof navigator.locks.request === "function";
+}
+
+/**
+ * タイムアウトした書き込みの残り処理が終わるまで、対象ごとのfenceをorigin全体で
+ * 保持する（fire-and-forget）。`detachedVaultWriteTails`はタブ内限りであり、別タブは
+ * 保存ロックを取れてしまうため、旧版の残り処理が別タブの新しい版を後から上書きする
+ * 逆転はタブ内の順序保証だけでは防げなかった（Codexレビュー[P1]）。Web Locksは
+ * origin内の全タブで有効で、タブが閉じれば自動で解放されるため、残り処理の生存
+ * 範囲と一致する。
+ * 呼び出しは`onDetached`（保存ロックが解放される前に同期的に呼ばれる）の中で行う：
+ * fenceの取得要求が必ず、後続のどのタブのprobeよりも先に並ぶことが、保存ロックの
+ * 解放順序から保証される。
+ * Web Locksが使えない環境ではタブ内Mapだけが残る（従来どおり。その環境では保存
+ * ロック自体もタブ内フォールバックになるため、保証の範囲は揃っている）。
+ */
+function holdDetachedWriteFence(sequenceKey: string, settled: Promise<void>): void {
+  if (!isVaultWriteFenceSupported()) return;
+  try {
+    void navigator.locks
+      .request(`${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`, async () => {
+        await settled;
+      })
+      .catch(() => {});
+  } catch {
+    // fenceが取れなくても保存自体は止めない（タブ内の順序保証は従来どおり働く）。
+  }
+}
+
+/**
+ * 対象のfenceが残り処理（自タブ・別タブを問わない）に保持されていれば、その
+ * 解放まで待つ。呼び出しは保存ロック保持中・実処理の開始前に限る
+ * （`enqueueVaultWrite`内）で、かつタブ内Mapの残り処理への「待ち」より先に
+ * 呼ぶこと（前任者の捕捉自体は、最初のawaitより前に同期的に済ませる。
+ * 呼び出し順序が自己デッドロックを防ぐ要である理由は`enqueueVaultWrite`内の
+ * コメント参照。Codex再レビュー[P1]・修正ラウンド2）。自タブの残り処理の
+ * fence保持も同じキューに並んでいるため、probeはその解放（＝残り処理の完了）
+ * も待つことになり、後段のMap待ちと二重に守る（Web Locksが無い環境ではprobeは
+ * 何もせず、Map待ちだけが残る）。待ち時間は自件のタイムアウトの対象であり、
+ * 相手が終わらなければ自件も残り処理として連鎖する。残り処理側は葉ロックしか
+ * 取らないため、保存ロックを保持したまま待っても循環は生じない。
+ */
+async function probeDetachedWriteFence(sequenceKey: string): Promise<void> {
+  if (!isVaultWriteFenceSupported()) return;
+  await navigator.locks.request(`${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`, async () => {});
+}
+
+/**
+ * 自タブ・別タブを問わず、対象への残り処理がまだ終わっていないか
+ * （`hasDetachedVaultWriteInFlight`のorigin全体版）。reconcileはこちらでは待たず、
+ * entryをpendingのまま残す判断にだけ使う。判定は`navigator.locks.query()`の
+ * スナップショットで行う：reconcileの駆動は保存ロック保持中に限られるため、判定の
+ * 瞬間に新しい残り処理が生まれることはなく、既存の残り処理のfenceは保存ロックの
+ * 解放前に登録済みである。queryが使えない環境ではタブ内の判定にフォールバックする。
+ */
+export async function hasDetachedVaultWriteInFlightAnyTab(sequenceKey: string): Promise<boolean> {
+  if (hasDetachedVaultWriteInFlight(sequenceKey)) return true;
+  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") return false;
+  try {
+    const state = await navigator.locks.query();
+    const name = `${VAULT_WRITE_FENCE_LOCK_PREFIX}${sequenceKey}`;
+    return [...(state.held ?? []), ...(state.pending ?? [])].some((lock) => lock.name === name);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Issue #69対応（修正ラウンド4）：キューを経由しない直接書き込みのための共通gate。
+ * ラウンド1〜3の順序保証（tail／fence／reconcileの保留判定）はキューの書き込みと
+ * reconcileだけを対象にしていたため、worldロック＋保存ロック＋compare-before-writeで
+ * 書く物理削除（vaultDeletion）が対象外のまま残り、「同じ日ファイルの別メンバーの
+ * 書き込みの残り処理が、削除の後に着地して削除済みメンバーを復活させる」穴になった
+ * （Codex再レビュー[P1]、head e6a3f284）。個別の書き込み経路がそれぞれ順序チェックを
+ * 実装する形では、将来の経路追加で同じ穴が再発する。そこで「直接書き込みは、対象を
+ * 問わず、残り処理が1件でも残っている間は始めない」という単一のgateに寄せる。
+ *
+ * 対象を絞らず「どれか1件でも」で拒否する理由：直接書き込みの多くは共有ファイル
+ * （index／History／Registry）や日ファイル全体を、読み取り時点のスナップショットから
+ * 再構成する形で書くため、どのtailでも巻き戻しの原因になりうる。対象キーへの対応付けは
+ * 経路ごとに壊れやすい。拒否のコストは「保存の残り処理が終わるまで、その操作を後で
+ * やり直す」だけであり、直接書き込みはいずれも利用者起点・保守系で再試行可能なので、
+ * 待たずに拒否する（fail-closed）。待ちを入れると「終わらない書き込みが保存全体を
+ * 止める」ラウンド3の禁止事項に触れるため、ここでは一切待たない。
+ *
+ * 競合しないことの根拠：tailは保存ロック保持下で同期的に登録され（`onDetached`）、
+ * 直接書き込み側はworld排他（削除は保存ロックも）を保持したまま全体を実行する。
+ * したがってgate確認の後に新しいtailが生まれることはなく、確認時点で存在するtailは
+ * 必ずこの確認で見える。共有ファイルのロック内RMW（Registry／History／indexの
+ * deltaマージ）だけを行う経路はtailと競合しても巻き戻しにならないため対象外でよいが、
+ * スナップショット再構成型の経路はすべてこのgateを通す。
+ * 直接書き込みを行うファイルの一覧と各経路の扱いは、maintenance boundaryテストの
+ * 「Vault file write surface」レジストリが強制する（新しい直接書き込みは、gateを通すか
+ * 対象外の理由をレジストリへ登録するまでテストが失敗する）。
+ */
+export class DetachedVaultWriteInFlightError extends Error {
+  constructor() {
+    super("detached-vault-write-in-flight");
+    this.name = "DetachedVaultWriteInFlightError";
+  }
+}
+
+/** 自タブに、タイムアウトした書き込みの残り処理が1件でも残っているか。 */
+export function hasAnyDetachedVaultWriteInFlight(): boolean {
+  return detachedVaultWriteTails.size > 0;
+}
+
+/** 自タブ・別タブを問わず、残り処理が1件でも残っているか（fenceの接頭辞で判定する）。 */
+export async function hasAnyDetachedVaultWriteInFlightAnyTab(): Promise<boolean> {
+  if (hasAnyDetachedVaultWriteInFlight()) return true;
+  if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") return false;
+  try {
+    const state = await navigator.locks.query();
+    return [...(state.held ?? []), ...(state.pending ?? [])].some(
+      (lock) => typeof lock.name === "string" && lock.name.startsWith(VAULT_WRITE_FENCE_LOCK_PREFIX)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** 直接書き込み共通gate：残り処理が残っていれば DetachedVaultWriteInFlightError を投げる。 */
+export async function assertNoDetachedVaultWriteInFlight(): Promise<void> {
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) throw new DetachedVaultWriteInFlightError();
+}
+
+/**
+ * Issue #69対応（修正ラウンド3）：Recovery全体を表す共有の順序キー。
+ * Recoveryの書き込み（`runRecoveryVaultWrite`）は、1回のApplyが複数の記録と
+ * 共有ファイル（index／History／Registry）に跨るため、記録単位のキーを持てない。
+ * キー無しのままだと、タイムアウトしたRecovery書き込みの残り処理がtail／fenceの
+ * 追跡から漏れる：journal側はその書き込みの失敗をもってApplyを完了扱いに
+ * できてしまうため、通常保存が再開した後で旧い内容が遅れて着地し、新しい版を
+ * 巻き戻す事故が起きる（Codex再レビュー[P1]、head 653309bd）。
+ * そこでRecovery全体でこの1つのキーを共有し、残り処理をこのキーで登録する。
+ * 通常書き込みとreconcileは、自対象のキーに加えてこのキーもprobe／確認する
+ * （Recoveryの残り処理がある間は、どの記録の書き込みもそれを追い越さない）。
+ * タイムアウト自体はRecovery書き込みにも通常どおり適用される：呼び出し側への
+ * 待ちはすべて自件のタイムアウトで上限が付き、終わらなければ後続も順に
+ * タイムアウトして残り処理として連鎖する（無期限に待つ経路は作らない）。
+ * 記録キーはすべて「種別:ID」形式であり、このキーと衝突しない。
+ */
+export const RECOVERY_WRITE_SEQUENCE_KEY = "recovery";
+
+/**
+ * Issue #69対応（修正ラウンド5）：共有ファイルの行削除書き込みが使う順序キー。
+ * `removeVaultIndexJsonKey`／`removeVaultHistoryRecordRows`は記録単位ではなく
+ * 共有ファイル（index.json／History月ファイル）単位のRMWであり、従来は順序キー
+ * 無し（null）で投入されていたため、タイムアウトしても残り処理が登録されず、
+ * 共通ゲートから見えなかった：indexキーの削除が裏で続いている間にMemoryの
+ * 物理削除が完了し、その後で削除済み行が遅れて着地して復活する事故が起きる
+ * （Codex再レビュー[P2]、head 50150ab5）。ファイル単位の共有キーを与えることで、
+ * 残り処理は他の書き込みと同じくtail／fenceで追跡され、共通ゲートにも見える。
+ * 同じ共有ファイルへの後続の削除書き込みは前任者の残り処理を待つ（葉ロック内の
+ * RMWは現在の内容を読み直すため、この待ちは順序の保険であり、競合の防止自体は
+ * 従来どおり葉ロックが行う）。記録キーはすべて「種別:ID」形式であり衝突しない。
+ */
+export const SHARED_INDEX_SEQUENCE_KEY = "shared:index";
+export const SHARED_HISTORY_SEQUENCE_KEY = "shared:history";
+
 function enqueueVaultWrite<T>(
   task: () => Promise<T>,
   priority: VaultWritePriority = "interactive",
-  conflictKey: string | null = null
+  conflictKey: string | null = null,
+  sequenceKey: string | null
 ): Promise<T> {
+  // 順序保証の対象。呼び出し元が必ず明示する（nullは「順序保証の対象外」の明示
+  // としてのみ許す）。暗黙のフォールバックは置かない：ラウンド3・5と2度、
+  // 「キー無し」の経路から残り処理が追跡漏れしたため、型で強制する
+  // （修正ラウンド5）。通常Memoryだけは、記録単位ではなくday-file単位で
+  // 順序を守る（呼び出し元が渡す）。
+  const effectiveSequenceKey = sequenceKey;
   // 完全削除が開始済みなら、新しいVault書き込みは受け付けない（消したデータの書き戻し防止）。
   if (isWipePending()) return Promise.reject(new WipeInProgressError());
   // Vault Recovery Apply：Recovery自身の書き込み（`runRecoveryVaultWrite`の同期スコープ内で積まれたもの）だけを
@@ -835,7 +1199,55 @@ function enqueueVaultWrite<T>(
         // 実行直前（キューで順番が来た時点）に確認する：積んだ後にRecoveryが始まっていても、状態を変更しない。
         const result = await withVaultSaveLock(async () => {
           if (!recoveryBypass) await assertNoPendingRecovery();
-          return task();
+          return runVaultWriteTaskWithTimeout(async () => {
+            // 実行開始時点の残り処理（前任者）の捕捉は、最初のawaitより前に
+            // 同期的に行う。awaitを挟んでからMapを読むと、その間に自件が
+            // タイムアウトしてMapが自件の残り処理に差し替わり、自分自身を
+            // 待つ自己デッドロックになる。Recovery共有キーの前任者の捕捉も、
+            // 同じ理由でここで同期的に行う。
+            const predecessor = effectiveSequenceKey ? detachedVaultWriteTails.get(effectiveSequenceKey) : undefined;
+            const recoveryPredecessor = effectiveSequenceKey !== RECOVERY_WRITE_SEQUENCE_KEY ? detachedVaultWriteTails.get(RECOVERY_WRITE_SEQUENCE_KEY) : undefined;
+            // 別タブの残り処理はこのタブのMapには無い。origin全体のfenceを確認し、
+            // 保持されていれば解放まで待つ。probeは前任者の「待ち」より先に
+            // 実行しなければならない（逆順だと自己デッドロックする：残り処理待ちの
+            // 間に自件がタイムアウトすると自件のfence保持要求が並び、その解放後に
+            // 出すprobeが自分の保持の後ろに並んでしまう。保持は自件の完了まで
+            // 解けず、完了はprobe待ちという循環になる。Codex再レビュー[P1]）。
+            // probeの要求はこの関数の同期的実行の中で並ぶため、自件の保持要求
+            // （自件のタイムアウト時にしか並ばない）より必ず先になり、probeが
+            // 自分の保持を待つことは決してない。また、fence保持要求が生まれるのは
+            // 保存ロック保持中（onDetached）だけであり、自件はprobeから実処理の
+            // 完了まで保存ロックを保持し続けるため、その間に新しいfenceが
+            // 割り込むこともない（probe通過後に生まれた残り処理に追い越される
+            // こともない）。
+            // Recovery共有キーのprobeも同じ扱いにする：自対象のprobeと並べて、
+            // どちらの要求もawaitより前に（＝この関数の同期的実行の中で）出す。
+            // Recoveryの残り処理が待つのは葉ロックだけであり、自件の保持や
+            // 保存ロックを待つことはないため、この待ちで循環は生じない。
+            const ownProbe = effectiveSequenceKey ? probeDetachedWriteFence(effectiveSequenceKey) : undefined;
+            const recoveryProbe = effectiveSequenceKey !== RECOVERY_WRITE_SEQUENCE_KEY ? probeDetachedWriteFence(RECOVERY_WRITE_SEQUENCE_KEY) : undefined;
+            if (ownProbe) await ownProbe;
+            if (recoveryProbe) await recoveryProbe;
+            // 同じ対象の前の書き込みがタイムアウトして裏で続いている場合は、
+            // それが完全に終わるまで実行を開始しない（旧版が新しい版の後から
+            // 着地する逆転を防ぐ）。待ち時間もこの書き込み自身のタイムアウトの
+            // 対象であり、前の処理が終わらなければこの件も残り処理として
+            // 連鎖するだけで、無関係な対象の書き込みは妨げない。
+            if (predecessor) await predecessor.settled;
+            // Recoveryの残り処理がある間は、対象を問わず書き込みを開始しない
+            // （Recoveryは複数の記録と共有ファイルに跨るため、対象を絞れない。
+            // 修正ラウンド3）。この待ちも自件のタイムアウトの対象であり、
+            // Recoveryの残り処理が終わらなければ自件も残り処理として連鎖する
+            // だけで、無期限には待たない。
+            if (recoveryPredecessor) await recoveryPredecessor.settled;
+            return task();
+          }, seq, (taskPromise) => {
+            if (!effectiveSequenceKey) return;
+            // 登録は保存ロックの解放前に同期的に行われる（`onDetached`は
+            // タイムアウトの瞬間に呼ばれる）。本体はラウンド6で共通化した
+            // `registerDetachedVaultWriteTail`（reconcileの書き込みと共用）。
+            registerDetachedVaultWriteTail(effectiveSequenceKey, taskPromise);
+          });
         });
         resolve(result);
       } catch (error) {
@@ -885,19 +1297,40 @@ export async function isAlreadySyncedToVault(kind: VaultSyncKind, id: string, up
   }
 }
 
+/**
+ * `.tsumugi/index.json`（全記録で共有する1ファイル）の読み→変更→書きを直列化する
+ * 葉ロック。異なる記録の書き込み同士は対象キーが違ってもindex.jsonは共有であり、
+ * 片方がタイムアウトして裏で続いている間に他方がindexを更新すると、先に読んだ
+ * 古いスナップショットで後から上書きし、他方のエントリを落とす事故が起きる
+ * （Codexレビュー[P2]。台帳は他方ぶんまで進んでいるため通常flushでは直らない）。
+ * 区間内はindex.jsonの読み書きだけで、他のロックは取らない（ロック全体順序の
+ * 「葉」。順序の規約は`detachedVaultWriteTails`直後のコメント参照）。Web Locksが
+ * 使えない環境ではそのまま実行する（Historyロック等と同じフォールバック）。
+ */
+const VAULT_INDEX_LOCK_NAME = "tsumugi-vault-index-write";
+
+async function withVaultIndexLock<T>(fn: () => Promise<T>): Promise<T> {
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  // Web Locksが使えない環境ではそのまま実行する。
+  return requestBoundedVaultLock(VAULT_INDEX_LOCK_NAME, fn);
+}
+
 async function updateIndex(root: FileSystemDirectoryHandle, id: string, relativePath: string) {
-  const indexStart = Date.now();
-  console.log(`[VaultIO] index:start`);
-  logTimingEvent("VaultIO index:start");
+  return withVaultIndexLock(async () => {
+    const indexStart = Date.now();
+    console.log(`[VaultIO] index:start`);
+    logTimingEvent("VaultIO index:start");
 
-  const tsumugiDir = await timedIOStep("index dirHandle", () => root.getDirectoryHandle(".tsumugi", { create: true }));
-  const index = await readJSON<Record<string, string>>(tsumugiDir, "index.json", {}, "index read");
-  index[id] = relativePath;
-  await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
+    const tsumugiDir = await timedIOStep("index dirHandle", () => root.getDirectoryHandle(".tsumugi", { create: true }));
+    const index = await readJSON<Record<string, string>>(tsumugiDir, "index.json", {}, "index read");
+    index[id] = relativePath;
+    await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
 
-  const indexDurationMs = Date.now() - indexStart;
-  console.log(`[VaultIO] index:end durationMs=${indexDurationMs}`);
-  logTimingEvent("VaultIO index:end", { durationMs: indexDurationMs });
+    const indexDurationMs = Date.now() - indexStart;
+    console.log(`[VaultIO] index:end durationMs=${indexDurationMs}`);
+    logTimingEvent("VaultIO index:end", { durationMs: indexDurationMs });
+  });
 }
 
 /**
@@ -1075,13 +1508,10 @@ const HISTORY_INDEX_LOCK_NAME = "tsumugi-history-index-write";
  * 直列化は保証されている。ロックが使えない場合はそのまま関数を実行するだけの
  * fallbackにする（新しい代替ロック機構は作らない）。
  */
-function isHistoryIndexLockSupported(): boolean {
-  return typeof navigator !== "undefined" && typeof navigator.locks !== "undefined";
-}
-
 async function withHistoryIndexLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (!isHistoryIndexLockSupported()) return fn();
-  return navigator.locks.request(HISTORY_INDEX_LOCK_NAME, fn);
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  return requestBoundedVaultLock(HISTORY_INDEX_LOCK_NAME, fn);
 }
 
 export type HistoryIndexUpdate =
@@ -1550,7 +1980,7 @@ export async function removeVaultHistoryRecordRows(
       }
     });
     return removedTotal;
-  }, "interactive", null);
+  }, "interactive", null, SHARED_HISTORY_SEQUENCE_KEY);
 }
 
 /** History Indexの月の集計（`history-meta.json`）が、月Indexの現在の状態から求めた値と一致するか。 */
@@ -1578,17 +2008,21 @@ export async function isVaultHistoryMonthAggregateConsistent(root: FileSystemDir
 /** `.tsumugi/index.json`から、1件のキーを削除する。無ければ何もしない（冪等）。読み取り失敗は例外。 */
 export async function removeVaultIndexJsonKey(root: FileSystemDirectoryHandle, id: string): Promise<boolean> {
   return enqueueVaultWrite(async () => {
-    const tsumugiDir = await getDirIfExists(root, ".tsumugi");
-    if (!tsumugiDir) return false;
-    const read = await readStrictJson(tsumugiDir, "index.json");
-    if (read.status !== "ok") return false;
-    if (typeof read.value !== "object" || read.value === null || Array.isArray(read.value)) throw new Error("index.json is malformed");
-    const index = read.value as Record<string, unknown>;
-    if (!(id in index)) return false;
-    delete index[id];
-    await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
-    return true;
-  }, "interactive", null);
+    // index.jsonの読み→変更→書きは`updateIndex`と同じ葉ロックで直列化する
+    // （共有ファイルへの競合は追加・削除で対称のため）。
+    return withVaultIndexLock(async () => {
+      const tsumugiDir = await getDirIfExists(root, ".tsumugi");
+      if (!tsumugiDir) return false;
+      const read = await readStrictJson(tsumugiDir, "index.json");
+      if (read.status !== "ok") return false;
+      if (typeof read.value !== "object" || read.value === null || Array.isArray(read.value)) throw new Error("index.json is malformed");
+      const index = read.value as Record<string, unknown>;
+      if (!(id in index)) return false;
+      delete index[id];
+      await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
+      return true;
+    });
+  }, "interactive", null, SHARED_INDEX_SEQUENCE_KEY);
 }
 
 /** Registryを厳密に読む（1つでも読めないshardがあれば`completed: false`）。読み取りのみ。 */
@@ -1732,27 +2166,40 @@ export async function readHistoryMonthIndex(root: FileSystemDirectoryHandle, mon
  * `dayFileRegistryKey(day)`（day-file container単位。個々のMemory idではない）。
  */
 export async function readMemoriesForDay(root: FileSystemDirectoryHandle, day: string): Promise<MemoryObject[]> {
+  return (await readMemoriesForDayWithDiagnostics(root, day)).memories;
+}
+
+/**
+ * A-01：`readMemoriesForDay`と同じ読み取りを、day-file内で読めなかったエントリの
+ * 件数とともに返す。従来の読み取りは読めた分だけを返すため、呼び出し側は
+ * 「その日の記録が全部読めた」のか「一部が欠けている」のかを区別できなかった。
+ * 欠落を件数で表面化するための診断付き経路（読み取り自体の契約は変えない）。
+ */
+export async function readMemoriesForDayWithDiagnostics(
+  root: FileSystemDirectoryHandle,
+  day: string
+): Promise<{ memories: MemoryObject[]; droppedEntries: number }> {
   const registryKey = dayFileRegistryKey(day);
   const lookup = await lookupVaultRegistryRecord(root, registryKey);
 
   if (lookup.entry === undefined) {
     try {
       const dir = await root.getDirectoryHandle("Memories", { create: false });
-      return await readDayFileEntries(dir, dayFileNameFor(day));
+      return await readDayFileEntriesWithDiagnostics(dir, dayFileNameFor(day));
     } catch {
-      return [];
+      return { memories: [], droppedEntries: 0 };
     }
   }
 
   if (lookup.entry.status !== "ok") {
-    return [];
+    return { memories: [], droppedEntries: 0 };
   }
 
   try {
     const resolved = await resolveVaultRelativePath(root, lookup.path as string);
-    return await readDayFileEntries(resolved.dir, resolved.fileName);
+    return await readDayFileEntriesWithDiagnostics(resolved.dir, resolved.fileName);
   } catch {
-    return [];
+    return { memories: [], droppedEntries: 0 };
   }
 }
 
@@ -2010,6 +2457,7 @@ export async function writeConversationMarkdown(
       await writeConversationMarkdownImpl(root, conversation, dirHandleCache, options);
     },
     priority,
+    vaultSyncKeyFor("conversation", conversation.id),
     vaultSyncKeyFor("conversation", conversation.id)
   );
   if (!options?.skipLedger) await markVaultSynced("conversation", conversation.id, conversation.updatedAt);
@@ -2102,6 +2550,7 @@ export async function writeSourceMarkdown(
   await enqueueVaultWrite(
     () => writeSourceMarkdownImpl(root, source, dirHandleCache, options),
     priority,
+    vaultSyncKeyFor("source", source.id),
     vaultSyncKeyFor("source", source.id)
   );
   await markVaultSynced("source", source.id, source.updatedAt);
@@ -2143,13 +2592,21 @@ async function readDayFileEntries(
   dir: FileSystemDirectoryHandle,
   fileName: string
 ): Promise<MemoryObject[]> {
+  return (await readDayFileEntriesWithDiagnostics(dir, fileName)).memories;
+}
+
+/** A-01：`readDayFileEntries`の診断付き版。読めなかったエントリの件数も返す。 */
+async function readDayFileEntriesWithDiagnostics(
+  dir: FileSystemDirectoryHandle,
+  fileName: string
+): Promise<{ memories: MemoryObject[]; droppedEntries: number }> {
   try {
     const fileHandle = await dir.getFileHandle(fileName, { create: false });
     const file = await fileHandle.getFile();
     const text = await file.text();
-    return parseMemoryDayFile(text);
+    return parseMemoryDayFileWithDiagnostics(text);
   } catch {
-    return [];
+    return { memories: [], droppedEntries: 0 };
   }
 }
 
@@ -2301,6 +2758,15 @@ async function writeMemoryObjectMarkdownImpl(
   // 読んでから書くまでを同じ日のロックの中で行う。丸ごと書き直さず、対象の記録の部分だけを変える（判定は共通の安全条件）。書けないときはOutboxの保存処理が保留として残す
   const priorMemberHashes = lookup.entry?.memberHashes;
   const plan = await withMemoryDayFileLock(day, async () => {
+    // Issue #69対応（遅延着地）：検証（このロックの外）で読んだ本文をmergeの基に
+    // する場合、その後にday-fileが動いていたら（タイムアウトした書き込みの残り
+    // 処理の遅延着地・別タブの保存など）、古い本文を基に書き戻して動いた側の
+    // 記録を消してしまう。ロックの中で現在の本文と突き合わせ、動いていたら
+    // 書かずに保留へ倒す（現在の実体を基に、次回のflush／reconcileが収束させる）。
+    if (verifiedActualText !== undefined) {
+      const currentRaw = await readDayFileRawForRewrite(targetDir, fileName, undefined);
+      if (currentRaw !== verifiedActualText) throw new VaultRecordNeedsResyncError("memory-day", registryKey, "conflict", "conflict");
+    }
     const raw = await timedIOStep("memory existingRead", () => readDayFileRawForRewrite(targetDir, fileName, verifiedActualText));
     const mergeStart = Date.now();
     const decided = planDayFileMemberWrite(raw, memoryObject, {
@@ -2353,7 +2819,12 @@ async function writeMemoryObjectMarkdownImpl(
     recordType: "memory-day",
     mtime: stat.mtime,
     size: stat.size,
-    contentHash: hashVaultText(serialized),
+    // A-02（ラウンド5・Codex [P2] N-2）：contentHashは分類・write前検証と
+    // 同じくLF正規化済みテキストから計算する。no-op保存ではserializedが
+    // 元の生テキスト（CRLFファイルではCRLFのまま）になるため、そのまま
+    // ハッシュすると正規化済みの基準が生ハッシュに置き換わり、mtimeだけの
+    // 変化で以降の保存が一致せず止まる。生成側も比較側と同じ規則にする。
+    contentHash: hashVaultText(serialized.replace(/\r\n/g, "\n")),
     memberIds: merged.map((m) => m.id),
     memberHashes,
   });
@@ -2379,7 +2850,12 @@ export async function writeMemoryObjectMarkdown(
       await writeMemoryObjectMarkdownImpl(root, memoryObject, dirHandleCache, options);
     },
     priority,
-    vaultSyncKeyFor("memory", memoryObject.id)
+    vaultSyncKeyFor("memory", memoryObject.id),
+    // 順序保証は、Reflection（1記録1ファイル）は記録単位のまま、通常Memoryは
+    // 共有するday-file単位にする（別memberの書き込み同士でも、古い検証結果を
+    // 基にした書き戻しで新しい版を消さないため）。順序キーは必須のため、
+    // Reflectionの記録単位キーはここで明示する（修正ラウンド5）。
+    isReflectionSummary(memoryObject) ? vaultSyncKeyFor("memory", memoryObject.id) : `memory-day:${memoryObject.date.slice(0, 10)}`
   );
   if (!options?.skipLedger) await markVaultSynced("memory", memoryObject.id, memoryObject.updatedAt);
 }
@@ -2674,7 +3150,10 @@ const TSUMUGI_PROBE_BYTES = 1024;
  */
 async function isLikelyTsumugiFile(file: File): Promise<boolean> {
   const head = await file.slice(0, TSUMUGI_PROBE_BYTES).text();
-  return head.startsWith("---\ntsumugi: true\n") || head.includes("\ntsumugi: true\n");
+  // A-02：CRLFで保存されたファイルもLFと同一に判定する（行末だけでTsumugiファイル
+  // ではないことになると、走査から無言で消えてしまう）。
+  const normalized = head.replace(/\r\n/g, "\n");
+  return normalized.startsWith("---\ntsumugi: true\n") || normalized.includes("\ntsumugi: true\n");
 }
 
 /**
@@ -2851,8 +3330,14 @@ export interface VaultScanResult {
   memoryObjects: MemoryObject[];
   /** Source基盤（最小構成）。他の2つと同じくid重複はupdatedAtが新しい方を採用する。 */
   sources: Source[];
-  /** frontmatterが読めない、`tsumugi: true`が無い等で復元対象外だったファイルの数。 */
+  /** frontmatterが読めない、`tsumugi: true`が無い等で復元対象外だったファイルの数。
+   *  day-file内で読めなかったエントリも、欠落が無言にならないようここへ数える。 */
   skippedCount: number;
+  /**
+   * A-01：day-fileの中で読めなかったエントリの総数。0でない復元は「欠けたエントリが
+   * ある」ことが呼び出し側に伝わる（健全なエントリは従来どおり復元される）。
+   */
+  droppedEntryCount: number;
   /**
    * 同じidが複数のファイル（旧1record1file形式とday-file、または重複・手動コピー）に
    * 存在し、1件へ絞り込んだ回数（採用されなかった側の件数）。
@@ -2983,11 +3468,16 @@ export async function scanVaultForRestore(
     }
   }
 
+  let droppedEntryCount = 0;
   const memoryObjectsById = new Map<string, { value: MemoryObject; meta: RestoreCandidateMeta }>();
   for (const file of memoryFiles) {
-    const parsedEntries = parseMemoryDayFile(file.text);
+    // A-01：読めなかったエントリを件数として表面化する（従来は読めた分だけが
+    // 返り、欠落があっても「完全な復元」に見えていた）。
+    const { memories: parsedEntries, droppedEntries } = parseMemoryDayFileWithDiagnostics(file.text);
+    droppedEntryCount += droppedEntries;
+    skippedCount += droppedEntries;
     if (parsedEntries.length === 0) {
-      skippedCount += 1;
+      if (droppedEntries === 0) skippedCount += 1;
       continue;
     }
     const rank = isMemoryDayFileName(file.name) ? 0 : 1;
@@ -3023,6 +3513,7 @@ export async function scanVaultForRestore(
     memoryObjects: [...memoryObjectsById.values()].map((entry) => entry.value),
     sources: [...sourcesById.values()].map((entry) => entry.value),
     skippedCount,
+    droppedEntryCount,
     duplicatesResolved,
   };
 }
@@ -3239,15 +3730,12 @@ function vaultRegistryBucketFileName(bucket: number): string {
  */
 const VAULT_REGISTRY_LOCK_NAME = "tsumugi-vault-registry-write";
 
-function isVaultRegistryLockSupported(): boolean {
-  return typeof navigator !== "undefined" && typeof navigator.locks !== "undefined";
-}
-
 /** Step 2以降（read-modify-writeを行う更新関数）が使うためのlockラッパー。
  *  Step 1時点ではまだどこからも呼ばれない。 */
 async function withVaultRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (!isVaultRegistryLockSupported()) return fn();
-  return navigator.locks.request(VAULT_REGISTRY_LOCK_NAME, fn);
+  // 取得待ちには上限がある（`requestBoundedVaultLock`、修正ラウンド5）：残り処理が
+  // このロックを保持したまま裏で続いていても、待つ側が無制限に止まることはない。
+  return requestBoundedVaultLock(VAULT_REGISTRY_LOCK_NAME, fn);
 }
 
 /**
@@ -3293,6 +3781,49 @@ export async function readVaultRegistryShard(root: FileSystemDirectoryHandle, bu
   } catch {
     return emptyVaultRegistryShard(bucket);
   }
+}
+
+/**
+ * A-05（保存・復旧システム監査P1）：Registry shardが「読めない／壊れている」ために
+ * read-modify-writeを安全に行えないことを表すエラー。`readVaultRegistryShard`の
+ * lenientな読み込みは、壊れたshard・読み取り失敗を「空のshard」へfallbackするため、
+ * その結果をそのまま書き戻すと既存エントリを消してしまう（監査で再現）。更新系の
+ * 経路はこのエラーで安全に停止し、shard自体には一切触れない。復旧は、Vault全体を
+ * 走査したresyncが「壊れたbucket」を再構築する経路だけが行う
+ * （`applyVaultResyncScanResult`の事前修復を参照）。
+ */
+export class VaultRegistryShardUnreadableError extends Error {
+  constructor(
+    readonly bucket: number,
+    readonly reason: string
+  ) {
+    super(`[Tsumugi] registry shard ${bucket} is unreadable (${reason}); refusing to rewrite it from an incomplete read`);
+    this.name = "VaultRegistryShardUnreadableError";
+  }
+}
+
+/**
+ * read-modify-write専用のshard読み込み。「本当に存在しない（未作成）」場合だけ
+ * 空shardを返し、読み取り失敗・JSON破損・構造不正は
+ * `VaultRegistryShardUnreadableError` を投げる（「壊れている」を「空」と
+ * 取り違えて書き戻さないため）。純粋な読み取り経路（lookup等）は従来どおり
+ * lenientな`readVaultRegistryShard`を使う。
+ */
+async function readVaultRegistryShardForUpdate(root: FileSystemDirectoryHandle, bucket: number): Promise<VaultRegistryShard> {
+  let registryDir: FileSystemDirectoryHandle | null;
+  try {
+    const tsumugiDir = await getDirIfExists(root, ".tsumugi");
+    registryDir = tsumugiDir ? await getDirIfExists(tsumugiDir, "registry") : null;
+  } catch {
+    throw new VaultRegistryShardUnreadableError(bucket, "registry directory could not be resolved");
+  }
+  if (!registryDir) return emptyVaultRegistryShard(bucket);
+  const read = await readJsonStrict(registryDir, vaultRegistryBucketFileName(bucket));
+  if (read.status === "absent") return emptyVaultRegistryShard(bucket);
+  if (read.status === "error") throw new VaultRegistryShardUnreadableError(bucket, "shard could not be read or parsed");
+  const shard = validateVaultRegistryShardStructure(read.value);
+  if (!shard) throw new VaultRegistryShardUnreadableError(bucket, "shard structure is invalid");
+  return shard;
 }
 
 export async function readVaultRegistryMeta(root: FileSystemDirectoryHandle): Promise<VaultRegistryMeta> {
@@ -3855,7 +4386,7 @@ async function upsertVaultRegistryRecord(root: FileSystemDirectoryHandle, input:
   }
   const bucket = vaultRegistryBucketOf(input.registryKey);
   await withVaultRegistryLock(async () => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     shard.bucket = bucket;
     shard.records[input.registryKey] = input.path;
     shard.files[input.path] = {
@@ -3887,7 +4418,7 @@ async function upsertVaultRegistryRecord(root: FileSystemDirectoryHandle, input:
 async function markVaultRegistryNeedsResync(root: FileSystemDirectoryHandle, registryKey: string): Promise<void> {
   const bucket = vaultRegistryBucketOf(registryKey);
   await withVaultRegistryLock(async () => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     const path = shard.records[registryKey];
     if (path === undefined) return;
     const entry = shard.files[path];
@@ -3950,7 +4481,13 @@ async function verifyVaultRegistryEntryBeforeWrite(
   }
 
   const actualText = await file.text();
-  const actualHash = hashVaultText(actualText);
+  // A-02（ラウンド3・Codex [P2]）：基準のcontentHashは分類側がLF正規化済み
+  // テキストから計算したもの（processVaultResyncCandidateが読み取り直後に
+  // CRLF→LF正規化する）。ここでも同じ正規化をしてから比較しないと、mtime/
+  // sizeのメタデータだけがずれた無変更のCRLFファイルが常時不一致になり、
+  // 保存が繰り返し拒否される。呼び出し元へ返す本文は生のまま（day-fileの
+  // mergeが対象外部分のバイトを保存する契約を変えない）。
+  const actualHash = hashVaultText(actualText.replace(/\r\n/g, "\n"));
   if (actualHash === entry.contentHash) {
     return { actualText };
   }
@@ -4171,6 +4708,16 @@ interface VaultResyncScanResult {
    * 一切影響しない。
    */
   previousSnapshotCompleted: boolean;
+  /**
+   * A-05：Phase 0で「実在するのに読めなかった／構造が壊れていた」Registry shardの
+   * bucket集合。snapshot上これらのbucketは空として扱われているが、「本当に空」と
+   * 区別するため apply へ伝える。`applyVaultResyncScanResult`は、scan全体が完了
+   * した場合に限り、これらのbucketを空shardとして再構築してから record 単位の
+   * commitを行う（実在するrecordのエントリは、その後のcommitで実ファイルの
+   * 観測に基づいて再登録される）。scanが完了していない場合は再構築しない
+   * （不完全な観測でRegistryを書き換えない）。
+   */
+  corruptRegistryBuckets: Set<number>;
 }
 
 type VaultResyncSingleKind = "conversation" | "source" | "reflection";
@@ -4179,7 +4726,7 @@ type VaultResyncParsedCandidate =
   | { kind: "conversation"; id: string; record: Conversation }
   | { kind: "source"; id: string; record: Source }
   | { kind: "reflection"; id: string; record: MemoryObject }
-  | { kind: "memory-day"; day: string; members: MemoryObject[] }
+  | { kind: "memory-day"; day: string; members: MemoryObject[]; droppedEntries: number }
   // People（人物メモ）はRegistryのrecordではない。専用parserで検証が通ったこと
   // だけを表す分類結果であり、呼び出し側はrecord化せず「分類済み」として終える。
   | { kind: "person"; id: string };
@@ -4247,7 +4794,9 @@ function parseTsumugiResyncCandidate(text: string): VaultResyncParsedCandidate |
     }
   }
   if (bodyKind === "memory-like") {
-    const members = parseMemoryDayFile(text);
+    // A-01：読めなかったエントリの件数も一緒に返す。day-fileとして分類できた場合、
+    // 欠落は呼び出し側（handleResyncMemoryDayCandidate）がconflictとして表面化する。
+    const { memories: members, droppedEntries } = parseMemoryDayFileWithDiagnostics(text);
     if (members.length === 0) return null;
     const reflectionCount = members.filter((m) => m.metadata.source === "system-generated").length;
     if (reflectionCount > 0 && members.length > 1) return null;
@@ -4257,7 +4806,7 @@ function parseTsumugiResyncCandidate(text: string): VaultResyncParsedCandidate |
     const days = new Set(members.map((m) => m.date.slice(0, 10)));
     if (days.size !== 1) return null;
     const [day] = days;
-    return { kind: "memory-day", day, members };
+    return { kind: "memory-day", day, members, droppedEntries };
   }
   return null;
 }
@@ -4799,7 +5348,8 @@ async function handleResyncMemoryDayCandidate(
   members: MemoryObject[],
   mtime: number,
   size: number,
-  text: string
+  text: string,
+  droppedEntries = 0
 ): Promise<void> {
   const registryKey = dayFileRegistryKey(day);
   const alreadySeenPaths = state.seenPathsByKey.get(registryKey);
@@ -4832,6 +5382,30 @@ async function handleResyncMemoryDayCandidate(
       note: "同一day-fileが複数pathに存在します（重複）",
       parsed: null,
       allObservedPaths: [...(state.seenPathsByKey.get(registryKey) ?? [])],
+    });
+    return;
+  }
+
+  // A-01：day-file内に読めないエントリがある場合、そのエントリは「存在しない」の
+  // ではなく「読めない」のであり、読めた分だけでadded／edited／unchangedと確定
+  // させてはならない（確定させると、読めないエントリがRegistryからも無言で
+  // 消える）。Registryに前回エントリが無い場合も含め、常に対象全体をconflictにし、
+  // 前回のcontentHash等は保持する（member removalと同じ安全側の扱い）。
+  if (droppedEntries > 0) {
+    state.recordsByKey.set(registryKey, {
+      registryKey,
+      recordType: "memory-day",
+      outcome: "conflict",
+      previousPath,
+      currentPath: path,
+      contentHash: previousEntry?.contentHash ?? contentHash,
+      mtime: previousEntry?.mtime ?? mtime,
+      size: previousEntry?.size ?? size,
+      members: await classifyResyncMembers(members, previousMemberHashes),
+      addedIndexedDbEquivalent: null,
+      note: `day-file内に読み取れないエントリがあります（${droppedEntries} unreadable entries）`,
+      parsed: null,
+      allObservedPaths: null,
     });
     return;
   }
@@ -5021,7 +5595,9 @@ async function processVaultResyncCandidate(
 
   let text: string;
   try {
-    text = await file.text();
+    // A-02：CRLFのファイルもLFと同一に分類する。本文の正規化後の形で
+    // contentHashも計算するため、行末だけの違いは「編集」とも判定されない。
+    text = (await file.text()).replace(/\r\n/g, "\n");
   } catch (error) {
     state.unreadableFiles.push({ path, reason: `read failed: ${String(error)}` });
     return;
@@ -5047,7 +5623,7 @@ async function processVaultResyncCandidate(
   const size = file.size;
 
   if (candidate.kind === "memory-day") {
-    await handleResyncMemoryDayCandidate(root, state, path, candidate.day, candidate.members, mtime, size, text);
+    await handleResyncMemoryDayCandidate(root, state, path, candidate.day, candidate.members, mtime, size, text, candidate.droppedEntries);
   } else {
     await handleResyncSingleRecordCandidate(root, state, path, candidate.kind, candidate.id, candidate.record, mtime, size, text);
   }
@@ -5340,13 +5916,17 @@ async function readVaultRegistryShardFromDirForResyncSnapshot(
  */
 async function buildVaultRegistrySnapshotForResync(
   root: FileSystemDirectoryHandle
-): Promise<VaultRegistrySnapshot & { completed: boolean }> {
+): Promise<VaultRegistrySnapshot & { completed: boolean; failedBuckets: Set<number> }> {
   const snapshotStart = Date.now();
   const previousByKey = new Map<string, string>();
   const previousEntries = new Map<string, VaultRegistryFileEntry>();
   const previousRegistryKeyByPath = new Map<string, string>();
   let shardCount = 0;
   let completed = true;
+  // A-05：実在するのに読めなかった／構造が壊れていたshardのbucket。snapshot上は
+  // 空として扱われるが、「本当に空」とは区別して apply 側へ伝える（applyが
+  // 走査の裏付けをもって再構築できるのは、この集合に入ったbucketだけ）。
+  const failedBuckets = new Set<number>();
 
   let registryDir: FileSystemDirectoryHandle | null = null;
   try {
@@ -5370,7 +5950,10 @@ async function buildVaultRegistrySnapshotForResync(
         const bucket = Number.parseInt(name.replace(/\.json$/, ""), 16);
         if (!Number.isFinite(bucket)) continue;
         const { shard, readFailed } = await readVaultRegistryShardFromDirForResyncSnapshot(registryDir, bucket);
-        if (readFailed) completed = false;
+        if (readFailed) {
+          completed = false;
+          failedBuckets.add(bucket);
+        }
         for (const [key, path] of Object.entries(shard.records)) {
           previousByKey.set(key, path);
           previousRegistryKeyByPath.set(path, key);
@@ -5390,7 +5973,7 @@ async function buildVaultRegistrySnapshotForResync(
     durationMs: Date.now() - snapshotStart,
     completed: completed ? 1 : 0,
   });
-  return { previousByKey, previousEntries, previousRegistryKeyByPath, completed };
+  return { previousByKey, previousEntries, previousRegistryKeyByPath, completed, failedBuckets };
 }
 
 async function performVaultResyncScan(root: FileSystemDirectoryHandle): Promise<VaultResyncScanResult> {
@@ -5464,6 +6047,7 @@ async function performVaultResyncScan(root: FileSystemDirectoryHandle): Promise<
     previousByKey: state.previousByKey,
     previousEntries: state.previousEntries,
     previousSnapshotCompleted: snapshot.completed,
+    corruptRegistryBuckets: snapshot.failedBuckets,
   };
 }
 
@@ -5897,7 +6481,7 @@ async function setVaultRegistryEntryStatus(
 ): Promise<void> {
   const bucket = vaultRegistryBucketOf(registryKey);
   await withVaultRegistryLock(async () => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     const path = shard.records[registryKey];
     if (path === undefined) return;
     const entry = shard.files[path];
@@ -5929,7 +6513,7 @@ export async function commitVaultRegistrySingleRecordOk(
 ): Promise<void> {
   const bucket = vaultRegistryBucketOf(registryKey);
   await withVaultRegistryLock(async () => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     if (oldPathToRemove !== null && oldPathToRemove !== newPath) {
       delete shard.files[oldPathToRemove];
     }
@@ -5961,7 +6545,7 @@ export async function commitVaultRegistryMemoryDayOk(
 ): Promise<void> {
   const bucket = vaultRegistryBucketOf(registryKey);
   await withVaultRegistryLock(async () => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     if (oldPathToRemove !== null && oldPathToRemove !== newPath) {
       delete shard.files[oldPathToRemove];
     }
@@ -6014,7 +6598,10 @@ async function readAnchorFileEntry(
   const resolved = await resolveVaultRelativePath(root, anchorPath);
   const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: false });
   const file = await fileHandle.getFile();
-  const text = await file.text();
+  // A-02（ラウンド3監査）：contentHashは分類側と同じくLF正規化済みテキスト
+  // から計算する（生テキストのままだとCRLFのanchorが分類時の基準ハッシュと
+  // 常時不一致になる）。この後の利用はparseだけなので正規化して問題ない。
+  const text = (await file.text()).replace(/\r\n/g, "\n");
   const mtime = file.lastModified;
   const size = file.size;
   const contentHash = hashVaultText(text);
@@ -6079,7 +6666,7 @@ async function createVaultRegistryConflictAnchor(
 
   const bucket = vaultRegistryBucketOf(record.registryKey);
   return await withVaultRegistryLock(async (): Promise<VaultRegistryConflictAnchorCommit> => {
-    const shard = await readVaultRegistryShard(root, bucket);
+    const shard = await readVaultRegistryShardForUpdate(root, bucket);
     const existingPath = shard.records[record.registryKey];
     if (existingPath !== undefined) {
       // Codexレビュー再指摘・High 1対応：既にこのkeyがregistryへ登録済み
@@ -6757,6 +7344,45 @@ async function applyVaultResyncScanResult(
   const missingDetails: VaultResyncMissingDetail[] = [];
   const recordOutcomes: VaultResyncApplyRecordOutcome[] = [];
 
+  // A-05：壊れたshardの事前修復。更新系のcommitは壊れたshardへのread-modify-writeを
+  // 拒否する（`readVaultRegistryShardForUpdate`）ため、放置すると壊れたbucketは
+  // 永遠に直らない。ここでは「Vault全体の走査が完了した」場合に限り、壊れたbucketを
+  // 空shardとして再構築してから record 単位のcommitへ進む——再構築の根拠は
+  // 個々のrecordの推測ではなく今回の完全な走査結果であり、実在するrecordの
+  // エントリは直後のcommitが実ファイルの観測に基づいて再登録する。走査が完了して
+  // いない場合は再構築せず、commit側の拒否がapplyErrorsとして表面化する
+  // （不完全な観測でRegistryを書き換えない）。
+  //
+  // A-05深掘り（再構築の安全条件）：走査は完了していても、読めなかったファイルが
+  // 1件でもある場合、そのファイルのrecordは走査結果に現れない（unreadableは
+  // records化されない）。読めなかったファイルが壊れたbucketのrecordだった場合、
+  // ここでbucketを空へ初期化すると、そのエントリは再登録されることなく失われる
+  // （どのbucketのrecordかは、ファイル自体が読めない以上特定できない）。そのため
+  // unreadableFilesが残る走査では再構築を保留し、壊れたshardには一切触れない
+  // （「空として初期化」と「完全な情報から安全に再構築」を混同しない）。保留は
+  // applyErrorsで表面化させ、読めないファイルが解消した後の再resyncで再構築する。
+  if (scan.scanCompleted && scan.corruptRegistryBuckets.size > 0) {
+    if (scan.unreadableFiles.length > 0) {
+      for (const bucket of scan.corruptRegistryBuckets) {
+        applyErrors.push({
+          registryKey: `__registry_shard_${bucket}__`,
+          reason: `registry shard ${bucket} rebuild held: the completed scan still has ${scan.unreadableFiles.length} unreadable file(s), so the scan cannot prove it re-observed every record of this bucket; the corrupt shard was left untouched and the rebuild will be retried by a later resync`,
+        });
+      }
+    } else {
+      for (const bucket of scan.corruptRegistryBuckets) {
+        try {
+          await writeVaultRegistryShard(root, bucket, emptyVaultRegistryShard(bucket));
+        } catch (error) {
+          applyErrors.push({
+            registryKey: `__registry_shard_${bucket}__`,
+            reason: `failed to rebuild unreadable registry shard ${bucket}: ${error instanceof Error ? error.message : String(error)}`,
+          });
+        }
+      }
+    }
+  }
+
   for (const record of scan.records) {
     let finalOutcome: VaultResyncOutcome;
     let anchorCommit: VaultRegistryConflictAnchorCommit | null = null;
@@ -7061,6 +7687,20 @@ export async function resyncVaultRegistry(
   // いずれも再帰的に呼ばない（呼び出し元のscan/apply実装がそれを保証する）。
   const lockResult = await runVaultWorldExclusive(async () => {
     await assertNoPendingRecovery();
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：走査・分類・再構築はファイルと
+    // Registryのスナップショットに基づくため、タイムアウトした書き込みの残り処理が
+    // 着地する前に走ると、着地側の更新と競合して分類や再構築結果が巻き戻る。
+    // Step 0の無効化書き込みも含めRegistryへ一切触れる前に、残り処理が残って
+    // いる間は中止する（着地後の再実行で通常通り進む）。ラウンド3残件R2
+    // （resyncがrecovery fenceを見ない）はこのgateで閉じる。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+      return {
+        applyResult: buildAbortedVaultResyncApplyResult(
+          "a vault write that timed out is still landing; aborting resync without touching the registry (retry after it settles)"
+        ),
+        lastFullResyncUpdated: false,
+      };
+    }
     // Step 0（fail-closed invalidation contract、Codexレビュー再指摘対応）：
     // Registryへ一切触れる前に、現在の状態が「CLEAN」（owner===null かつ
     // registryGeneration確立済み）に見える場合、必ずここで無条件にinvalidateする。
@@ -8062,13 +8702,16 @@ async function memoryDayConflictSignatureAtPath(
 
 /** 指定pathのConversation/Reflection/Sourceを独立して読み直し、`hashVaultText`
  *  （`handleResyncSingleRecordCandidate`が`contentHash`に使うのと同じ計算）を
- *  返す。読めない場合はnull。 */
+ *  返す。読めない場合はnull。A-02：classification側は読み取り直後にCRLF→LFへ
+ *  正規化してからハッシュを取るため、ここでも同じ正規化をしてからハッシュする
+ *  ——正規化しないと、無変更のCRLFファイルが常時「内容が変わった」
+ *  （conflict-changed）と誤判定される。 */
 async function singleRecordContentHashAtPath(root: FileSystemDirectoryHandle, path: string): Promise<string | null> {
   try {
     const resolved = await resolveVaultRelativePath(root, path);
     const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: false });
     const file = await fileHandle.getFile();
-    const text = await file.text();
+    const text = (await file.text()).replace(/\r\n/g, "\n");
     return hashVaultText(text);
   } catch {
     return null;
@@ -8423,6 +9066,17 @@ export async function applyVaultLightCheckCandidates(
   // Codexレビュー指摘H1（gate race）対応：ロック取得前ではなく、取得直後にもう一度確認する。
   const lockResult = await runVaultWorldExclusive(async () => {
     await assertNoPendingRecovery();
+    // Issue #69 修正ラウンド4（直接書き込み共通gate）：候補の再検証と適用も分類時点の
+    // スナップショットに基づくため、タイムアウトした書き込みの残り処理が着地する前に
+    // 適用すると結果が巻き戻りうる。残っている間は全候補の適用を見送る
+    // （次回の軽量チェックで再判定される）。
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+      return {
+        counts: { ...EMPTY_VAULT_LIGHT_CHECK_COUNTS },
+        applyErrors: [{ registryKey: "__registry_meta__", reason: "a vault write that timed out is still landing; skipped all candidates this run" }],
+        staleSkipped: [],
+      };
+    }
     const applicable: VaultResyncRecordResult[] = [];
     const staleSkipped: VaultLightCheckStaleCandidate[] = [];
 
@@ -8448,6 +9102,11 @@ export async function applyVaultLightCheckCandidates(
       previousByKey: new Map(),
       previousEntries: new Map(),
       previousSnapshotCompleted: true,
+      // A-05：壊れたshardの再構築は「Vault全体の走査が完了した」full resyncだけが
+      // 行う。L4は個別candidateの適用のみで走査の裏付けが無いため、常に空集合
+      // （＝再構築しない）を渡す。壊れたbucketへのcommitはcommit側の拒否により
+      // applyErrorsとして表面化する。
+      corruptRegistryBuckets: new Set<number>(),
     });
 
     return { counts: applyResult.counts, applyErrors: applyResult.applyErrors, staleSkipped };
@@ -8471,7 +9130,11 @@ export async function applyVaultLightCheckCandidates(
 
 /** Recovery Apply自身の書き込みをwrite queueへ積む（ゲートを通れるのはこの入口だけ）。 */
 export function runRecoveryVaultWrite<T>(task: () => Promise<T>): Promise<T> {
-  return runWithRecoveryWriteAccess(() => enqueueVaultWrite(task, "interactive", null));
+  // 順序キーはRecovery全体で共有する（`RECOVERY_WRITE_SEQUENCE_KEY`のコメント
+  // 参照）：タイムアウトしたRecovery書き込みの残り処理を、通常書き込みと
+  // reconcileから見える形で追跡し、遅延着地による巻き戻しを防ぐ。
+  // conflictKeyは従来どおりnull（キューの優先度・並び替え判定には影響させない）。
+  return runWithRecoveryWriteAccess(() => enqueueVaultWrite(task, "interactive", null, RECOVERY_WRITE_SEQUENCE_KEY));
 }
 
 export const vaultRecoveryPrimitives = {

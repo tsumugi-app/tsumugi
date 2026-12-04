@@ -127,6 +127,130 @@ test("physical deletion uses the restore parser's exact day boundary and never s
   await deletion.applyVaultDeletionEdits(v.root(), p); assert.equal(v.snapshot()["talk.md"], undefined);
 });
 
+// ---------------------------------------------------------------------------
+// CRLF day-fileのエントリ分割（ラウンド6）：LF固定の区切りで割ると全体が
+// 1エントリになり、先頭memberの削除でファイル全体が消え、末尾memberの
+// 削除が無言で起きない。復元parserと同じ境界（改行形式に寛容）で割り、
+// 残るエントリの生バイトは一切書き換えない。
+// ---------------------------------------------------------------------------
+
+const crlfOf = (s: string) => s.replace(/\n/g, "\r\n");
+function crlfDayWorld() {
+  const v = new testSupport.FakeVault();
+  const hash = require(path.join(OUT, "lib/vault.js")).hashVaultText as (t: string) => string;
+  const DAY = "Memories/2026-08-20.md";
+  const ser = (id: string) => md.memoryObjectToMarkdown(memory(id));
+  const midRaw = ser("del-mid") + "\n<!-- external annotation: KEEP EXACTLY -->\n";
+  const lfFile = [ser("del-first"), midRaw, ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR);
+  v.put(DAY, crlfOf(lfFile));
+  v.put(".tsumugi/index.json", JSON.stringify({ "del-first": DAY, "del-mid": DAY, "del-last": DAY }));
+  v.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, registryGeneration: "old-generation", dirtyOwnerInstanceId: null }));
+  // Registryの基準はresyncが残す形（LF正規化済みcontentHash）。
+  v.put(".tsumugi/registry/00.json", JSON.stringify({ schemaVersion: 1, bucket: 0, records: { day: DAY }, files: { [DAY]: { recordType: "memory-day", contentHash: hash(lfFile), memberIds: ["del-first", "del-mid", "del-last"], memberHashes: { "del-first": hash(ser("del-first")), "del-mid": hash(ser("del-mid")), "del-last": hash(ser("del-last")) }, status: "ok" } } }));
+  v.put(".tsumugi/history/2026-08.json", JSON.stringify({ version: 2, month: "2026-08", days: { "2026-08-20": { conversations: [], normalMemories: [{ id: "del-first" }, { id: "del-mid" }, { id: "del-last" }], reflections: [] } } }));
+  v.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, months: { "2026-08": { conversations: 0, memories: 3 } }, totalConversations: 0, totalMemories: 3 }));
+  return { v, DAY, ser, midRaw, lfFile };
+}
+const crlfPlan = (w: ReturnType<typeof crlfDayWorld>, id: string) => deletion.buildVaultDeletionPlan(new Map(Object.entries(w.v.snapshot())), tomb("memory", id), "delete-vault", 0);
+
+test("physical deletion: a CRLF day-file deletes only the target member (first / middle / last); survivors stay byte-identical", async () => {
+  const cases: { target: string; survivorsLf: string[]; survivorIds: string[] }[] = [
+    { target: "del-first", survivorsLf: ["mid", "last"], survivorIds: ["del-mid", "del-last"] },
+    { target: "del-mid", survivorsLf: ["first", "last"], survivorIds: ["del-first", "del-last"] },
+    { target: "del-last", survivorsLf: ["first", "mid"], survivorIds: ["del-first", "del-mid"] },
+  ];
+  for (const c of cases) {
+    const w = crlfDayWorld();
+    const rawOf = (name: string) => (name === "mid" ? w.midRaw : w.ser(`del-${name}`));
+    const expected = crlfOf(c.survivorsLf.map(rawOf).join(md.MEMORY_ENTRY_SEPARATOR));
+    const plan = crlfPlan(w, c.target);
+    const edit = plan.edits.find((e) => e.path === w.DAY);
+    assert.ok(edit, `${c.target}: the day-file must be edited`);
+    assert.equal(edit!.after, expected, `${c.target}: only the target segment is removed, survivors keep their exact CRLF bytes`);
+    await deletion.applyVaultDeletionEdits(w.v.root(), plan);
+    const final = w.v.snapshot();
+    assert.equal(final[w.DAY], expected, c.target);
+    const row = JSON.parse(final[".tsumugi/registry/00.json"]).files[w.DAY];
+    assert.deepEqual(row.memberIds, c.survivorIds, `${c.target}: registry members follow the file`);
+    assert.notEqual(row.status, "ok", `${c.target}: a CRLF survivor container is not left as a dangling ok`);
+    assert.equal(row.memberHashes[c.target], undefined, c.target);
+    assert.deepEqual(JSON.parse(final[".tsumugi/history/2026-08.json"]).days["2026-08-20"].normalMemories.map((r: { id: string }) => r.id), c.survivorIds, c.target);
+  }
+});
+
+test("physical deletion: an LF day-file deletes only the target member (control — unchanged behavior)", async () => {
+  const w = crlfDayWorld();
+  w.v.put(w.DAY, w.lfFile);
+  const plan = crlfPlan(w, "del-mid");
+  const edit = plan.edits.find((e) => e.path === w.DAY);
+  assert.equal(edit!.after, [w.ser("del-first"), w.ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR));
+  await deletion.applyVaultDeletionEdits(w.v.root(), plan);
+  assert.equal(w.v.snapshot()[w.DAY], edit!.after);
+});
+
+test("physical deletion: deleting the only member of a CRLF day-file removes the file and its registry row", async () => {
+  const v = new testSupport.FakeVault();
+  const hash = require(path.join(OUT, "lib/vault.js")).hashVaultText as (t: string) => string;
+  const DAY = "Memories/2026-08-20.md";
+  const lfFile = md.memoryObjectToMarkdown(memory("del-only"));
+  v.put(DAY, crlfOf(lfFile));
+  v.put(".tsumugi/index.json", JSON.stringify({ "del-only": DAY }));
+  v.put(".tsumugi/registry/00.json", JSON.stringify({ schemaVersion: 1, bucket: 0, records: { day: DAY }, files: { [DAY]: { recordType: "memory-day", contentHash: hash(lfFile), memberIds: ["del-only"], memberHashes: { "del-only": hash(lfFile) }, status: "ok" } } }));
+  v.put(".tsumugi/history/2026-08.json", JSON.stringify({ version: 2, month: "2026-08", days: { "2026-08-20": { conversations: [], normalMemories: [{ id: "del-only" }], reflections: [] } } }));
+  v.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, months: { "2026-08": { conversations: 0, memories: 1 } }, totalConversations: 0, totalMemories: 1 }));
+  const plan = deletion.buildVaultDeletionPlan(new Map(Object.entries(v.snapshot())), tomb("memory", "del-only"), "delete-vault", 0);
+  assert.equal(plan.edits.find((e) => e.path === DAY)!.after, null, "the emptied file is removed, not left blank");
+  await deletion.applyVaultDeletionEdits(v.root(), plan);
+  const final = v.snapshot();
+  assert.equal(final[DAY], undefined);
+  const shard = JSON.parse(final[".tsumugi/registry/00.json"]);
+  assert.equal(shard.files[DAY], undefined, "no registry row is left pointing at the deleted file");
+  assert.deepEqual(Object.values(shard.records), [], "no registry key is left pointing at the deleted file");
+  assert.equal(JSON.parse(final[".tsumugi/history-meta.json"]).totalMemories, 0);
+});
+
+test("physical deletion: a CRLF target that cannot be identified safely changes no file (absent id / prose mention / not-owned)", async () => {
+  const w = crlfDayWorld();
+  const absent = crlfPlan(w, "del-absent");
+  assert.equal(absent.edits.find((e) => e.path === w.DAY), undefined, "an id that is not in the file produces no day-file edit");
+  await deletion.applyVaultDeletionEdits(w.v.root(), absent);
+  assert.equal(w.v.snapshot()[w.DAY], crlfOf(w.lfFile), "the file is byte-identical");
+
+  // frontmatterの無い散文セグメントは、本文にidが書かれていても削除の根拠にならず、生バイトのまま残る。
+  const v = new testSupport.FakeVault();
+  const prose = "ただの手書きメモ\nid: del-first と書いてあるが、これは記録ではない\n";
+  const file = crlfOf([w.ser("del-first"), prose, w.ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR));
+  v.put(w.DAY, file);
+  const plan = deletion.buildVaultDeletionPlan(new Map(Object.entries(v.snapshot())), tomb("memory", "del-first"), "delete-vault", 0);
+  assert.equal(plan.edits.find((e) => e.path === w.DAY)!.after, crlfOf([prose, w.ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR)), "the prose segment survives byte-identical");
+
+  // idは一致するがTsumugiの記録でないものは、明示的なエラーで止まる（LFと同じ）。
+  const foreign = new testSupport.FakeVault();
+  foreign.put("foreign.md", crlfOf("---\nid: del-first\ndate: 2026-08-20\n---\nuser text"));
+  assert.throws(() => deletion.buildVaultDeletionPlan(new Map(Object.entries(foreign.snapshot())), tomb("memory", "del-first"), "delete-vault", 0), /not-owned/);
+});
+
+test("physical deletion: a CRLF day-file edited after confirmation aborts the apply; nothing is written", async () => {
+  const w = crlfDayWorld(); const plan = crlfPlan(w, "del-first");
+  w.v.put(w.DAY, crlfOf(w.lfFile) + "external edit");
+  const before = w.v.snapshot();
+  await assert.rejects(deletion.applyVaultDeletionEdits(w.v.root(), plan), /content-changed/);
+  assert.deepEqual(w.v.snapshot(), before, "preflight catches the drift before any deletion");
+});
+
+test("physical deletion: a hand-edited CRLF survivor keeps its exact bytes and is not blessed as a safe baseline", async () => {
+  const w = crlfDayWorld();
+  const editedMid = w.ser("del-mid").replace("本文", "手で直した架空の本文");
+  const lfFile = [w.ser("del-first"), editedMid, w.ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR);
+  w.v.put(w.DAY, crlfOf(lfFile));
+  await deletion.applyVaultDeletionEdits(w.v.root(), crlfPlan(w, "del-first"));
+  const final = w.v.snapshot();
+  assert.equal(final[w.DAY], crlfOf([editedMid, w.ser("del-last")].join(md.MEMORY_ENTRY_SEPARATOR)), "the hand edit survives byte-identical");
+  const row = JSON.parse(final[".tsumugi/registry/00.json"]).files[w.DAY];
+  assert.deepEqual(row.memberIds, ["del-mid", "del-last"]);
+  assert.notEqual(row.status, "ok", "the externally edited container is downgraded, never blessed");
+});
+
 test("physical deletion: a surviving member's hash advances only if Tsumugi wrote the previous version; a hand-edited member never gains a hash", () => {
   const hash = require(path.join(OUT, "lib/vault.js")).hashVaultText as (t: string) => string;
   const sep = md.MEMORY_ENTRY_SEPARATOR, DAY = "Memories/2026-08-20.md";
@@ -858,4 +982,179 @@ test("calendar deletion: an interrupted deletion keeps the guard and finishes th
   assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
   assert.ok(!Object.values(w.v.snapshot()).some((t) => hasId(t, w.m1) || hasId(t, w.refl)));
   assert.ok(await dbm.getMemoryObject(w.m2));
+});
+
+// ---------------------------------------------------------------------------
+// Issue #69 fix round 4 (owner approval 2026-12-03): the common detached-write gate.
+// Codex [P1] on PR #75 head e6a3f284: the physical deletion path never consulted the
+// detached-write tails/fences, so a timed-out day-file write landing after a sibling
+// member's deletion rewrote the day file from its pre-deletion snapshot and the
+// deleted member resurrected. The gate refuses (never waits) while any tail is in
+// flight; after the tail settles, the same operation proceeds and converges.
+// ---------------------------------------------------------------------------
+
+const r4Deferred = () => { let release!: () => void; const promise = new Promise<void>((res) => { release = res; }); return { promise, release }; };
+const r4WaitFor = async (cond: () => boolean, label: string) => { const start = Date.now(); while (!cond()) { if (Date.now() - start > 5000) throw new Error("waitFor timeout: " + label); await new Promise((r) => setTimeout(r, 5)); } };
+const r4Memory = (id: string, day: string, over: any = {}): any => ({ ...memory(id), date: `${day}T00:00:00.000Z`, createdAt: `${day}T00:00:00.000Z`, updatedAt: `${day}T00:00:00.000Z`, ...over });
+
+async function r4World(vaultMod: typeof import("../vault"), day: string, ids: string[]) {
+  const worldLock = require(path.join(OUT, "lib/vaultWorldLock.js")) as typeof import("../vaultWorldLock");
+  testSupport.installFakeLocks();
+  const v = new testSupport.FakeVault(); const root = v.root(); root.isSameEntry = async () => true;
+  // The fake IndexedDB is shared by the whole file: adopt whatever the active epoch is
+  // now (the pattern of vaultRecoveryApply.test.ts), and make tab/active/committed agree.
+  const epoch = await dbm.getActiveVaultEpoch();
+  await dbm.markVaultEpochCommitted(epoch); await dbm.markVaultWorldJournalMigrated();
+  worldLock.setTabVaultEpoch(epoch);
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: "delete-vault", activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  await dbm.saveVaultHandle(root);
+  v.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "delete-vault" }));
+  v.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, updatedAt: "2026-01-01T00:00:00.000Z", lastFullResyncAt: "2026-01-01T00:00:00.000Z", baselineEstablishedAt: "2026-01-01T00:00:00.000Z", registryGeneration: "g-r4", dirtyOwnerInstanceId: null }));
+  const members = ids.map((id) => r4Memory(id, day));
+  for (const m of members) await dbm.putMemoryObject(m);
+  for (const m of members) await vaultMod.writeMemoryObjectMarkdown(root, m);
+  return { v, root, members };
+}
+
+test("Issue69 Round4 DeletionGate: a sibling deletion is refused while a timed-out day-file write is still landing, and the deleted member never resurrects", async () => {
+  const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
+  const day = "2026-09-15", dayPath = `Memories/${day}.md`;
+  const { v, root, members } = await r4World(vaultMod, day, ["r4-del-a", "r4-keep-b"]);
+  const [a, b] = members;
+  const b2 = r4Memory("r4-keep-b", day, { content: "更新された本文 keep-b", summary: "更新された本文 keep-b", updatedAt: "2026-09-15T10:00:00.000Z" });
+  const gate = r4Deferred();
+  v.gateNextClose(dayPath, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(root, b2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    await r4WaitFor(() => vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "tail registered");
+    assert.equal(vaultMod.hasAnyDetachedVaultWriteInFlight(), true);
+
+    // The user deletes the sibling member A of the same day file.
+    await dbm.deleteMemoryByUser(a.id, "2026-09-15T12:00:00.000Z");
+    const seen = (await dbm.getTombstone("memory", a.id))!;
+    // Post-fix: the deletion refuses while B's tail is in flight (pre-fix it proceeded
+    // and B's late landing resurrected A — the Codex scenario).
+    await assert.rejects(deletion.previewVaultDeletion(root, seen), /detached-write-in-flight/);
+    assert.ok(v.snapshot()[dayPath].includes(a.id), "nothing was deleted while the tail is in flight");
+
+    gate.release();
+    await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "tail settled");
+    const landed = md.parseMemoryDayFile(v.snapshot()[dayPath]);
+    assert.deepEqual(landed.map((m: any) => m.id), [a.id, b.id], "the tail landed with both members");
+    assert.equal(landed.find((m: any) => m.id === b.id)!.content, b2.content);
+
+    // After the tail settles, the same deletion proceeds and converges.
+    const plan = await deletion.previewVaultDeletion(root, seen);
+    await deletion.confirmVaultDeletion(root, plan);
+    const finalDay = md.parseMemoryDayFile(v.snapshot()[dayPath]);
+    assert.deepEqual(finalDay.map((m: any) => m.id), [b.id], "A is gone and does not resurrect");
+    assert.equal(finalDay[0].content, b2.content, "B keeps the version the tail landed");
+    const key = vaultMod.dayFileRegistryKey(day);
+    const shardPath = `.tsumugi/registry/${vaultMod.vaultRegistryBucketOf(key).toString(16).padStart(2, "0")}.json`;
+    const row = JSON.parse(v.snapshot()[shardPath]).files[dayPath];
+    assert.deepEqual(row.memberIds, [b.id]); assert.equal(row.memberHashes[a.id], undefined);
+    assert.equal((await dbm.getTombstone("memory", a.id))!.physicalDeletion, "complete");
+
+    // The ledger converges on the next ordinary write of the surviving member.
+    await vaultMod.writeMemoryObjectMarkdown(root, b2);
+    assert.equal(await vaultMod.isAlreadySyncedToVault("memory", b.id, b2.updatedAt), true);
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "cleanup settle"); } catch { /* best effort */ }
+    await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  }
+});
+
+test("Issue69 Round4 ResyncGate: a full resync aborts without touching the registry while a timed-out write is still landing, and proceeds after it settles (closes round-3 residual R2)", async () => {
+  const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
+  const day = "2026-09-16", dayPath = `Memories/${day}.md`;
+  const { v, root, members } = await r4World(vaultMod, day, ["r4-resync-x"]);
+  const x2 = r4Memory("r4-resync-x", day, { content: "更新された本文 resync-x", summary: "更新された本文 resync-x", updatedAt: "2026-09-16T10:00:00.000Z" });
+  const key = vaultMod.dayFileRegistryKey(day);
+  const shardPath = `.tsumugi/registry/${vaultMod.vaultRegistryBucketOf(key).toString(16).padStart(2, "0")}.json`;
+  const gate = r4Deferred();
+  v.gateNextClose(dayPath, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(root, x2),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    await r4WaitFor(() => vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "tail registered");
+    const shardBefore = v.snapshot()[shardPath]; const metaBefore = v.snapshot()[".tsumugi/registry-meta.json"];
+    const aborted = await vaultMod.resyncVaultRegistry(root);
+    assert.equal(aborted.scanCompleted, false, "resync aborts while a tail is in flight");
+    assert.ok(aborted.applyErrors.length > 0);
+    assert.equal(v.snapshot()[shardPath], shardBefore, "the registry shard is untouched");
+    assert.equal(v.snapshot()[".tsumugi/registry-meta.json"], metaBefore, "registry meta is untouched (not even Step 0 invalidation)");
+
+    gate.release();
+    await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "tail settled");
+    const done = await vaultMod.resyncVaultRegistry(root);
+    assert.equal(done.scanCompleted, true, "resync proceeds after the tail settles");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(`memory-day:${day}`), "cleanup settle"); } catch { /* best effort */ }
+    await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  }
+});
+
+test("Issue69 Round5 RemovalTailGate: a timed-out index-key removal registers a tail, the physical deletion refuses while it is landing, and the deleted row never resurrects", async () => {
+  const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
+  const day = "2026-09-17", dayPath = `Memories/${day}.md`;
+  const { v, root, members } = await r4World(vaultMod, day, ["r5-del-a", "r5-keep-b"]);
+  const [a, b] = members;
+  const indexBefore = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+  assert.ok(indexBefore[a.id] && indexBefore[b.id], "前提：index.jsonに両方の行がある");
+  const gate = r4Deferred();
+  v.gateNextClose(".tsumugi/index.json", gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    // The orphan cleanup's index-key removal for B parks at close and times out.
+    // Pre-fix it registered no tail (null sequence key), so nothing below could
+    // see it; post-fix it is tracked under the shared index key.
+    await assert.rejects(
+      vaultMod.removeVaultIndexJsonKey(root, b.id),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    assert.equal(vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), true, "the removal's tail is registered under the shared index key");
+    assert.equal(vaultMod.hasAnyDetachedVaultWriteInFlight(), true);
+
+    // While the removal is still landing, the physical deletion of A must refuse
+    // (pre-fix it completed, and the removal's late landing then resurrected A's
+    // index row from its stale snapshot — the Codex scenario).
+    await dbm.deleteMemoryByUser(a.id, "2026-09-17T12:00:00.000Z");
+    const seen = (await dbm.getTombstone("memory", a.id))!;
+    await assert.rejects(deletion.previewVaultDeletion(root, seen), /detached-write-in-flight/);
+    assert.ok(v.snapshot()[dayPath].includes(a.id), "nothing was deleted while the removal is in flight");
+
+    gate.release();
+    await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), "removal tail settled");
+    const indexAfterTail = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+    assert.equal(indexAfterTail[b.id], undefined, "the removal landed: B's row is gone");
+    assert.ok(indexAfterTail[a.id], "A's row is still there (the deletion has not run yet)");
+
+    // After the tail settles, the same deletion proceeds and the final index
+    // contains neither row: A's row is removed by the deletion and never
+    // resurrects, B's row stays removed.
+    const plan = await deletion.previewVaultDeletion(root, seen);
+    await deletion.confirmVaultDeletion(root, plan);
+    const finalDay = md.parseMemoryDayFile(v.snapshot()[dayPath]);
+    assert.deepEqual(finalDay.map((m: any) => m.id), [b.id], "A is gone and does not resurrect");
+    const finalIndex = JSON.parse(v.snapshot()[".tsumugi/index.json"]);
+    assert.equal(finalIndex[a.id], undefined, "A's index row stays deleted");
+    assert.equal(finalIndex[b.id], undefined, "B's index row stays deleted");
+    assert.equal((await dbm.getTombstone("memory", a.id))!.physicalDeletion, "complete");
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await r4WaitFor(() => !vaultMod.hasDetachedVaultWriteInFlight(vaultMod.SHARED_INDEX_SEQUENCE_KEY), "cleanup settle"); } catch { /* best effort */ }
+    await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  }
 });

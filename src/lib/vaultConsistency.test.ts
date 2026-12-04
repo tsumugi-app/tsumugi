@@ -138,6 +138,25 @@ test("分類：自動で直せる／対応待ち／確認が必要／再試行�
   if (view.kind === "attention") assert.deepEqual(view.sections.map((s) => s.category), ["repairable", "needsChoice", "repairLater", "retryable", "unknown"]);
 });
 
+test("Registry stat drift（day-file）: 計画側で修復opになった記録は「自動で直せる記録」、保留のままの記録は「原因を特定できない記録」になる", () => {
+  // 修正後の計画の形：memberがrepair op（Registry step不足）に載り、保留には入らない。
+  const T = "2026-10-01T00:00:00.000Z";
+  const notNeeded = { markdown: "not-needed", index: "not-needed", history: "not-needed", registry: "not-needed" };
+  const registryOnly = { kind: "repair", members: [{ id: "m1", recordType: "memory", updatedAt: T }], steps: { ...notNeeded, registry: "pending", ledger: "not-needed" } };
+  const fixed = classifyConsistency(plan({ records: [rec("memory", "m1", "equivalent-existing")], ops: [registryOnly] }), idle, idle);
+  assert.equal(fixed.counts.repairable, 1);
+  assert.equal(fixed.counts.unknown, 0);
+  assert.deepEqual(fixed.repairTargets.map((t) => `${t.action}:${t.recordType}:${t.recordId}`), ["apply:memory:m1"]);
+  // 修正前の計画の形：inspectRegistryの矛盾（registry-size-differs）で保留された記録は、
+  // 分類側に対応分岐が無いため「原因を特定できない記録」になる（だから計画側で直す必要があった）。
+  const wedged = classifyConsistency(plan({
+    records: [rec("memory", "m1", "equivalent-existing")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-size-differs" }],
+  }), idle, idle);
+  assert.equal(wedged.counts.unknown, 1);
+  assert.equal(wedged.counts.repairable, 0);
+});
+
 test("読めないファイル：一時的な読取失敗は再試行、保存中に見た形式エラーは再試行、確定した走査の形式エラーだけが原因未特定", () => {
   const records = [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["vault-scan-incomplete", "strict-read-or-parse-failure"] })];
   const held = [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }];
@@ -204,6 +223,42 @@ test("保存待ちが長期間解消されなくても無期限に待たない�
   assert.equal(h.stats().slept <= 5_000 + 1_000, true, "bounded waiting");
   assert.equal(report.state, "saving", "a save that never finishes is shown as saving, never as success");
   assert.equal(deriveRecoveryUserView({ kind: "plan" }, report).kind, "saving");
+});
+
+test("保存待ちの進行が止まっている（指紋が変わらない）場合は、上限まで待たずに走査へ進む", async () => {
+  // pendingのまま進行状況が一切変わらない＝保存を駆動する処理が既に終わっている。
+  // この状態でdrainWaitMsいっぱい待っても解消しないため、指紋が2回連続で同じに
+  // なった時点で走査へ進む（走査は保存待ちをsavingとして表示するだけで、異常とは
+  // 断定しない）。
+  const h = harness({ pendingPolls: Number.MAX_SAFE_INTEGER });
+  const { report } = await runConsistencyCheck(h.deps, { drainWaitMs: 60_000, pollMs: 1_000 });
+  assert.equal(h.stats().slept, 10_000, "stops waiting once the save progress has been unchanged for the stall window (10s at 1s polls)");
+  assert.equal(h.stats().scans, 1);
+  assert.equal(report.state, "saving");
+});
+
+test("保存待ちの進行が動いている間は、従来どおり解消を待ってから走査する", async () => {
+  // pollのたびに進行状況（updatedAt）が変わる＝保存処理が実際に進んでいる。
+  // その間は静止判定で早く切り上げず、解消するまで待つ。
+  let polls = 0;
+  let frozenAt: number | null = null;
+  const deps = {
+    readProgress: async () => {
+      polls++;
+      // 保存処理が進んでいる間は、保存対象の記録自身の進行状況が変わる
+      // （attempts・updatedAt）。attemptsが変わる＝指紋が変わるため、静止判定には当たらない。
+      // 解消した後は進行状況は止まる（走査の前後比較が確定できるように）。
+      if (polls > 4 && frozenAt === null) frozenAt = polls;
+      const n = frozenAt ?? polls;
+      return progress([entry("memory:m1", polls <= 4 ? "pending" : "done", { attempts: n, updatedAt: `t-${n}` })]);
+    },
+    plan: async () => plan({ records: [rec("memory", "m1", "equivalent-existing")] }),
+    sleep: async (_ms: number) => {},
+    isCancelled: () => false,
+  };
+  const { report } = await runConsistencyCheck(deps, { drainWaitMs: 60_000, pollMs: 1_000, attempts: 1 });
+  assert.equal(report.state, "clean");
+  assert.equal(polls >= 5, true, "kept waiting while the save progress kept changing");
 });
 
 test("保存処理と重なった走査は有限回やり直す。落ち着けば確定、落ち着かなければ未確定のまま返す", async () => {

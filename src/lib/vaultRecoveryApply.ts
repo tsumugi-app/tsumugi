@@ -53,6 +53,7 @@ import {
   fileNameFor,
   getVaultBackend,
   hashVaultText,
+  hasAnyDetachedVaultWriteInFlightAnyTab,
   isReflectionSummary,
   runRecoveryVaultWrite,
   truncateHistoryPreview,
@@ -258,9 +259,11 @@ function contentOfCreate(type: RecoveryRecordType, records: LocalRecord[]): { co
   return { content: serializeMemoryDayFile(members), fileMembers: members };
 }
 
-/** 実ファイルのday-fileを厳密にparseする（1つでも読めないmemberがあれば失敗＝null。黙って捨てない）。 */
+/** 実ファイルのday-fileを厳密にparseする（1つでも読めないmemberがあれば失敗＝null。黙って捨てない）。
+ * CRLFのday-fileもLFと同一に読む：分割前に正規化しないと区切りが見つからず、先頭memberだけを
+ * 全体と誤認して残りを黙って捨てる（parseMemoryDayFileと同じ規則）。 */
 function parseDayFileStrict(text: string): MemoryObject[] | null {
-  const blocks = text.split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.trim()).filter(Boolean);
+  const blocks = text.replace(/\r\n/g, "\n").split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.trim()).filter(Boolean);
   if (blocks.length === 0) return null;
   const members: MemoryObject[] = [];
   try {
@@ -286,7 +289,12 @@ async function unprovenMembers(env: RecoveryApplyEnv, members: MemoryObject[]): 
 }
 
 function registryExpectation(op: RecoveryJournalOp, ctx: OpContext) {
-  const contentHash = hashVaultText(ctx.content);
+  // Registryへ記録するcontentHashは、分類・write前検証と同じくLF正規化済み
+  // テキストのハッシュにする（ラウンド5監査）。repairではctx.contentが既存
+  // ファイルの生テキストになるため、そのままではCRLFファイルの基準が生
+  // ハッシュになり、後続の保存がwrite前検証と一致せず止まる。createでは
+  // 元々LFの直列化なので正規化は無変化。
+  const contentHash = hashVaultText(ctx.content.replace(/\r\n/g, "\n"));
   const isDay = op.recordType === "memory";
   const memberIds = isDay ? (ctx.fileMembers ?? []).map((m) => m.id) : [op.members[0].id];
   // ファイルから読んだ記録を、手で編集されたまま「Tsumugiが書いた版」として記録しない（端末の版と一致しない記録のハッシュは書かない）
@@ -527,22 +535,43 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
   if (entry.status !== "ok" || entry.contentHash !== exp.contentHash || !sameSet(memberIds, exp.memberIds)) return conflict("registry-entry-differs");
   const expectation = registryExpectation(op, ctx);
   if (entry.recordType !== expectation.recordType) return conflict("registry-recordtype-differs");
-  if (actualSize !== undefined && entry.size !== actualSize) return conflict("registry-size-differs");
+  // memory-dayのstat driftの扱い：内容の同一性が (1) contentHash（現在のファイルのLF正規化
+  // ハッシュと一致＝上のentry-differs検査を通過）と (2) 期待するmember hash全件の一致、の
+  // 両方で証明できる場合に限り、size/mtimeのずれは「内容の矛盾」ではなく「管理情報（stat）
+  // の古さ」として、Registry stepを「必要」にし、実ファイルのstatでentryを更新する。CRLF化
+  // （生sizeが1行1byte増える）や外部コピー・復元（mtimeが変わる）では内容が同じでも生statが
+  // 必ずずれるため、矛盾として保留すると、内容が証明済みの記録まで「原因を特定できない」
+  // まま出口がなくなる。証明が欠ける場合は従来どおり矛盾として保留する（H2-2のfail-closed
+  // は弱めない）。単一recordのファイルにはmemberHashesの証明が無いため、この扱いは
+  // memory-dayだけに適用する（H2-2-mtimeの判断を維持する）。
+  let memberHashConflict: string | null = null;
+  if (expectation.recordType === "memory-day") {
+    if (!isObj(entry.memberHashes)) memberHashConflict = "registry-memberhashes-missing";
+    else {
+      const expectedHashes = expectation.memberHashes ?? {};
+      for (const id of Object.keys(expectedHashes)) {
+        if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) { memberHashConflict = "registry-member-hash-differs"; break; }
+      }
+    }
+  }
+  const contentProven = expectation.recordType === "memory-day" && memberHashConflict === null;
+  let statDrift = false;
+  if (actualSize !== undefined && entry.size !== actualSize) {
+    if (!contentProven) return conflict("registry-size-differs");
+    statDrift = true;
+  }
   // Codexレビュー残課題H2-2（mtimeを確認できなかった場合）対応：以前は`stat`が取得できない
   // （＝`currentPathStat`がnullを返した）場合、mtime確認そのものを黙って素通りしていた——
   // 「確認不能」は「成功」ではない。statを取得できなければmtimeが正しいとは証明できないため、
   // ここではNEEDED/absentとは扱わず（＝存在しないと混同しない）、確認不能自体をconflict（保留）にする。
   const stat = await currentPathStat(env, op.path);
   if (!stat) return conflict("registry-stat-unavailable");
-  if (typeof entry.mtime === "number" && entry.mtime !== stat.mtime) return conflict("registry-mtime-differs");
-  if (expectation.recordType === "memory-day") {
-    if (!isObj(entry.memberHashes)) return conflict("registry-memberhashes-missing");
-    const expectedHashes = expectation.memberHashes ?? {};
-    for (const id of Object.keys(expectedHashes)) {
-      if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) return conflict("registry-member-hash-differs");
-    }
+  if (typeof entry.mtime === "number" && entry.mtime !== stat.mtime) {
+    if (!contentProven) return conflict("registry-mtime-differs");
+    statDrift = true;
   }
-  return SATISFIED;
+  if (memberHashConflict) return conflict(memberHashConflict);
+  return statDrift ? NEEDED : SATISFIED;
 }
 
 async function inspectLedger(env: RecoveryApplyEnv, op: RecoveryJournalOp): Promise<StepVerdict> {
@@ -1571,6 +1600,20 @@ export async function readRecoveryState(env: Pick<RecoveryApplyEnv, "store" | "r
  * （テスト・下位互換）の両方が使う経路であり、意図が「再開」に限定されないため。
  */
 export async function applyRecovery(env: RecoveryApplyEnv, confirmed?: RecoveryConfirmedSet, resumeOnly = false): Promise<RecoveryApplyResult> {
+  // Issue #69対応（修正ラウンド6、Codex再レビュー[P1]）：通常保存の残り処理
+  // （タイムアウトした書き込みの裏で続く実I/O）が残っている間は、計画
+  // （Planの読み取り・分類）自体を始めない。Recoveryの書き込みは共有キーで
+  // 追跡されるが、Recovery自身は通常保存の記録別tailを待たないため、残り
+  // 処理がある状態で計画→適用まで進むと、適用後に着地した旧版の書き込みが
+  // MarkdownとRegistryを旧版へ巻き戻し得た（台帳だけが新版のまま残る）。
+  // ラウンド4の共通ゲートと同じ扱いにする：ゲートは待たず、残り処理が
+  // 1件でもあれば開始自体を拒否する（fail-closed。再実行で通常どおり進む。
+  // journalには一切触れないため、再開・新規のどちらの呼び出しでも安全）。
+  // 計画の読み取りも対象に含めるのは、計画がファイルと管理情報のスナップ
+  // ショットに基づくためであり、書き込み時だけの確認では不十分なため。
+  if (await hasAnyDetachedVaultWriteInFlightAnyTab()) {
+    return { status: "unavailable", ...EMPTY_RESULT, resumed: false, reason: "detached-write-in-flight" };
+  }
   let world: RecoveryJournalWorld;
   let existing: Awaited<ReturnType<typeof readRecoveryJournal>>;
   try {

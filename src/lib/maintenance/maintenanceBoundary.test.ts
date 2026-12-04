@@ -103,6 +103,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // (errorKind) and a kind-specific message, logging kind and numeric status only; the chat screen shows the kind's message. Exact lines only
   const errorDisplayLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedErrorDisplayLines.json"), "utf8")).lines);
   const errorDisplay = (l: string) => errorDisplayLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Issue #69, owner approval 2026-12-02): in-session outbox reconcile drive at the flush points, stale-entry advance
+  // gated on ledger + on-disk identity, in-session flush retry after failed direct writes, and the write-queue per-item timeout.
+  // The exact added / removed lines of vault.ts, vaultProjection.ts, capture.ts, source.ts, saveFoundationBootstrap.ts,
+  // productionBootstrap.ts and ChatScreen.tsx only (never a pattern)
+  const issue69Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedIssue69Lines.json"), "utf8")).lines);
+  const issue69 = (l: string) => issue69Lines.has(l[0] + l.slice(1).trim());
   const diffLines = (f: string) => git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
   // Reviewed exception (automatic runs never use the server key): connect.ts may gain exactly this and nothing else
   const connectKeyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedConnectKeyLines.json"), "utf8")).lines);
@@ -119,7 +125,9 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
   const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
-    for (const l of git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || (f === "src/lib/productionBootstrap.ts" && people(l)) || profilePremise(l), `${f} must not be modified (unreviewed line): ${l}`);
+    const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
+    for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
+    for (const l of bootDiff) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
   }
   // Reviewed exception (Memory Timeline trial): the chat route may only gain the optional memoryTimeline section
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
@@ -172,10 +180,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (const l of chatRouteDiff) assert.ok(aiSelection(l) || errorDisplay(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
-  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || profilePremise(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
+  for (const l of captureDiff) assert.ok(startupCapture(l) || aiSelection(l) || correction(l) || issue69(l) || /turnsForAi|^-\s+conversation\.turns,$|existingMemoryObjects|isSameConversation|putCapturedMemoryWithOutbox|putMemoryObjectWithOutbox|TombstonedRecordError|conversationFailed: true, startBackgroundSync: null|^\+\s*\/\/|^-\s*$|^\+\s*$/.test(l), "unexpected capture.ts change: " + l);
   // ChatScreen: the only allowed change is the reviewed swap of the three restore-from-Vault writers (never replace newer local data with an older Vault copy)
   // Third reviewed change (startup I/O reduction): the projection engine remembers reads inside ONE reconcile pass (cleared by every write; a write / hold / conflict is always decided again
   // from fresh reads), skips writes that would change nothing, and ChatScreen's fixed startup wait became completion detection. Reviewed as one unit; see vaultProjection.test.ts "Pass reuse".
@@ -187,12 +196,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const memorySynthesisChat = /memorySynthesis|MemorySynthesis|Memory Synthesis|synthesisContextForTurn|synthesisTurn|recordSynthesisShown|runSynthesisAfterSession|synthesisChat/;
   const startupIoChat = /waitUntilIdle|const waited|const idle = waited|waited === "cancelled"|^-\s+let idle = false;|^-\s+for \(let attempt|attempt === 0|if \(generation !== vaultGenerationRef\.current\) return;|idle = true; break;|^-\s+\}\s*$/;
   const chatDiff = git("diff", "-U0", ...range, "--", "src/components/ChatScreen.tsx").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (issue69(chatDiff[i])) chatDiff.splice(i, 1); // issue69-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's uiScrollHome version (clean merge)
   // The second reviewed change: the calendar's "delete this conversation" callback (handleHistoryConversationDeleted + the HistoryPanel prop). It only tidies React display state
   // (today's captured Memories, the last ended conversation's Memories, the "question from the past", an open conversation that was just deleted) and bumps the History refresh token.
   const calendarDeleteCallback = /handleHistoryConversationDeleted|onConversationDeleted|deletedConversationId|^\+\s*(\/\*\*|\*|\*\/|\/\/).*|^\+\s*\}\s*$|^\+\s*$|^\+\s+bumpHistoryRefreshToken\(\);|setSessionCapturedMemories\(\(prev\)|setMemoryObjects\(\(prev\)|setTopPrompt\(\(prev\)|setEndedConversationMemories\(\(prev\)|const fresh = createConversation|setConversation\(fresh\)|latestConversationRef\.current = fresh|^\+\s+setStreamingText\(""\);|^\+\s+setBusy\(false\);|^\+\s+setSendStatus\("idle"\);/;
   // Reviewed (navigation UI): the bottom bar, the history icon, the home button and the kept draft — the exact added / removed lines only (never a pattern)
   const navigationUiLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNavigationUiLines.json"), "utf8")).lines);
   const navigationUi = (l: string) => navigationUiLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
@@ -203,7 +214,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // settles vaultStatus on an unexpected restore failure instead of leaving it at "checking" forever. Exact added / removed lines of vault.ts and ChatScreen.tsx only
   const startupStallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupStallLines.json"), "utf8")).lines);
   const startupStall = (l: string) => startupStallLines.has(l[0] + l.slice(1).trim());
-  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || profilePremise(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  // Reviewed (UI scroll/home fixes, owner approval 2026-12-02): the conversation scroll anchor (a newly sent user turn is placed at the top of the
+  // conversation area; streaming no longer drags the view to the end) and the phone home button in the bottom bar (header home is PC-only).
+  // Exact added / removed lines of ChatScreen.tsx only (never a pattern); no Memory / Vault / Outbox / sync / AI change
+  const uiScrollHomeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedUiScrollHomeLines.json"), "utf8")).lines);
+  const uiScrollHome = (l: string) => uiScrollHomeLines.has(l[0] + l.slice(1).trim());
+  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)
@@ -215,7 +231,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const autoCaptureSafetyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAutoCaptureSafetyLines.json"), "utf8")).lines);
   const autoCaptureSafety = (l: string) => autoCaptureSafetyLines.has(l[0] + l.slice(1).trim());
   // Reviewed (realtime diary, Codex on PR-C): the projection engine's History update carries the diary day, as the direct Markdown writer does. Exact lines only
-  for (const l of projDiff) assert.ok(realtimeDiary(l) || autoCaptureSafety(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
+  for (const l of projDiff) assert.ok(realtimeDiary(l) || autoCaptureSafety(l) || issue69(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
   const vaultDiff = git("diff", "-U0", ...range, "--", "src/lib/vault.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   if (!BASE) assert.ok(vaultDiff.length > 0);
   // Reviewed (Vault unreadable-file diagnostics, owner approval 2026-11-23): the light-check result additionally carries display-safe
@@ -228,6 +244,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of vault.ts only (never a pattern).
   const peopleClassifierLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPeopleClassifierLines.json"), "utf8")).lines);
   const peopleClassifier = (l: string) => peopleClassifierLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (storage P1 fixes, owner approval 2026-11-23): the six audit P1 defects — day-file dropped entries surface as
+  // conflict/counts instead of silently vanishing, CRLF files are classified like LF, native writes are verified by read-back,
+  // Registry read-modify-write refuses corrupt shards, and a completed resync rebuilds corrupt Registry buckets.
+  // Exact added / removed lines of vault.ts only (never a pattern).
+  const storageP1Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageP1Lines.json"), "utf8")).lines);
+  const storageP1 = (l: string) => storageP1Lines.has(l[0] + l.slice(1).trim());
+  for (let i = vaultDiff.length - 1; i >= 0; i--) if (storageP1(vaultDiff[i])) vaultDiff.splice(i, 1); // storageP1-reviewed lines are pre-approved above; the assertion below (kept identical to the startup-stall review) guards the rest
+  for (let i = vaultDiff.length - 1; i >= 0; i--) if (issue69(vaultDiff[i])) vaultDiff.splice(i, 1); // issue69-reviewed lines (write-queue timeout) are pre-approved above; the assertion below stays identical to the startup-stall review
   // Reviewed storage safety extension: exact lines only, never a blanket exemption.
   const deletionGuardLines = new Set([
     'async () => {', '},', 'hasDeletedMemoryReferences,',
@@ -281,6 +305,75 @@ test("Memory write surface: only the reviewed production files write Memory reco
   // Reviewed (Memory Graph P0, owner request 2026-11-10): lib/personSheetRead.ts reads the store READ ONLY for the person sheet debug page (no version, readonly, getAll)
   assert.deepEqual(storeUsers.sort(), ["components/ChatScreen.tsx", "lib/androidDiagnostics.ts", "lib/personSheetRead.ts", "lib/vaultRecovery.ts"],
     "a new file names the raw memoryObjects store: review it and update the list");
+});
+
+/**
+ * Vault file write surface (Issue #69 fix round 4, owner approval 2026-12-03): every production file that can write
+ * Vault files through the low-level primitives is listed here, with its disposition. Rounds 1-3 put the ordering
+ * guarantee (detached-write tails / fences) on the write queue and reconcile only, and the physical deletion path —
+ * which writes outside the queue — silently bypassed it (Codex [P1] on PR #75 head e6a3f284: a timed-out day-file
+ * write landing after a sibling deletion resurrected the deleted record). The structural fix is ONE common gate in
+ * vault.ts (`assertNoDetachedVaultWriteInFlight` / `hasAnyDetachedVaultWriteInFlightAnyTab`): a direct writer checks
+ * it inside its lock section and refuses (never waits) while any detached tail is in flight. A NEW direct writer
+ * fails this test on purpose: gate it the same way, or record here why it cannot be rolled back by a landing tail.
+ *
+ *   vaultWriter: the primitives themselves.  vault: the queue machinery itself, plus its in-file direct writers
+ *   (resync / light-check apply — gated in-function).  vaultProjection: reconcile primitives, per-entry tail checks;
+ *   since round 6 every projection write also runs under the queue's timeout with detached-tail registration
+ *   (runProjectionWriteWithTimeout), so a stalled reconcile write cannot hold the save lock indefinitely and never
+ *   becomes an invisible tail.  vaultRecoveryApply / memoryNarrowRepair: writes run inside recovery queue items
+ *   (sequence key "recovery"), AND since round 6 both refuse to start (planning included) at their execution
+ *   entries (applyRecovery / executeNarrowMemoryRepair) while any detached tail is in flight — their plans are
+ *   whole-file/shard snapshots, so starting one while a normal save's tail could still land would roll the tail's
+ *   record back.  vaultDeletion / vaultLegacyCleanup / vaultOrphanCleanup / vaultConflictResolution:
+ *   GATED (round 4).  vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
+ *   vaultIdentityAdoption: bootstrap-only write of vault-identity.json before the queue can run.
+ *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.
+ *   profileWillDevice: .tsumugi/profile-will.json is not a queue target and has no other writer, so no tail can
+ *   roll it back; the startup sync writes it inside the save lock (same shape as personAliasDevice).
+ *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
+ *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
+ *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
+ *   maintenance gate/window machinery), a separate subsystem from the save queue.
+ *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
+ *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
+ */
+test("Vault file write surface: every production file that writes Vault files directly is reviewed into the detached-write gate registry", () => {
+  const TOKENS = /\b(writeFileHandleContent|writeNewFileIndependently|writeFileInDir)\s*\(|\.(createWritable|removeEntry)\s*\(/g;
+  const writers: Record<string, string[]> = {};
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      const rel = path.relative(SRC, p).split(path.sep).join("/");
+      if (!/\.(ts|tsx)$/.test(e.name) || /\.test\.ts$/.test(e.name) || rel === "lib/maintenance/testSupport.ts") continue;
+      const code = strip(fs.readFileSync(p, "utf8"));
+      const names = [...new Set([...code.matchAll(TOKENS)].map((m) => m[1] ?? m[2]))].sort();
+      if (names.length) writers[rel] = names;
+    }
+  };
+  walk(SRC);
+  assert.deepEqual(writers, {
+    "components/VaultBackupSection.tsx": ["createWritable"],
+    "lib/dataWipe.ts": ["removeEntry"],
+    "lib/maintenance/restoreGuard.ts": ["createWritable", "removeEntry"],
+    "lib/maintenance/vaultGuard.ts": ["createWritable"],
+    "lib/memoryNarrowRepair.ts": ["writeFileInDir"],
+    "lib/opfsWriteProbe.ts": ["removeEntry"],
+    "lib/personAliasDevice.ts": ["writeFileInDir"],
+    "lib/profileWillDevice.ts": ["writeFileInDir"],
+    "lib/vault.ts": ["createWritable", "removeEntry", "writeFileInDir"],
+    "lib/vaultBackup.ts": ["writeNewFileIndependently"],
+    "lib/vaultConflictResolution.ts": ["writeFileHandleContent"],
+    "lib/vaultDeletion.ts": ["createWritable", "removeEntry", "writeFileHandleContent"],
+    "lib/vaultIdentityAdoption.ts": ["writeFileInDir"],
+    "lib/vaultLegacyCleanup.ts": ["removeEntry", "writeFileHandleContent"],
+    "lib/vaultOrphanCleanup.ts": ["writeFileHandleContent"],
+    "lib/vaultProjection.ts": ["writeFileInDir"],
+    "lib/vaultRecoveryApply.ts": ["removeEntry", "writeFileInDir"],
+    "lib/vaultRecoveryArchive.ts": ["writeFileHandleContent"],
+    "lib/vaultWriter.ts": ["createWritable", "removeEntry", "writeFileHandleContent", "writeNewFileIndependently"],
+  }, "a direct Vault writer was added or changed: it must pass the detached-write gate (vault.ts) inside its lock section, or be reviewed into this registry with its reason (see the comment above this test)");
 });
 
 test("the only release of a stale maintenance gate is the verified crash recovery: no exported release function, closeMaintenanceGate is used by the window only, testSupport is never imported by production code", () => {
