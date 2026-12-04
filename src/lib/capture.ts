@@ -573,6 +573,9 @@ async function captureConversationImpl(
   // Personal Profile v1：候補を、この会話のユーザー発言に対して再検証し（サーバーの検証と同じ関数）、Tsumugi側で
   // id・slot・statedAt・sourceConversationId・recordedAt等を確定する。1回のCapture全体で最大perCapture件。
   const fallbackStatedAt = conversation.turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp ?? conversation.startedAt;
+  // 意思のグループ単位の照合（Issue #77）の文脈：この Capture から見える保存済み claim（自分の会話の既存 Memory と関連 Memory）。
+  // 保存時の遮断も、配送時の適用と同じ前提グループ単位で届くようにするためのもの（見える範囲外のグループは配送時に塞ぐ）。
+  const profileWillGroupContext = [...existingMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);
   let profileBudget = PROFILE_LIMITS.perCapture;
   let profileProposed = 0;
   let profileAccepted = 0;
@@ -590,7 +593,7 @@ async function captureConversationImpl(
     const claims = draftsToClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
     // 本人の意思（保存拒否・撤回）：一致する claim は保存しない（読み取り時適用と合わせて二重に守る）
     if (profileWillRecords.length === 0) return claims;
-    const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c));
+    const kept = claims.filter((c) => !draftBlockedByWill(profileWillRecords, c, profileWillGroupContext));
     profileAccepted -= claims.length - kept.length;
     return kept;
   }
