@@ -230,7 +230,8 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, mergeProfileWillStates, resolveCaptureRefusals,
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
+  prepareWillApplication, resolveCaptureRefusals,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
   isProfileWillMissingFileError,
   type ProfileWillRecord,
@@ -721,4 +722,28 @@ test("P2-8: 拒否の記録には、拒否された事実の文そのものを�
   // 値と slot だけでも、後日の同じ事実の抽出は止められる
   const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
   assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});
+
+test("意思：計画の使い回し（prepareWillApplication）は Memory ごとの再計算と結果が一致する（Issue #77）", () => {
+  // 配送・設定画面の形：claim 全体で一度だけ計画を作り、Memory ごとに絞り込む。
+  // 従来の「Memory ごとに全体を文脈として渡して再計算する」呼び方と、残る claim が完全に一致すること。
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "convB");
+  const swim = projClaim("project:水泳練習", "水泳練習をしている", "2026-11-19T10:00:00.000Z", "convA");
+  const groups: ProfileClaim[][] = [[a], [b], [swim], [childClaim]];
+  const all = groups.flat();
+  const records = [
+    willRecord({ kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] }),
+    willRecord({ kind: "refuse-use", slot: "household:child", anchorTerms: ["双子の子どもがいる"] }),
+  ];
+  const plan = prepareWillApplication(records, all);
+  const ids = (cs: readonly ProfileClaim[]) => cs.map((c) => c.id);
+  for (const g of groups) {
+    assert.deepEqual(ids(filterClaimsWithWillPlan(g, plan)), ids(applyWillToClaims(g, records, all)));
+  }
+  // 実質の結果：マラソンの前提グループと子どもの前提は外れ、水泳は残る
+  assert.deepEqual(groups.map((g) => filterClaimsWithWillPlan(g, plan).length), [0, 0, 1, 0]);
+  // 記録が無ければ計画でも何も外れない
+  const emptyPlan = prepareWillApplication([], all);
+  assert.deepEqual(groups.map((g) => filterClaimsWithWillPlan(g, emptyPlan).length), [1, 1, 1, 1]);
 });

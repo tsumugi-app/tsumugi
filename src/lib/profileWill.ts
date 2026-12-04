@@ -231,30 +231,60 @@ export function draftBlockedByWill(
   );
 }
 
+/**
+ * 意思の適用計画：保存済み claim 全体に対する代表割り当てと、記録ごとのグループ対象を
+ * 一度だけ計算した結果。配送（会話ターン）と設定画面は Memory ごとに絞り込みを行うため、
+ * Memory ごとに全体計算をやり直すのではなく、計画を1つ作って使い回す（Codex [P2]、Issue #77）。
+ * 使い回しても結果は変わらない：代表割り当ては「異なる slot の初出順」だけで決まるため、
+ * 全体集合の末尾に部分集合の claim を足しても割り当ては変わらない（assignCanonicalSlots の定義）。
+ * 呼び出し側は、グループ化の文脈にすべき claim 全体を universeClaims として渡すこと。
+ */
+export interface WillApplicationPlan {
+  records: readonly ProfileWillRecord[];
+  canonicalBySlot: ReadonlyMap<string, string>;
+  /** records と同じ順序で、各記録が対象とする代表 slot の集合。 */
+  groupTargets: readonly ReadonlySet<string>[];
+}
+
+/** 全 claim に対する代表割り当てと拒否対象を一度だけ計算する。 */
+export function prepareWillApplication(
+  records: readonly ProfileWillRecord[],
+  universeClaims: readonly WillMatchTarget[]
+): WillApplicationPlan {
+  const canonicalBySlot = canonicalMapFor(universeClaims);
+  return { records, canonicalBySlot, groupTargets: records.map((r) => groupTargetsOf(r, canonicalBySlot)) };
+}
+
+/** 計画を使って claim 群を絞り込む（applyWillToClaims と同じ判定）。 */
+export function filterClaimsWithWillPlan<T extends WillMatchTarget>(claims: readonly T[], plan: WillApplicationPlan): T[] {
+  if (plan.records.length === 0) return [...claims];
+  return claims.filter((c) => {
+    const canonical = plan.canonicalBySlot.get(c.slot);
+    for (let i = 0; i < plan.records.length; i++) {
+      const r = plan.records[i];
+      if (r.kind !== "refuse-use" && r.kind !== "refuse-profile" && r.kind !== "retract") continue;
+      if (canonical !== undefined && plan.groupTargets[i].has(canonical)) return false;
+      if (willMatchesTarget(r, c)) return false;
+    }
+    return true;
+  });
+}
+
 /** facts 計算時：利用拒否・保存拒否・撤回に一致する claim は前提にしない（記録自体は消さない）。
  * 保存拒否は「これから保存しない」だけでなく、拒否より前に保存されていた claim が前提として
  * 使い続けられることも防ぐ（本人が「覚えないで」と言った事実を前提に出し続けるのは拒否の趣旨に反する）。
  * 照合は1対1（willMatchesTarget）に加えて前提グループ単位でも行う（Issue #77）。グループ化の文脈は
  * 既定では claims 自身だが、Memory をまたいだグループを正しく扱うため、呼び出し側は保存済み claim
- * 全体を groupContext として渡すこと。 */
+ * 全体を groupContext として渡すこと。Memory ごとに繰り返し呼ぶ場合は prepareWillApplication で
+ * 計画を一度だけ作り、filterClaimsWithWillPlan を使い回すこと（全体計算の繰り返しを避ける）。 */
 export function applyWillToClaims<T extends WillMatchTarget>(
   claims: readonly T[],
   records: readonly ProfileWillRecord[],
   groupContext?: readonly WillMatchTarget[]
 ): T[] {
   if (records.length === 0) return [...claims];
-  const canonicalBySlot = canonicalMapFor(claims, groupContext);
-  const groupTargets = records.map((r) => groupTargetsOf(r, canonicalBySlot));
-  return claims.filter((c) => {
-    const canonical = canonicalBySlot.get(c.slot);
-    for (let i = 0; i < records.length; i++) {
-      const r = records[i];
-      if (r.kind !== "refuse-use" && r.kind !== "refuse-profile" && r.kind !== "retract") continue;
-      if (canonical !== undefined && groupTargets[i].has(canonical)) return false;
-      if (willMatchesTarget(r, c)) return false;
-    }
-    return true;
-  });
+  const universe = groupContext && groupContext.length > 0 ? [...groupContext, ...claims] : claims;
+  return filterClaimsWithWillPlan(claims, prepareWillApplication(records, universe));
 }
 
 /**

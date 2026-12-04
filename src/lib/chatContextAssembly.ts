@@ -13,7 +13,7 @@ import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, t
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, selectProfileContext, type ProfileContext } from "./profile";
-import { applyWillToClaims, type ProfileWillRecord } from "./profileWill";
+import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "./profileWill";
 import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "./person";
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
@@ -195,10 +195,12 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       if (willRecords === null) {
         console.error("Profile will records could not be read; profile premises are withheld for this turn");
       } else {
-        // グループ化は Memory をまたいで行うため、照合の文脈には保存済み claim 全体を渡す（Issue #77）
+        // グループ化は Memory をまたいで行うため、照合の文脈には保存済み claim 全体を渡す（Issue #77）。
+        // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す
         const allProfileClaims = allMemoriesForTopicContinuity.flatMap((m) => m.profileClaims ?? []);
-        const factsMemories = willRecords.length > 0
-          ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], willRecords, allProfileClaims) }))
+        const willPlan = willRecords.length > 0 ? prepareWillApplication(willRecords, allProfileClaims) : null;
+        const factsMemories = willPlan
+          ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) }))
           : allMemoriesForTopicContinuity;
         const selected = selectProfileContext(computeProfileFacts(factsMemories), { userTexts: recentUserTexts.length > 0 ? recentUserTexts : [text] });
         if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
