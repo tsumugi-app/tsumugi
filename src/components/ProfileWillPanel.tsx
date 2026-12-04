@@ -16,7 +16,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getAllMemoryObjects } from "@/lib/db";
 import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
-import { applyWillToClaims, type ProfileWillRecord } from "@/lib/profileWill";
+import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
 
 const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
@@ -33,7 +33,10 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
   const reload = useCallback(async () => {
     try {
       const [memories, will] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords()]);
-      const filtered = will.length > 0 ? memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], will) })) : memories;
+      const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
+      // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す（Issue #77）
+      const willPlan = will.length > 0 ? prepareWillApplication(will, allClaims) : null;
+      const filtered = willPlan ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) })) : memories;
       setFacts(computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
       setRecords(will);
     } catch {
