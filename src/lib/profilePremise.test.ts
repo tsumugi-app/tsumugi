@@ -258,6 +258,57 @@ test("意思：利用拒否は facts 計算から claim を外す（slot 照合�
   assert.equal(applyWillToClaims([childClaim], released.records).length, 1);
 });
 
+function projClaim(slot: string, statement: string, statedAt: string, conv: string): ProfileClaim {
+  return {
+    id: "clp" + ++seq, category: "project", slot, statement,
+    tense: "current", change: "none", stated: "explicit", quote: statement, statedAt,
+    sourceConversationId: conv, recordedAt: statedAt, origin: "ai-extracted", schemaVersion: 1,
+  } as unknown as ProfileClaim;
+}
+
+test("意思：利用拒否は表記ゆれで統合される全 slot に届く（統合範囲と意思の範囲の一致）", () => {
+  // 設定画面は統合された事実の代表 slot だけを記録する（project には値がなく anchor は空）
+  const rec = willRecord({ kind: "refuse-use", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const a = projClaim("project:マラソン練習", "マラソン練習をしている", "2026-11-20T10:00:00.000Z", "convA");
+  const b = projClaim("project:マラソンの練習", "マラソンの練習をしている", "2026-11-21T10:00:00.000Z", "convB");
+  // 統合前の claim の両方に意思が届く
+  assert.equal(applyWillToClaims([a, b], [rec]).length, 0);
+  // 配送経路（facts 計算の前段）でも前提にならない
+  const memories = [mem("mA", applyWillToClaims([a], [rec])), mem("mB", applyWillToClaims([b], [rec]))];
+  assert.equal(computeProfileFacts(memories).filter((f) => f.category === "project").length, 0);
+  // 対照：意思がなければ2つの claim は代表 slot の前提として現れる（統合そのものの確認）
+  assert.ok(computeProfileFacts([mem("mA", [a]), mem("mB", [b])]).some((f) => f.slot === "project:マラソン練習"));
+});
+
+test("意思：統合されない別の前提には拒否が届かない（過剰な拒否の防止）", () => {
+  const rec = willRecord({ kind: "refuse-use", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const swim = projClaim("project:水泳練習", "水泳練習をしている", "2026-11-20T10:00:00.000Z", "convA");
+  const tax = projClaim("project:確定申告", "確定申告の準備をしている", "2026-11-20T10:00:00.000Z", "convA");
+  assert.equal(applyWillToClaims([swim, tax], [rec]).length, 2);
+  // カテゴリが違えば、キー部分が似ていても届かない
+  const goalClaim = { ...projClaim("goal:マラソンの練習", "マラソンの練習を目標にしている", "2026-11-20T10:00:00.000Z", "convA"), category: "goal" } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([goalClaim], [rec]).length, 1);
+});
+
+test("意思：統合の対象外カテゴリ（household・単一値）では slot 類似度で広げない", () => {
+  const recH = willRecord({ kind: "refuse-use", slot: "household:parent", category: "household", anchorTerms: [] });
+  const parentsClaim = { ...childClaim, id: "clw9", slot: "household:parents" } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([parentsClaim], [recH]).length, 1);
+  const recO = willRecord({ kind: "refuse-use", slot: "occupation:看護師", category: "occupation", anchorTerms: [] });
+  const occClaim = {
+    id: "clo1", category: "occupation", slot: "occupation:看護師として勤務", value: "看護師", statement: "看護師として勤務している",
+    tense: "current", change: "none", stated: "explicit", quote: "看護師として勤務している", statedAt: "2026-11-20T10:00:00.000Z",
+    sourceConversationId: "convA", recordedAt: "2026-11-20T10:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+  } as unknown as ProfileClaim;
+  assert.equal(applyWillToClaims([occClaim], [recO]).length, 1);
+});
+
+test("意思：保存拒否も表記ゆれ slot の draft を遮断する", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "project:マラソン練習", category: "project", anchorTerms: [] });
+  const draft = { slot: "project:マラソンの練習", category: "project", statement: "マラソンの練習をしている" };
+  assert.equal(draftBlockedByWill([rec], draft), true);
+});
+
 test("意思：保存拒否は別カテゴリで再抽出されても anchor で遮断する", () => {
   const rec = willRecord({ kind: "refuse-profile", slot: "household:other:同居", anchorTerms: ["父と同居している"] });
   const draft = { slot: "project:介護", category: "project", statement: "父と同居して介護している", key: "介護" };

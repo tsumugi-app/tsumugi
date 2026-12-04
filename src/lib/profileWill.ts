@@ -15,6 +15,9 @@
  * 記録そのものを残さない場合と、保存済み情報の削除だけである。
  */
 
+// slot の統合判定だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
+import { slotsMergeTogether } from "./profile";
+
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract";
 
 export interface ProfileWillRecord {
@@ -114,7 +117,7 @@ export function serializeProfileWillState(state: ProfileWillState): string {
   return JSON.stringify({ version: 1, records: state.records });
 }
 
-// 照合（profile.ts の類似度の考え方を、このモジュール内で完結させる）
+// 照合（anchor の類似度は、このモジュール内で完結させる）
 function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
 }
@@ -142,11 +145,14 @@ export interface WillMatchTarget {
 
 /**
  * claim が意思記録に一致するか。slot 一致を主軸に、anchor 断片との一致（カテゴリを跨ぐ再抽出にも効く）も見る。
+ * 多値カテゴリでは、computeProfileFacts が表記ゆれで統合する slot 同士も一致とみなす
+ * （slotsMergeTogether を共有）。統合される前提には意思が届き、統合されない別の前提には届かない。
  * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
  */
 export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
   if (record.status !== "active") return false;
   if (record.slot && record.slot === target.slot) return true;
+  if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
   const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
   for (const term of record.anchorTerms) {
     const t = normalizeForMatch(term);

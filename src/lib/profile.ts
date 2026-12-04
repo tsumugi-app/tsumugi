@@ -111,6 +111,26 @@ export function keySimilarity(a: string, b: string): number {
 
 const SAME_SLOT_SIMILARITY = 0.6;
 
+/** slot のキー部分（カテゴリ接頭辞を除いた残り）。 */
+function slotKeyPart(slot: string): string {
+  return slot.split(":").slice(1).join(":");
+}
+
+/**
+ * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、統合の対象カテゴリ
+ * （単一値の residence / occupation と、固定 slot の household を除く多値カテゴリ）では、
+ * キー部分の類似度が SAME_SLOT_SIMILARITY 以上なら統合する。
+ * computeProfileFacts の統合と、本人の意思の照合（profileWill）が同じ定義を共有するための部品。
+ * 統合される範囲と意思の届く範囲は、ここの定義を変えれば両方同時に変わる（片方だけがずれない）。
+ */
+export function slotsMergeTogether(slotA: string, slotB: string): boolean {
+  const categoryA = slotA.split(":")[0];
+  const categoryB = slotB.split(":")[0];
+  if (categoryA !== categoryB) return false;
+  if (SINGLE_VALUED.includes(categoryA) || categoryA === "household") return false;
+  return keySimilarity(normalizeKey(slotKeyPart(slotA)), normalizeKey(slotKeyPart(slotB))) >= SAME_SLOT_SIMILARITY;
+}
+
 // ---------------------------------------------------------------------------
 // 検証（LLMの候補 → 決定的に検証済みのdraft）
 // ---------------------------------------------------------------------------
@@ -1036,8 +1056,7 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
     let slot = e.claim.slot;
     if (!SINGLE_VALUED.includes(category) && category !== "household") {
       const list = canonical.get(category) ?? [];
-      const keyPart = normalizeKey(slot.split(":").slice(1).join(":"));
-      const found = list.find((s) => keySimilarity(normalizeKey(s.split(":").slice(1).join(":")), keyPart) >= SAME_SLOT_SIMILARITY);
+      const found = list.find((s) => slotsMergeTogether(s, slot));
       if (found) slot = found;
       else list.push(slot);
       canonical.set(category, list);
