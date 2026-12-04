@@ -18,7 +18,7 @@ import { SCHEMA_VERSION } from "./types";
 import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates } from "./profile";
-import { draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
+import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -805,7 +805,6 @@ async function captureConversationImpl(
   // 本人の保存拒否（この会話で「覚えないで」等と言われた事実）：該当 claim は保存せず、意思記録の入力として返す。
   // 検出と解決はコードのみ（resolveCaptureRefusals）。発話の順序には依存しない：先に事実を話して
   // 後から拒否した場合も、この Capture の保存に反映される。抽出AIの判断には依存しない。
-  const REFUSAL_MARKER = /覚えないで|覚えるな|記録しないで|保存しないで|忘れてほしい|忘れてください/;
   const profileWillRefusals: ProfileWillRefusalInput[] = [];
   const refusalTurnIndexes = conversation.turns
     .map((t, i) => ({ t, i }))

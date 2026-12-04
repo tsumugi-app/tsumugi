@@ -230,10 +230,10 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, detectRefusalNotice, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
   prepareWillApplication, resolveCaptureRefusals,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
-  isProfileWillMissingFileError,
+  isProfileWillMissingFileError, REFUSAL_MARKER,
   type ProfileWillRecord,
 } from "./profileWill";
 
@@ -722,6 +722,39 @@ test("P2-8: 拒否の記録には、拒否された事実の文そのものを�
   // 値と slot だけでも、後日の同じ事実の抽出は止められる
   const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
   assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});
+
+// ---- 拒否への応答の正確さ：応答時点の検出（Capture と同じマーカー・同じ単独解決） ----
+
+test("refusal notice: 拒否が無ければ null（AI 側の発話にマーカーがあっても検出しない）", () => {
+  assert.equal(detectRefusalNotice([{ role: "user", content: "今日はいい天気だね" }], true), null);
+  assert.equal(detectRefusalNotice([{ role: "assistant", content: "覚えないでほしい、という話でしたね" }], true), null);
+  assert.equal(detectRefusalNotice([], true), null);
+});
+
+test("refusal notice: 対象が特定できる拒否は recordable（応答時点では見込みであり、完了ではない）", () => {
+  const turns = [
+    { role: "user", content: "息子が来月から小学生になる" },
+    { role: "assistant", content: "おめでとうございます" },
+    { role: "user", content: "子どものことは覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(turns, true), { status: "recordable" });
+});
+
+test("refusal notice: 対象が言葉だけでは特定できない拒否は target-unclear（記録を約束できない）", () => {
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], true), { status: "target-unclear" });
+});
+
+test("refusal notice: 意思記録が読み取れない場合は will-unavailable（前提は倒れるが記録は約束できない）", () => {
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どものことは覚えないでほしい" }], false), { status: "will-unavailable" });
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], false), { status: "will-unavailable" });
+});
+
+test("refusal notice: マーカーは Capture と共有され、従来の6形すべてを検出する", () => {
+  for (const form of ["覚えないで", "覚えるな", "記録しないで", "保存しないで", "忘れてほしい", "忘れてください"]) {
+    assert.ok(REFUSAL_MARKER.test(`それは${form}`), form);
+    assert.ok(detectRefusalNotice([{ role: "user", content: `それは${form}` }], true) !== null, form);
+  }
 });
 
 test("意思：計画の使い回し（prepareWillApplication）は Memory ごとの再計算と結果が一致する（Issue #77）", () => {

@@ -334,6 +334,42 @@ export function deriveStandaloneRefusals(turnTexts: readonly string[]): Standalo
   return out;
 }
 
+/**
+ * 保存拒否の発話マーカー。Capture（会話終了時の検出）と、応答時点の検出（detectRefusalNotice）で
+ * 同じ定義を共有する：応答が案内する範囲と、実際に処理される範囲がずれないようにするため
+ * （slotsMergeTogether を profile.ts と共有するのと同じ理由）。
+ */
+export const REFUSAL_MARKER = /覚えないで|覚えるな|記録しないで|保存しないで|忘れてほしい|忘れてください/;
+
+export type RefusalNoticeStatus = "recordable" | "target-unclear" | "will-unavailable";
+
+export interface RefusalNotice {
+  status: RefusalNoticeStatus;
+}
+
+/**
+ * 応答時点（会話の途中）で分かる、拒否の扱いの見込み。生成層へ渡し、応答が製品の実際の
+ * 保証範囲を超えて約束しないために使う。Capture の検出と同じマーカー・同じ単独解決
+ * （deriveStandaloneRefusals）で判定する純粋関数。実際に記録が作られたかどうかは、
+ * 会話終了時の Capture と永続化が終わるまで確定しないため、ここでは見込みだけを返す：
+ * - recordable：拒否を検出し、対象が話題語から特定でき、意思記録も読み取れている。
+ *   会話終了時の Capture で意思記録の入力が作られる見込み。
+ * - target-unclear：拒否は検出したが、対象が言葉だけでは特定できない。Capture の claim 照合で
+ *   解決される可能性はあるが、この時点では記録を約束できない。
+ * - will-unavailable：意思記録が読み取れなかった。この会話の前提は保存しない側に倒れるが、
+ *   拒否そのものが記録として残ることは約束できない。
+ * 拒否が無ければ null。
+ */
+export function detectRefusalNotice(
+  turns: readonly { role: string; content: string }[],
+  willReadable: boolean
+): RefusalNotice | null {
+  const refusalTexts = turns.filter((t) => t.role === "user" && REFUSAL_MARKER.test(t.content)).map((t) => t.content);
+  if (refusalTexts.length === 0) return null;
+  if (!willReadable) return { status: "will-unavailable" };
+  return { status: deriveStandaloneRefusals(refusalTexts).length > 0 ? "recordable" : "target-unclear" };
+}
+
 export interface CaptureRefusalTurn {
   text: string;
   /** この拒否の直前に本人が話した発話（「それは覚えないで」の対象を直前の文脈から特定するため）。 */
