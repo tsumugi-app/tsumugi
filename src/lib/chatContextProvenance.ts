@@ -222,13 +222,26 @@ const PROFILE_DROP_REASON_LABEL: Record<ProfileSelectionDropReason, string> = {
 };
 
 /**
- * 多値カテゴリ（project / goal / preference）の slot のキー部分は、本人の言葉から作られた固有の名称
- * （例：プロジェクト名）。[D] 表示ではキー部分を伏せ、カテゴリ・状態・理由・実測値だけを出す。
- * 内部の slot・選択・保存には触れない（表示だけの加工）。household と単一値カテゴリ
- * （residence / occupation）の slot は固定語彙なので、そのまま出す。
+ * slot のキー部分は、本人の言葉から作られた固有の名称であり得る（project / goal / preference のキー、
+ * household:other のキー＝人名など）。[D] 表示では、固定語彙の slot だけをそのまま出し、それ以外は
+ * キー部分を伏せてカテゴリ・状態・理由・実測値だけを出す。許可リスト方式なので、想定外の形の
+ * slot が来ても伏せる側に倒れる（カテゴリは検証済みの列挙値なので、表示見出しに本人の言葉は入らない）。
+ * 内部の slot・選択・保存には触れない（表示だけの加工）。
  */
-const USER_KEYED_SLOT_CATEGORIES: ReadonlySet<string> = new Set(["project", "goal", "preference"]);
-const displaySlotOf = (e: ProfileFactExplanation): string => (USER_KEYED_SLOT_CATEGORIES.has(e.category) ? `${e.category}:…` : e.slot);
+const FIXED_VOCABULARY_SLOTS: ReadonlySet<string> = new Set([
+  "residence:primary",
+  "occupation:primary",
+  "household:partner",
+  "household:child",
+  "household:parent",
+  "household:sibling",
+  "household:pet",
+]);
+const displaySlotOf = (e: ProfileFactExplanation): string => {
+  if (FIXED_VOCABULARY_SLOTS.has(e.slot)) return e.slot;
+  if (e.slot.startsWith("household:other:")) return "household:other:…";
+  return `${e.category}:…`;
+};
 
 /** the debug badge's text for the Profile selection explanation: slot, category, verdict and measured values only (never the statement text) */
 export function formatProfileSelectionExplanation(explanations: ProfileFactExplanation[]): string {
