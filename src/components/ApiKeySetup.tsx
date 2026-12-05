@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { loadAiModelListCacheRaw, loadApiKey, loadChatModel, saveAiModelListCacheRaw, saveApiKey, saveChatModel } from "@/lib/db";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
 import { CURATED_MODELS, DEFAULT_MODEL_ID, modelOptionsFor, parseModelListCache, serializeModelListCache } from "@/lib/ai/modelList";
@@ -73,6 +73,11 @@ export default function ApiKeySetup({
   const [listError, setListError] = useState("");
   const [customMode, setCustomMode] = useState(false);
   const [customModelInput, setCustomModelInput] = useState("");
+  // 一覧取得のような非同期の結果を、取得を開始したタブにだけ反映するための現在値。
+  const activeProviderRef = useRef(activeProvider);
+  useEffect(() => {
+    activeProviderRef.current = activeProvider;
+  }, [activeProvider]);
 
   useEffect(() => {
     let cancelled = false;
@@ -140,20 +145,24 @@ export default function ApiKeySetup({
   /** 「一覧を更新」：入力中のキー（無ければ保存済みのキー）で取り直す。 */
   async function handleRefreshModelList() {
     if (listLoading) return;
-    const key = apiKeyInput.trim() || (await loadApiKey(activeProvider));
+    const target = activeProvider;
+    const key = apiKeyInput.trim() || (await loadApiKey(target));
     if (!key) return;
     setListLoading(true);
     setListError("");
     try {
-      const models = await fetchModelList(activeProvider, key);
+      const models = await fetchModelList(target, key);
+      // 取得中にタブが切り替わっていたら、前のproviderの結果で今の一覧を上書きしない
+      // （別providerのモデルIDが選択肢に出て、そのまま保存されてしまうのを防ぐ）。
+      if (activeProviderRef.current !== target) return;
       setModelList(models);
       const fetchedAt = new Date().toISOString();
       setListFetchedAt(fetchedAt);
-      await saveAiModelListCacheRaw(activeProvider, serializeModelListCache(models, new Date(fetchedAt)));
+      await saveAiModelListCacheRaw(target, serializeModelListCache(models, new Date(fetchedAt)));
     } catch {
-      setListError("モデル一覧を取得できませんでした。");
+      if (activeProviderRef.current === target) setListError("モデル一覧を取得できませんでした。");
     } finally {
-      setListLoading(false);
+      if (activeProviderRef.current === target) setListLoading(false);
     }
   }
 
@@ -171,8 +180,11 @@ export default function ApiKeySetup({
 
   async function handleCustomModelChange(value: string) {
     setCustomModelInput(value);
-    await saveChatModel(value, activeProvider);
-    setSavedModel((prev) => ({ ...prev, [activeProvider]: value.trim() || undefined }));
+    // ヘッダーに載せられない文字（ゼロ幅スペース等）を含む値は保存しない
+    // （送れない選択を残すと、会話リクエスト側でヘッダーを作れず失敗するため）。
+    const toSave = isSafeApiKeyHeaderValue(value.trim()) ? value : "";
+    await saveChatModel(toSave, activeProvider);
+    setSavedModel((prev) => ({ ...prev, [activeProvider]: toSave.trim() || undefined }));
   }
 
   /** 今の選択（カスタム入力中はその値）。接続確認では、このモデルで確かめる。 */

@@ -111,7 +111,7 @@ import {
   withStartupSharedLock,
   withVaultWorldRead,
 } from "@/lib/vaultWorldLock";
-import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER } from "@/lib/apiKeyHeader";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt, generateTopPrompt, type TopPrompt } from "@/lib/topPrompt";
 import { isSafeRevisitPromptText } from "@/lib/revisitPromptSafety";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
@@ -5391,7 +5391,7 @@ export default function ChatScreen() {
           "Content-Type": "application/json",
           [AI_PROVIDER_HEADER]: chatProvider,
           ...(storedApiKey ? { [API_KEY_HEADER_BY_PROVIDER[chatProvider]]: storedApiKey } : {}),
-          ...(storedModel ? { [AI_MODEL_HEADER]: storedModel } : {}),
+          ...(storedModel && isSafeApiKeyHeaderValue(storedModel) ? { [AI_MODEL_HEADER]: storedModel } : {}),
         },
         body: JSON.stringify({
           persona: activePersona,
