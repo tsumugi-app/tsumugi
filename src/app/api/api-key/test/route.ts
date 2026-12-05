@@ -1,6 +1,6 @@
 import { AIProviderError, type AIErrorType } from "@/lib/ai/errors";
 import { apiKeyTestErrorResponse } from "@/lib/ai/errorResponse";
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 
 export const runtime = "nodejs";
 
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
 
   try {
     await provider.generateText({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       userContent: "こんにちは",
       maxOutputTokens: 16,

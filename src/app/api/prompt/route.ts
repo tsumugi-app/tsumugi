@@ -1,4 +1,4 @@
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import { buildRevisitPromptRecord } from "@/lib/revisitPromptSafety";
 
 export const runtime = "nodejs";
@@ -101,7 +101,7 @@ export async function POST(request: Request) {
   let response: { text: string };
   try {
     response = await provider.generateText({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       systemInstruction: SYSTEM_PROMPT,
       userContent: record,
