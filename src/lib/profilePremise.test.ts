@@ -760,6 +760,35 @@ test("refusal notice: 状態は直近の拒否で判定する（前の拒否の�
   assert.deepEqual(detectRefusalNotice(ambiguousFirst, true), { status: "recordable" });
 });
 
+test("refusal notice: Capture の会話全体の上限（話題グループ最大3件）から外れる直近の拒否は recordable にしない", () => {
+  // Capture の単独解決は会話全体で最大3話題グループまで（lexicon の順に選択）。
+  // 子ども・配偶者・両親で上限に達すると、4件目の仕事は単独の記録にならない。
+  const crowdedOut = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "妻のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "両親のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "仕事のことも覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(crowdedOut, true), { status: "target-unclear" });
+  // Capture 側の選択そのものも同じ3件に固定されている（応答時点の判定が鏡像であること）。
+  assert.deepEqual(
+    deriveStandaloneRefusals(crowdedOut.filter((t) => t.role === "user").map((t) => t.content)).map((i) => i.slot),
+    ["household:child", "household:partner", "household:parent"]
+  );
+  // 上限の内側なら、直近の拒否は従来どおり recordable。
+  const withinCap = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "妻のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "仕事のことも覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(withinCap, true), { status: "recordable" });
+});
+
 test("refusal notice: 意思記録が読み取れない場合は will-unavailable（前提は倒れるが記録は約束できない）", () => {
   assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どものことは覚えないでほしい" }], false), { status: "will-unavailable" });
   assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], false), { status: "will-unavailable" });
