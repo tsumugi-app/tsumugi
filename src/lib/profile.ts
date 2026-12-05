@@ -1362,13 +1362,23 @@ export function explainProfileSelection(facts: ProfileFact[], input: { userTexts
       return rank(a) - rank(b) || Date.parse(b.lastStatedAt) - Date.parse(a.lastStatedAt);
     });
   const deliveredCore = new Set<ProfileFact>();
+  // core 候補だったが core の上限（件数・文字数）で落ちた事実。relevant でも届かなかった場合、
+  // 配送を妨げたのは上限であり「話題に合わなかった」ではないため、理由の帰属に使う。
+  const coreCapRejected = new Set<ProfileFact>();
   const coreSlots = new Set<string>();
   let coreCount = 0;
   let coreChars = 0;
-  for (const f of coreCandidates) {
-    if (coreCount >= L.coreMaxItems) break;
+  for (let i = 0; i < coreCandidates.length; i++) {
+    const f = coreCandidates[i];
+    if (coreCount >= L.coreMaxItems) {
+      for (let j = i; j < coreCandidates.length; j++) coreCapRejected.add(coreCandidates[j]);
+      break;
+    }
     const item = itemOf(f);
-    if (coreChars + item.text.length > L.coreMaxChars) continue;
+    if (coreChars + item.text.length > L.coreMaxChars) {
+      coreCapRejected.add(f);
+      continue;
+    }
     deliveredCore.add(f);
     coreSlots.add(f.slot);
     coreCount += 1;
@@ -1430,8 +1440,9 @@ export function explainProfileSelection(facts: ProfileFact[], input: { userTexts
     if (reason) return { ...base, dropReason: reason };
     if (deliveredCore.has(f)) return { ...base, delivered: "core" };
     if (deliveredRelevant.has(f)) return { ...base, delivered: "relevant" };
-    // core で同じ slot が届いた事実（slot 単位で relevant から外れる）も、上限で落ちたものとして扱う
-    if (passedFilter.has(f) || coreSlots.has(f.slot)) return { ...base, dropReason: "cap-overflow" };
+    // core で同じ slot が届いた事実（slot 単位で relevant から外れる）と、core 候補が core の上限で
+    // 落ちた事実は、どちらも上限で落ちたものとして扱う（話題に一致しないことは理由にならない）
+    if (passedFilter.has(f) || coreSlots.has(f.slot) || coreCapRejected.has(f)) return { ...base, dropReason: "cap-overflow" };
     return { ...base, dropReason: "no-match" };
   });
 }

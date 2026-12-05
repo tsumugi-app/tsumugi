@@ -823,6 +823,78 @@ test("説明：core と relevant の上限で落ちた事実は cap-overflow に
   assert.equal(exps.find((e) => e.slot === "household:other:親戚")?.dropReason, "cap-overflow");
 });
 
+test("説明：core の件数上限で落ちた core 候補は、話題に一致しなくても cap-overflow になる（PR #86 の Codex P2）", () => {
+  // 世帯の3件で core が埋まり、2会話の裏付けがある職業の前提が core に入らない場面。
+  // 職業は話題に一致しないため relevant でも届かないが、配送を妨げたのは core の上限である
+  // （世帯の3件が無ければ、職業は話題の一致なしでも core に届く）。
+  const facts = [
+    fact({ slot: "household:partner", category: "household", statement: "妻がいる", distinctConversations: 2 }),
+    fact({ slot: "household:child", category: "household", statement: "子どもがいる", distinctConversations: 2 }),
+    fact({ slot: "household:parent", category: "household", statement: "父がいる", distinctConversations: 2 }),
+    fact({ slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", distinctConversations: 2 }),
+  ];
+  const userTexts = ["今日は夕飯どうしようかな。"];
+  assertAgreement(facts, userTexts, NOW);
+  const occ = explainProfileSelection(facts, { userTexts, nowMs: NOW }).find((e) => e.slot === "occupation:primary");
+  assert.equal(occ?.coreCandidate, true);
+  assert.equal(occ?.delivered, null);
+  assert.equal(occ?.trigger, false);
+  assert.ok((occ?.lex ?? 1) < 0.34, `話題に一致していないこと: ${occ?.lex}`);
+  assert.equal(occ?.dropReason, "cap-overflow");
+});
+
+test("説明：core の上限で落ちても話題に一致した core 候補は relevant で届く（cap-overflow にならない）", () => {
+  const facts = [
+    fact({ slot: "household:partner", category: "household", statement: "妻がいる", distinctConversations: 2 }),
+    fact({ slot: "household:child", category: "household", statement: "子どもがいる", distinctConversations: 2 }),
+    fact({ slot: "household:parent", category: "household", statement: "父がいる", distinctConversations: 2 }),
+    fact({ slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", distinctConversations: 2 }),
+  ];
+  const userTexts = ["仕事のことで相談したい。"];
+  assertAgreement(facts, userTexts, NOW);
+  const occ = explainProfileSelection(facts, { userTexts, nowMs: NOW }).find((e) => e.slot === "occupation:primary");
+  assert.equal(occ?.delivered, "relevant");
+  assert.equal(occ?.dropReason, undefined);
+});
+
+test("説明：core の文字数上限で落ちた core 候補も cap-overflow になる（件数に空きがあっても）", () => {
+  // 60文字の言明2件で core の文字数上限（120）に達する。3件目以降は件数（上限3）に空きがあっても入らない
+  const longStmt = (head: string) => (head + "、".repeat(60)).slice(0, 60);
+  const facts = [
+    fact({ slot: "household:partner", category: "household", statement: longStmt("妻がいる"), distinctConversations: 2 }),
+    fact({ slot: "household:child", category: "household", statement: longStmt("子どもがいる"), distinctConversations: 2 }),
+    fact({ slot: "household:parent", category: "household", statement: "父がいる", distinctConversations: 2 }),
+    fact({ slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", distinctConversations: 2 }),
+  ];
+  const userTexts = ["今日は夕飯どうしようかな。"];
+  assertAgreement(facts, userTexts, NOW);
+  const exps = explainProfileSelection(facts, { userTexts, nowMs: NOW });
+  assert.equal(exps.filter((e) => e.delivered === "core").length, 2, "core は文字数上限で2件まで");
+  const occ = exps.find((e) => e.slot === "occupation:primary");
+  assert.equal(occ?.coreCandidate, true);
+  assert.equal(occ?.delivered, null);
+  assert.equal(occ?.dropReason, "cap-overflow");
+});
+
+test("説明：core 候補でない事実は、core の満杯・空きによらず no-match のまま（上限に帰属しない）", () => {
+  const hh = (slot: string, statement: string) => fact({ slot, category: "household", statement, distinctConversations: 2 });
+  const occWeak = () => fact({ slot: "occupation:primary", category: "occupation", statement: "製造業で品質管理の仕事をしている", distinctConversations: 1 });
+  const userTexts = ["今日は夕飯どうしようかな。"];
+  // core が満杯でも、core 候補でない職業（裏付け1会話だけ）が届かない理由は上限ではない
+  const full = [hh("household:partner", "妻がいる"), hh("household:child", "子どもがいる"), hh("household:parent", "父がいる"), occWeak()];
+  assertAgreement(full, userTexts, NOW);
+  const occFull = explainProfileSelection(full, { userTexts, nowMs: NOW }).find((e) => e.slot === "occupation:primary");
+  assert.equal(occFull?.coreCandidate, false);
+  assert.equal(occFull?.delivered, null);
+  assert.equal(occFull?.dropReason, "no-match");
+  // core に空きがある場合も同じ
+  const room = [hh("household:partner", "妻がいる"), occWeak()];
+  assertAgreement(room, userTexts, NOW);
+  const occRoom = explainProfileSelection(room, { userTexts, nowMs: NOW }).find((e) => e.slot === "occupation:primary");
+  assert.equal(occRoom?.coreCandidate, false);
+  assert.equal(occRoom?.dropReason, "no-match");
+});
+
 test("説明：選択との一致を、生成した事実と発言の組み合わせで広く確かめる", () => {
   // 決定的な疑似乱数（再現可能にするため固定シード）
   let seed = 20261204;
