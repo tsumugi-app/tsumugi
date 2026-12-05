@@ -333,14 +333,16 @@ export default function SettingsPanel({
         </section>
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-          <button
-            type="button"
-            onClick={onOpenProfileWill}
-            className="flex items-center justify-between gap-4 text-left"
-          >
+          <div className="flex items-center justify-between gap-4">
             <span className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</span>
-            <span aria-hidden="true" className="text-lg leading-none text-stone-400 dark:text-stone-500">›</span>
-          </button>
+            <button
+              type="button"
+              onClick={onOpenProfileWill}
+              className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+            >
+              確認する
+            </button>
+          </div>
         </section>
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">

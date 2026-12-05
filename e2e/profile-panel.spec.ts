@@ -44,8 +44,10 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
     await nav.getByRole("button", { name: "設定" }).click();
 
-    // Settings: the entry row is there, and the premise content is NOT rendered inline any more
-    const entry = page.getByRole("button", { name: "前提と記憶の意思" });
+    // Settings: the entry row is there (label + 確認する pill button, the Settings house style),
+    // and the premise content is NOT rendered inline any more
+    const entrySection = page.locator("section", { has: page.getByText("前提と記憶の意思", { exact: true }) });
+    const entry = entrySection.getByRole("button", { name: "確認する" });
     await expect(entry).toBeVisible();
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(1);
     await expect(page.getByText(/前提は、以前の会話であなた自身が述べた事実です/)).toHaveCount(0);
