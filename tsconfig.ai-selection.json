@@ -23,6 +23,7 @@
     "src/app/api/synthesize/route.ts",
     "src/app/api/fact-extract/route.ts",
     "src/app/api/semantic-interpret/route.ts",
-    "src/app/api/api-key/test/route.ts"
+    "src/app/api/api-key/test/route.ts",
+    "src/app/api/ai-models/route.ts"
   ]
 }

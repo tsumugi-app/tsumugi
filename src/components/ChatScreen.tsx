@@ -70,6 +70,7 @@ import {
   getConversation,
   getVaultIdentityRecord,
   loadApiKey,
+  loadChatModel,
   loadAutoCaptureRaw,
   saveAutoCaptureStateRaw,
   loadRealtimeDiaryAutoRaw,
@@ -110,7 +111,7 @@ import {
   withStartupSharedLock,
   withVaultWorldRead,
 } from "@/lib/vaultWorldLock";
-import { AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER } from "@/lib/apiKeyHeader";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt, generateTopPrompt, type TopPrompt } from "@/lib/topPrompt";
 import { isSafeRevisitPromptText } from "@/lib/revisitPromptSafety";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
@@ -5339,6 +5340,8 @@ export default function ChatScreen() {
 
       // 会話も、他の機能（Capture/Connect/Reflection/問いかけ生成）と同じく、利用者が選んだAIとそのAIのキーだけを使う。
       const storedApiKey = await loadApiKey(chatProvider);
+      // 利用者が選んだモデル（選んでいなければ付けず、サーバー側の解決に委ねる）。
+      const storedModel = await loadChatModel(chatProvider);
       // Conversation Debugger v1（開発専用）：`?debugLog=1`のときだけgenerationIdを発行する。
       // これはrequest→response→debug entry→対応するAI返答を紐付けるためだけの、
       // このモジュール専用の一時識別子——ConversationTurnの永続スキーマへは一切追加しない。
@@ -5388,6 +5391,7 @@ export default function ChatScreen() {
           "Content-Type": "application/json",
           [AI_PROVIDER_HEADER]: chatProvider,
           ...(storedApiKey ? { [API_KEY_HEADER_BY_PROVIDER[chatProvider]]: storedApiKey } : {}),
+          ...(storedModel && isSafeApiKeyHeaderValue(storedModel) ? { [AI_MODEL_HEADER]: storedModel } : {}),
         },
         body: JSON.stringify({
           persona: activePersona,

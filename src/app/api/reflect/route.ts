@@ -1,6 +1,6 @@
 import type { Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 
 export const runtime = "nodejs";
 
@@ -155,7 +155,7 @@ export async function POST(request: Request) {
   const geminiCallStart = Date.now();
   try {
     response = await provider.generateStructured({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       systemInstruction,
       userContent: record,
