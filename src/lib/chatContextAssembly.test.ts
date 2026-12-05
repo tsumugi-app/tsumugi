@@ -510,3 +510,59 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   assert.doesNotMatch(code("chatContextAssembly.ts"), /fetch\(|localStorage|indexedDB|window\.|from "\.\/db"|generate(Stream|Content)/, "the assembly reads nothing itself and calls no AI");
   for (const f of ["connect.ts", "capture.ts", "reflection.ts"]) assert.ok(!code(f).includes("assembleChatContext"), f);
 });
+
+test("refusal notice: a refusal in this conversation reaches the prompt as a scope section; the status follows the will state", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    pool = world();
+    const c = CASES[0];
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const t = (content: string, role: "user" | "ai", minAgo: number): ConversationTurn => ({ role, content, timestamp: new Date(NOW - minAgo * 60_000).toISOString() });
+    const refusalTurns: ConversationTurn[] = [t("息子が来月から小学生になる", "user", 3), t("そうなんですね。", "ai", 2), t("子どものことは覚えないでほしい", "user", 1)];
+    const input = { text: "子どものことは覚えないでほしい", turns: refusalTurns, conversationId: "conv-now", persona: c.persona, now: () => Date.now() };
+    const quiet = mock.method(console, "error", () => {});
+    try {
+      const recordable = await asm.assembleChatContext(input, { ...sources, loadProfileWill: async () => [] }, f);
+      assert.deepEqual(recordable.refusalNotice, { status: "recordable" });
+      const fields = asm.chatContextRequestFields(recordable, { contextDedupe: false });
+      assert.deepEqual(fields.refusalNotice, { status: "recordable" });
+      const p = await prompt(bodyOf(c.persona, refusalTurns, fields));
+      assert.ok(p.systemInstruction.includes("「覚えないでほしい」という意思表示への応答について"), "the scope section reaches the prompt");
+      assert.ok(p.systemInstruction.includes("会話の記録そのものは残り"), "the section states that the conversation record itself remains");
+      assert.ok(p.systemInstruction.includes("記録される見込みである"), "the recordable status is phrased as a prospect, not a completion");
+      assert.ok(p.systemInstruction.includes("この意思表示そのものの最小限の記録までは消えない"), "the section states the limits of deletion (the will record itself and other conversations remain)");
+      assert.ok(!p.systemInstruction.includes("完全に消すには"), "the section never claims that deleting the record erases the topic completely");
+      const unclearTurns: ConversationTurn[] = [t("それは覚えないで", "user", 1)];
+      const unclear = await asm.assembleChatContext({ ...input, text: "それは覚えないで", turns: unclearTurns }, { ...sources, loadProfileWill: async () => [] }, f);
+      assert.deepEqual(unclear.refusalNotice, { status: "target-unclear" });
+      const unavailable = await asm.assembleChatContext(input, { ...sources, loadProfileWill: async () => null }, f);
+      assert.deepEqual(unavailable.refusalNotice, { status: "will-unavailable" });
+      const up = await prompt(bodyOf(c.persona, refusalTurns, asm.chatContextRequestFields(unavailable, { contextDedupe: false })));
+      assert.ok(up.systemInstruction.includes("この応答では前提を使わない側に倒れている"), "the unavailable status withholds this turn's premises");
+      assert.ok(up.systemInstruction.includes("この会話の前提が保存されないことまでは約束できない"), "the unavailable status leaves the conversation-end saving to Capture's own read");
+      assert.ok(!up.systemInstruction.includes("この会話から前提は保存されない側に倒れている"), "the unavailable status never assures the whole conversation's saving");
+      const noLoader = await asm.assembleChatContext(input, sources, f);
+      assert.deepEqual(noLoader.refusalNotice, { status: "will-unavailable" }, "without a will reader the recording is never promised");
+    } finally {
+      quiet.mock.restore();
+    }
+    const plainTurns: ConversationTurn[] = [t("今日はいい天気だね", "user", 1)];
+    const plain = await asm.assembleChatContext({ ...input, text: "今日はいい天気だね", turns: plainTurns }, { ...sources, loadProfileWill: async () => [] }, f);
+    assert.equal(plain.refusalNotice, undefined, "no refusal: the field itself is absent");
+    assert.ok(!("refusalNotice" in asm.chatContextRequestFields(plain, { contextDedupe: false })), "no refusal: the request body is unchanged");
+    const bad = await prompt(bodyOf(c.persona, refusalTurns, { refusalNotice: { status: "everything-deleted" } }));
+    assert.ok(!bad.systemInstruction.includes("「覚えないでほしい」という意思表示への応答について"), "a malformed notice is ignored by the route");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("settings copy: the will panel states the same deletion scope as the refusal section", () => {
+  const panel = fs.readFileSync(path.join(ROOT, "../src/components/ProfileWillPanel.tsx"), "utf8");
+  assert.ok(!panel.includes("完全に消すには"), "the panel never claims that deleting the record erases the topic completely");
+  assert.ok(panel.includes("そこから作られた記憶・前提は消えます"), "the panel states what deleting the record removes");
+  assert.ok(panel.includes("別の会話で触れた同じ話題"), "the panel states what deleting the record does not remove");
+});

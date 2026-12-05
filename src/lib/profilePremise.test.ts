@@ -230,10 +230,10 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
+  addWillRecord, applyWillToClaims, deriveStandaloneRefusals, detectRefusalNotice, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
   prepareWillApplication, resolveCaptureRefusals,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
-  isProfileWillMissingFileError,
+  isProfileWillMissingFileError, REFUSAL_MARKER,
   type ProfileWillRecord,
 } from "./profileWill";
 
@@ -722,6 +722,146 @@ test("P2-8: 拒否の記録には、拒否された事実の文そのものを�
   // 値と slot だけでも、後日の同じ事実の抽出は止められる
   const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
   assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});
+
+// ---- 拒否への応答の正確さ：応答時点の検出（Capture と同じマーカー・同じ単独解決） ----
+
+test("refusal notice: 拒否が無ければ null（AI 側の発話にマーカーがあっても検出しない）", () => {
+  assert.equal(detectRefusalNotice([{ role: "user", content: "今日はいい天気だね" }], true), null);
+  assert.equal(detectRefusalNotice([{ role: "assistant", content: "覚えないでほしい、という話でしたね" }], true), null);
+  assert.equal(detectRefusalNotice([], true), null);
+});
+
+test("refusal notice: 対象が特定できる拒否は recordable（応答時点では見込みであり、完了ではない）", () => {
+  const turns = [
+    { role: "user", content: "息子が来月から小学生になる" },
+    { role: "assistant", content: "おめでとうございます" },
+    { role: "user", content: "子どものことは覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(turns, true), { status: "recordable" });
+});
+
+test("refusal notice: 対象が言葉だけでは特定できない拒否は target-unclear（記録を約束できない）", () => {
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], true), { status: "target-unclear" });
+});
+
+test("refusal notice: 状態は直近の拒否で判定する（前の拒否の対象が後の曖昧な拒否に効かない）", () => {
+  const identifiableFirst = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "それとは別のことだけど、それは覚えないで" },
+  ];
+  assert.deepEqual(detectRefusalNotice(identifiableFirst, true), { status: "target-unclear" });
+  const ambiguousFirst = [
+    { role: "user", content: "それは覚えないで" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "やっぱり子どものことは覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(ambiguousFirst, true), { status: "recordable" });
+});
+
+test("refusal notice: Capture の会話全体の上限（話題グループ最大3件）から外れる直近の拒否は recordable にしない", () => {
+  // Capture の単独解決は会話全体で最大3話題グループまで（lexicon の順に選択）。
+  // 子ども・配偶者・両親で上限に達すると、4件目の仕事は単独の記録にならない。
+  const crowdedOut = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "妻のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "両親のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "仕事のことも覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(crowdedOut, true), { status: "target-unclear" });
+  // Capture 側の選択そのものも同じ3件に固定されている（応答時点の判定が鏡像であること）。
+  assert.deepEqual(
+    deriveStandaloneRefusals(crowdedOut.filter((t) => t.role === "user").map((t) => t.content)).map((i) => i.slot),
+    ["household:child", "household:partner", "household:parent"]
+  );
+  // 上限の内側なら、直近の拒否は従来どおり recordable。
+  const withinCap = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "妻のことも覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "仕事のことも覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(withinCap, true), { status: "recordable" });
+});
+
+test("refusal notice: 1つの発話で上限を超える話題を挙げた拒否は recordable にしない（Codex P2・PR #81 ラウンド3）", () => {
+  // 直近の発話だけで4話題グループ。Capture の単独解決は会話全体で最大3件のため、4件目
+  // （仕事）は単独の記録にならない。直近の発話の話題を上限で切り捨てて数えると、その話題が
+  // 見えなくなり、発話全体に「記録される見込み」を与えてしまう。
+  const turns = [{ role: "user", content: "子ども、妻、両親、仕事のことは覚えないで" }];
+  assert.deepEqual(detectRefusalNotice(turns, true), { status: "target-unclear" });
+  // Capture 側の選択は従来どおり lexicon の順の最初の3件（応答側の判定が鏡像であること）。
+  assert.deepEqual(deriveStandaloneRefusals(["子ども、妻、両親、仕事のことは覚えないで"]).map((i) => i.slot), [
+    "household:child",
+    "household:partner",
+    "household:parent",
+  ]);
+  // 上限ちょうど（3話題）なら、その発話の話題はすべて選択に入るため recordable。
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子ども、妻、仕事のことは覚えないで" }], true), { status: "recordable" });
+  // 上限未満（2話題）も従来どおり recordable。
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どもと妻のことは覚えないで" }], true), { status: "recordable" });
+});
+
+test("refusal notice: 重複する話題は上限の件数を消費しない（同じグループの別の言い方・繰り返し）", () => {
+  // 同じ話題グループの語を複数挙げても、話題グループは1件として数える：子ども・息子は同じ
+  // グループなので、妻・両親と合わせても3グループ＝上限ちょうどで recordable。
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どもと息子、妻、両親のことは覚えないで" }], true), { status: "recordable" });
+  assert.deepEqual(deriveStandaloneRefusals(["子どもと息子、妻、両親のことは覚えないで"]).map((i) => i.slot), [
+    "household:child",
+    "household:partner",
+    "household:parent",
+  ]);
+  // 別の発話で同じグループを別の言い方で繰り返しても、上限の消費は増えない。
+  const reworded = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "息子と妻と両親のことも覚えないでほしい" },
+  ];
+  assert.deepEqual(detectRefusalNotice(reworded, true), { status: "recordable" });
+  // 重複を除いても4グループになれば、上限超過として recordable にしない。
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どもと息子、妻、両親、仕事のことは覚えないで" }], true), {
+    status: "target-unclear",
+  });
+});
+
+test("refusal notice: 既存の意思記録がある話題は重複して作られず、既存記録があっても上限超過の話題は見込みに入らない", () => {
+  // 前の会話で子どもの拒否が既に記録されている状態を作る。
+  let state = emptyProfileWillState();
+  let seq = 0;
+  for (const input of deriveStandaloneRefusals(["子どものことは覚えないでほしい"])) {
+    state = addWillRecord(state, input, { newId: () => `w-exist-${++seq}`, now: "2026-12-01T00:00:00.000Z" }).state;
+  }
+  assert.equal(state.records.filter((r) => r.slot === "household:child").length, 1);
+  // 既存記録がある話題だけの拒否なら、見込みは recordable のまま（記録は既に存在する）。
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どものことは覚えないでほしい" }], true), { status: "recordable" });
+  // 今回の会話で1つの発話が4話題を挙げた場合：既存記録があるのは子どもだけであり、今回の
+  // Capture の単独解決も最大3件のため、4件目（仕事）は記録が作られない。既存記録の存在は
+  // その見込みを変えない（記録されない対象に、保存・利用拒否を約束しない）。
+  const utterance = "子ども、妻、両親、仕事のことは覚えないで";
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: utterance }], true), { status: "target-unclear" });
+  for (const input of deriveStandaloneRefusals([utterance])) {
+    state = addWillRecord(state, input, { newId: () => `w-exist-${++seq}`, now: "2026-12-05T00:00:00.000Z" }).state;
+  }
+  // 子どもは重複して作られない（既存の記録がそのまま効く）。仕事は今回も記録が作られない。
+  assert.equal(state.records.filter((r) => r.slot === "household:child").length, 1);
+  assert.equal(state.records.some((r) => r.slot === "occupation:primary"), false);
+});
+
+test("refusal notice: 意思記録が読み取れない場合は will-unavailable（前提は倒れるが記録は約束できない）", () => {
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "子どものことは覚えないでほしい" }], false), { status: "will-unavailable" });
+  assert.deepEqual(detectRefusalNotice([{ role: "user", content: "それは覚えないで" }], false), { status: "will-unavailable" });
+});
+
+test("refusal notice: マーカーは Capture と共有され、従来の6形すべてを検出する", () => {
+  for (const form of ["覚えないで", "覚えるな", "記録しないで", "保存しないで", "忘れてほしい", "忘れてください"]) {
+    assert.ok(REFUSAL_MARKER.test(`それは${form}`), form);
+    assert.ok(detectRefusalNotice([{ role: "user", content: `それは${form}` }], true) !== null, form);
+  }
 });
 
 test("意思：計画の使い回し（prepareWillApplication）は Memory ごとの再計算と結果が一致する（Issue #77）", () => {

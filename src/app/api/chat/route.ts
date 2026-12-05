@@ -10,6 +10,7 @@ import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { needsWebSearch } from "@/lib/needsWebSearch";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
+import type { RefusalNotice } from "@/lib/profileWill";
 import { sanitizePersonViewContext, type PersonView } from "@/lib/person";
 import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib/memorySearch";
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
@@ -828,6 +829,40 @@ Boundary参照）。これは応答の説明材料として列挙するための
 まだ実現していないかもしれない予定であり、現在の事実として扱わない。`;
 }
 
+/**
+ * 保存拒否への応答の範囲（Personal Profile の意思管理）。クライアントが、この会話で本人の
+ * 保存拒否（「覚えないで」等）を検出した場合だけ、その見込み（profileWill.ts の
+ * detectRefusalNotice）を渡す。意思が止めるのは前提レイヤーだけであり、応答がそれを超えて
+ * 約束しないように、実際の扱いを生成層へ正確に伝えるためのセクション。
+ * 形が不正な値は無かったものとして扱う（従来とバイト単位で同じプロンプト）。
+ */
+function sanitizeRefusalNotice(input: unknown): RefusalNotice | null {
+  if (typeof input !== "object" || input === null) return null;
+  const status = (input as { status?: unknown }).status;
+  return status === "recordable" || status === "target-unclear" || status === "will-unavailable" ? { status } : null;
+}
+
+function buildRefusalNoticeSection(notice: RefusalNotice | null): string {
+  if (notice === null) return "";
+  const statusLine =
+    notice.status === "recordable"
+      ? "対象は特定できており、意思の記録も読み取れている。会話の終了時に、この話題を前提として保存・利用しない旨が、意思として記録される見込みである。その見込みは伝えてよいが、処理はまだ行われていないため、完了したこととして言わないこと。"
+      : notice.status === "target-unclear"
+        ? "何を指すのかが、言葉だけでは特定できていない。この会話で述べられた事実との照合で対象が決まるため、この時点で記録されるかどうかは約束できない。意思は受け止めてよいが、記録や保存の停止を約束しないこと。"
+        : "意思の記録を読み取れなかったため、この応答では前提を使わない側に倒れている。ただし、それはこの応答時点の扱いに限る。会話の終了時に前提が保存されるかどうかは、その時点でもう一度読み取った結果で決まるため、この会話の前提が保存されないことまでは約束できない。拒否そのものが記録として残るかどうかも保証できない。記録の完了を約束せず、記録に触れる場合は確認できないことを正直に添えること。";
+  return `
+
+## 「覚えないでほしい」という意思表示への応答について
+
+この会話で、ユーザーは特定の話題について「覚えないでほしい」という意思を示している。
+この意思が止めるのは「個人の前提」としての保存と利用だけである。会話の記録そのものは残り、
+通常の記憶の検索や、人物・経緯の情報からは、その話題に触れられることがある。会話の記録を
+削除すれば、その会話と、そこから作られた記憶・前提は消える。ただし、別の会話で触れた同じ
+話題や、この意思表示そのものの最小限の記録までは消えない。応答では、この範囲を超える約束
+（記録そのものが残らない、今後の会話で一切触れられない、完全に消える、など）をしないこと。
+${statusLine}`;
+}
+
 /** PersonRelationのenum値→表示ラベル（人物像・感情は含まない、カテゴリ名のみ）。 */
 const PERSON_RELATION_LABEL: Record<PersonRelation, string> = {
   spouse: "配偶者・パートナー",
@@ -927,7 +962,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, personView, topicTimeline, explicitSearch, memoryAnalytics, memoryTimeline, personContext, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
+  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, memoryTimeline, personContext, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
     conversationVoiceMode?: unknown;
     persona: Persona;
@@ -937,6 +972,8 @@ export async function POST(request: Request) {
     topicContext?: TopicContinuityInput[];
     /** Personal Profile v1（optional）。クライアントが選んだcore/relevant。上限はここでも再度守る。 */
     profile?: ProfileContext;
+    /** 保存拒否への応答の範囲（optional）。この会話で本人の保存拒否が検出されたときだけ、クライアントがその見込み（profileWill.ts の detectRefusalNotice）を渡す。無ければ従来とバイト単位で同じプロンプト。 */
+    refusalNotice?: unknown;
     /** Person Memory v1（optional）。クライアントが`computePersonViews()`で計算し、今回の会話に関連する人物だけを選んだもの。上限はここでも再度守る。 */
     personView?: PersonView[];
     /** Topic / Current State v1（optional）。クライアントが`computeTopicTimelines()`で計算した、grounded evidenceの時系列。上限はここでも再度守る。 */
@@ -1094,13 +1131,14 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const sanitizedProfile = sanitizeProfileContext(profile);
   const profileSection = buildProfileSection(sanitizedProfile);
+  const refusalNoticeSection = buildRefusalNoticeSection(sanitizeRefusalNotice(refusalNotice));
 
   const explicitSearchSection = buildExplicitSearchSection(sanitizedExplicitSearch);
   const memoryAnalyticsSection = buildMemoryAnalyticsSection(sanitizedMemoryAnalytics);
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
+  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /
