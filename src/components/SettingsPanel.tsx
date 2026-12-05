@@ -6,7 +6,7 @@ import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
 import RecoveryMemoryDiagnosticPanel from "./RecoveryMemoryDiagnosticPanel";
 import VaultBackupSection from "./VaultBackupSection";
-import VaultConflictSection, { conflictOutcomeText, VaultKeptVersions } from "./VaultConflictSection";
+import VaultConflictSection from "./VaultConflictSection";
 import type {
   DataActionFeedback,
   RestoreCandidate,
@@ -16,15 +16,13 @@ import type {
   VaultLightCheckStatus,
   LegacyCleanupUiStatus,
   LegacyHeldCleanupUiStatus,
-  LocalOnlyUiStatus,
   OrphanUiStatus,
   RecoveryUiStatus,
   VaultStatusCheckUi,
-  VaultRestoreUiStatus,
   VaultStatus,
 } from "./ChatScreen";
 import type { VaultBackend, VaultHoldReason } from "@/lib/vault";
-import type { ConflictChoice, ConflictOutcome, ConflictRef, ConflictSnapshot } from "@/lib/vaultConflictResolution";
+import { listKeptVersions, type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
 import { recoveryDoneMessage, recoveryHeadingText } from "@/lib/vaultRecoveryUiText";
 import {
   RECOVERY_ATTENTION_TEXT, RECOVERY_CHECKING_TEXT, RECOVERY_DATA_KEPT_TEXT, RECOVERY_FAILED_TEXT, RECOVERY_INTERRUPTED_TEXT, RECOVERY_RECHECK_BUTTON,
@@ -69,16 +67,9 @@ export default function SettingsPanel({
   onConfirmVaultLightCheck,
   onApplyVaultLightCheck,
   onRetryVaultLightCheck,
-  vaultRestoreStatus,
-  onRunVaultRestoreDryRun,
-  onExecuteVaultRestore,
   legacyCleanupStatus,
   onRunLegacyCleanupDryRun,
   onExecuteLegacyCleanup,
-  localOnlyStatus,
-  onRunLocalOnlyDryRun,
-  onToggleLocalOnlyExcluded,
-  onExecuteAppendLocal,
   vaultStatusView,
   vaultStatusCheck,
   onCheckVaultStatus,
@@ -94,7 +85,11 @@ export default function SettingsPanel({
   appOutdated = false,
   activeConversationId = null,
   onResolveConflict,
+  onOpenVaultManagement,
+  conflictResult = null,
   autoRepairOutcome = null,
+  autoRepairOutcomeAt = null,
+  vaultStatusCheckedAt = null,
   onRecheckRecovery,
   onRunRecoveryDryRun,
   onExecuteRecoveryApply,
@@ -144,20 +139,9 @@ export default function SettingsPanel({
   onApplyVaultLightCheck: () => void;
   /** 「もう一度確認する」：staleまたはerror/partial発生後、古い結果を使わずLevel 1/2からやり直す。 */
   onRetryVaultLightCheck: () => void;
-  /**
-   * 「保存先の記録を端末へ追加」（Vault→IndexedDBの追加専用復元）。dry-run（確認）と
-   * 実行は別の操作で、実行はdry-run結果を見たユーザーが明示的に押した場合だけ行う。
-   */
-  vaultRestoreStatus: VaultRestoreUiStatus;
-  onRunVaultRestoreDryRun: () => void;
-  onExecuteVaultRestore: () => void;
   legacyCleanupStatus: LegacyCleanupUiStatus;
   onRunLegacyCleanupDryRun: () => void;
   onExecuteLegacyCleanup: () => void;
-  localOnlyStatus: LocalOnlyUiStatus;
-  onRunLocalOnlyDryRun: () => void;
-  onToggleLocalOnlyExcluded: (key: string) => void;
-  onExecuteAppendLocal: () => void;
   /** 保存先の統合表示（「最新の状態です」等）。測定結果から導出した値（`deriveVaultStatusView`）。 */
   vaultStatusView: VaultStatusView;
   vaultStatusCheck: VaultStatusCheckUi;
@@ -182,8 +166,16 @@ export default function SettingsPanel({
   appOutdated?: boolean;
   activeConversationId?: string | null;
   onResolveConflict?: (snapshot: ConflictSnapshot, choice: ConflictChoice) => Promise<ConflictOutcome>;
+  /** 「詳細な管理」パネル（Issue #70）を開く。開閉状態はChatScreen側が持つ。 */
+  onOpenVaultManagement: () => void;
+  /** 直前の競合解決の結果（ChatScreen側で保持。無ければnull）。 */
+  conflictResult?: { text: string; at: number } | null;
   /** 直前の「修復する」の結果（無ければnull）。表示は修復の後にもう一度確認した結果に基づく */
   autoRepairOutcome?: AutoRepairOutcome | null;
+  /** 直前の「修復する」の結果が生じた時刻（`autoRepairOutcome`と対。実行結果の通常画面表示の条件に使う）。 */
+  autoRepairOutcomeAt?: number | null;
+  /** 最後に完了した保存先の再チェック（「確認する」等）の時刻。実行結果の通常画面表示の条件に使う。 */
+  vaultStatusCheckedAt?: number | null;
   /** 「もう一度確認する」（READ ONLY）。 */
   onRecheckRecovery: () => void;
   onRunRecoveryDryRun: () => void;
@@ -208,13 +200,31 @@ export default function SettingsPanel({
 }) {
   // 保存先の技術的な確認機能（既存の4つの入口・外部変更の詳細表示）は、通常のUIには出さず、
   // `?debugLog=1`のときだけ「詳細（開発者向け）」に表示する（機能・handler・stateは削除していない）。
-  const [conflictResult, setConflictResult] = useState<{ text: string; at: number } | null>(null);
-  const resolveConflictAndShow = async (snapshot: ConflictSnapshot, choice: ConflictChoice): Promise<ConflictOutcome> => {
-    if (!onResolveConflict) return { kind: "not-started", reason: "busy" };
-    const outcome = await onResolveConflict(snapshot, choice);
-    setConflictResult({ text: conflictOutcomeText(outcome), at: Date.now() });
-    return outcome;
-  };
+  // 競合解決の結果（conflictResult）はIssue #70でChatScreen側へ引き上げた（設定を閉じても
+  // 詳細な管理パネルでセッション中見られるようにするため）。ここでは受け取って表示するだけ。
+  //
+  // 読み取れない保管ファイルの有無だけは、保管している版を詳細な管理へ移した後も
+  // 通常画面で見えるようにする（Issue #70）。確認は保管ファイルの一覧を読むだけで、
+  // 書き込みはしない。入口行では件数の先読みはせず、ここでは有無（件数）の確認だけを行う。
+  const [keptUnreadableCount, setKeptUnreadableCount] = useState(0);
+  useEffect(() => {
+    if (vaultStatus !== "connected" || !vaultHandle) {
+      setKeptUnreadableCount(0);
+      return;
+    }
+    let alive = true;
+    void listKeptVersions(vaultHandle)
+      .then((list) => { if (alive) setKeptUnreadableCount(list.unreadable); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [vaultStatus, vaultHandle, conflictResult]);
+  // 実行結果の通常画面表示（Issue #70）：結果が生じた後に「確認する」等の再チェックが
+  // 完了していたら、通常画面には出さない（詳細な管理パネルではセッション中残る）。
+  // 時刻が無い（未設定）場合は従来どおり出す。
+  const repairOutcomeVisible =
+    autoRepairOutcomeAt == null || vaultStatusCheckedAt == null || autoRepairOutcomeAt > vaultStatusCheckedAt;
+  const conflictOutcomeVisible =
+    conflictResult != null && (vaultStatusCheckedAt == null || conflictResult.at > vaultStatusCheckedAt);
   const [wipeConfirmOpen, setWipeConfirmOpen] = useState(false);
   const [wipeAcknowledged, setWipeAcknowledged] = useState(false);
   // 途中で止まった削除（あれば「削除を完了する必要があります」と案内し、ここから続きへ進める）。通常は何も表示しない。
@@ -811,86 +821,6 @@ export default function SettingsPanel({
           )}
 
           {/*
-            保存先の記録を端末へ追加（追加専用復元）。保存先にあり、この端末に無い記録だけを
-            追加する。この端末にある記録・保存先のファイルは変更しない。「確認する」は何も
-            書き込まず件数を表示するだけで、「端末へ追加する」を押した場合だけ書き込む。
-          */}
-          {vaultStatus === "connected" && vaultHandle && (
-            <div className="flex flex-col gap-2 border-t border-black/5 pt-4 dark:border-white/10">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-sm text-stone-600 dark:text-stone-300">保存先の記録を端末へ追加</span>
-                  <span className="text-[11px] text-stone-400 dark:text-stone-500">
-                    保存先にあり、この端末に無い記録だけを追加します。この端末にある記録は変更しません。
-                  </span>
-                </div>
-                <button
-                  onClick={onRunVaultRestoreDryRun}
-                  disabled={vaultActionsDisabled || vaultRestoreStatus.kind === "scanning" || vaultRestoreStatus.kind === "restoring"}
-                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-200 dark:hover:bg-white/5"
-                >
-                  {vaultRestoreStatus.kind === "scanning" ? "確認中…" : "確認する"}
-                </button>
-              </div>
-
-              {vaultRestoreStatus.kind === "dry-run" && (
-                <div className="flex flex-col gap-2 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
-                  <span>
-                    追加予定：記憶 {vaultRestoreStatus.counts.memoriesToAdd}件・会話 {vaultRestoreStatus.counts.conversationsToAdd}件・素材{" "}
-                    {vaultRestoreStatus.counts.sourcesToAdd}件
-                  </span>
-                  <span className="text-stone-500 dark:text-stone-400">
-                    この端末に既にあるためスキップ：記憶 {vaultRestoreStatus.counts.existingSkipped.memories}件・会話{" "}
-                    {vaultRestoreStatus.counts.existingSkipped.conversations}件・素材 {vaultRestoreStatus.counts.existingSkipped.sources}件
-                  </span>
-                  <span className="text-stone-500 dark:text-stone-400">
-                    重複を整理：記憶 {vaultRestoreStatus.counts.duplicatesResolved.memories}件・会話{" "}
-                    {vaultRestoreStatus.counts.duplicatesResolved.conversations}件・素材 {vaultRestoreStatus.counts.duplicatesResolved.sources}件
-                    {vaultRestoreStatus.counts.unreadableFiles > 0 ? `／読み込めなかったファイル ${vaultRestoreStatus.counts.unreadableFiles}件` : ""}
-                  </span>
-                  {vaultRestoreStatus.counts.memoriesToAdd + vaultRestoreStatus.counts.conversationsToAdd + vaultRestoreStatus.counts.sourcesToAdd > 0 ? (
-                    <button
-                      onClick={onExecuteVaultRestore}
-                      disabled={vaultActionsDisabled}
-                      className="self-start rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-200 dark:hover:bg-white/5"
-                    >
-                      端末へ追加する
-                    </button>
-                  ) : (
-                    <span>追加が必要な記録はありません。</span>
-                  )}
-                </div>
-              )}
-
-              {vaultRestoreStatus.kind === "restoring" && (
-                <div className="rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">追加しています…</div>
-              )}
-
-              {vaultRestoreStatus.kind === "done" && (
-                <div className="rounded-xl bg-stone-100 px-3 py-2 text-xs text-stone-600 dark:bg-stone-900 dark:text-stone-400">
-                  {vaultRestoreStatus.interrupted ? "追加を途中で中断しました。" : "端末へ追加しました。"}
-                  記憶 {vaultRestoreStatus.inserted.memories}件・会話 {vaultRestoreStatus.inserted.conversations}件・素材{" "}
-                  {vaultRestoreStatus.inserted.sources}件
-                  {vaultRestoreStatus.skippedExisting > 0 ? `（既にあったため ${vaultRestoreStatus.skippedExisting}件はスキップ）` : ""}
-                </div>
-              )}
-
-              {vaultRestoreStatus.kind === "error" && (
-                <div className="flex items-center justify-between gap-4 rounded-xl bg-red-50/60 px-3 py-2 text-xs text-red-600 dark:bg-red-950/20 dark:text-red-400">
-                  <span>{vaultRestoreStatus.message}</span>
-                  <button
-                    onClick={onRunVaultRestoreDryRun}
-                    disabled={vaultActionsDisabled}
-                    className="shrink-0 rounded-full border border-red-400/60 px-3 py-1 text-xs text-red-600 transition hover:bg-red-900/5 disabled:opacity-50 dark:border-red-500/60 dark:text-red-400 dark:hover:bg-white/5"
-                  >
-                    もう一度確認する
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/*
             旧形式ファイルの整理。旧い保存形式の重複ファイルを隠しフォルダへ退避し（削除はしません）、
             それが原因で「確認が必要」になっている記録を確認済みに戻す。「確認する」は何も書き込まず、
             「整理を実行する」を押した場合だけ書き込む。記憶・会話の本文と、この端末の記録は変更しない。
@@ -1083,171 +1013,6 @@ export default function SettingsPanel({
           )}
 
           {/*
-            保存先にない記録の追加（この端末 → 保存先。IndexedDB → Vault）。「保存先の記録を端末へ追加」
-            （保存先 → この端末）とは逆方向。この端末にあって、保存先には無い記録（保存先の設定前に作られた
-            記録など）を、確認した上で保存先へ追加する。「確認する」は何も書き込まず、「保存先に追加する」を
-            押した場合だけ書き込む。追加できない記録（確認が必要な記録）は、理由を表示する（今回は解決までは
-            行わない）。
-          */}
-          {vaultStatus === "connected" && vaultHandle && (
-            <div className="flex flex-col gap-2 border-t border-black/5 pt-4 dark:border-white/10">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-sm text-stone-600 dark:text-stone-300">保存先にない記録の追加</span>
-                  <span className="text-[11px] text-stone-400 dark:text-stone-500">
-                    この端末にあって、保存先にない記録を、保存先へ追加します（「保存先の記録を端末へ追加」とは逆方向です）。
-                  </span>
-                </div>
-                <button
-                  onClick={onRunLocalOnlyDryRun}
-                  disabled={vaultActionsDisabled || localOnlyStatus.kind === "scanning" || localOnlyStatus.kind === "executing"}
-                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-200 dark:hover:bg-white/5"
-                >
-                  {localOnlyStatus.kind === "scanning" ? "確認中…" : "確認する"}
-                </button>
-              </div>
-
-              {localOnlyStatus.kind === "plan" && (
-                <div className="flex flex-col gap-2 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
-                  {localOnlyStatus.plan.adoptable.length > 0 && (
-                    <>
-                      <span>
-                        この端末に、保存先にない記録が{localOnlyStatus.plan.adoptable.length}件あります
-                        （{[
-                          localOnlyStatus.plan.counts.conversations > 0 ? `会話${localOnlyStatus.plan.counts.conversations}件` : null,
-                          localOnlyStatus.plan.counts.memories > 0 ? `記憶${localOnlyStatus.plan.counts.memories}件` : null,
-                          localOnlyStatus.plan.counts.sources > 0 ? `素材${localOnlyStatus.plan.counts.sources}件` : null,
-                        ]
-                          .filter((part): part is string => part !== null)
-                          .join("・")}）
-                      </span>
-                      <span className="text-stone-500 dark:text-stone-400">
-                        保存先を設定する前に作成された記録などです。元の日時のまま、保存先に追加します。
-                      </span>
-                      <details className="text-stone-600 dark:text-stone-300">
-                        <summary className="cursor-pointer">内容を確認</summary>
-                        <div className="mt-2 flex flex-col gap-3">
-                          {localOnlyStatus.plan.adoptable.map((item) => (
-                            <div key={item.record.key} className="flex flex-col gap-1">
-                              <label className="flex items-start gap-2">
-                                <input
-                                  type="checkbox"
-                                  checked={!localOnlyStatus.excluded.includes(item.record.key)}
-                                  onChange={() => onToggleLocalOnlyExcluded(item.record.key)}
-                                  className="mt-0.5"
-                                />
-                                <span className="flex flex-col gap-0.5">
-                                  <span>
-                                    {item.record.day}　{item.record.title}
-                                  </span>
-                                  <span className="text-stone-500 dark:text-stone-400">
-                                    作成 {item.record.createdAt.slice(0, 16).replace("T", " ")}（元の日時のまま追加）
-                                  </span>
-                                </span>
-                              </label>
-                              <div className="ml-6 flex flex-col gap-0.5 rounded-lg bg-white/60 px-2 py-1 text-stone-600 dark:bg-black/20 dark:text-stone-300">
-                                {item.record.lines.map((line, i) => (
-                                  <span key={i} className="break-words whitespace-pre-wrap">
-                                    {line}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </details>
-                      <button
-                        onClick={onExecuteAppendLocal}
-                        disabled={
-                          vaultActionsDisabled ||
-                          localOnlyStatus.plan.adoptable.every((item) => localOnlyStatus.excluded.includes(item.record.key))
-                        }
-                        className="self-start rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-200 dark:hover:bg-white/5"
-                      >
-                        保存先に追加する
-                        {localOnlyStatus.excluded.length > 0
-                          ? `（${localOnlyStatus.plan.adoptable.length - localOnlyStatus.excluded.length}件）`
-                          : ""}
-                      </button>
-                    </>
-                  )}
-
-                  {localOnlyStatus.plan.blocked.length > 0 && (
-                    <details className="text-stone-700 dark:text-stone-300">
-                      <summary className="cursor-pointer">確認が必要な記録が{localOnlyStatus.plan.blocked.length}件あります</summary>
-                      <div className="mt-1 flex flex-col gap-1 text-stone-500 dark:text-stone-400">
-                        {localOnlyStatus.plan.blocked.map((item) => (
-                          <span key={item.record.key} className="break-all">
-                            {item.record.day}　{item.record.title}：{item.block?.message}
-                            {item.block?.detail ? `（${item.block.detail}）` : ""}
-                          </span>
-                        ))}
-                        <span>これらは今回は追加せず、そのまま残します。</span>
-                      </div>
-                    </details>
-                  )}
-
-                  {localOnlyStatus.plan.items.length === 0 && <span>保存先にない記録はありません。</span>}
-                </div>
-              )}
-
-              {localOnlyStatus.kind === "executing" && (
-                <div className="rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">追加しています…</div>
-              )}
-
-              {localOnlyStatus.kind === "done" && (
-                <div className="flex flex-col gap-1 rounded-xl bg-stone-100 px-3 py-2 text-xs text-stone-600 dark:bg-stone-900 dark:text-stone-400">
-                  <span>
-                    {localOnlyStatus.result.status === "nothing-to-do"
-                      ? "追加する記録はありませんでした。"
-                      : localOnlyStatus.result.status === "interrupted"
-                        ? "追加を途中で中断しました。もう一度「確認する」から実行すると、続きから完了できます。"
-                        : localOnlyStatus.result.failedCount + localOnlyStatus.result.skippedCount > 0
-                          ? `${localOnlyStatus.result.writtenCount}件を保存先に追加しました。追加できなかった記録があります。`
-                          : `${localOnlyStatus.result.writtenCount}件を保存先に追加しました。`}
-                  </span>
-                  {localOnlyStatus.result.items
-                    .filter((item) => item.outcome !== "written")
-                    .map((item) => (
-                      <span key={item.key} className="break-all text-red-600 dark:text-red-400">
-                        {item.message}
-                      </span>
-                    ))}
-                  {localOnlyStatus.result.remaining && localOnlyStatus.result.remaining.blocked > 0 && (
-                    <span>確認が必要な記録が{localOnlyStatus.result.remaining.blocked}件あります（「確認する」で理由を確認できます）。</span>
-                  )}
-                  {localOnlyStatus.result.postChecks.length > 0 && (
-                    <details>
-                      <summary className="cursor-pointer">実行後の確認</summary>
-                      <div className="mt-1 flex flex-col gap-0.5">
-                        {localOnlyStatus.result.postChecks.map((check) => (
-                          <span key={check.name} className="break-all">
-                            {check.ok ? "OK" : "NG"}　{check.name}
-                            {check.detail ? `（${check.detail}）` : ""}
-                          </span>
-                        ))}
-                      </div>
-                    </details>
-                  )}
-                </div>
-              )}
-
-              {localOnlyStatus.kind === "error" && (
-                <div className="flex items-center justify-between gap-4 rounded-xl bg-red-50/60 px-3 py-2 text-xs text-red-600 dark:bg-red-950/20 dark:text-red-400">
-                  <span>{localOnlyStatus.message}</span>
-                  <button
-                    onClick={onRunLocalOnlyDryRun}
-                    disabled={vaultActionsDisabled}
-                    className="shrink-0 rounded-full border border-red-400/60 px-3 py-1 text-xs text-red-600 transition hover:bg-red-900/5 disabled:opacity-50 dark:border-red-500/60 dark:text-red-400 dark:hover:bg-white/5"
-                  >
-                    もう一度確認する
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/*
             保存先に本体が見つからない記録の整理。「確認が必要（見つからない）」と表示され続ける記録のうち、
             保存先にも、この端末にも、退避先にも本体が無いもの（管理情報だけが残っているもの）を、内容と
             理由を確認した上で整理する。「確認する」は何も書き込まず、「整理する」を押した場合だけ書き込む。
@@ -1416,7 +1181,7 @@ export default function SettingsPanel({
             あるときだけ出す（直せない記録しか無いときに、何も解決しない処理を走らせない）。診断・修復前チェック・cleanup等の詳細は、
             下の`?debugLog=1`（`showAdvancedVaultTools`）の開発者向けUIにだけある。
           */}
-          {vaultStatus === "connected" && vaultHandle && autoRepairOutcome && (() => {
+          {vaultStatus === "connected" && vaultHandle && autoRepairOutcome && repairOutcomeVisible && (() => {
             const view = autoRepairOutcomeView(autoRepairOutcome, vaultBackend);
             return (
               <div data-testid="vault-repair-outcome" data-clean={view.clean ? "true" : "false"} className="flex flex-col gap-1 rounded-xl bg-stone-50/80 px-3 py-2 text-xs text-stone-600 dark:bg-white/5 dark:text-stone-300">
@@ -1426,7 +1191,7 @@ export default function SettingsPanel({
               </div>
             );
           })()}
-          {vaultStatus === "connected" && vaultHandle && conflictResult && (
+          {vaultStatus === "connected" && vaultHandle && conflictResult && conflictOutcomeVisible && (
             <span role="status" data-testid="vault-conflict-outcome" className="rounded-xl bg-stone-50/80 px-3 py-2 text-xs text-stone-600 dark:bg-white/5 dark:text-stone-300">{conflictResult.text}</span>
           )}
           {vaultStatus === "connected" && vaultHandle && recoveryUserView.kind !== "none" && recoveryUserView.kind !== "pending" && (
@@ -1452,7 +1217,7 @@ export default function SettingsPanel({
                 </div>
               ))}
               {recoveryUserView.kind === "attention" && onResolveConflict && conflictRefs.length > 0 && (
-                <VaultConflictSection root={vaultHandle} conflicts={conflictRefs} activeConversationId={activeConversationId} disabled={vaultActionsDisabled || recoveryUserView.checking} onResolve={resolveConflictAndShow} />
+                <VaultConflictSection root={vaultHandle} conflicts={conflictRefs} activeConversationId={activeConversationId} disabled={vaultActionsDisabled || recoveryUserView.checking} onResolve={onResolveConflict} />
               )}
               {recoveryUserView.kind === "attention" && recoveryUserView.canRepair && vaultBackend === "opfs" && (
                 <span className="text-[11px] text-amber-700 dark:text-amber-400">{OPFS_REPAIR_NOTE}</span>
@@ -1480,7 +1245,38 @@ export default function SettingsPanel({
             </div>
           )}
 
-          {vaultStatus === "connected" && vaultHandle && <VaultKeptVersions root={vaultHandle} refreshKey={conflictResult?.at ?? 0} />}
+          {/*
+            「詳細な管理」への入口（Issue #70 案B）。保管している版・実行結果・保存先からの
+            記録の追加は、通常の設定画面ではなく詳細な管理パネルに置く（ここは入口だけ）。
+            読み取れない保管ファイルがあるときだけ、入口の近くに注意と誘導を出す
+            （移設で見えなくなる唯一の状態表示のため）。
+          */}
+          {vaultStatus === "connected" && vaultHandle && (
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                data-testid="vault-management-open"
+                onClick={onOpenVaultManagement}
+                className="flex items-center justify-between gap-4 text-left"
+              >
+                <span className="text-sm text-stone-600 dark:text-stone-300">詳細な管理</span>
+                <span aria-hidden="true" className="text-lg leading-none text-stone-400 dark:text-stone-500">›</span>
+              </button>
+              <span className="text-[11px] text-stone-400 dark:text-stone-500">保管している版・実行結果・保存先からの記録の追加など、必要なときだけ使う管理画面です。</span>
+              {keptUnreadableCount > 0 && (
+                <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-amber-700 dark:bg-amber-950/20 dark:text-amber-400">
+                  <span>読み取れない保管ファイルが{keptUnreadableCount}件あります。削除はしていません。</span>
+                  <button
+                    type="button"
+                    onClick={onOpenVaultManagement}
+                    className="shrink-0 rounded-full border border-amber-400/60 px-3 py-1 text-xs transition hover:bg-amber-900/5 dark:border-amber-500/60 dark:hover:bg-white/5"
+                  >
+                    詳細な管理で確認する
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/*
             Vault Recovery Apply（Phase 2初期版）。「安全性を証明できた旧記録」だけを保存先へ復旧する。

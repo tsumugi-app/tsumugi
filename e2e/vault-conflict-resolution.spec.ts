@@ -617,6 +617,10 @@ test.describe("the app (Settings)", () => {
         catch { throw new Error(`no 最新. The screen said: ${await page.evaluate(() => document.body.innerText.replace(/\s+/g, " ").slice(0, 1800))}`); }
         await expect(page.getByTestId("vault-conflicts")).toHaveCount(0);
         await expect(page.getByTestId("vault-conflict-outcome")).toContainText("問題が無くなった");
+        // Issue #70: the kept version no longer lives in the normal Settings screen — it is in 「詳細な管理」
+        await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
+        await page.getByTestId("vault-management-open").click();
+        await expect(page.getByTestId("vault-management-conflict-outcome")).toContainText("問題が無くなった");
         await expect(page.getByTestId("vault-kept-version")).toHaveCount(1);
         // the kept version can be read, copied and exported
         await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => { (window as any).__copied = t; } } }));
@@ -629,6 +633,9 @@ test.describe("the app (Settings)", () => {
         const [download] = await Promise.all([page.waitForEvent("download"), page.getByTestId("vault-kept-export").click()]);
         const exported = readFileSync(await download.path(), "utf8");
         expect(exported).toContain("手で直した"); expect(exported).toContain("端末で更新"); expect(download.suggestedFilename()).toMatch(/^tsumugi-kept-memory-.*\.md$/);
+        // closing the panel returns to the Settings screen
+        await page.getByTestId("vault-management-close").click();
+        await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
         const kept = await page.evaluate(async () => {
           const root = await navigator.storage.getDirectory(); const dir = await (await root.getDirectoryHandle(".tsumugi")).getDirectoryHandle("conflict-versions");
           const out: string[] = []; for await (const [, h] of (dir as any).entries()) out.push(await (await h.getFile()).text()); return out;

@@ -138,8 +138,8 @@ function KeptVersionItem({ version }: { version: KeptVersion }) {
   );
 }
 
-/** 解決した後も読めるように、確認が必要な記録の有無に関わらず出す */
-export function VaultKeptVersions({ root, refreshKey }: { root: FileSystemDirectoryHandle; refreshKey: number }) {
+/** 解決した後も読めるように、確認が必要な記録の有無に関わらず出す（表示場所は詳細な管理、Issue #70） */
+export function VaultKeptVersions({ root, refreshKey, showEmptyState = false }: { root: FileSystemDirectoryHandle; refreshKey: number; showEmptyState?: boolean }) {
   const [kept, setKept] = useState<{ versions: KeptVersion[]; unreadable: number } | null>(null);
   const alive = useRef(true);
   useEffect(() => {
@@ -148,7 +148,17 @@ export function VaultKeptVersions({ root, refreshKey }: { root: FileSystemDirect
       .catch((error) => console.error("[Tsumugi] conflict: could not list the kept versions", error));
     return () => { alive.current = false; };
   }, [root, refreshKey]);
-  if (!kept || (kept.versions.length === 0 && kept.unreadable === 0)) return null;
+  if (!kept) return null;
+  if (kept.versions.length === 0 && kept.unreadable === 0) {
+    // 詳細な管理では、無いことも明示する（showEmptyState）。通常の設定画面では従来どおり何も出さない。
+    if (!showEmptyState) return null;
+    return (
+      <div data-testid="vault-kept-versions" className="flex flex-col gap-1 text-xs">
+        <span className="font-medium">保管している版</span>
+        <span className="text-stone-500 dark:text-stone-400">保管している版はありません。</span>
+      </div>
+    );
+  }
   return (
     <div data-testid="vault-kept-versions" className="flex flex-col gap-1 text-xs">
       <span className="font-medium">保管している版（{kept.versions.length}件）</span>
