@@ -4,11 +4,14 @@
  * no Vault, nothing sent anywhere. It is gone on reload. At most MAX_TURNS turns.
  */
 import type { ContextProvenance, ReflectionTrace } from "./chatContextProvenance";
+import type { ProfileFactExplanation } from "./profile";
 
 export interface ContextProvenanceRecord {
   sent: ContextProvenance;
   accepted: ContextProvenance | null;
   reflection: ReflectionTrace | null;
+  /** Personal Profile の選択の説明（診断のときだけ。slot・カテゴリ・理由・実測値だけ。本文は含めない） */
+  profileSelection?: ProfileFactExplanation[] | null;
 }
 
 const MAX_TURNS = 20;
