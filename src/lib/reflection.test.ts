@@ -41,7 +41,7 @@ const fakeProvider = {
 };
 
 const stubs: Record<string, unknown> = {
-  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveRequestedProvider: () => "gemini" },
+  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
   "./db": new Proxy({ loadApiKey: async () => "k", loadSelectedAi: async () => ({ provider: "gemini", key: "k" }) }, { get: (t: Record<string, unknown>, k: string) => (k in t ? t[k] : async () => undefined) }),
 };
 
