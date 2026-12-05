@@ -54,10 +54,26 @@ const OPENAI_EXCLUDED_PARTS = [
   "instruct", // 旧来の補完専用
 ];
 
+/**
+ * 構造化出力（response_format の json_schema）に対応しない旧世代。
+ * Structured Outputs は gpt-4o の 2024-08-06 スナップショット以降の機能で、
+ * それ以前の世代は JSON モード（json_object）までしか対応しない。このアプリの
+ * generateStructured（Capture/Connect/Reflection 等）は json_schema を無条件に
+ * 送るため、これらを選ぶと会話はできても構造化の呼び出しが壊れる。一覧からは
+ * 落とす（カスタム入力で選ぶことは妨げない）。
+ */
+const OPENAI_NO_STRUCTURED_OUTPUT: RegExp[] = [
+  /^gpt-3\.5/, // gpt-3.5 系は全スナップショットが json_schema 非対応
+  /^gpt-4($|-)/, // gpt-4 無印・そのスナップショット・ターボ系（gpt-4o / gpt-4.1 等は対象外）
+  /^gpt-4o-2024-05-13$/, // gpt-4o の初期スナップショットだけは json_schema 非対応
+  /^o1-(mini|preview)/, // o1-mini / o1-preview は response_format 自体に非対応（o1 本体は対応）
+];
+
 export function filterOpenAIModelIds(ids: string[]): string[] {
   const kept = ids.filter((id) => {
     if (typeof id !== "string" || id.startsWith("ft:")) return false; // ft: は個人のファインチューニング（カスタム入力で選べる）
     if (!/^(gpt-|chatgpt-|o[0-9])/.test(id)) return false;
+    if (OPENAI_NO_STRUCTURED_OUTPUT.some((pattern) => pattern.test(id))) return false;
     // 末尾が -pro のモデル（gpt-5-pro / o1-pro / o3-pro 等）は Responses API 専用で、
     // このアプリの接続（Chat Completions）では使えないため落とす。
     if (/-pro$/.test(id)) return false;

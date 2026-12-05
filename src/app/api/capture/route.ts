@@ -1054,7 +1054,7 @@ ${JSON.stringify(invalidCandidates)}
       retryAttempted: retryAttempted,
       retryRecovered: retryRecovered,
     };
-    return Response.json({ ...parsed, memories: finalizedMemories, diagnostics, ...(captureDebug === true ? { captureDebug: { userMessages, attempts: debugAttempts, selectedAttempt: retryRecovered ? 2 : 1, finalized: finalizedMemories } } : {}) }, { headers });
+    return Response.json({ ...parsed, memories: finalizedMemories, diagnostics, ...(captureDebug === true ? { captureDebug: { userMessages, attempts: debugAttempts, selectedAttempt: retryRecovered ? 2 : 1, finalized: finalizedMemories, profile: profileStats } } : {}) }, { headers });
   } catch {
     return captureError("Failed to parse AI response as JSON.");
   }

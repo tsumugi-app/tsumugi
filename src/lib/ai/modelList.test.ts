@@ -54,6 +54,32 @@ test("OpenAI list: conversation families stay; embeddings, audio, image, search 
   ]);
 });
 
+test("OpenAI list: pre-Structured-Outputs generations go — generateStructured sends json_schema unconditionally", () => {
+  const ids = [
+    // incapable: JSON mode at best (gpt-3.5 / gpt-4 lines), no response_format at all (o1-mini / o1-preview)
+    "gpt-3.5-turbo",
+    "gpt-3.5-turbo-0125",
+    "gpt-3.5-turbo-16k",
+    "gpt-4",
+    "gpt-4-0613",
+    "gpt-4-32k",
+    "gpt-4-turbo",
+    "gpt-4-1106-preview",
+    "gpt-4-vision-preview",
+    "gpt-4o-2024-05-13", // the one gpt-4o snapshot predating Structured Outputs
+    "o1-mini",
+    "o1-mini-2024-09-12",
+    "o1-preview",
+    // capable neighbours stay
+    "gpt-4o",
+    "gpt-4o-2024-08-06",
+    "gpt-4.1",
+    "o1",
+    "o1-2024-12-17",
+  ];
+  assert.deepEqual(filterOpenAIModelIds(ids), ["o1-2024-12-17", "o1", "gpt-4o-2024-08-06", "gpt-4o", "gpt-4.1"]);
+});
+
 test("Gemini list: generateContent models of the gemini family stay; image, embedding, live and gemma go", () => {
   const models = [
     { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent", "countTokens"] },

@@ -2,6 +2,7 @@
 
 import { contextDedupeEnabled } from "@/lib/contextDedupeFlag";
 import { assembleChatContext, chatContextRequestFields } from "@/lib/chatContextAssembly";
+import type { ProfileFactExplanation } from "@/lib/profile";
 import { deviceChatContextFlags, deviceChatContextSources } from "@/lib/chatContextSources";
 import { runSynthesisAfterSession } from "@/lib/synthesisChat";
 import { waitUntilIdle, waitUntilIdleOrGenerationChange } from "@/lib/waitUntilIdle";
@@ -5295,8 +5296,10 @@ export default function ChatScreen() {
       await putConversationWithOutbox(updated);
 
       // 過去の文脈（記憶の検索・直前の会話・話題・人物・経緯など）の組み立て。自動評価基盤 E1 で chatContextAssembly.ts へ切り出した（処理は同じ）
+      // Profile 選択の説明（診断 ?debugLog=1 のときだけ組み立て側から受け取る。このターンの [D] 表示にだけ使う）
+      let profileSelectionExplanation: ProfileFactExplanation[] | null = null;
       const assembled = await assembleChatContext(
-        { text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, now: Date.now },
+        { text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5529,7 +5532,7 @@ export default function ChatScreen() {
           generation: debugEnvelope.generation,
         });
         // P1-F：経路ごとの由来は、このタブのメモリにだけ置く（localStorage・IndexedDB・Vaultへは保存しない）
-        if (sentProvenance) rememberContextProvenance(aiTurn.timestamp, { sent: sentProvenance, accepted: debugEnvelope.provenance ?? null, reflection: reflectionTrace });
+        if (sentProvenance) rememberContextProvenance(aiTurn.timestamp, { sent: sentProvenance, accepted: debugEnvelope.provenance ?? null, reflection: reflectionTrace, profileSelection: profileSelectionExplanation });
         // P1-H 段階1：Context Builderの診断も、このタブのメモリにだけ置く（localStorage・IndexedDB・Vaultへは保存しない）
         if (contextBuilderReport) rememberContextBuilderReport(aiTurn.timestamp, contextBuilderReport, debugEnvelope.contextDedupe ?? null, debugEnvelope.explicitReason ?? null);
         // Explicit Memory Search P0.5：サーバーが受け取ったExplicit Searchの状態を、Conversation Debuggerの「全てコピー」

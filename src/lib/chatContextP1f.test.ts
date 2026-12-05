@@ -390,3 +390,57 @@ test("16 a nameless candidate in the Graph is not listed as the user's reason fo
   assert.equal(p.explanations.length, 0);
   assert.ok(p.entries.some((e) => e.memoryIds.includes("nameless") && e.candidate === true));
 });
+
+test("17 the profile selection explanation masks the user-derived slot key of the multi-valued categories; fixed slots and every measured value stay", () => {
+  type Exp = import("./profile").ProfileFactExplanation;
+  const base: Exp = { slot: "project:マラソン練習", category: "project", status: "planned", delivered: null, dropReason: "no-match", coreCandidate: false, trigger: false, lex: 0.12 };
+  const exps: Exp[] = [
+    base,
+    { ...base, slot: "goal:英語の資格", category: "goal", status: "planned", delivered: "relevant", dropReason: undefined, trigger: true, lex: 0.5 },
+    { ...base, slot: "preference:静かな店", category: "preference", status: "current", delivered: null, dropReason: "cap-overflow", coreCandidate: false, trigger: true, lex: 0.9 },
+    { ...base, slot: "household:partner", category: "household", status: "current", delivered: "core", dropReason: undefined, coreCandidate: true, lex: 0 },
+    { ...base, slot: "residence:primary", category: "residence", status: "current", delivered: null, dropReason: "contested", coreCandidate: false, lex: 0 },
+    { ...base, slot: "occupation:primary", category: "occupation", status: "current", delivered: "core", dropReason: undefined, coreCandidate: true, lex: 0 },
+  ];
+  const text = prov.formatProfileSelectionExplanation(exps);
+  // the user-derived keys never reach the debug text
+  for (const secret of ["マラソン練習", "英語の資格", "静かな店"]) assert.ok(!text.includes(secret), `masked: ${secret}`);
+  // the masked heads keep category and status
+  assert.ok(text.includes("- project:…［project・planned］"), text);
+  assert.ok(text.includes("- goal:…［goal・planned］：relevant に配送"), text);
+  assert.ok(text.includes("- preference:…［preference・current］"), text);
+  // reasons and measured values survive the masking
+  assert.ok(text.includes("話題との一致が無いため落選／語彙一致 0.12（閾値 0.34）／トリガーなし／core候補でない"), text);
+  assert.ok(text.includes("上限（件数・文字数・slot）で落選／語彙一致 0.90（閾値 0.34）／トリガーあり／core候補でない"), text);
+  // fixed-vocabulary slots render unchanged
+  assert.ok(text.includes("- household:partner［household・current］：core に配送"), text);
+  assert.ok(text.includes("- residence:primary［residence・current］：落ちた（係争中のため除外"), text);
+  assert.ok(text.includes("- occupation:primary［occupation・current］：core に配送"), text);
+  // the explanations themselves are untouched (display only): the internal slot keeps its key
+  assert.equal(exps[0].slot, "project:マラソン練習");
+});
+
+test("18 the profile selection explanation also masks the household:other key (a person's name) and any unexpected slot shape", () => {
+  type Exp = import("./profile").ProfileFactExplanation;
+  const base: Exp = { slot: "household:other:田中花子", category: "household", status: "current", delivered: "core", dropReason: undefined, coreCandidate: true, trigger: false, lex: 0 };
+  const exps: Exp[] = [
+    base,
+    // a dropped household:other fact keeps its reason and measured values, still without the name
+    { ...base, delivered: null, dropReason: "no-match", coreCandidate: false, lex: 0.21 },
+    // an unexpected category/shape (not producible from today's validated claims) must fail closed: masked by the allowlist
+    { ...base, slot: "legacy:秘密の名前", category: "legacy" as Exp["category"], status: "current", delivered: null, dropReason: "status-ineligible", coreCandidate: false },
+    // a colon-less slot must not leak either: the head comes from the validated category, never from the slot text
+    { ...base, slot: "名前だけの識別子", category: "goal", status: "planned", delivered: null, dropReason: "stale-plan", coreCandidate: false },
+  ];
+  const text = prov.formatProfileSelectionExplanation(exps);
+  for (const secret of ["田中花子", "秘密の名前", "名前だけの識別子"]) assert.ok(!text.includes(secret), `masked: ${secret}`);
+  // the household:other head keeps the "other" marker, category and status
+  assert.ok(text.includes("- household:other:…［household・current］：core に配送"), text);
+  assert.ok(text.includes("- household:other:…［household・current］：落ちた（話題との一致が無いため落選／語彙一致 0.21（閾値 0.34）"), text);
+  // unexpected shapes render as the validated category head only
+  assert.ok(text.includes("- legacy:…［legacy・current］"), text);
+  assert.ok(text.includes("- goal:…［goal・planned］"), text);
+  // the explanations themselves are untouched (display only)
+  assert.equal(exps[0].slot, "household:other:田中花子");
+  assert.equal(exps[2].slot, "legacy:秘密の名前");
+});

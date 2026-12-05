@@ -64,7 +64,7 @@ const r = require(path.join(ROOT, "lib/retrieval.js")) as typeof import("./retri
 const { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS } = r;
 const { buildRecentConversationPayload } = require(path.join(ROOT, "lib/recentConversation.js")) as typeof import("./recentConversation");
 const { buildTopicContinuityPayload } = require(path.join(ROOT, "lib/topicContinuity.js")) as typeof import("./topicContinuity");
-const { computeProfileFacts, selectProfileContext } = require(path.join(ROOT, "lib/profile.js")) as typeof import("./profile");
+const { computeProfileFacts, selectProfileContext, explainProfileSelection } = require(path.join(ROOT, "lib/profile.js")) as typeof import("./profile");
 const { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT } = require(path.join(ROOT, "lib/person.js")) as typeof import("./person");
 const { computeTopicTimelines, TOPIC_TIMELINE_BUDGET } = require(path.join(ROOT, "lib/topicEvent.js")) as typeof import("./topicEvent");
 const { buildExplicitSearchContext } = require(path.join(ROOT, "lib/memorySearch.js")) as typeof import("./memorySearch");
@@ -509,6 +509,41 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   const code = (f: string) => fs.readFileSync(path.join(ROOT, "../src/lib", f), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   assert.doesNotMatch(code("chatContextAssembly.ts"), /fetch\(|localStorage|indexedDB|window\.|from "\.\/db"|generate(Stream|Content)/, "the assembly reads nothing itself and calls no AI");
   for (const f of ["connect.ts", "capture.ts", "reflection.ts"]) assert.ok(!code(f).includes("assembleChatContext"), f);
+});
+
+test("profile selection explanation: only with diagnostics on, and it changes nothing that is sent", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    pool = world();
+    const c = CASES[0];
+    const run = async (diagnostics: boolean) => {
+      const log: string[] = [];
+      const d = device({ memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics, contextDedupe: false }, log);
+      const seen: unknown[] = [];
+      const ctx = await asm.assembleChatContext(
+        { text: c.turns[0], turns: turnsOf(c), conversationId: "conv-now", persona: c.persona, now: () => Date.now(), onProfileSelectionExplanation: (e) => { seen.push(e); } },
+        { retrieve: d.retrieveRelevantMemories, loadConfirmedAliasLists: d.loadConfirmedAliasLists, loadConversations: d.getAllConversations, loadMemories: d.getAllMemoryObjects, synthesisContextForTurn: d.synthesisContextForTurn, recordSynthesisShown: d.recordSynthesisShown },
+        { memoryGraph: d.memoryGraphEnabled, memoryTimeline: d.memoryTimelineEnabled, memorySynthesis: d.memorySynthesisEnabled, diagnostics: d.generationDebugLogEnabled }
+      );
+      return { ctx, seen };
+    };
+    const off = await run(false);
+    assert.equal(off.seen.length, 0, "no explanation is computed without the debug");
+    const on = await run(true);
+    assert.equal(on.seen.length, 1, "the explanation is delivered once with the debug on");
+    assert.deepEqual(on.ctx.profileContext, off.ctx.profileContext, "delivery is identical with and without the explanation");
+    const exps = on.seen[0] as ReturnType<typeof explainProfileSelection>;
+    const facts = computeProfileFacts(pool);
+    assert.equal(exps.length, facts.length, "one verdict per saved fact");
+    assert.deepEqual(exps, explainProfileSelection(facts, { userTexts: [c.turns[0]], nowMs: NOW }), "the verdicts come from the same inputs as the selection");
+    const sel = selectProfileContext(facts, { userTexts: [c.turns[0]], nowMs: NOW });
+    const deliveredTexts = [...sel.core, ...sel.relevant].map((i) => i.text);
+    assert.equal(exps.length, 1, "the fictional world has exactly one profile fact");
+    assert.equal(exps[0].slot, "residence:primary");
+    assert.equal(exps[0].delivered !== null, deliveredTexts.some((t) => t.includes("駅に近い部屋")), "the verdict agrees with the selection");
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("refusal notice: a refusal in this conversation reaches the prompt as a scope section; the status follows the will state", async () => {
