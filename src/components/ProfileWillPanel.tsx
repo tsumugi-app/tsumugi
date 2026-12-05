@@ -1,10 +1,17 @@
 "use client";
 
 /**
- * Personal Profile の前提と、本人の意思の管理（設定画面の1セクション）。
+ * Personal Profile の前提と、本人の意思の管理（設定の入口行から開く独立画面）。
  * - 現在の前提（本人が以前の会話で述べた事実）の一覧と、「個人の前提として使わない」（利用拒否）の登録。
  * - 意思記録の一覧と、解除（再許可）・記録自体の削除。
  * 利用拒否は前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
+ *
+ * 以前は設定画面の1セクションとして長いスクロールの中に埋め込まれていたが、前提・意思の記録が
+ * 増えるほど設定が下に伸び続けるため、独立した画面に分けた（UI修正 2026-12-04）。前提・意思の
+ * ロジック自体は従来どおりで、置き場所だけが変わっている。
+ * スクロール構造は SettingsPanel / ImportPanel と同じ（見出し行を固定し、本体を画面全幅の
+ * スクロール領域にする）。ApiKeySetupと同じく設定の上に重ねて表示され、閉じると設定へ戻る
+ * （開閉状態はChatScreen.tsx側が持ち、ここはonCloseを受け取るだけ）。
  */
 import { useCallback, useEffect, useState } from "react";
 import { getAllMemoryObjects } from "@/lib/db";
@@ -18,7 +25,7 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   retract: "撤回",
 };
 
-export function ProfileWillPanel() {
+export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -33,7 +40,7 @@ export function ProfileWillPanel() {
       setFacts(computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
       setRecords(will);
     } catch {
-      // 読めない場合は空のまま（設定画面自体は止めない）
+      // 読めない場合は空のまま（この画面自体は止めない）
     } finally {
       setLoaded(true);
     }
@@ -57,54 +64,67 @@ export function ProfileWillPanel() {
   const active = records.filter((r) => r.status === "active");
 
   return (
-    <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-      <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
-      <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-        前提は、以前の会話であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。
-        会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。完全に消すには、その会話の記録を削除してください。
-      </p>
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">前提と記憶の意思</p>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
+        >
+          閉じる
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+          <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+            前提は、以前の会話であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。
+            会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。完全に消すには、その会話の記録を削除してください。
+          </p>
 
-      {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
-      {facts.map((fact) => (
-        <div key={fact.slot} className="flex items-center justify-between gap-2">
-          <span className="text-sm text-stone-700 dark:text-stone-300">
-            {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
-          </span>
-          <button
-            className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-            onClick={() => void refuseUse(fact)}
-          >
-            個人の前提として使わない
-          </button>
-        </div>
-      ))}
-
-      {active.length > 0 && (
-        <div className="flex flex-col gap-2 pt-2">
-          <p className="text-xs text-stone-500 dark:text-stone-400">あなたの意思の記録</p>
-          {active.map((record) => (
-            <div key={record.id} className="flex items-center justify-between gap-2">
-              <span className="text-xs text-stone-600 dark:text-stone-300">
-                {KIND_LABEL[record.kind]}：{record.anchorTerms[0] ?? record.slot ?? ""}
+          {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
+          {facts.map((fact) => (
+            <div key={fact.slot} className="flex items-center justify-between gap-2">
+              <span className="text-sm text-stone-700 dark:text-stone-300">
+                {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
               </span>
-              <span className="flex shrink-0 gap-2">
-                <button
-                  className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                  onClick={() => void releaseProfileWillRecord(record.id).then(reload)}
-                >
-                  解除する
-                </button>
-                <button
-                  className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                  onClick={() => void removeProfileWillRecord(record.id).then(reload)}
-                >
-                  記録を消す
-                </button>
-              </span>
+              <button
+                className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                onClick={() => void refuseUse(fact)}
+              >
+                個人の前提として使わない
+              </button>
             </div>
           ))}
+
+          {active.length > 0 && (
+            <div className="flex flex-col gap-2 pt-2">
+              <p className="text-xs text-stone-500 dark:text-stone-400">あなたの意思の記録</p>
+              {active.map((record) => (
+                <div key={record.id} className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-stone-600 dark:text-stone-300">
+                    {KIND_LABEL[record.kind]}：{record.anchorTerms[0] ?? record.slot ?? ""}
+                  </span>
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                      onClick={() => void releaseProfileWillRecord(record.id).then(reload)}
+                    >
+                      解除する
+                    </button>
+                    <button
+                      className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                      onClick={() => void removeProfileWillRecord(record.id).then(reload)}
+                    >
+                      記録を消す
+                    </button>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
-      )}
-    </section>
+      </div>
+    </div>
   );
 }

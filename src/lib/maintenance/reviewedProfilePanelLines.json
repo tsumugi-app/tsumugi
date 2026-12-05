@@ -1,0 +1,15 @@
+{
+ "review": "Profile premise panel (owner approval 2026-12-04): the 「前提と記憶の意思」 section moved out of SettingsPanel's long scroll into its own overlay panel — ProfileWillPanel gained the panel shell (fixed header + full-width scroll body, same structure as SettingsPanel / ImportPanel) and Settings keeps only an entry row. ChatScreen only gains the ProfileWillPanel import, the open state, the Settings entry-row callback prop, and the overlay render above Settings (z-50, the ApiKeySetup pattern: Settings stays open underneath and closing the panel returns to it). Exact added lines of ChatScreen.tsx only (never a pattern); no Memory / Vault / Outbox / sync / AI change, and no premise / will logic change.",
+ "lines": [
+  "+",
+  "+)}",
+  "+/** 設定の「前提と記憶の意思」の入口から開くProfileWillPanel（前提・意思の管理画面）の開閉状態。ApiKeySetupと同じく設定の上に重ねて表示し、閉じると設定へ戻る。 */",
+  "+</div>",
+  "+<ProfileWillPanel onClose={() => setProfileWillOpen(false)} />",
+  "+<div className=\"fixed inset-0 z-50\">",
+  "+const [profileWillOpen, setProfileWillOpen] = useState(false);",
+  "+import { ProfileWillPanel } from \"./ProfileWillPanel\";",
+  "+onOpenProfileWill={() => setProfileWillOpen(true)}",
+  "+{profileWillOpen && ("
+ ]
+}
