@@ -128,6 +128,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Counts and reasons only (never a statement or quote); no behaviour change. Exact added / removed lines only (never a pattern)
   const profileObservabilityLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfileObservabilityLines.json"), "utf8")).lines);
   const profileObservability = (l: string) => profileObservabilityLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Issue #70 detailed-management panel, owner approval 2026-12-04): the ChatScreen plumbing for the
+  // 「詳細な管理」panel (open state, overlay, moved restore / local-only props), the conflictResult lift with its
+  // result timestamps, and the paired autoRepairOutcomeAt / vaultStatusCheckedAt updates. Display wiring only —
+  // no write path changes. Exact added / removed lines only (never a pattern)
+  const vaultManagementPanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultManagementPanelLines.json"), "utf8")).lines);
+  const vaultManagementPanel = (l: string) => vaultManagementPanelLines.has(l[0] + l.slice(1).trim());
   const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l));
   // Reviewed (Profile drop-reason observability, Codex fix round on PR #83): the capture route may pass the server gate's existing
   // aggregate profileStats (counts and drop reasons only) through the opt-in captureDebug payload, so server-side gate rejections
@@ -215,6 +221,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const navigationUi = (l: string) => navigationUiLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profileObservability(chatDiff[i])) chatDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (the debug-only selection explanation plumbing)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
@@ -230,6 +237,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of ChatScreen.tsx only (never a pattern); no Memory / Vault / Outbox / sync / AI change
   const uiScrollHomeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedUiScrollHomeLines.json"), "utf8")).lines);
   const uiScrollHome = (l: string) => uiScrollHomeLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (profile premise panel, owner approval 2026-12-04): the 「前提と記憶の意思」 section moved out of SettingsPanel into its own
+  // overlay panel; ChatScreen only gains the import, the open state, the Settings callback prop and the overlay render. Exact added lines only (never a pattern)
+  const profilePanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePanelLines.json"), "utf8")).lines);
+  const profilePanel = (l: string) => profilePanelLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePanel(chatDiff[i])) chatDiff.splice(i, 1); // profilePanel-reviewed lines are pre-approved
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
@@ -345,7 +357,10 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
  *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
  *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
- *   maintenance gate/window machinery), a separate subsystem from the save queue.
+ *   maintenance gate/window machinery), a separate subsystem from the save queue; since the Issue #69
+ *   residual-risk-3 fix, their execution entries pass the same common gate — executeRestore refuses before
+ *   planning, and the sync body shared by executeSync / executeSyncLocked refuses at its top, while any
+ *   detached tail is in flight (never waits).
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */

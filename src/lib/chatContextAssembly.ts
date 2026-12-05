@@ -13,7 +13,7 @@ import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, t
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
-import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "./profileWill";
+import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
 import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "./person";
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
@@ -82,6 +82,8 @@ export interface AssembledChatContext {
   memoryAnalyticsContext: MemoryAnalyticsContext | null;
   memoryTimelineContext: SynthesisThemeContext[];
   personGraphContext: PersonContext[];
+  /** この会話で保存拒否が検出されたときだけ：応答が保証範囲を超えて約束しないための見込み（検出されなければキー自体が無い） */
+  refusalNotice?: RefusalNotice;
   /** 診断のときだけ：Retrieval が Reflection をどう扱ったか */
   reflectionTrace: ReflectionTrace | null;
   /** 診断のときだけ：由来を探すための Memory 一覧（診断でなければ空） */
@@ -153,6 +155,8 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   // Personal Profile v1：同じMemory一覧から、派生ビュー（ProfileFact）を計算し、今回の話題に関連する少量だけを選ぶ
   // （追加のAPI呼び出し・保存は無い。失敗しても会話送信をブロックしない）。
   let profileContext: ProfileContext | null = null;
+  // この会話で本人が保存拒否を示した場合の、応答時点での見込み（検出はコードのみ・追加の読み込みは無い）。
+  let refusalNotice: RefusalNotice | null = null;
   // Topic / Current State v1 + Person View Context Assembly：Person Memoryは今まで
   // 保存されるだけでChat Contextへ一切接続されていなかった。ここで初めて接続する。
   // どちらも追加のAPI呼び出し・保存は無い（computePersonViews()/computeTopicTimelines()は
@@ -195,6 +199,9 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       // 意思記録が読み取れない場合は「記録なし」と取り違えず、このターンは前提自体を出さない
       // （拒否されていた前提が読み取り失敗で復活しないようにする fail-closed）。
       const willRecords = sources.loadProfileWill ? await sources.loadProfileWill().catch(() => null) : [];
+      // 拒否への応答が、製品の実際の保証範囲を超えて約束しないように：検出と見込みを生成層へ渡す。
+      // 意思の読み取り手段が無い、または読み取れなかった場合は「記録を約束できない」側に倒す。
+      refusalNotice = detectRefusalNotice(input.turns, sources.loadProfileWill !== undefined && willRecords !== null);
       if (willRecords === null) {
         console.error("Profile will records could not be read; profile premises are withheld for this turn");
       } else {
@@ -276,6 +283,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     recentConversation,
     topicContext,
     profileContext,
+    ...(refusalNotice ? { refusalNotice } : {}),
     personViewContext,
     topicTimelineContext,
     explicitSearchContext,
@@ -297,6 +305,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.recentConversation ? { recentConversation: ctx.recentConversation } : {}),
     ...(ctx.topicContext ? { topicContext: ctx.topicContext } : {}),
     ...(ctx.profileContext ? { profile: ctx.profileContext } : {}),
+    ...(ctx.refusalNotice ? { refusalNotice: ctx.refusalNotice } : {}),
     ...(ctx.personViewContext ? { personView: ctx.personViewContext } : {}),
     ...(ctx.topicTimelineContext ? { topicTimeline: ctx.topicTimelineContext } : {}),
     ...(ctx.explicitSearchContext ? { explicitSearch: ctx.explicitSearchContext } : {}),

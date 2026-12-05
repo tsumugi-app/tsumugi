@@ -134,7 +134,7 @@ import {
 import { runProductionBootstrapOnce, driveOutboxReconcileInSession } from "@/lib/productionBootstrap";
 import { recoveryDoneLooksLikeSuccess } from "@/lib/vaultRecoveryUiText";
 import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserView";
-import { resolveConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
+import { conflictOutcomeText, resolveConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
 import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
 import { APP_BUILD_ID, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
@@ -178,7 +178,9 @@ import { logStartupCatchupEnd, logStartupCatchupStart, logTimingEvent, markBootP
 import { appendExplicitSearchAcceptanceNote, appendMemoryAnalyticsAcceptanceNote, logConversationDebug } from "@/lib/conversationDebugLog";
 import ApiKeySetup from "./ApiKeySetup";
 import SettingsPanel from "./SettingsPanel";
+import { VaultManagementPanel } from "./VaultManagementPanel";
 import ImportPanel from "./ImportPanel";
+import { ProfileWillPanel } from "./ProfileWillPanel";
 // TEMP-TEST：20〜40秒の異常遅延の原因切り分け用診断パネル。`?debugLog=1`以外では何も描画しない。
 import DebugTimingPanel from "./DebugTimingPanel";
 // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用診断パネル。
@@ -717,6 +719,12 @@ export default function ChatScreen() {
   const [vaultFlushing, setVaultFlushing] = useState(false);
   const [vaultStatusCheck, setVaultStatusCheck] = useState<VaultStatusCheckUi>({ kind: "idle" });
   /**
+   * 最後に完了した保存先の再チェック（「確認する」・「更新する」等の完了）の時刻（Issue #70）。
+   * 実行結果（修復・競合解決）の通常画面表示は、この時刻より前に生じた結果だけに限る
+   * （再チェック完了後は通常画面に出さず、詳細な管理パネルでセッション中見られる）。
+   */
+  const [vaultStatusCheckedAt, setVaultStatusCheckedAt] = useState<number | null>(null);
+  /**
    * UX調査対応（HOLD原因の区別）：background/startup flushが
    * `VaultRecordNeedsResyncError`（Tsumugi自身のVault書き込みを安全上保留して
    * いる状態——外部で見つかった変更ではない）を1件でも検出した場合、原因別の
@@ -835,8 +843,12 @@ export default function ChatScreen() {
   const [apiKeySetupProvider, setApiKeySetupProvider] = useState<SupportedChatProvider | null>(null);
   /** 通常時は`Gemini ・ test ・ ⚙`の1行のみ表示し、⚙で開閉するSettingsPanelの開閉状態。 */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 「詳細な管理」パネル（Issue #70）の開閉状態。設定の上に重なって開き、閉じると設定に戻る。 */
+  const [vaultManagementOpen, setVaultManagementOpen] = useState(false);
   /** 入力欄の＋ボタンで開閉するImportPanelの開閉状態。 */
   const [importOpen, setImportOpen] = useState(false);
+  /** 設定の「前提と記憶の意思」の入口から開くProfileWillPanel（前提・意思の管理画面）の開閉状態。ApiKeySetupと同じく設定の上に重ねて表示し、閉じると設定へ戻る。 */
+  const [profileWillOpen, setProfileWillOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
   /**
@@ -901,6 +913,13 @@ export default function ChatScreen() {
   /** 直近の確定した（または保存中で未確定の）整合性確認の結果。種類・件数・理由の表示と、「修復する」の対象に使う。 */
   const [consistencyReport, setConsistencyReport] = useState<ConsistencyReport | null>(null);
   const [autoRepairOutcome, setAutoRepairOutcome] = useState<AutoRepairOutcome | null>(null);
+  /** `autoRepairOutcome`が生じた時刻（結果と常に対で設定・消去する。Issue #70の表示条件用）。 */
+  const [autoRepairOutcomeAt, setAutoRepairOutcomeAt] = useState<number | null>(null);
+  /**
+   * 直前の競合解決の結果テキストと、その結果が生じた時刻（Issue #70でSettingsPanelから引き上げ）。
+   * ChatScreenで保持することで、設定を閉じても詳細な管理パネルでセッション中見られる。
+   */
+  const [conflictResult, setConflictResult] = useState<{ text: string; at: number } | null>(null);
   /** 保存待ち・未確定のときに自動で確認し直した回数（有限回）。 */
   const recoveryRecheckCountRef = useRef(0);
   /** 新保存基盤 Phase 3-8：Save Foundation Bootstrapを起動のたびに1回だけ呼ぶためのガード。 */
@@ -1564,11 +1583,14 @@ export default function ChatScreen() {
     setRecoveryChecking(false);
     setConsistencyReport(null);
     setAutoRepairOutcome(null);
+    setAutoRepairOutcomeAt(null);
+    setConflictResult(null);
     recoveryRecheckCountRef.current = 0;
     setLegacyHeldCleanupStatus({ kind: "idle" });
     setVaultMeasure(null);
     setVaultHoldMeasure({ measured: false, count: 0 });
     setVaultStatusCheck({ kind: "idle" });
+    setVaultStatusCheckedAt(null);
     setTopPrompt(null);
     setTopPromptInput("");
     setHistoryInitialMemoryId(undefined);
@@ -4098,6 +4120,17 @@ export default function ChatScreen() {
   }
 
   /**
+   * 競合解決の実行と、その結果テキストの保持（Issue #70でSettingsPanelから引き上げ）。
+   * 結果はここで保持し、通常の設定画面（再チェック完了までの一時表示）と
+   * 詳細な管理パネル（セッション中）の両方へ渡す。
+   */
+  const resolveConflictAndShow = async (snapshot: ConflictSnapshot, choice: ConflictChoice): Promise<ConflictOutcome> => {
+    const outcome = await handleResolveConflict(snapshot, choice);
+    setConflictResult({ text: conflictOutcomeText(outcome), at: Date.now() });
+    return outcome;
+  };
+
+  /**
    * 端末と保存先で内容が異なる記録の、ユーザーの選択の実行（vaultConflictResolution.ts）。表示はもう一度確認した結果だけに基づく。
    */
   async function handleResolveConflict(snapshot: ConflictSnapshot, choice: ConflictChoice): Promise<ConflictOutcome> {
@@ -4110,6 +4143,7 @@ export default function ChatScreen() {
     vaultOperationLockRef.current = true;
     const endTask = beginMemoryTask();
     setAutoRepairOutcome(null);
+    setAutoRepairOutcomeAt(null);
     // 前の解決の後に始めた保存（別の経路で管理情報を更新する）を、この解決の確認に重ねない
     await abortBackgroundFlushAndWait(VAULT_SWITCH_SETTLE_TIMEOUT_MS);
     try {
@@ -4196,6 +4230,7 @@ export default function ChatScreen() {
     vaultOperationLockRef.current = true;
     const endTask = beginMemoryTask();
     setAutoRepairOutcome(null);
+    setAutoRepairOutcomeAt(null);
     setRecoveryStatus({ kind: "executing" });
     try {
       const outcome = await runProductionVaultAutoRepair({
@@ -4206,6 +4241,7 @@ export default function ChatScreen() {
       });
       if (generation !== vaultGenerationRef.current) return;
       setAutoRepairOutcome(outcome);
+      setAutoRepairOutcomeAt(Date.now());
       if (outcome.after) setConsistencyReport(outcome.after);
       setRecoveryStatus(outcome.after?.state === "clean" ? { kind: "clean" } : { kind: "idle" });
       if (outcome.kind === "ran") {
@@ -4424,6 +4460,7 @@ export default function ChatScreen() {
         return;
       }
       setVaultStatusCheck({ kind: "ready", findings, generation, note: null });
+      setVaultStatusCheckedAt(Date.now());
       // 確認のために中断したflushの残り（通常の保存の未反映分）を再開する。
       flushPendingToVaultInBackground(vaultHandle);
       // 反映できる変更があるときは、ここで「違い」と言わない（「更新する」の後に確かめる）
@@ -4472,6 +4509,7 @@ export default function ChatScreen() {
         return;
       }
       setVaultStatusCheck({ kind: "ready", findings, generation, note: outcome.steps.filter((step) => !step.ok) });
+      setVaultStatusCheckedAt(Date.now());
       flushPendingToVaultInBackground(vaultHandle);
       recheckConsistencyAfterSaves(vaultHandle, generation);
     } catch (error) {
@@ -6895,6 +6933,7 @@ export default function ChatScreen() {
             }}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
+            onOpenProfileWill={() => setProfileWillOpen(true)}
             onSelectChatProvider={handleSelectChatProvider}
             onConnectVault={() => void handleConnectVault()}
             onReauthorizeVault={() => void handleReauthorizeVault()}
@@ -6916,16 +6955,9 @@ export default function ChatScreen() {
             onConfirmVaultLightCheck={() => void handleConfirmVaultLightCheck()}
             onApplyVaultLightCheck={() => void handleApplyVaultLightCheck()}
             onRetryVaultLightCheck={() => handleRetryVaultLightCheck()}
-            vaultRestoreStatus={vaultRestoreStatus}
-            onRunVaultRestoreDryRun={() => void handleRunVaultRestoreDryRun()}
-            onExecuteVaultRestore={() => void handleExecuteVaultRestore()}
             legacyCleanupStatus={legacyCleanupStatus}
             onRunLegacyCleanupDryRun={() => void handleRunLegacyCleanupDryRun()}
             onExecuteLegacyCleanup={() => void handleExecuteLegacyCleanup()}
-            localOnlyStatus={localOnlyStatus}
-            onRunLocalOnlyDryRun={() => void handleRunLocalOnlyDryRun()}
-            onToggleLocalOnlyExcluded={(key) => handleToggleLocalOnlyExcluded(key)}
-            onExecuteAppendLocal={() => void handleExecuteAppendLocal()}
             vaultStatusView={vaultStatusView}
             vaultStatusCheck={vaultStatusCheck}
             onCheckVaultStatus={() => void handleCheckVaultStatus()}
@@ -6947,12 +6979,43 @@ export default function ChatScreen() {
             onUserRepair={() => void handleUserRepair()}
             conflictRefs={conflictRefsOf(consistencyReport)}
             activeConversationId={conversation.id}
-            onResolveConflict={handleResolveConflict}
+            onResolveConflict={resolveConflictAndShow}
+            onOpenVaultManagement={() => setVaultManagementOpen(true)}
+            conflictResult={conflictResult}
             autoRepairOutcome={autoRepairOutcome}
+            autoRepairOutcomeAt={autoRepairOutcomeAt}
+            vaultStatusCheckedAt={vaultStatusCheckedAt}
             onRecheckRecovery={handleRecheckRecovery}
             legacyHeldCleanupStatus={legacyHeldCleanupStatus}
             onRunLegacyHeldCleanup={() => void handleRunLegacyHeldCleanup()}
             vaultHoldReasons={vaultHoldReasons}
+          />
+        </div>
+      )}
+
+      {vaultManagementOpen && vaultHandle && (
+        <div className="fixed inset-0 z-50">
+          <VaultManagementPanel
+            onClose={() => setVaultManagementOpen(false)}
+            vaultStatus={vaultStatus}
+            vaultHandle={vaultHandle}
+            vaultBackend={vaultBackend}
+            vaultActionsDisabled={
+              isVaultSwitching ||
+              crossTabStale ||
+              appOutdated ||
+              vaultLightCheckStatus.kind === "classifying" ||
+              vaultLightCheckStatus.kind === "applying"
+            }
+            vaultRestoreStatus={vaultRestoreStatus}
+            onRunVaultRestoreDryRun={() => void handleRunVaultRestoreDryRun()}
+            onExecuteVaultRestore={() => void handleExecuteVaultRestore()}
+            localOnlyStatus={localOnlyStatus}
+            onRunLocalOnlyDryRun={() => void handleRunLocalOnlyDryRun()}
+            onToggleLocalOnlyExcluded={(key) => handleToggleLocalOnlyExcluded(key)}
+            onExecuteAppendLocal={() => void handleExecuteAppendLocal()}
+            autoRepairOutcome={autoRepairOutcome}
+            conflictResult={conflictResult}
           />
         </div>
       )}
@@ -6995,6 +7058,12 @@ export default function ChatScreen() {
               if (savedProvider === "openai") handleSelectChatProvider("openai");
             }}
           />
+        </div>
+      )}
+
+      {profileWillOpen && (
+        <div className="fixed inset-0 z-50">
+          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} />
         </div>
       )}
       <DebugTimingPanel />
