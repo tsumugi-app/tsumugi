@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, type ProfileClaimCandidate } from "./profile";
+import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, explainProfileSelection, type ProfileClaimCandidate, type ProfileFact } from "./profile";
 import { syncProfileWillWithVault } from "./profileWillDevice";
 import type { MemoryObject, ProfileClaim } from "./types";
 
@@ -722,6 +722,146 @@ test("P2-8: 拒否の記録には、拒否された事実の文そのものを�
   // 値と slot だけでも、後日の同じ事実の抽出は止められる
   const state = addWillRecord(emptyProfileWillState(), inputs[0], { newId: () => "w-anchor", now: "2026-11-30T00:00:00.000Z" }).state;
   assert.equal(draftBlockedByWill(state.records, { slot: "residence:primary", category: "residence", statement: "東京に住んでいる" }), true);
+});
+
+// ---- 選択の説明（デバッグ専用）：選択結果との一致と、落ち理由の内訳 ----
+
+function fact(partial: Partial<ProfileFact> & { slot: string; statement: string }): ProfileFact {
+  return {
+    category: "residence", status: "current", contested: false, pendingCount: 0, evidence: [],
+    distinctConversations: 1, firstStatedAt: "2026-11-01T10:00:00.000Z", lastStatedAt: "2026-11-20T10:00:00.000Z",
+    hasExplicitChange: false, ...partial,
+  } as ProfileFact;
+}
+/** selectProfileContext がその事実について作る item の text（current は statement、planned は itemOf と同じ形） */
+function expectedItemText(f: ProfileFact): string {
+  return f.status === "planned" ? `予定：${f.statement}` : f.statement;
+}
+function assertAgreement(facts: ProfileFact[], userTexts: string[], nowMs: number) {
+  const sel = selectProfileContext(facts, { userTexts, nowMs });
+  const exps = explainProfileSelection(facts, { userTexts, nowMs });
+  assert.equal(exps.length, facts.length, "説明は事実の件数と一致する");
+  // 配送された item の集合（同じ文の事実が複数ありうるため、件数まで含めて比べる）
+  const multiset = (keys: string[]) => {
+    const m = new Map<string, number>();
+    for (const k of keys) m.set(k, (m.get(k) ?? 0) + 1);
+    return m;
+  };
+  // planned の item には期限の注記が付きうる（itemOf）。注記は付属情報なので、突き合わせでは取り除く
+  const keyOf = (category: string, text: string) => `${category}\n${text.replace(/（期限の目安：\d{4}年\d{1,2}月）$/, "")}`;
+  assert.deepEqual(
+    multiset(exps.filter((e) => e.delivered === "core").map((e) => keyOf(e.category, expectedItemText(facts[exps.indexOf(e)])))),
+    multiset(sel.core.map((i) => keyOf(i.category, i.text))),
+    "core に配送された集合が選択と一致する"
+  );
+  assert.deepEqual(
+    multiset(exps.filter((e) => e.delivered === "relevant").map((e) => keyOf(e.category, expectedItemText(facts[exps.indexOf(e)])))),
+    multiset(sel.relevant.map((i) => keyOf(i.category, i.text))),
+    "relevant に配送された集合が選択と一致する"
+  );
+  for (const [i, f] of facts.entries()) {
+    const e = exps[i];
+    assert.equal(e.slot, f.slot);
+    assert.equal(e.category, f.category);
+    assert.equal(e.status, f.status);
+    // 説明に本文は含まれない（slot・カテゴリ・状態・判定・理由・実測値だけ）
+    assert.deepEqual(Object.keys(e).sort(), ["category", "coreCandidate", "delivered", "dropReason", "lex", "slot", "status", "trigger"].filter((k) => k !== "dropReason" || e.dropReason !== undefined).sort());
+    if (e.delivered === null) assert.ok(e.dropReason !== undefined, `落ちた理由がある: ${f.slot}`);
+  }
+}
+
+test("説明：C3' の fixture で選択と一致する（配偶者は core、家族は relevant）", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [occClaim("製造業で品質管理の仕事をしている", "2026-09-01T20:00:00.000Z", "convA")]),
+    mem("m2", [occClaim("製造業で品質管理の仕事をしている", "2026-10-01T20:00:00.000Z", "convB")]),
+    mem("m3", [hhClaim("household:partner", "妻がいる", "2026-11-20T10:00:00.000Z", "convC")]),
+    mem("m4", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-11-20T10:00:00.000Z", "convC")]),
+  ]);
+  assertAgreement(facts, ["今日は夕飯どうしようかな。"], NOW);
+  assertAgreement(facts, ["家族のことで相談したい。"], NOW);
+  const exps = explainProfileSelection(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
+  assert.equal(exps.find((e) => e.slot === "household:partner")?.delivered, "core");
+});
+
+test("説明：落ち理由の内訳（係争中・変化の抑制・過去・鮮度・相対表現・一致なし）", () => {
+  const nowMs = NOW;
+  const contested = fact({ slot: "residence:primary", statement: "名古屋に住んでいる", contested: true });
+  assert.equal(explainProfileSelection([contested], { userTexts: ["近所の話"], nowMs })[0].dropReason, "contested");
+  const residence = fact({ slot: "residence:primary", statement: "名古屋に住んでいる" });
+  assert.equal(explainProfileSelection([residence], { userTexts: ["名古屋に引っ越したんだ"], nowMs })[0].dropReason, "change-suppressed");
+  const former = fact({ slot: "residence:primary", statement: "東京に住んでいた", status: "former" });
+  assert.equal(explainProfileSelection([former], { userTexts: ["近所の話"], nowMs })[0].dropReason, "status-ineligible");
+  const stalePlan = fact({ slot: "goal:資格", category: "goal", statement: "情報処理の資格を取得する", status: "planned", lastStatedAt: "2026-01-01T10:00:00.000Z" });
+  assert.equal(explainProfileSelection([stalePlan], { userTexts: ["資格の話"], nowMs })[0].dropReason, "stale-plan");
+  const relativePlan = fact({ slot: "project:英会話", category: "project", statement: "来月から英会話を始める", status: "planned" });
+  assert.equal(explainProfileSelection([relativePlan], { userTexts: ["英会話の話"], nowMs })[0].dropReason, "planned-relative");
+  const noMatch = explainProfileSelection([residence], { userTexts: ["今日は夕飯どうしようかな。"], nowMs })[0];
+  assert.equal(noMatch.dropReason, "no-match");
+  assert.equal(noMatch.trigger, false);
+  assert.ok(noMatch.lex < 0.34, `実測の一致率が記録される: ${noMatch.lex}`);
+});
+
+test("説明：core と relevant の上限で落ちた事実は cap-overflow になる", () => {
+  const mk = (slot: string, statement: string, extra: Partial<ProfileFact> = {}) => fact({
+    slot, statement, category: "household", distinctConversations: 2, ...extra,
+  });
+  const facts = [
+    mk("household:partner", "妻がいる"),
+    mk("household:child", "子どもがいる"),
+    mk("household:parent", "父がいる"),
+    mk("household:sibling", "兄がいる"),
+    mk("household:pet", "猫を飼っている"),
+    mk("household:other:家族", "仙台に家族がいる", { distinctConversations: 1, lastStatedAt: "2026-01-01T10:00:00.000Z" }),
+    mk("household:other:親戚", "親戚が近くに住んでいる", { distinctConversations: 1, lastStatedAt: "2026-03-01T10:00:00.000Z" }),
+  ];
+  const userTexts = ["家族のことで相談したい。"];
+  assertAgreement(facts, userTexts, NOW);
+  const exps = explainProfileSelection(facts, { userTexts, nowMs: NOW });
+  // core は3件まで。残りは relevant の枠（合計6件まで）でも全ては入らず、最も弱い1件が上限で落ちる
+  assert.equal(exps.filter((e) => e.delivered === "core").length, 3);
+  assert.equal(exps.filter((e) => e.delivered !== null).length, 6);
+  assert.equal(exps.find((e) => e.slot === "household:other:親戚")?.dropReason, "cap-overflow");
+});
+
+test("説明：選択との一致を、生成した事実と発言の組み合わせで広く確かめる", () => {
+  // 決定的な疑似乱数（再現可能にするため固定シード）
+  let seed = 20261204;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rnd() * arr.length)];
+  const categories = ["household", "occupation", "residence", "project", "goal", "preference"] as const;
+  const statements: Record<string, string[]> = {
+    household: ["妻がいる", "子どもがいる", "父と同居している", "猫を飼っている"],
+    occupation: ["製造業で品質管理の仕事をしている", "病院で看護師として勤務している"],
+    residence: ["名古屋に住んでいる", "駅前に住んでいる"],
+    project: ["マラソン練習を継続している", "英会話を勉強している"],
+    goal: ["情報処理の資格を取得する", "来年の春までに情報処理の資格を取得する"],
+    preference: ["コーヒーが好きだ", "辛い食べ物が苦手だ"],
+  };
+  const slots: Record<string, string[]> = {
+    household: ["household:partner", "household:child", "household:parent", "household:pet", "household:other:家族"],
+    occupation: ["occupation:primary"], residence: ["residence:primary"],
+    project: ["project:マラソン", "project:英会話"], goal: ["goal:資格", "goal:起業"], preference: ["preference:コーヒー", "preference:辛い食べ物"],
+  };
+  const texts = ["今日は夕飯どうしようかな。", "家族のことで相談したい。", "仕事が忙しくてさ。", "名古屋に引っ越したんだ。", "資格の勉強、進んでいる？", "近所にもだいぶ慣れてきたよ。", "コーヒーでも飲もうか。", "猫の様子が気になる。"];
+  for (let trial = 0; trial < 200; trial += 1) {
+    const n = 1 + Math.floor(rnd() * 6);
+    const facts: ProfileFact[] = [];
+    const usedSlots = new Set<string>();
+    for (let i = 0; i < n; i += 1) {
+      const category = pick(categories);
+      const slot = pick(slots[category]);
+      if (usedSlots.has(slot)) continue;
+      usedSlots.add(slot);
+      const status = pick(["current", "current", "current", "planned", "former", "superseded"] as const);
+      facts.push(fact({
+        slot, category, statement: pick(statements[category]), status,
+        contested: rnd() < 0.2, distinctConversations: 1 + Math.floor(rnd() * 3),
+        hasExplicitChange: rnd() < 0.2,
+        lastStatedAt: new Date(NOW - Math.floor(rnd() * 200) * 86400000).toISOString(),
+      }));
+    }
+    assertAgreement(facts, [pick(texts), pick(texts)], NOW);
+  }
 });
 
 // ---- 拒否への応答の正確さ：応答時点の検出（Capture と同じマーカー・同じ単独解決） ----

@@ -1290,6 +1290,152 @@ export function selectProfileContext(facts: ProfileFact[], input: { userTexts: s
   return { core, relevant };
 }
 
+/** 選択で落ちた理由（デバッグ専用の説明にだけ使う。選択そのものの判定には使わない）。 */
+export type ProfileSelectionDropReason =
+  | "change-suppressed"
+  | "contested"
+  | "status-ineligible"
+  | "stale-plan"
+  | "planned-relative"
+  | "no-match"
+  | "cap-overflow";
+
+/**
+ * 事実ごとの選択の説明（デバッグ専用）。本文（statement・quote）は含めない：
+ * slot・カテゴリ・状態・判定・理由・実測値だけを返す（個人情報の複製を増やさないため）。
+ */
+export interface ProfileFactExplanation {
+  slot: string;
+  category: ProfileCategory;
+  status: ProfileStatus;
+  /** 実際に配送された経路（selectProfileContext の結果と一致する）。落ちた場合は null */
+  delivered: "core" | "relevant" | null;
+  /** 落ちた理由（delivered が null のときだけ付く） */
+  dropReason?: ProfileSelectionDropReason;
+  /** core 候補の条件（カテゴリと根拠）を満たしていたか */
+  coreCandidate: boolean;
+  /** relevant のトリガー語が、この事実のカテゴリに一致したか */
+  trigger: boolean;
+  /** relevant の語彙一致率の実測値（0〜1。selectProfileContext と同じ計算） */
+  lex: number;
+}
+
+/**
+ * selectProfileContext と同じ入力から、事実ごとに「届いたか／なぜ落ちたか」を返す純粋関数（デバッグ専用）。
+ * 選択関数そのものは変更せず、同じ部品（TRIGGERS・fractionInText・isStalePlan・itemOf・上限）を使って
+ * 同じ手順をなぞる。選択結果とは一切連動しない（通常時の計算・配送・保存には影響しない）。
+ * 呼び出しは診断（?debugLog=1）のときだけに限ること。
+ */
+export function explainProfileSelection(facts: ProfileFact[], input: { userTexts: string[]; nowMs?: number }): ProfileFactExplanation[] {
+  const L = PROFILE_CONTEXT_LIMITS;
+  const nowMs = input.nowMs ?? Date.now();
+  const texts = input.userTexts.map((t) => t.normalize("NFKC")).filter((t) => t.length > 0);
+  const current = texts[0] ?? "";
+
+  // selectProfileContext と同じ：今回の発言が項目自体の変更を述べている category は注入しない
+  const suppressed = new Set(Object.entries(CHANGE_MARKERS).filter(([, re]) => re.test(current)).map(([category]) => category));
+
+  // 適格性の判定（selectProfileContext の eligible フィルタと同じ条件を、理由つきでなぞる）
+  const ineligible = new Map<ProfileFact, ProfileSelectionDropReason>();
+  for (const f of facts) {
+    if (suppressed.has(f.category)) {
+      ineligible.set(f, "change-suppressed");
+    } else if (f.status === "current") {
+      if (f.contested) ineligible.set(f, "contested");
+    } else if (f.status === "planned") {
+      if (isStalePlan(f, nowMs)) ineligible.set(f, "stale-plan");
+      else if (!GOAL_DEADLINE_PATTERN.test(f.statement.normalize("NFKC")) && RELATIVE_WORD_FOR_PLANNED.test(f.statement.normalize("NFKC"))) ineligible.set(f, "planned-relative");
+    } else {
+      ineligible.set(f, "status-ineligible");
+    }
+  }
+  const eligible = facts.filter((f) => !ineligible.has(f));
+
+  const isCoreCandidate = (f: ProfileFact) =>
+    f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && NAMED_HOUSEHOLD_SLOTS.has(f.slot)));
+
+  // core（selectProfileContext と同じ並び・上限）
+  const coreCandidates = eligible
+    .filter(isCoreCandidate)
+    .sort((a, b) => {
+      const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + (RELATION_ORDER[f.slot] ?? 9);
+      return rank(a) - rank(b) || Date.parse(b.lastStatedAt) - Date.parse(a.lastStatedAt);
+    });
+  const deliveredCore = new Set<ProfileFact>();
+  const coreSlots = new Set<string>();
+  let coreCount = 0;
+  let coreChars = 0;
+  for (const f of coreCandidates) {
+    if (coreCount >= L.coreMaxItems) break;
+    const item = itemOf(f);
+    if (coreChars + item.text.length > L.coreMaxChars) continue;
+    deliveredCore.add(f);
+    coreSlots.add(f.slot);
+    coreCount += 1;
+    coreChars += item.text.length;
+  }
+
+  // relevant（selectProfileContext と同じスコア・閾値・上限）
+  const triggered = new Set<string>();
+  texts.forEach((t, i) => {
+    if (i > 2) return;
+    for (const trig of TRIGGERS) if (trig.pattern.test(t)) trig.categories.forEach((c) => triggered.add(c));
+  });
+  const scoredAll = eligible.map((f) => {
+    const factText = normalizeKey(`${f.statement}${f.value ?? ""}`);
+    let lex = 0;
+    texts.slice(0, 3).forEach((t, i) => {
+      lex = Math.max(lex, fractionInText(factText, normalizeKey(t)) * (i === 0 ? 1 : 0.5));
+    });
+    const trigger = triggered.has(f.category);
+    const recency = nowMs - Date.parse(f.lastStatedAt) < 60 * 86400000 ? 0.5 : 0;
+    const score = (trigger ? 2 : 0) + lex * 3 + Math.min(f.distinctConversations, 2) * 0.5 + recency - (f.status === "planned" ? 0.5 : 0);
+    return { f, trigger, lex, score };
+  });
+  const lexOf = new Map(scoredAll.map((s) => [s.f, s.lex]));
+  const triggerOf = new Map(scoredAll.map((s) => [s.f, s.trigger]));
+  const scored = scoredAll
+    .filter((s) => !coreSlots.has(s.f.slot))
+    .filter((s) => s.trigger || s.lex >= 0.34)
+    .sort((a, b) => b.score - a.score || Date.parse(b.f.lastStatedAt) - Date.parse(a.f.lastStatedAt));
+  const passedFilter = new Set(scored.map((s) => s.f));
+  const deliveredRelevant = new Set<ProfileFact>();
+  const maxRelevantItems = Math.min(L.relevantMaxItems, L.totalMaxItems - coreCount);
+  const maxRelevantChars = Math.min(L.relevantMaxChars, L.totalMaxChars - coreChars);
+  let relevantCount = 0;
+  let relevantChars = 0;
+  const usedSlots = new Set<string>();
+  for (const s of scored) {
+    if (relevantCount >= maxRelevantItems) break;
+    if (usedSlots.has(`${s.f.slot}:${s.f.status}`)) continue;
+    const item = itemOf(s.f);
+    if (relevantChars + item.text.length > maxRelevantChars) continue;
+    deliveredRelevant.add(s.f);
+    usedSlots.add(`${s.f.slot}:${s.f.status}`);
+    relevantCount += 1;
+    relevantChars += item.text.length;
+  }
+
+  return facts.map((f) => {
+    const base: ProfileFactExplanation = {
+      slot: f.slot,
+      category: f.category,
+      status: f.status,
+      delivered: null,
+      coreCandidate: isCoreCandidate(f),
+      trigger: triggerOf.get(f) ?? triggered.has(f.category),
+      lex: lexOf.get(f) ?? 0,
+    };
+    const reason = ineligible.get(f);
+    if (reason) return { ...base, dropReason: reason };
+    if (deliveredCore.has(f)) return { ...base, delivered: "core" };
+    if (deliveredRelevant.has(f)) return { ...base, delivered: "relevant" };
+    // core で同じ slot が届いた事実（slot 単位で relevant から外れる）も、上限で落ちたものとして扱う
+    if (passedFilter.has(f) || coreSlots.has(f.slot)) return { ...base, dropReason: "cap-overflow" };
+    return { ...base, dropReason: "no-match" };
+  });
+}
+
 /** /api/chatが受け取るProfileを、上限内に収まる形へ整える（クライアントが上限を超えて送っても、サーバー側で守る）。 */
 export function sanitizeProfileContext(raw: unknown): ProfileContext {
   const L = PROFILE_CONTEXT_LIMITS;

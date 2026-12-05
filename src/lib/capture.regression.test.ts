@@ -519,6 +519,125 @@ test("Capture Debug: parse failure is observable, with no raw model response or 
   });
 });
 
+test("Capture Debug: Profile section aggregates the gate's drop reasons and counts will-blocks separately", async () => {
+  const turns = [
+    user("妻が心配するから、夕飯は家で食べることが多いんだ。"),
+    ai("そうなんですね"),
+    user("名古屋に住んでいる。"),
+    user("うつで通院している。"),
+  ];
+  const claim = (o: Json): Json => ({ tense: "current", change: "none", stated: "explicit", ...o });
+  const canned = [{
+    ...BASE, summary: "前提の候補", content: "前提の候補を含む記録", keywords: ["前提"], topicDecision: "uncertain",
+    profileClaims: [
+      claim({ category: "household", relation: "partner", statement: "妻がいる", quote: "妻が心配するから" }),
+      claim({ category: "residence", statement: "名古屋に住んでいる", value: "名古屋", quote: "名古屋に住んでいる" }),
+      claim({ category: "occupation", statement: "会社員として勤務している", value: "会社員", quote: "うつで通院している" }),
+      claim({ category: "residence", statement: "岐阜に住んでいる", value: "岐阜", quote: "岐阜に引っ越した" }),
+      claim({ category: "household", relation: "partner", statement: "妻がいる", quote: "妻が心配するから" }),
+    ],
+  }];
+  const will = [{ id: "w-res", kind: "refuse-profile", slot: "residence:primary", anchorTerms: [] as string[], createdAt: T0, updatedAt: T0, status: "active" }];
+  const runWithCannedResponse = async () => {
+    rec.allMemories = [];
+    rec.fixed = [];
+    rec.script = null;
+    rec.requests = [];
+    const prevFetch = global.fetch;
+    global.fetch = (async () => new Response(JSON.stringify({ memories: canned }), { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+    try {
+      const conv = { id: "CONV-B", persona: "analyst", startedAt: T0, status: "active", createdAt: T0, updatedAt: T0, memoryObjectIds: [], turns, metadata: { id: "x", schemaVersion: "0.1", source: "user", createdAt: T0, updatedAt: T0 } };
+      const client = captureClient as unknown as { captureConversation: (conv: unknown, existing: unknown[], options?: unknown) => Promise<CaptureResult> };
+      return await client.captureConversation(conv, [], { profileWill: will });
+    } finally {
+      global.fetch = prevFetch;
+    }
+  };
+  // debug off: no entry at all, and the stored claims are the same as with the debug on
+  const off = await runWithCannedResponse();
+  assert.equal(await captureDebug.getCaptureDebugText(), "");
+  assert.equal((off.memoryObjects[0] as Json).profileClaims !== undefined, true);
+  const offClaims = (off.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims;
+  assert.deepEqual(offClaims.map((c) => c.slot), ["household:partner"], "only the spouse claim is stored (residence is will-blocked)");
+  await withCaptureDebug(async () => {
+    const on = await runWithCannedResponse();
+    assert.deepEqual((on.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims.map((c) => c.slot), ["household:partner"], "the debug does not change what is stored");
+    const entry = debugEntry(await captureDebug.getCaptureDebugText());
+    // 件数と理由だけの節（deepEqual で、本文・quote が含まれないことも固定する）
+    assert.deepEqual(entry.profile, {
+      proposed: 5,
+      accepted: 1,
+      gateDropped: { sensitive: 1, quote: 1, duplicate: 1 },
+      willBlocked: 1,
+    });
+  });
+});
+
+test("Capture Debug: Profile section is finalized after a same-conversation refusal removes a new claim", async () => {
+  const turns = [
+    user("名古屋に住んでいる。"),
+    ai("そうなんですね"),
+    user("今の話は覚えないで"),
+  ];
+  const canned = [{
+    ...BASE, summary: "前提の候補", content: "前提の候補を含む記録", keywords: ["前提"], topicDecision: "uncertain",
+    profileClaims: [
+      { tense: "current", change: "none", stated: "explicit", category: "residence", statement: "名古屋に住んでいる", value: "名古屋", quote: "名古屋に住んでいる" },
+    ],
+  }];
+  const runWithCannedResponse = async () => {
+    rec.allMemories = [];
+    rec.fixed = [];
+    rec.script = null;
+    rec.requests = [];
+    const prevFetch = global.fetch;
+    global.fetch = (async () => new Response(JSON.stringify({ memories: canned }), { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+    try {
+      const conv = { id: "CONV-B", persona: "analyst", startedAt: T0, status: "active", createdAt: T0, updatedAt: T0, memoryObjectIds: [], turns, metadata: { id: "x", schemaVersion: "0.1", source: "user", createdAt: T0, updatedAt: T0 } };
+      const client = captureClient as unknown as { captureConversation: (conv: unknown, existing: unknown[], options?: unknown) => Promise<CaptureResult> };
+      return await client.captureConversation(conv, [], { profileWill: [] });
+    } finally {
+      global.fetch = prevFetch;
+    }
+  };
+  await withCaptureDebug(async () => {
+    const out = await runWithCannedResponse();
+    // 保存自体は従来どおり：拒否された claim は残らない
+    assert.deepEqual((out.memoryObjects[0] as unknown as { profileClaims?: Json[] }).profileClaims ?? [], []);
+    const entry = debugEntry(await captureDebug.getCaptureDebugText());
+    // 拒否で外れた新規 claim は accepted に数えず、willBlocked に数える
+    assert.deepEqual(entry.profile, { proposed: 1, accepted: 0, gateDropped: {}, willBlocked: 1 });
+  });
+});
+
+test("Capture Debug: Profile section carries the server gate's breakdown when every candidate fell server-side", async () => {
+  const turns = [user("名古屋に住んでいる。")];
+  const runWithCannedResponse = async () => {
+    rec.allMemories = [];
+    rec.fixed = [];
+    rec.script = null;
+    rec.requests = [];
+    const prevFetch = global.fetch;
+    global.fetch = (async () => new Response(JSON.stringify({
+      memories: [],
+      captureDebug: { userMessages: ["名古屋に住んでいる。"], attempts: [], selectedAttempt: 1, finalized: [], profile: { proposed: 3, accepted: 0, dropped: { quote: 2, sensitive: 1 } } },
+    }), { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+    try {
+      const conv = { id: "CONV-B", persona: "analyst", startedAt: T0, status: "active", createdAt: T0, updatedAt: T0, memoryObjectIds: [], turns, metadata: { id: "x", schemaVersion: "0.1", source: "user", createdAt: T0, updatedAt: T0 } };
+      const client = captureClient as unknown as { captureConversation: (conv: unknown, existing: unknown[], options?: unknown) => Promise<CaptureResult> };
+      return await client.captureConversation(conv, [], { profileWill: [] });
+    } finally {
+      global.fetch = prevFetch;
+    }
+  };
+  await withCaptureDebug(async () => {
+    await runWithCannedResponse();
+    const entry = debugEntry(await captureDebug.getCaptureDebugText());
+    // クライアントには候補が届いていないが、サーバーの門の内訳で「どの段階で落ちたか」が判定できる
+    assert.deepEqual(entry.profile, { proposed: 0, accepted: 0, gateDropped: {}, willBlocked: 0, serverProposed: 3, serverGateDropped: { quote: 2, sensitive: 1 } });
+  });
+});
+
 test("Capture Debug: observes IndexedDB success/failure and Vault success/held/failure/deferred", async () => {
   await withCaptureDebug(async () => {
     const db = stubs["./db"] as Record<string, unknown>;
