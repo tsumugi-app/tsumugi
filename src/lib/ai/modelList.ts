@@ -58,6 +58,9 @@ export function filterOpenAIModelIds(ids: string[]): string[] {
   const kept = ids.filter((id) => {
     if (typeof id !== "string" || id.startsWith("ft:")) return false; // ft: は個人のファインチューニング（カスタム入力で選べる）
     if (!/^(gpt-|chatgpt-|o[0-9])/.test(id)) return false;
+    // 末尾が -pro のモデル（gpt-5-pro / o1-pro / o3-pro 等）は Responses API 専用で、
+    // このアプリの接続（Chat Completions）では使えないため落とす。
+    if (/-pro$/.test(id)) return false;
     const lower = id.toLowerCase();
     return !OPENAI_EXCLUDED_PARTS.some((part) => lower.includes(part));
   });

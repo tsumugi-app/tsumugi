@@ -32,6 +32,9 @@ test("OpenAI list: conversation families stay; embeddings, audio, image, search 
     "gpt-image-1",
     "gpt-4o-search-preview",
     "gpt-5-codex",
+    "gpt-5-pro", // Responses API only — the adapter speaks Chat Completions
+    "o1-pro",
+    "o3-pro",
     "o3-deep-research",
     "gpt-3.5-turbo-instruct",
     "omni-moderation-latest",

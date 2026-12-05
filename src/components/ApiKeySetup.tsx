@@ -116,6 +116,9 @@ export default function ApiKeySetup({
       ]);
       if (cancelled) return;
       setSavedModel((prev) => ({ ...prev, [activeProvider]: saved }));
+      // タブを切り替えたら、前のタブの一覧取得中表示は引き継がない（キーが無いタブでは
+      // 取得自体が走らず、表示が「取得中…」のまま固まってしまうため、ここで戻す）。
+      setListLoading(false);
       const cache = parseModelListCache(cacheRaw);
       setModelList(cache ? cache.models : CURATED_MODELS[activeProvider]);
       setListFetchedAt(cache?.fetchedAt);
