@@ -322,14 +322,15 @@ interface StandaloneRefusalEntry {
 }
 
 /**
- * deriveStandaloneRefusals の内部形：どの話題グループ（lexicon の項目）が選ばれたかも返す。
- * 選択そのものは従来どおり（lexicon の順に、一致した話題グループを最大3件）。
+ * 発話群に現れる話題グループをすべて、lexicon の順に返す（上限なし）。
+ * Capture の選択（deriveStandaloneRefusalEntries）と応答時点の判定（detectRefusalNotice）が
+ * この照合を共有する：応答側が「対象」として数える話題と、Capture が選択の母数にする話題が
+ * ずれないようにするため（上限の適用は deriveStandaloneRefusalEntries の1か所だけ）。
  */
-function deriveStandaloneRefusalEntries(turnTexts: readonly string[]): StandaloneRefusalEntry[] {
+function matchStandaloneRefusalEntries(turnTexts: readonly string[]): StandaloneRefusalEntry[] {
   const joined = turnTexts.join("\n");
   const out: StandaloneRefusalEntry[] = [];
   REFUSAL_TOPIC_LEXICON.forEach((entry, entryIndex) => {
-    if (out.length >= 3) return;
     const matched = entry.words.filter((w) => joined.includes(w));
     if (matched.length === 0) return;
     out.push({
@@ -343,6 +344,14 @@ function deriveStandaloneRefusalEntries(turnTexts: readonly string[]): Standalon
     });
   });
   return out;
+}
+
+/**
+ * deriveStandaloneRefusals の内部形：どの話題グループ（lexicon の項目）が選ばれたかも返す。
+ * 選択そのものは従来どおり（lexicon の順に、一致した話題グループを最大3件）。
+ */
+function deriveStandaloneRefusalEntries(turnTexts: readonly string[]): StandaloneRefusalEntry[] {
+  return matchStandaloneRefusalEntries(turnTexts).slice(0, 3);
 }
 
 /** 拒否の発話群から、claim に依存しない意思記録の入力を作る（最大3件）。 */
@@ -378,8 +387,11 @@ export interface RefusalNotice {
  * 状態は「応答が答える直近の拒否」について判定する：前に特定できた拒否があっても、直近の
  * 拒否の対象が特定できなければ、その見込みで recordable にはしない（逆も同じ）。
  * さらに、Capture の単独解決には会話全体での上限（話題グループ最大3件、lexicon の順）があり、
- * 直近の拒否の話題グループがその選択から外れる場合は、単独の記録は作られない。claim 照合で
- * 解決される可能性は残るが、記録の見込みとしては言えないため target-unclear とする。
+ * 直近の拒否の話題グループがその選択から外れる場合は、単独の記録は作られない。直近の発話が
+ * 挙げる話題グループは切り捨てずにすべて数える：1つの発話で上限を超える話題を挙げた場合、
+ * 上限から外れる話題については単独の記録は作られないため、その発話全体としては recordable に
+ * しない。claim 照合で解決される可能性は残るが、記録の見込みとしては言えないため
+ * target-unclear とする。
  * 拒否が無ければ null。
  */
 export function detectRefusalNotice(
@@ -392,12 +404,15 @@ export function detectRefusalNotice(
   // 状態は直近の拒否について判定する。会話全体で解決すると、前に特定できた拒否の対象が、
   // 直近の曖昧な拒否にも「特定できた」見込みを与えてしまう。
   const latest = refusalTexts[refusalTexts.length - 1];
-  const latestEntries = deriveStandaloneRefusalEntries([latest]);
-  if (latestEntries.length === 0) return { status: "target-unclear" };
-  // Capture は会話全体の発話群から単独解決する（話題グループ最大3件）。直近の拒否の話題
-  // グループが、その会話全体の選択に含まれていなければ、単独の記録は作られない。
+  // 直近の発話が挙げる話題グループは、切り捨てずにすべて数える。上限を適用した形で数えると、
+  // 1つの発話で上限を超える話題を挙げた場合に、上限から外れる話題が見えなくなり、その話題に
+  // まで「記録される見込み」を与えてしまう。
+  const latestTopics = matchStandaloneRefusalEntries([latest]);
+  if (latestTopics.length === 0) return { status: "target-unclear" };
+  // Capture は会話全体の発話群から単独解決する（話題グループ最大3件）。直近の発話の話題
+  // グループのすべてが、その会話全体の選択に含まれている場合だけ、単独の記録が作られる見込み。
   const covered = new Set(deriveStandaloneRefusalEntries(refusalTexts).map((e) => e.entryIndex));
-  return { status: latestEntries.every((e) => covered.has(e.entryIndex)) ? "recordable" : "target-unclear" };
+  return { status: latestTopics.every((e) => covered.has(e.entryIndex)) ? "recordable" : "target-unclear" };
 }
 
 export interface CaptureRefusalTurn {
