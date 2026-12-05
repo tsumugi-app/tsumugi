@@ -54,12 +54,13 @@ async function classifyAxis<T extends string>(
   providerName: AIProviderName,
   field: string,
   values: T[],
-  prompt: string
+  prompt: string,
+  modelOverride?: string
 ): Promise<T> {
   const provider = getProvider(providerName);
 
   const response = await provider.generateStructured({
-    model: resolveModel(providerName),
+    model: resolveModel(providerName, modelOverride),
     apiKey,
     userContent: prompt,
     schema: schemaFor(field, values),
@@ -70,7 +71,7 @@ async function classifyAxis<T extends string>(
   return (values.includes(value as T) ? value : "unknown") as T;
 }
 
-async function interpretDesire(fact: Fact, apiKey: string, providerName: AIProviderName): Promise<TriState> {
+async function interpretDesire(fact: Fact, apiKey: string, providerName: AIProviderName, modelOverride?: string): Promise<TriState> {
   const prompt = `対象：${fact.subject}
 
 発言：
@@ -84,10 +85,10 @@ ${buildEvidenceText(fact)}
 
 行動（実際にした／しなかった）から希望を推測してはいけません。行動の記述だけがあり、希望について何も述べられていない場合はunknownとしてください。`;
 
-  return classifyAxis<TriState>(apiKey, providerName, "desire", ["true", "false", "unknown"], prompt);
+  return classifyAxis<TriState>(apiKey, providerName, "desire", ["true", "false", "unknown"], prompt, modelOverride);
 }
 
-async function interpretAction(fact: Fact, apiKey: string, providerName: AIProviderName): Promise<ActionState> {
+async function interpretAction(fact: Fact, apiKey: string, providerName: AIProviderName, modelOverride?: string): Promise<ActionState> {
   const prompt = `対象：${fact.subject}
 
 発言：
@@ -101,10 +102,10 @@ ${buildEvidenceText(fact)}
 
 希望（したい・したくない）から行動の有無を推測してはいけません。希望の記述だけがあり、実際の行動について何も述べられていない場合はunknownとしてください。`;
 
-  return classifyAxis<ActionState>(apiKey, providerName, "action", ["done", "not_done", "unknown"], prompt);
+  return classifyAxis<ActionState>(apiKey, providerName, "action", ["done", "not_done", "unknown"], prompt, modelOverride);
 }
 
-async function interpretEvaluation(fact: Fact, apiKey: string, providerName: AIProviderName): Promise<EvaluationState> {
+async function interpretEvaluation(fact: Fact, apiKey: string, providerName: AIProviderName, modelOverride?: string): Promise<EvaluationState> {
   const prompt = `対象：${fact.subject}
 
 発言：
@@ -118,14 +119,14 @@ ${buildEvidenceText(fact)}
 
 希望や行動の有無から評価を推測してはいけません。評価についての言葉が発言に無い場合はunknownとしてください。`;
 
-  return classifyAxis<EvaluationState>(apiKey, providerName, "evaluation", ["positive", "negative", "unknown"], prompt);
+  return classifyAxis<EvaluationState>(apiKey, providerName, "evaluation", ["positive", "negative", "unknown"], prompt, modelOverride);
 }
 
-export async function interpretFact(fact: Fact, apiKey: string, providerName: AIProviderName): Promise<SemanticInterpretation> {
+export async function interpretFact(fact: Fact, apiKey: string, providerName: AIProviderName, modelOverride?: string): Promise<SemanticInterpretation> {
   const [desire, action, evaluation] = await Promise.all([
-    interpretDesire(fact, apiKey, providerName),
-    interpretAction(fact, apiKey, providerName),
-    interpretEvaluation(fact, apiKey, providerName),
+    interpretDesire(fact, apiKey, providerName, modelOverride),
+    interpretAction(fact, apiKey, providerName, modelOverride),
+    interpretEvaluation(fact, apiKey, providerName, modelOverride),
   ]);
 
   return { factId: fact.id, desire, action, evaluation };

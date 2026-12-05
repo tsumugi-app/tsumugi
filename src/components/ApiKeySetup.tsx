@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { loadApiKey, saveApiKey } from "@/lib/db";
-import { AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
+import { loadAiModelListCacheRaw, loadApiKey, loadChatModel, saveAiModelListCacheRaw, saveApiKey, saveChatModel } from "@/lib/db";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
+import { CURATED_MODELS, DEFAULT_MODEL_ID, modelOptionsFor, parseModelListCache, serializeModelListCache } from "@/lib/ai/modelList";
 
 type TestStatus = "idle" | "testing" | "error";
 
@@ -60,6 +61,18 @@ export default function ApiKeySetup({
     openai: false,
   });
   const [helpOpen, setHelpOpen] = useState(false);
+  // モデル選択：保存済みの選択（providerごと）、選択肢の一覧（取得済み or 内蔵の予備）、
+  // 一覧の取得日（内蔵の予備のときは未設定）、カスタム入力の状態。
+  const [savedModel, setSavedModel] = useState<Record<SupportedProvider, string | undefined>>({
+    gemini: undefined,
+    openai: undefined,
+  });
+  const [modelList, setModelList] = useState<string[]>(CURATED_MODELS[provider]);
+  const [listFetchedAt, setListFetchedAt] = useState<string | undefined>(undefined);
+  const [listLoading, setListLoading] = useState(false);
+  const [listError, setListError] = useState("");
+  const [customMode, setCustomMode] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -72,6 +85,99 @@ export default function ApiKeySetup({
     };
   }, [testStatus]);
 
+  /** providerのモデル一覧を、そのproviderのキーでサーバー経由で取得する（キーはヘッダーでのみ渡す）。 */
+  async function fetchModelList(target: SupportedProvider, key: string): Promise<string[]> {
+    const res = await fetch("/api/ai-models", {
+      method: "POST",
+      headers: {
+        [AI_PROVIDER_HEADER]: target,
+        [API_KEY_HEADER_BY_PROVIDER[target]]: key,
+      },
+    });
+    const data = (await res.json()) as { ok: boolean; models?: string[] };
+    if (!res.ok || !data.ok || !data.models) throw new Error("model list failed");
+    return data.models;
+  }
+
+  // タブを開くたびに、そのproviderの保存済みモデルと一覧（キャッシュ→内蔵の予備）を読み、
+  // 保存済みのキーがあれば一覧を取り直す（モデルは増え続けるため、一覧の正は取得結果）。
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [saved, cacheRaw, savedKey] = await Promise.all([
+        loadChatModel(activeProvider),
+        loadAiModelListCacheRaw(activeProvider),
+        loadApiKey(activeProvider),
+      ]);
+      if (cancelled) return;
+      setSavedModel((prev) => ({ ...prev, [activeProvider]: saved }));
+      const cache = parseModelListCache(cacheRaw);
+      setModelList(cache ? cache.models : CURATED_MODELS[activeProvider]);
+      setListFetchedAt(cache?.fetchedAt);
+      setCustomMode(false);
+      setCustomModelInput("");
+      setListError("");
+      if (!savedKey) return;
+      setListLoading(true);
+      try {
+        const models = await fetchModelList(activeProvider, savedKey);
+        if (cancelled) return;
+        setModelList(models);
+        const fetchedAt = new Date().toISOString();
+        setListFetchedAt(fetchedAt);
+        await saveAiModelListCacheRaw(activeProvider, serializeModelListCache(models, new Date(fetchedAt)));
+      } catch {
+        // 取得できなければ、読み込んだキャッシュ（または予備一覧）のまま使う。
+      } finally {
+        if (!cancelled) setListLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProvider]);
+
+  /** 「一覧を更新」：入力中のキー（無ければ保存済みのキー）で取り直す。 */
+  async function handleRefreshModelList() {
+    if (listLoading) return;
+    const key = apiKeyInput.trim() || (await loadApiKey(activeProvider));
+    if (!key) return;
+    setListLoading(true);
+    setListError("");
+    try {
+      const models = await fetchModelList(activeProvider, key);
+      setModelList(models);
+      const fetchedAt = new Date().toISOString();
+      setListFetchedAt(fetchedAt);
+      await saveAiModelListCacheRaw(activeProvider, serializeModelListCache(models, new Date(fetchedAt)));
+    } catch {
+      setListError("モデル一覧を取得できませんでした。");
+    } finally {
+      setListLoading(false);
+    }
+  }
+
+  /** モデルの選択は、その場で端末に保存する（キーとは独立に変更できる）。空＝既定に戻す。 */
+  async function handleModelSelect(value: string) {
+    if (value === "__custom__") {
+      setCustomMode(true);
+      setCustomModelInput(savedModel[activeProvider] ?? "");
+      return;
+    }
+    setCustomMode(false);
+    await saveChatModel(value, activeProvider);
+    setSavedModel((prev) => ({ ...prev, [activeProvider]: value.trim() || undefined }));
+  }
+
+  async function handleCustomModelChange(value: string) {
+    setCustomModelInput(value);
+    await saveChatModel(value, activeProvider);
+    setSavedModel((prev) => ({ ...prev, [activeProvider]: value.trim() || undefined }));
+  }
+
+  /** 今の選択（カスタム入力中はその値）。接続確認では、このモデルで確かめる。 */
+  const chosenModel = customMode ? customModelInput.trim() : savedModel[activeProvider];
+
   function switchTab(next: SupportedProvider) {
     if (next === activeProvider) return;
     setActiveProvider(next);
@@ -82,12 +188,16 @@ export default function ApiKeySetup({
 
   async function handleTestAndSave() {
     const trimmed = apiKeyInput.trim();
-    if (!trimmed || testStatus === "testing") return;
+    if (testStatus === "testing") return;
+    // 新しく入力されたキーがあればそれを、無ければ保存済みのキーを確かめる
+    // （モデルだけ変えた場合も、保存済みのキー＋選んだモデルで確認できるように）。
+    const keyToTest = trimmed || (existingStatus[activeProvider] ? await loadApiKey(activeProvider) : undefined);
+    if (!keyToTest) return;
 
     // Beta修正：ヘッダー値として安全でない文字（不可視Unicode等）が混入している場合、
     // fetch()がTypeErrorで失敗し「ネットワークエラー」と誤解される問題への対処。
     // キー自体は書き換えず、送信前に読み取り専用でチェックするだけ。
-    if (!isSafeApiKeyHeaderValue(trimmed)) {
+    if (!isSafeApiKeyHeaderValue(keyToTest)) {
       setTestStatus("error");
       setErrorMessage("APIキーに使用できない文字が含まれています。キーをコピーし直して再入力してください。");
       return;
@@ -100,7 +210,9 @@ export default function ApiKeySetup({
         method: "POST",
         headers: {
           [AI_PROVIDER_HEADER]: activeProvider,
-          [API_KEY_HEADER_BY_PROVIDER[activeProvider]]: trimmed,
+          [API_KEY_HEADER_BY_PROVIDER[activeProvider]]: keyToTest,
+          // 選んだモデルがあれば、そのモデルで確かめる（モデル名の誤りを設定時点で検出するため）。
+          ...(chosenModel ? { [AI_MODEL_HEADER]: chosenModel } : {}),
         },
       });
       const data = (await res.json()) as { ok: boolean; error?: string };
@@ -110,7 +222,8 @@ export default function ApiKeySetup({
         return;
       }
       // 接続確認に成功した場合のみIndexedDBへ保存する（無効なキーを保存しないため）。
-      await saveApiKey(trimmed, activeProvider);
+      // 新しいキーの入力が無い場合は、保存済みのキーを上書きしない。
+      if (trimmed) await saveApiKey(trimmed, activeProvider);
       setApiKeyInput("");
       setTestStatus("idle");
       onSaved(activeProvider);
@@ -200,7 +313,7 @@ export default function ApiKeySetup({
           <button
             type="button"
             onClick={() => void handleTestAndSave()}
-            disabled={!apiKeyInput.trim() || testStatus === "testing"}
+            disabled={(!apiKeyInput.trim() && !existingStatus[activeProvider]) || testStatus === "testing"}
             className="shrink-0 rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900"
           >
             {testStatus === "testing" ? "接続を確認しています…" : "接続確認"}
@@ -219,6 +332,53 @@ export default function ApiKeySetup({
               閉じる
             </button>
           )}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <p className="text-sm text-stone-700 dark:text-stone-200">モデル</p>
+          <div className="flex items-center gap-2">
+            <select
+              value={customMode ? "__custom__" : (savedModel[activeProvider] ?? "")}
+              onChange={(event) => void handleModelSelect(event.target.value)}
+              className="min-w-0 flex-1 rounded-2xl border border-stone-300/70 bg-white/70 px-3 py-2.5 text-sm shadow-sm outline-none dark:border-stone-700/70 dark:bg-stone-900/60"
+            >
+              <option value="">既定（{DEFAULT_MODEL_ID[activeProvider]}）</option>
+              {modelOptionsFor(modelList, savedModel[activeProvider]).map((model) => (
+                <option key={model} value={model}>
+                  {model}
+                </option>
+              ))}
+              <option value="__custom__">カスタム（直接入力）</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleRefreshModelList()}
+              disabled={listLoading || (!apiKeyInput.trim() && !existingStatus[activeProvider])}
+              className="shrink-0 rounded-xl border border-stone-300/70 px-3 py-2 text-xs text-stone-500 transition disabled:opacity-40 hover:bg-stone-900/5 dark:border-stone-700/70 dark:text-stone-400 dark:hover:bg-white/5"
+            >
+              {listLoading ? "取得中…" : "一覧を更新"}
+            </button>
+          </div>
+
+          {customMode && (
+            <input
+              type="text"
+              value={customModelInput}
+              onChange={(event) => void handleCustomModelChange(event.target.value)}
+              placeholder="モデル名を入力"
+              className="rounded-2xl border border-stone-300/70 bg-white/70 px-3 py-2.5 text-sm shadow-sm outline-none placeholder:text-stone-400 dark:border-stone-700/70 dark:bg-stone-900/60"
+            />
+          )}
+
+          <p className="text-xs text-stone-400 dark:text-stone-500">
+            {listFetchedAt
+              ? `${new Date(listFetchedAt).toLocaleDateString("ja-JP")}に取得したモデル一覧です`
+              : "内蔵の一覧です。APIキーを設定すると、最新のモデル一覧を取得できます"}
+          </p>
+          <p className="text-xs text-stone-400 dark:text-stone-500">
+            選んだモデルが使われるのは、あなたのAPIキーで使う場合だけです
+          </p>
+          {listError && <p className="text-xs text-red-600 dark:text-red-400">{listError}</p>}
         </div>
       </div>
 
