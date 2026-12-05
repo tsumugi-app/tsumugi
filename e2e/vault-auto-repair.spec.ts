@@ -332,6 +332,14 @@ test.describe("the app (Settings 修復する)", () => {
         expect(vault.some((f) => f.startsWith(".tsumugi/repair-backup/") && f.endsWith(".verified.json"))).toBe(true);
         const dayFile = vault.find((f) => f.startsWith("Memories/") && f.includes("架空の散歩の記録")) ?? "";
         expect(dayFile).toContain("架空の保留された記録");
+        // Issue #70: after a fresh 「確認する」 re-check completes, the repair result leaves the
+        // normal Settings screen; it stays visible in 「詳細な管理」 for the session
+        await page.getByTestId("vault-check-now").click();
+        await expect(page.getByText("✓ 最新の状態です")).toBeVisible({ timeout: 60_000 });
+        await expect(outcome).toHaveCount(0);
+        await page.getByTestId("vault-management-open").click();
+        await expect(page.getByTestId("vault-management-repair-outcome")).toHaveAttribute("data-clean", "true");
+        await page.getByTestId("vault-management-close").click();
       });
     });
   }

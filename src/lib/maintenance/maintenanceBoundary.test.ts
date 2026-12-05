@@ -123,6 +123,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // line in the capture route. Exact added / removed lines only (never a pattern)
   const profilePremiseLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePremiseLines.json"), "utf8")).lines);
   const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (Issue #70 detailed-management panel, owner approval 2026-12-04): the ChatScreen plumbing for the
+  // 「詳細な管理」panel (open state, overlay, moved restore / local-only props), the conflictResult lift with its
+  // result timestamps, and the paired autoRepairOutcomeAt / vaultStatusCheckedAt updates. Display wiring only —
+  // no write path changes. Exact added / removed lines only (never a pattern)
+  const vaultManagementPanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultManagementPanelLines.json"), "utf8")).lines);
+  const vaultManagementPanel = (l: string) => vaultManagementPanelLines.has(l[0] + l.slice(1).trim());
   const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
@@ -204,6 +210,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const navigationUiLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNavigationUiLines.json"), "utf8")).lines);
   const navigationUi = (l: string) => navigationUiLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());

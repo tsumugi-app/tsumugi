@@ -848,9 +848,13 @@ test("both sides changed: nothing is taken in automatically, both versions stay,
   await pressConfirm(page, items.first().getByTestId("vault-conflict-confirm"));
   await expect(items).toHaveCount(0, { timeout: 240_000 });
   await expect.poll(async () => (await textAt(page, p))?.includes("架空の端末の続き")).toBe(true);
+  // Issue #70: the kept version lives in 「詳細な管理」, not in the normal Settings screen
+  await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
+  await page.getByTestId("vault-management-open").click();
   await expect(page.getByTestId("vault-kept-version").first()).toBeVisible();
   await page.getByTestId("vault-kept-version").first().locator("summary").click();
   await expect(page.getByTestId("vault-kept-vault").first()).toContainText(EDIT);
+  await page.getByTestId("vault-management-close").click();
   await pressCheckIfAsked(page);
   await waitLatest(page);
 });
