@@ -32,6 +32,7 @@ const R1 = fx.D.repair.items[0];
 const JP = /[぀-ヿ一-鿿]/;
 
 const testSupport = require(path.join(OUT, "lib/maintenance/testSupport.js")) as typeof import("./testSupport");
+const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
 const FakeVault = testSupport.FakeVault;
 type FakeVault = import("./testSupport").FakeVault;
 const locks = testSupport.installFakeLocks();
@@ -356,4 +357,56 @@ test("M3: a clean sync diagnoses every item as ok; a legacy (v1) History day is 
   const rest = r.diagnosis.filter((d) => d.status !== "ok" && d.status !== "legacy-format");
   assert.ok(rest.every((d) => d.area === "outbox" && /status=pending/.test(d.detail)), JSON.stringify(rest));
   assert.ok(r.diagnosis.some((d) => d.area === "history" && d.status === "legacy-format"));
+});
+
+// ---------------------------------------------------------------------------
+// Issue #69 residual risk 3: the sync facade's execution entries pass the round-4
+// common detached-write gate. While a normal save's tail (the real I/O still running
+// behind a timed-out write) is in flight, executeSync and executeSyncLocked refuse
+// with "detached-write-in-flight" and write nothing; once the tail settles, a fresh
+// dry run + execution proceeds.
+// ---------------------------------------------------------------------------
+
+const dgDeferred = () => { let release!: () => void; const promise = new Promise<void>((res) => { release = res; }); return { promise, release }; };
+const dgWaitFor = async (cond: () => boolean, label: string) => { const start = Date.now(); while (!cond()) { if (Date.now() - start > 5000) throw new Error("waitFor timeout: " + label); await new Promise((r) => setTimeout(r, 5)); } };
+
+test("detached-write gate: executeSync / executeSyncLocked refuse while a timed-out save is still landing, and proceed after it settles", async () => {
+  const w = await world(); const report = await sync.dryRun(w.manifest, w.vault.root(), () => NOW); const b = await backups(w.vault, report);
+  assert.equal(report.ok, true, JSON.stringify(report.violations));
+  // a normal save of a non-target conversation (its own file) that times out at the
+  // file's close: its real I/O keeps running behind it as a detached tail
+  const nbConv = (await dbm.getConversation("nb-conv-c"))!;
+  const bumped = { ...nbConv, updatedAt: "2026-10-10T01:00:00.000Z", turns: [...(nbConv as any).turns, { role: "user", content: "tail turn", timestamp: "2026-10-10T01:00:00.000Z" }] };
+  const convPath = `Conversations/${vaultMod.fileNameFor(nbConv.id, (nbConv as any).startedAt)}`;
+  const gate = dgDeferred();
+  w.vault.gateNextClose(convPath, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeConversationMarkdown(w.vault.root(), bumped as any),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    await dgWaitFor(() => vaultMod.hasAnyDetachedVaultWriteInFlight(), "tail registered");
+    const vb = JSON.stringify(w.vault.snapshot()); const wc = w.vault.writeCount; const d = await digest();
+    const input = { manifest: w.manifest, root: w.vault.root(), report, vaultBackup: b.vaultBackup, recordBackup: b.recordBackup, confirm: "SYNC 3", now: () => NOW };
+    const r = await sync.executeSync(input);
+    assert.equal(r.ok, false); assert.equal(r.refused, "detached-write-in-flight");
+    const rl = await sync.executeSyncLocked(input);
+    assert.equal(rl.ok, false); assert.equal(rl.refused, "detached-write-in-flight");
+    assert.equal(JSON.stringify(w.vault.snapshot()), vb, "nothing was written while the tail is in flight");
+    assert.equal(w.vault.writeCount, wc); assert.equal(await digest(), d, "IndexedDB unchanged");
+    gate.release();
+    await dgWaitFor(() => !vaultMod.hasAnyDetachedVaultWriteInFlight(), "tail settled");
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);   // the sync's own writers use the queue: the short test timeout must not apply to them
+    // after the tail settles, a fresh dry run + execution proceeds and converges
+    const report2 = await sync.dryRun(w.manifest, w.vault.root(), () => NOW);
+    assert.equal(report2.ok, true, JSON.stringify([report2.violations, report2.preflight.checks.filter((c: any) => !c.pass)]));
+    const b2 = await backups(w.vault, report2);
+    const r2 = await sync.executeSync({ manifest: w.manifest, root: w.vault.root(), report: report2, vaultBackup: b2.vaultBackup, recordBackup: b2.recordBackup, confirm: "SYNC 3", now: () => NOW });
+    assert.equal(r2.ok, true, JSON.stringify(r2.refused ?? r2.stoppedAt ?? r2.verification));
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await dgWaitFor(() => !vaultMod.hasAnyDetachedVaultWriteInFlight(), "cleanup settle"); } catch { /* best effort */ }
+  }
 });

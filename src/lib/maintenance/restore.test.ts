@@ -34,6 +34,7 @@ const rpMod = require(path.join(OUT, "lib/maintenance/restorePoint.js")) as type
 const engine = require(path.join(OUT, "lib/maintenance/restoreEngine.js")) as typeof import("./restoreEngine");
 const guardMod = require(path.join(OUT, "lib/maintenance/restoreGuard.js")) as typeof import("./restoreGuard");
 const testSupport = require(path.join(OUT, "lib/maintenance/testSupport.js")) as typeof import("./testSupport");
+const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
 const FakeVault = testSupport.FakeVault;
 type FakeVault = import("./testSupport").FakeVault;
 testSupport.installFakeLocks();
@@ -388,4 +389,52 @@ test("no logging / network / storage in the restore modules; only the repair ses
   for (const t of ["{ nope " + JP.source, JSON.stringify({ ...JSON.parse(s.text), contentHash: "x" })]) { const r = await rpMod.parseRestorePoint(t); if (!r.ok) errs.push(r.error); }
   try { await rpMod.captureRestorePoint(s.scope, { idb: { ...s.env.idb, getMemory: async () => { throw new Error("secret " + JP.source); } }, root: s.env.root }); } catch (e: any) { errs.push(e.message); }
   assert.equal(errs.length, 3); assert.equal(JP.test(errs.join("|")), false);
+});
+
+// ---------------------------------------------------------------------------
+// Issue #69 residual risk 3: the restore facade's execution entry passes the round-4
+// common detached-write gate. While a normal save's tail (the real I/O still running
+// behind a timed-out write) is in flight, executeRestore refuses before planning and
+// writes nothing; once the tail settles, the gate no longer blocks the restore.
+// ---------------------------------------------------------------------------
+
+const dgDeferred = () => { let release!: () => void; const promise = new Promise<void>((res) => { release = res; }); return { promise, release }; };
+const dgWaitFor = async (cond: () => boolean, label: string) => { const start = Date.now(); while (!cond()) { if (Date.now() - start > 5000) throw new Error("waitFor timeout: " + label); await new Promise((r) => setTimeout(r, 5)); } };
+
+test("detached-write gate: executeRestore refuses before planning while a timed-out save is still landing, and the gate opens once it settles", async () => {
+  const s = await scenario();
+  const { expectation } = await operate(s);
+  // a normal save of a neighbour (same day file as the repair Memory) that times out at
+  // the day file's close: its real I/O keeps running behind it as a detached tail
+  const nbA = (await dbm.getMemoryObject("nb-a"))!;
+  const bumped = { ...nbA, content: "tail-written new content", summary: "tail-written new content", updatedAt: "2026-10-10T01:00:00.000Z" };
+  const dayPath = `Memories/${(nbA as any).date.slice(0, 10)}.md`;
+  const gate = dgDeferred();
+  s.vault.gateNextClose(dayPath, gate.promise);
+  vaultMod.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(
+      vaultMod.writeMemoryObjectMarkdown(s.vault.root(), bumped as any),
+      (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
+    );
+    await dgWaitFor(() => vaultMod.hasAnyDetachedVaultWriteInFlight(), "tail registered");
+    // while the tail is in flight the restore refuses before planning and writes nothing
+    await noWrites(s, async () => {
+      const rep = await engine.executeRestore(s.rp, expectation, s.env);
+      assert.equal(rep.status, "stopped");
+      assert.deepEqual(rep.plan.stopReasons, ["detached-write-in-flight"]);
+      assert.deepEqual(rep.vaultWritten, []); assert.deepEqual(rep.vaultDeleted, []);
+    });
+    gate.release();
+    await dgWaitFor(() => !vaultMod.hasAnyDetachedVaultWriteInFlight(), "tail settled");
+    // the gate is open again: the restore may still stop (the landed tail changed a
+    // neighbour's file, which the restore point does not explain), but never again
+    // for the detached-write reason
+    const rep2 = await engine.executeRestore(s.rp, expectation, s.env);
+    assert.ok(!rep2.plan.stopReasons.includes("detached-write-in-flight"), JSON.stringify(rep2.plan.stopReasons));
+  } finally {
+    vaultMod.__setVaultWriteTimeoutMsForTests(null);
+    gate.release();
+    try { await dgWaitFor(() => !vaultMod.hasAnyDetachedVaultWriteInFlight(), "cleanup settle"); } catch { /* best effort */ }
+  }
 });

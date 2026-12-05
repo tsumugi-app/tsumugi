@@ -219,6 +219,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of ChatScreen.tsx only (never a pattern); no Memory / Vault / Outbox / sync / AI change
   const uiScrollHomeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedUiScrollHomeLines.json"), "utf8")).lines);
   const uiScrollHome = (l: string) => uiScrollHomeLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (profile premise panel, owner approval 2026-12-04): the 「前提と記憶の意思」 section moved out of SettingsPanel into its own
+  // overlay panel; ChatScreen only gains the import, the open state, the Settings callback prop and the overlay render. Exact added lines only (never a pattern)
+  const profilePanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePanelLines.json"), "utf8")).lines);
+  const profilePanel = (l: string) => profilePanelLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePanel(chatDiff[i])) chatDiff.splice(i, 1); // profilePanel-reviewed lines are pre-approved
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
@@ -334,7 +339,10 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
  *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
  *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
- *   maintenance gate/window machinery), a separate subsystem from the save queue.
+ *   maintenance gate/window machinery), a separate subsystem from the save queue; since the Issue #69
+ *   residual-risk-3 fix, their execution entries pass the same common gate — executeRestore refuses before
+ *   planning, and the sync body shared by executeSync / executeSyncLocked refuses at its top, while any
+ *   detached tail is in flight (never waits).
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */
