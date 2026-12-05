@@ -1,5 +1,6 @@
 /**
- * 競合の解決の、読むだけの判定と表示の回帰テスト。架空データのみ。実際の書き込み・ロック・中断は実ブラウザのE2E（e2e/vault-conflict-resolution.spec.ts）で確かめる。
+ * 競合の解決の、読むだけの判定と表示の回帰テスト＋解決の実行（保管版の削除を含む）を架空の保存先フォルダと
+ * fakeIdbで確かめるテスト。架空データのみ。実ブラウザでの確認はE2E（e2e/vault-conflict-resolution.spec.ts）。
  * 実行：`npm run test:vault-conflict`。
  */
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -35,12 +36,15 @@ test("差分：とても長い記録でも行を落とさない（対応付け�
   assert.equal(diff.filter((l) => l.kind === "vault").length, 5000);
 });
 
-test("説明：何が変わり、何が通常の記録から無くなるかを行数つきで示す", () => {
+test("説明：何が変わり、何が通常の記録から無くなるかを行数つきで示す。選ばなかった版は残さず削除すること、削除できなかったときだけ残ること、バックアップは作るが取り戻す操作は無いことを示す", () => {
   const diff = conflict.lineDiff("共通\n端末だけ", "共通\n保存先だけ1\n保存先だけ2");
   assert.match(conflict.choiceExplanation("adopt-device", { diff }).changes, /Markdownファイル.*端末の版で置き換えます/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /保存先だけにある2行.*通常のMarkdown.*保管.*コピー.*書き出す/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /通常の記録へ戻す操作はありません/);
-  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /端末だけにある1行.*保管/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /保存先だけにある2行.*通常のMarkdown.*無くなります/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /選ばなかった保存先の版は、保管版として残さず、解決が完了した時点で削除します/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /削除できなかったときは、保管版として残ります/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /バックアップ（ZIP）は作りますが、選ばなかった版だけを設定画面から取り戻す操作はありません/);
+  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /端末だけにある1行.*通常の記録から無くなります/);
+  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /選ばなかった端末の版は、保管版として残さず、解決が完了した時点で削除します/);
   assert.match(conflict.choiceExplanation("adopt-vault", { diff }).changes, /AIが参照する内容/);
 });
 
@@ -67,6 +71,7 @@ test("結果の表示：「両方の版は保管しています」は、実際�
   assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, true)), /保管/);
   assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, false, false)), /保管/);
   assert.match(conflict.conflictOutcomeText(done("adopt-device", "kept-id", false)), /両方の版は保管しています/);
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("adopt-device", null, false)), /保管/, "完了時に削除した版を「保管しています」とは言わない");
 });
 
 test("内容が異なる記録が残る間は「最新の状態です」と言わない", () => {
@@ -81,7 +86,10 @@ test("すべての理由に説明の文がある（選択肢を出さないと�
 
 test("表示：「両方保持」とだけは出さず、保留は何も変えないと示す", () => {
   assert.ok(!Object.values(conflict.CHOICE_LABEL).includes("両方保持"));
-  assert.match(conflict.CHOICE_LABEL["adopt-device"], /端末の版を採用.*保管/);
+  assert.match(conflict.CHOICE_LABEL["adopt-device"], /端末の版を採用.*削除/);
+  assert.match(conflict.CHOICE_LABEL["adopt-vault"], /保存先の版を採用.*削除/);
+  assert.doesNotMatch(conflict.CHOICE_LABEL["adopt-device"], /保管/);
+  assert.doesNotMatch(conflict.CHOICE_LABEL["adopt-vault"], /保管/);
   assert.match(conflict.HOLD_NOTE, /何も変更しません.*「最新の状態です」は表示しません/);
 });
 
@@ -137,4 +145,239 @@ test("版の特定：CRLFのday-fileでも対象memberだけを特定し、他�
   // LFは従来どおり。
   const lfSecond = conflict.locateVersion("memory", lf, "cm2");
   assert.ok(typeof lfSecond === "object" && lfSecond.kind === "segment" && lfSecond.index === 1);
+});
+
+// ---------------------------------------------------------------------------
+// 解決の実行と保管版の削除（架空の保存先フォルダ＋fakeIdb）
+// 固定する約束（オーナー決定 2026-12-05）：
+//   - 解決が完了したら、その解決で作った保管版だけが残らない（ファイルにも一覧にも無い）。
+//   - 途中で止まった解決の保管版は残る（やり直しに使える）。
+//   - 保管版を消せなくても、解決は成功し、結果は「実際に残った」ことと一致する。
+//   - 他の（この解決で作っていない）保管版は消えない。
+// ---------------------------------------------------------------------------
+
+const db = require("./db") as typeof import("./db");
+const backupLib = require("./vaultBackup") as typeof import("./vaultBackup");
+const zipLib = require("./zip") as typeof import("./zip");
+type ResolveEnv = Parameters<typeof conflict.resolveConflict>[0];
+
+class FakeFileHandle {
+  kind = "file" as const;
+  constructor(private files: Map<string, Uint8Array>, private path: string) { }
+  get name() { return this.path.split("/").at(-1)!; }
+  async getFile() {
+    const data = this.files.get(this.path);
+    if (!data) throw new DOMException(`no such file: ${this.path}`, "NotFoundError");
+    const copy = data.slice();
+    return { arrayBuffer: async () => copy.buffer as ArrayBuffer };
+  }
+  async createWritable() {
+    let chunks: Uint8Array[] = [];
+    const files = this.files, path = this.path;
+    return {
+      async write(data: unknown) {
+        if (typeof data === "string") chunks.push(new TextEncoder().encode(data));
+        else if (data instanceof Uint8Array) chunks.push(data.slice());
+        else if (data instanceof ArrayBuffer) chunks.push(new Uint8Array(data));
+        else throw new Error("unsupported write chunk in the fake file handle");
+      },
+      async close() {
+        const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+        let at = 0; for (const c of chunks) { out.set(c, at); at += c.byteLength; }
+        files.set(path, out); chunks = [];
+      },
+      async abort() { chunks = []; },
+    };
+  }
+}
+
+class FakeDirHandle {
+  kind = "directory" as const;
+  constructor(private files: Map<string, Uint8Array>, private prefix: string, private failRemove?: (path: string) => boolean) { }
+  private child(name: string) { return this.prefix ? `${this.prefix}/${name}` : name; }
+  async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<FakeDirHandle> {
+    const p = this.child(name);
+    if (![...this.files.keys()].some((k) => k.startsWith(p + "/")) && !options?.create) throw new DOMException(`no such directory: ${p}`, "NotFoundError");
+    return new FakeDirHandle(this.files, p, this.failRemove);
+  }
+  async getFileHandle(name: string, options?: { create?: boolean }): Promise<FakeFileHandle> {
+    const p = this.child(name);
+    if (!this.files.has(p) && !options?.create) throw new DOMException(`no such file: ${p}`, "NotFoundError");
+    return new FakeFileHandle(this.files, p);
+  }
+  async removeEntry(name: string): Promise<void> {
+    const p = this.child(name);
+    if (this.failRemove?.(p)) throw new Error("simulated remove failure");
+    if (!this.files.has(p)) throw new DOMException(`no such file: ${p}`, "NotFoundError");
+    this.files.delete(p);
+  }
+  async *entries(): AsyncIterable<[string, FakeDirHandle | FakeFileHandle]> {
+    const seen = new Map<string, boolean>();
+    for (const k of this.files.keys()) {
+      if (this.prefix && !k.startsWith(this.prefix + "/")) continue;
+      const rel = this.prefix ? k.slice(this.prefix.length + 1) : k;
+      const head = rel.split("/")[0];
+      if (!seen.has(head)) seen.set(head, rel.includes("/"));
+    }
+    for (const [name, isDir] of seen) yield [name, isDir ? new FakeDirHandle(this.files, this.child(name), this.failRemove) : new FakeFileHandle(this.files, this.child(name))];
+  }
+}
+
+interface ConflictWorld { files: Map<string, Uint8Array>; root: FakeDirHandle; vaultVersions: MemoryObject[] }
+const makeWorld = (failRemove?: (path: string) => boolean): ConflictWorld => {
+  const files = new Map<string, Uint8Array>();
+  return { files, root: new FakeDirHandle(files, "", failRemove), vaultVersions: [] };
+};
+const asRoot = (w: ConflictWorld) => w.root as unknown as FileSystemDirectoryHandle;
+
+async function writeBytesTo(root: FakeDirHandle, path: string, bytes: Uint8Array): Promise<void> {
+  const parts = path.split("/");
+  let dir = root;
+  for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
+  const w = await (await dir.getFileHandle(parts.at(-1)!, { create: true })).createWritable();
+  await w.write(bytes); await w.close();
+}
+const writeTextTo = (root: FakeDirHandle, path: string, text: string) => writeBytesTo(root, path, new TextEncoder().encode(text));
+async function readBytesFrom(root: FakeDirHandle, path: string): Promise<Uint8Array | null> {
+  const parts = path.split("/");
+  let dir = root;
+  try {
+    for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+    return new Uint8Array(await (await (await dir.getFileHandle(parts.at(-1)!)).getFile()).arrayBuffer());
+  } catch { return null; }
+}
+
+const KD_DAY = "2026-10-20";
+const KD_DAY_FILE = `Memories/${KD_DAY}.md`;
+const kdRecord = (id: string, content: string, updatedAt: string): MemoryObject => ({
+  id, date: `${KD_DAY}T09:15:00.000Z`, types: ["event"], conversationId: "kd-conv", content, summary: `要約 ${id}`, keywords: [],
+  links: [], themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [],
+  createdAt: `${KD_DAY}T01:00:00.000Z`, updatedAt,
+  metadata: { id: `meta-${id}`, source: "ai-capture", schemaVersion: "0.1", createdAt: `${KD_DAY}T01:00:00.000Z`, updatedAt },
+} as unknown as MemoryObject);
+
+/** 端末には端末の版、保存先の日ファイルには手で直した版がある競合を用意し、ユーザーが見た状態（snapshot）を返す */
+async function seedConflict(world: ConflictWorld, id: string) {
+  await db.putMemoryObjectWithOutbox(kdRecord(id, `架空の本文（端末） ${id}`, "2026-10-21T00:00:00.000Z"), "memory", "2026-10-21T00:00:00.000Z");
+  world.vaultVersions.push(kdRecord(id, `架空の本文（保存先で手直し） ${id}`, `${KD_DAY}T01:00:00.000Z`));
+  await writeTextTo(world.root, KD_DAY_FILE, markdown.serializeMemoryDayFile(world.vaultVersions));
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  assert.ok(view.snapshot);
+  return view;
+}
+
+function conflictEnv(world: ConflictWorld, opts: { checkpoint?: ResolveEnv["checkpoint"] } = {}): ResolveEnv {
+  let backupCount = 0;
+  return {
+    root: asRoot(world),
+    now: () => "2026-10-22T00:00:00.000Z",
+    activeConversationId: null,
+    async check() { return { settled: true, findings: [] } as unknown as ConsistencyReport; },
+    async createBackup() {
+      const device = await db.readBackupDeviceSnapshot();
+      const files = [...world.files].map(([path, data]) => ({ path, data }));
+      const runId = `conflict-test-${++backupCount}`;
+      const { entries, manifest } = await backupLib.buildBackupEntries(device, files, { runId, createdAt: "2026-10-22T00:00:00.000Z", build: "test", backend: "opfs" });
+      const bytes = zipLib.createZipBytes(entries);
+      const sha256 = await backupLib.sha256Hex(bytes);
+      await writeBytesTo(world.root, `${backupLib.BACKUP_DIR}/${runId}.zip`, bytes);
+      await writeTextTo(world.root, `${backupLib.BACKUP_DIR}/${runId}.verified.json`, JSON.stringify({ format: manifest.format, runId, zip: `${runId}.zip`, size: bytes.byteLength, sha256, verifiedAt: "2026-10-22T00:00:00.000Z", summary: manifest.summary }));
+      return { ok: true as const, runId, path: `${backupLib.BACKUP_DIR}/${runId}.zip`, size: bytes.byteLength, sha256, summary: manifest.summary, zip: bytes };
+    },
+    async withExclusive(fn) { return { ok: true as const, value: await fn() }; },
+    async readVaultFile(p) { return readBytesFrom(world.root, p); },
+    async settleSaves() { /* 確認結果は固定で返すため、落ち着かせる対象は無い */ },
+    isCancelled: () => false,
+    checkpoint: opts.checkpoint,
+  };
+}
+
+/** after-kept の直後に保存先ファイルを書き換えて、ファイル段階で止まる解決にする */
+const breakFileAfterKept = (world: ConflictWorld): ResolveEnv["checkpoint"] => async (stage) => {
+  if (stage === "after-kept") await writeTextTo(world.root, KD_DAY_FILE, "架空の割り込み書き換え");
+};
+
+test("解決の完了（端末の版を採用）：今回の保管版は残らない。保存先ファイルは端末の版になる", async () => {
+  const world = makeWorld();
+  const view = await seedConflict(world, "kd-adopt-device");
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-device");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  if (outcome.kind !== "done") return;
+  assert.equal(outcome.kept, null, "deleted on completion: the outcome does not claim a kept version");
+  assert.equal(outcome.resolved, true);
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 0); assert.equal(list.unreadable, 0);
+  const text = new TextDecoder().decode((await readBytesFrom(world.root, KD_DAY_FILE))!);
+  assert.match(text, /架空の本文（端末） kd-adopt-device/);
+  assert.doesNotMatch(text, /保存先で手直し/);
+});
+
+test("解決の完了（保存先の版を採用）：今回の保管版は残らない。端末の記録は保存先の版になる", async () => {
+  const world = makeWorld();
+  const view = await seedConflict(world, "kd-adopt-vault");
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-vault");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  if (outcome.kind !== "done") return;
+  assert.equal(outcome.kept, null);
+  assert.equal(outcome.resolved, true);
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 0); assert.equal(list.unreadable, 0);
+  assert.match((await db.getMemoryObject("kd-adopt-vault"))!.content, /保存先で手直し/);
+});
+
+test("中断：適用の途中で止まった解決の保管版は残る（やり直しに使える）", async () => {
+  const world = makeWorld();
+  const view = await seedConflict(world, "kd-stopped");
+  const outcome = await conflict.resolveConflict(conflictEnv(world, { checkpoint: breakFileAfterKept(world) }), view.snapshot!, "adopt-device");
+  assert.equal(outcome.kind, "stopped", JSON.stringify(outcome));
+  if (outcome.kind !== "stopped") return;
+  assert.equal(outcome.stage, "file");
+  assert.ok(outcome.kept);
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 1);
+  assert.equal(list.versions[0].id, outcome.kept);
+  assert.match(list.versions[0].vaultText, /保存先で手直し/);
+});
+
+test("削除の失敗：保管版を消せなくても解決は成功し、結果は実際に残った保管版を示す", async () => {
+  const world = makeWorld((p) => p.startsWith(conflict.KEPT_VERSIONS_DIR));
+  const view = await seedConflict(world, "kd-delete-fails");
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-device");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  if (outcome.kind !== "done") return;
+  assert.ok(outcome.kept, "the kept id is reported because the file actually remains");
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 1);
+  assert.equal(list.versions[0].id, outcome.kept);
+});
+
+test("既存の保管版：別の記録の中断で残った保管版は、今回の解決では消えない", async () => {
+  const world = makeWorld();
+  const viewB = await seedConflict(world, "kd-other");
+  const stopped = await conflict.resolveConflict(conflictEnv(world, { checkpoint: breakFileAfterKept(world) }), viewB.snapshot!, "adopt-device");
+  assert.equal(stopped.kind, "stopped", JSON.stringify(stopped));
+  if (stopped.kind !== "stopped") return;
+  // 日ファイルは元の両版に戻し（割り込みの書き換えはテストの都合）、別の記録の競合を用意して解決しきる
+  await writeTextTo(world.root, KD_DAY_FILE, markdown.serializeMemoryDayFile(world.vaultVersions));
+  const viewA = await seedConflict(world, "kd-main");
+  const outcome = await conflict.resolveConflict(conflictEnv(world), viewA.snapshot!, "adopt-device");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 1, "only the other record's kept version remains");
+  assert.equal(list.versions[0].id, stopped.kept);
+  assert.equal(list.versions[0].recordId, "kd-other");
+});
+
+test("保存を再開する：保管版は作られない（従来どおり）", async () => {
+  const world = makeWorld();
+  const same = kdRecord("kd-resume", "架空の本文（同じ） kd-resume", "2026-10-21T00:00:00.000Z");
+  await db.putMemoryObjectWithOutbox(same, "memory", "2026-10-21T00:00:00.000Z");
+  await writeTextTo(world.root, KD_DAY_FILE, markdown.serializeMemoryDayFile([same]));
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: "kd-resume" });
+  assert.equal(view.state, "same", JSON.stringify(view));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "resume");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 0); assert.equal(list.unreadable, 0);
 });
