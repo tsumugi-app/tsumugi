@@ -26,6 +26,7 @@ import {
   resolveApiKey,
   resolveModel,
   resolveRequestedProvider,
+  resolveUserModel,
 } from "@/lib/ai/resolve";
 
 export const runtime = "nodejs";
@@ -1196,7 +1197,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   let stream: AsyncIterable<StreamChunk>;
   try {
     stream = await provider.generateStream({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       systemInstruction,
       turns: providerTurns,
@@ -1240,7 +1241,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
         generation: {
           persona,
           provider: providerName,
-          model: resolveModel(providerName),
+          model: resolveModel(providerName, resolveUserModel(request, providerName)),
           thinkingBudget,
           maxOutputTokens: 4096,
           searchNeeded,

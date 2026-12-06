@@ -62,12 +62,14 @@ export interface MentionResult {
   assistantMentioned: boolean;
 }
 
-/** LLMに「対象語の発言者」という狭い二値判定だけをさせる（Fact本体はここでは作らない）。 */
+/** LLMに「対象語の発言者」という狭い二値判定だけをさせる（Fact本体はここでは作らない）。
+ * `modelOverride`：利用者が選んだモデル（routeが自分のキーの要求からのみ解決する）。 */
 export async function checkSubjectMentions(
   subject: string,
   turns: ConversationTurn[],
   apiKey: string,
-  providerName: AIProviderName
+  providerName: AIProviderName,
+  modelOverride?: string
 ): Promise<MentionResult> {
   const provider = getProvider(providerName);
 
@@ -75,7 +77,7 @@ export async function checkSubjectMentions(
   const userContent = `${transcript}\n\n以下の会話において、「${subject}」という対象について、Userが明示的に発言していますか？ Assistantが明示的に発言していますか？`;
 
   const response = await provider.generateStructured({
-    model: resolveModel(providerName),
+    model: resolveModel(providerName, modelOverride),
     apiKey,
     userContent,
     schema: MENTION_SCHEMA,
