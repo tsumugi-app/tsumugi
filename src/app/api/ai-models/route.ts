@@ -45,10 +45,30 @@ async function fetchOpenAIModels(apiKey: string): Promise<string[]> {
 }
 
 async function fetchGeminiModels(apiKey: string): Promise<string[]> {
-  const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
-    headers: { "x-goog-api-key": apiKey },
-  });
-  if (!res.ok) throw Object.assign(new Error("gemini models list failed"), { status: res.status });
-  const data = (await res.json()) as { models?: GeminiModelEntry[] };
-  return filterGeminiModels(data.models ?? []);
+  const entries: GeminiModelEntry[] = [];
+  const seenTokens = new Set<string>();
+  let pageToken: string | undefined;
+  // ListModels はページングされる（ページサイズ未指定時は最大50件）。nextPageToken を
+  // 辿って全ページを取得する。途中のページが失敗したら一覧全体を失敗として扱う
+  // （不完全な一覧を正としてキャッシュし、実在するモデルを「無い」ように見せないため。
+  // 呼び出し側は失敗を受けて予備一覧に倒す）。同じトークンが繰り返された場合も、
+  // 上流の異常として全体を失敗にする（無限に辿り続けないため）。
+  do {
+    const url = pageToken
+      ? `https://generativelanguage.googleapis.com/v1beta/models?pageToken=${encodeURIComponent(pageToken)}`
+      : "https://generativelanguage.googleapis.com/v1beta/models";
+    const res = await fetch(url, {
+      headers: { "x-goog-api-key": apiKey },
+    });
+    if (!res.ok) throw Object.assign(new Error("gemini models list failed"), { status: res.status });
+    const data = (await res.json()) as { models?: GeminiModelEntry[]; nextPageToken?: unknown };
+    entries.push(...(data.models ?? []));
+    const next = typeof data.nextPageToken === "string" && data.nextPageToken ? data.nextPageToken : undefined;
+    if (next !== undefined) {
+      if (seenTokens.has(next)) throw new Error("gemini models list failed: repeated page token");
+      seenTokens.add(next);
+    }
+    pageToken = next;
+  } while (pageToken);
+  return filterGeminiModels(entries);
 }

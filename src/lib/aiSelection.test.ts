@@ -194,6 +194,59 @@ test("ai-models: the list is fetched with the user's key and filtered to convers
     globalThis.fetch = originalFetch;
   }
 });
+test("ai-models: the Gemini list follows pagination across pages and collapses duplicates", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (url: unknown) => {
+    urls.push(String(url));
+    if (String(url).includes("pageToken=page-2")) {
+      return { ok: true, json: async () => ({ models: [
+        { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+        { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] }, // duplicate of a page-1 entry
+      ] }) };
+    }
+    return { ok: true, json: async () => ({ models: [
+      { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent", "countTokens"] },
+    ], nextPageToken: "page-2" }) };
+  }) as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.deepEqual(await res.json(), { ok: true, models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"] });
+    assert.equal(urls.length, 2);
+    assert.equal(urls[0], "https://generativelanguage.googleapis.com/v1beta/models");
+    assert.ok(urls[1].includes("pageToken=page-2"), "the second page is requested with the token");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: a failure on a later Gemini page fails the whole list (no partial list is served)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    if (String(url).includes("pageToken=")) return { ok: false, status: 500, json: async () => ({}) };
+    return { ok: true, json: async () => ({ models: [
+      { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] },
+    ], nextPageToken: "page-2" }) };
+  }) as unknown as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { ok: false, error: "モデル一覧を取得できませんでした。" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: a repeated Gemini page token fails the list instead of looping", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: true, json: async () => ({ models: [
+    { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] },
+  ], nextPageToken: "same-token" }) })) as unknown as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.equal(res.status, 502);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 test("ai-models: an upstream failure answers 502 and leaks nothing of the key or the upstream body", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async () => ({ ok: false, status: 401, json: async () => ({ detail: "upstream body" }) })) as unknown as typeof fetch;

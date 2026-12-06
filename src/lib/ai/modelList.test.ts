@@ -80,6 +80,27 @@ test("OpenAI list: pre-Structured-Outputs generations go — generateStructured 
   assert.deepEqual(filterOpenAIModelIds(ids), ["o1-2024-12-17", "o1", "gpt-4o-2024-08-06", "gpt-4o", "gpt-4.1"]);
 });
 
+test("OpenAI list: Responses-only pro models go, including dated snapshots", () => {
+  const ids = [
+    // unusable: the pro tier is Responses-only, with or without a dated snapshot suffix
+    "gpt-5-pro",
+    "gpt-5-pro-2025-10-06",
+    "o1-pro",
+    "o1-pro-2025-03-19",
+    "o3-pro",
+    // a dated snapshot of another excluded class stays excluded (substring rules are date-proof)
+    "computer-use-preview-2025-03-11",
+    // capable neighbours stay
+    "gpt-6-luna",
+    "gpt-5.4-mini",
+    "o3",
+    "o4-mini",
+    "gpt-4o",
+    "gpt-4o-2024-08-06",
+  ];
+  assert.deepEqual(filterOpenAIModelIds(ids), ["o4-mini", "o3", "gpt-6-luna", "gpt-5.4-mini", "gpt-4o-2024-08-06", "gpt-4o"]);
+});
+
 test("Gemini list: generateContent models of the gemini family stay; image, embedding, live and gemma go", () => {
   const models = [
     { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent", "countTokens"] },

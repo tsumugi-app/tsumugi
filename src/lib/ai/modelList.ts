@@ -74,9 +74,13 @@ export function filterOpenAIModelIds(ids: string[]): string[] {
     if (typeof id !== "string" || id.startsWith("ft:")) return false; // ft: は個人のファインチューニング（カスタム入力で選べる）
     if (!/^(gpt-|chatgpt-|o[0-9])/.test(id)) return false;
     if (OPENAI_NO_STRUCTURED_OUTPUT.some((pattern) => pattern.test(id))) return false;
-    // 末尾が -pro のモデル（gpt-5-pro / o1-pro / o3-pro 等）は Responses API 専用で、
-    // このアプリの接続（Chat Completions）では使えないため落とす。
-    if (/-pro$/.test(id)) return false;
+    // Responses API 専用の pro 系（gpt-5-pro / o1-pro / o3-pro 等）は、このアプリの
+    // 接続（Chat Completions）では使えないため落とす。末尾一致だけでは日付付き
+    // スナップショット（gpt-5-pro-2025-10-06 等）を取りこぼすため、日付サフィックスを
+    // 外した素のIDで判定する。他の除外規則は部分文字列・接頭辞の判定なので、日付付き
+    // スナップショットでもそのまま効く（例：computer-use-preview-2025-03-11）。
+    const baseId = id.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+    if (/-pro$/.test(baseId)) return false;
     const lower = id.toLowerCase();
     return !OPENAI_EXCLUDED_PARTS.some((part) => lower.includes(part));
   });
