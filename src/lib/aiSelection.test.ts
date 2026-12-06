@@ -1,5 +1,5 @@
-// The AI the user chose is the only place anything is sent, with that AI's key only. The real routes and the real resolver run, with the Beta
-// Gemini key and an OpenAI server key both set on the server. Only the two SDKs are fake: each records which AI and which key a request reached.
+// The AI the user chose is the only place anything is sent, with that AI's key only. The real routes and the real resolver run, with a Beta
+// provided key set for each AI on the server. Only the two SDKs are fake: each records which AI and which key a request reached.
 import test from "node:test";
 import assert from "node:assert/strict";
 import Module from "node:module";
@@ -10,6 +10,7 @@ process.env.GOOGLE_API_KEY = SERVER_GEMINI;
 process.env.OPENAI_API_KEY = "fictional-server-openai-key"; // must never be used: only Gemini has a provided key
 const USER_GEMINI = "fictional-user-gemini-key";
 const USER_OPENAI = "fictional-user-openai-key";
+const SERVER_OPENAI = process.env.OPENAI_API_KEY as string;
 
 const ROOT = path.join(__dirname, "..");
 const reached: string[] = [];
@@ -88,10 +89,17 @@ for (const name of ALL) {
   test(`${name}: an AI Tsumugi cannot call is refused, never replaced by another`, async () => {
     assert.deepEqual(await call(name, { [P]: "claude", [G]: USER_GEMINI }), { status: 400, reached: [] });
   });
-  test(`${name}: OpenAI chosen but only a Gemini key: refused, nothing goes to Gemini (no fallback) nor to OpenAI on a server key`, async () => {
-    const refused = name === "api-key/test" ? 400 : 401; // the key check answers 400 when no key was typed
-    assert.deepEqual(await call(name, { [P]: "openai", [G]: USER_GEMINI }), { status: refused, reached: [] });
-    assert.deepEqual(await call(name, { [P]: "openai" }), { status: refused, reached: [] });
+  test(`${name}: OpenAI chosen but only a Gemini key: nothing goes to Gemini — the provided OpenAI key serves it (api-key/test never falls back)`, async () => {
+    if (name === "api-key/test") { // the key check answers 400 when no key was typed, and never uses a provided key
+      assert.deepEqual(await call(name, { [P]: "openai", [G]: USER_GEMINI }), { status: 400, reached: [] });
+      assert.deepEqual(await call(name, { [P]: "openai" }), { status: 400, reached: [] });
+    } else if (name === "synthesize") { // an empty plan needs no call, but the AI check passes on the provided key
+      assert.deepEqual(await call(name, { [P]: "openai", [G]: USER_GEMINI }), { status: 200, reached: [] });
+      assert.deepEqual(await call(name, { [P]: "openai" }), { status: 200, reached: [] });
+    } else {
+      assert.deepEqual((await call(name, { [P]: "openai", [G]: USER_GEMINI })).reached, [`openai:${SERVER_OPENAI}`]);
+      assert.deepEqual((await call(name, { [P]: "openai" })).reached, [`openai:${SERVER_OPENAI}`]);
+    }
   });
 }
 for (const name of Object.keys(ROUTES)) {
@@ -112,10 +120,15 @@ for (const name of Object.keys(ROUTES)) {
       assert.deepEqual((await call(name, { [P]: "gemini" })).reached, [`gemini:${SERVER_GEMINI}`]);
       assert.deepEqual(await call(name, { [P]: "gemini", [ONLY]: "1" }), { status: 401, reached: [] });
     });
+    test(`${name}: OpenAI chosen with no key: the provided key serves it; marked automatic, it does not`, async () => {
+      assert.deepEqual((await call(name, { [P]: "openai" })).reached, [`openai:${SERVER_OPENAI}`]);
+      assert.deepEqual(await call(name, { [P]: "openai", [ONLY]: "1" }), { status: 401, reached: [] });
+    });
   }
 }
 test("api-key/test checks the key typed in only, never a provided key", async () => {
   assert.deepEqual(await call("api-key/test", { [P]: "gemini" }), { status: 400, reached: [] });
+  assert.deepEqual(await call("api-key/test", { [P]: "openai" }), { status: 400, reached: [] });
 });
 
 // --- the model the user chose: it applies only when the request runs on the user's own key ---
@@ -132,6 +145,12 @@ for (const name of Object.keys(ROUTES)) {
       assert.deepEqual(r.reached, [`gemini:${SERVER_GEMINI}`]);
       assert.ok(reachedModels.length > 0, "the AI was called");
       assert.ok(reachedModels.every((m) => m === "gemini-3.1-flash-lite"), `the default served: ${reachedModels}`);
+    });
+    test(`${name}: on the provided OpenAI key the chosen model is ignored; the operator default serves`, async () => {
+      const r = await call(name, { [P]: "openai", [M]: USER_MODEL });
+      assert.deepEqual(r.reached, [`openai:${SERVER_OPENAI}`]);
+      assert.ok(reachedModels.length > 0, "the AI was called");
+      assert.ok(reachedModels.every((m) => m === "gpt-6-luna"), `the default served: ${reachedModels}`);
     });
   }
 }
@@ -261,12 +280,13 @@ test("ai-models: an upstream failure answers 502 and leaks nothing of the key or
 test("synthesize: Gemini with no key and OpenAI with its key pass the AI check (an empty plan then needs no call)", async () => {
   assert.equal((await call("synthesize", { [P]: "gemini" })).status, 200);
   assert.equal((await call("synthesize", { [P]: "openai", [O]: USER_OPENAI })).status, 200);
+  assert.equal((await call("synthesize", { [P]: "openai" })).status, 200, "OpenAI with no key passes on the provided key");
 });
 
 test("in the app, a request names the chosen AI and carries that AI's key only", () => {
   assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI), { [P]: "openai", [O]: USER_OPENAI });
   assert.deepEqual(keys.aiRequestHeaders("gemini", USER_GEMINI), { [P]: "gemini", [G]: USER_GEMINI });
-  assert.deepEqual(keys.aiRequestHeaders("openai", undefined), { [P]: "openai" }, "no key: the server refuses, nothing is sent elsewhere");
+  assert.deepEqual(keys.aiRequestHeaders("openai", undefined), { [P]: "openai" }, "no key: no key header is sent, and nothing is sent to another AI");
   assert.deepEqual(keys.aiRequestHeaders("gemini", undefined), { [P]: "gemini" });
 });
 test("in the app, an automatic request is built only with a usable key of the chosen AI, and always with the mark", () => {

@@ -288,7 +288,7 @@ export default function SettingsPanel({
             </div>
             {!keyStatusByProvider.gemini && (
               <p className="text-[11px] text-stone-400 dark:text-stone-500">
-                Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できます（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
+                Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
               </p>
             )}
 
@@ -311,6 +311,11 @@ export default function SettingsPanel({
                 )}
               </div>
             </div>
+            {!keyStatusByProvider.openai && (
+              <p className="text-[11px] text-stone-400 dark:text-stone-500">
+                OpenAIを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
+              </p>
+            )}
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-1 text-xs text-stone-500 dark:text-stone-400">
