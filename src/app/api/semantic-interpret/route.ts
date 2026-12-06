@@ -1,5 +1,5 @@
 import type { Fact } from "@/lib/factExtraction";
-import { resolveApiKey, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { resolveApiKey, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import { interpretFact } from "@/lib/semanticInterpretation";
 
 export const runtime = "nodejs";
@@ -23,7 +23,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const interpretation = await interpretFact(fact, apiKey, providerName);
+    const interpretation = await interpretFact(fact, apiKey, providerName, resolveUserModel(request, providerName));
     return Response.json({ interpretation });
   } catch (error) {
     console.error("[Tsumugi SemanticInterpretation] failed:", error);

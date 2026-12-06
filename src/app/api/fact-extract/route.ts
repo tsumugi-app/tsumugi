@@ -1,5 +1,5 @@
 import type { ConversationTurn } from "@/lib/types";
-import { resolveApiKey, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { resolveApiKey, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import { buildFact, checkSubjectMentions } from "@/lib/factExtraction";
 
 export const runtime = "nodejs";
@@ -27,7 +27,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const mentions = await checkSubjectMentions(subject, turns, apiKey, providerName);
+    const mentions = await checkSubjectMentions(subject, turns, apiKey, providerName, resolveUserModel(request, providerName));
     const fact = buildFact(subject, turns, mentions);
     return Response.json({ mentions, fact });
   } catch (error) {

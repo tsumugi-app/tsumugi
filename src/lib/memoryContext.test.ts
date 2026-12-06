@@ -20,7 +20,7 @@ type MemoryObject = import("./types").MemoryObject;
 type RetrievedMemory = import("./types").RetrievedMemory;
 let POOL: MemoryObject[] = [];
 const stubs: Record<string, unknown> = {
-  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveRequestedProvider: () => "gemini" },
+  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
   "./db": { getAllMemoryObjects: async () => POOL, getAllConversations: async () => [], getMemoryObject: async (id: string) => POOL.find((m) => m.id === id) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };

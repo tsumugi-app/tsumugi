@@ -1,4 +1,4 @@
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import { renderClustersForModel, SYNTHESIS_LIMITS, validateSynthesisItems, type SynthesisCluster, type SynthesisEvidence } from "@/lib/memorySynthesis";
 import { renderReactionChecksForModel, renderRejectedForModel, SYNTHESIS_S1_INSTRUCTIONS, SYNTHESIS_S1_SCHEMA, SYNTHESIS_SYSTEM_PROMPT } from "@/lib/memorySynthesisPrompt";
 import { gateS1Items, keywordThemeId, SYNTHESIS_S1_LIMITS, textSimilarity, validateReactions, type ReactionCheck } from "@/lib/synthesisModel";
@@ -104,7 +104,7 @@ export async function POST(request: Request) {
   let text: string;
   try {
     const response = await provider.generateStructured({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       systemInstruction: `${SYNTHESIS_SYSTEM_PROMPT}${SYNTHESIS_S1_INSTRUCTIONS}`,
       userContent: `${renderClustersForModel(clusters)}${renderRejectedForModel(rejected)}${renderReactionChecksForModel(checks)}`,

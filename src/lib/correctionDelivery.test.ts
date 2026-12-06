@@ -24,7 +24,7 @@ type Persona = import("./types").Persona;
 type RetrievedMemory = import("./types").RetrievedMemory;
 let pool: MemoryObject[] = [];
 const stubs: Record<string, unknown> = {
-  "@/lib/ai/resolve": { getProvider: () => { throw new Error("no AI in this suite"); }, resolveApiKey: () => "k", resolveModel: () => "m", resolveRequestedProvider: () => "gemini" },
+  "@/lib/ai/resolve": { getProvider: () => { throw new Error("no AI in this suite"); }, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
   "./db": { getAllMemoryObjects: async () => pool, getAllConversations: async () => [], getMemoryObject: async (id: string) => pool.find((m) => m.id === id) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };

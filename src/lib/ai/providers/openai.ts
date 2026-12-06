@@ -124,13 +124,35 @@ function normalizeFinishReason(reason: string | null | undefined): StreamChunk["
   return "other";
 }
 
+/**
+ * 推論モデル（GPT-5/6系・o系）への reasoning_effort の決定。このadapter内に閉じ込める。
+ *
+ * 推論モデルは、effortを指定しないとAPI側の既定（GPT-6 Lunaでは medium）で推論し、
+ * 推論トークンが max_completion_tokens を圧迫して本文が打ち切られたり、応答が
+ * 遅くなったりする。TsumugiのGemini側は thinkingBudget を数百トークン程度に
+ * 抑えているため、その意図に合わせてこのadapterの既定は "low" にする。
+ * 要求が reasoningEffort を明示している場合はそちらを優先する。
+ * 非推論モデル（gpt-4.1系など）はこのパラメータ自体を受け付けないため送らない
+ * （従来どおりの要求形のまま）。
+ */
+function isReasoningModel(model: string): boolean {
+  return /^(gpt-[5-9]|o[0-9])/.test(model);
+}
+
+function reasoningEffortFor(req: AIRequestBase): "low" | "medium" | "high" | undefined {
+  if (req.reasoningEffort) return req.reasoningEffort;
+  return isReasoningModel(req.model) ? "low" : undefined;
+}
+
 async function generateText(req: GenerateTextRequest): Promise<GenerateTextResult> {
   const client = new OpenAI({ apiKey: req.apiKey });
   try {
+    const effort = reasoningEffortFor(req);
     const response = await client.chat.completions.create({
       model: req.model,
       messages: buildMessages(req, req.userContent),
       max_completion_tokens: req.maxOutputTokens,
+      ...(effort ? { reasoning_effort: effort } : {}),
     });
     return { text: response.choices[0]?.message?.content ?? "" };
   } catch (error) {
@@ -141,10 +163,12 @@ async function generateText(req: GenerateTextRequest): Promise<GenerateTextResul
 async function generateStructured(req: GenerateStructuredRequest): Promise<GenerateStructuredResult> {
   const client = new OpenAI({ apiKey: req.apiKey });
   try {
+    const effort = reasoningEffortFor(req);
     const response = await client.chat.completions.create({
       model: req.model,
       messages: buildMessages(req, req.userContent),
       max_completion_tokens: req.maxOutputTokens,
+      ...(effort ? { reasoning_effort: effort } : {}),
       response_format: {
         type: "json_schema",
         json_schema: {
@@ -181,11 +205,13 @@ async function generateStreamViaChatCompletions(req: GenerateStreamRequest): Pro
     for (const turn of req.turns) {
       messages.push({ role: toOpenAIRole(turn.role), content: turn.content });
     }
+    const effort = reasoningEffortFor(req);
     const stream = await client.chat.completions.create(
       {
         model: req.model,
         messages,
         max_completion_tokens: req.maxOutputTokens,
+        ...(effort ? { reasoning_effort: effort } : {}),
         stream: true,
       },
       { signal: req.abortSignal }
@@ -232,6 +258,7 @@ async function generateStreamWithWebSearch(req: GenerateStreamRequest): Promise<
       role: toOpenAIRole(turn.role),
       content: turn.content,
     }));
+    const effort = reasoningEffortFor(req);
     const stream = await client.responses.create(
       {
         model: req.model,
@@ -239,6 +266,7 @@ async function generateStreamWithWebSearch(req: GenerateStreamRequest): Promise<
         input,
         tools: [{ type: "web_search" }],
         max_output_tokens: req.maxOutputTokens,
+        ...(effort ? { reasoning: { effort } } : {}),
         stream: true,
       },
       { signal: req.abortSignal }
