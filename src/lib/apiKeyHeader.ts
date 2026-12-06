@@ -26,6 +26,13 @@ export const API_KEY_HEADER_BY_PROVIDER: Record<AIProviderName, string> = {
 export const AI_PROVIDER_HEADER = "X-AI-Provider";
 
 /**
+ * 利用者が設定で選んだモデル名をサーバーへ伝えるヘッダー。選んでいない場合は付けない。
+ * サーバー側は、要求が利用者自身のキーで動いている場合にだけこの値を採用する
+ * （運営側のキーで動く要求では無視される。src/lib/ai/resolve.ts の `resolveUserModel`）。
+ */
+export const AI_MODEL_HEADER = "X-AI-Model";
+
+/**
  * 自動の処理（起動時Memory作成とそれに続くConnect・問いかけ生成）が付けるヘッダー。
  * これがある要求には、サーバーは運営側のキーを使わない（src/lib/ai/resolve.ts）。
  * 通常の会話や明示的な会話終了の要求には付けない。
@@ -72,11 +79,15 @@ export class AiSelectionChangedError extends Error {
 /**
  * AIへの要求のヘッダー。送り先は利用者が選んだ`provider`だけで、キーもそのAIのものだけを付ける（他のAIのキーは付けない）。
  * `requireUserKey`（自動の処理）：送る直前に読んだ利用者自身のキーがなければ、送らずに止める。サーバーも提供キーを使わない。
+ * `model`：利用者がそのproviderについて選んだモデル。ヘッダーに載せられる値のときだけ付ける
+ * （キーと同じ読み取り専用チェック。値を書き換えはしない）。選んでいなければ付けず、サーバー側の解決に委ねる。
  */
-export function aiRequestHeaders(provider: AIProviderName, key: string | undefined, requireUserKey = false): Record<string, string> {
+export function aiRequestHeaders(provider: AIProviderName, key: string | undefined, requireUserKey = false, model?: string): Record<string, string> {
+  const trimmedModel = model?.trim();
+  const modelHeader: Record<string, string> = trimmedModel && isSafeApiKeyHeaderValue(trimmedModel) ? { [AI_MODEL_HEADER]: trimmedModel } : {};
   if (requireUserKey) {
     if (!isUsableUserKey(key)) throw new NoUserKeyError();
-    return { [AI_PROVIDER_HEADER]: provider, [API_KEY_HEADER_BY_PROVIDER[provider]]: key, [USER_KEY_ONLY_HEADER]: "1" };
+    return { [AI_PROVIDER_HEADER]: provider, [API_KEY_HEADER_BY_PROVIDER[provider]]: key, [USER_KEY_ONLY_HEADER]: "1", ...modelHeader };
   }
-  return { [AI_PROVIDER_HEADER]: provider, ...(key ? { [API_KEY_HEADER_BY_PROVIDER[provider]]: key } : {}) };
+  return { [AI_PROVIDER_HEADER]: provider, ...(key ? { [API_KEY_HEADER_BY_PROVIDER[provider]]: key } : {}), ...modelHeader };
 }

@@ -1848,6 +1848,62 @@ export async function clearApiKey(provider: AIProviderName) {
 }
 
 /**
+ * 利用者が選んだモデル。APIキーと同じくブラウザ（IndexedDB）にのみ保持し、
+ * providerごとに別の値として保存する。未設定・空文字は「選んでいない」ことと
+ * 同じで、その場合はサーバー側の解決（環境変数→既定）に委ねられる。
+ * 選んだモデルが効くのは、要求が利用者自身のキーで動く場合だけ
+ * （src/lib/ai/resolve.ts の `resolveUserModel`）。
+ */
+const CHAT_MODEL_STORAGE_KEY: Record<AIProviderName, string> = {
+  gemini: "geminiChatModel",
+  openai: "openaiChatModel",
+  claude: "claudeChatModel",
+};
+
+export async function saveChatModel(model: string, provider: AIProviderName) {
+  const db = await getDB();
+  const trimmed = model.trim();
+  if (!trimmed) {
+    await db.delete("settings", CHAT_MODEL_STORAGE_KEY[provider]);
+    return;
+  }
+  await db.put("settings", trimmed, CHAT_MODEL_STORAGE_KEY[provider]);
+}
+
+export async function loadChatModel(provider: AIProviderName): Promise<string | undefined> {
+  const db = await getDB();
+  const value = await db.get("settings", CHAT_MODEL_STORAGE_KEY[provider]);
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  return trimmed || undefined;
+}
+
+export async function clearChatModel(provider: AIProviderName) {
+  const db = await getDB();
+  await db.delete("settings", CHAT_MODEL_STORAGE_KEY[provider]);
+}
+
+/**
+ * providerのAPIから取得したモデル一覧の端末キャッシュ（JSON文字列のまま持ち、
+ * 値の解釈は ai/modelList.ts の parseModelListCache）。モデル名と取得日だけの
+ * 値で、秘密は含まない。
+ */
+const AI_MODEL_LIST_CACHE_KEY: Record<AIProviderName, string> = {
+  gemini: "geminiAiModelList",
+  openai: "openaiAiModelList",
+  claude: "claudeAiModelList",
+};
+
+export async function loadAiModelListCacheRaw(provider: AIProviderName): Promise<string | undefined> {
+  const db = await getDB();
+  return db.get("settings", AI_MODEL_LIST_CACHE_KEY[provider]);
+}
+
+export async function saveAiModelListCacheRaw(provider: AIProviderName, json: string) {
+  const db = await getDB();
+  await db.put("settings", json, AI_MODEL_LIST_CACHE_KEY[provider]);
+}
+
+/**
  * 利用者が選んだAI。会話だけでなく、Capture・Connect・Reflection・問いかけ生成・Synthesis・起動時のMemory作成まで、
  * AIを使う全ての機能の送り先になる（`loadSelectedAi`）。未設定の端末では、これまでの既定のGemini。
  */
@@ -1959,10 +2015,10 @@ export async function loadChatProvider(): Promise<AIProviderName> {
   return value === "openai" || value === "claude" ? value : "gemini";
 }
 
-/** 利用者が選んだAIと、そのAIのキーだけ（他のAIのキーは読まない）。全ての機能の送り先とキーはここで決まる。 */
-export async function loadSelectedAi(): Promise<{ provider: AIProviderName; key: string | undefined }> {
+/** 利用者が選んだAIと、そのAIのキーとモデルだけ（他のAIのものは読まない）。全ての機能の送り先・キー・モデルはここで決まる。 */
+export async function loadSelectedAi(): Promise<{ provider: AIProviderName; key: string | undefined; model: string | undefined }> {
   const provider = await loadChatProvider();
-  return { provider, key: await loadApiKey(provider) };
+  return { provider, key: await loadApiKey(provider), model: await loadChatModel(provider) };
 }
 
 /**

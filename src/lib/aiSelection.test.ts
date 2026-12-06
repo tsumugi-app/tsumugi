@@ -13,25 +13,26 @@ const USER_OPENAI = "fictional-user-openai-key";
 
 const ROOT = path.join(__dirname, "..");
 const reached: string[] = [];
+const reachedModels: string[] = [];
 const ANSWER = JSON.stringify({ memories: [], links: [], title: "架空", reflection: "架空の振り返り", diary: "架空の日記です。", userMentioned: false, assistantMentioned: false, desire: "unknown", action: "unknown", evaluation: "unknown", items: [], reactions: [] });
 
 class GoogleGenAI {
   constructor({ apiKey }: { apiKey: string }) { reached.push(`gemini:${apiKey}`); }
   models = {
-    generateContent: async () => ({ text: ANSWER }),
-    generateContentStream: async () => (async function* () { yield { text: "架空の返答です。", candidates: [{ finishReason: "STOP" }] }; })(),
+    generateContent: async (params: { model: string }) => { reachedModels.push(params.model); return { text: ANSWER }; },
+    generateContentStream: async (params: { model: string }) => { reachedModels.push(params.model); return (async function* () { yield { text: "架空の返答です。", candidates: [{ finishReason: "STOP" }] }; })(); },
   };
 }
 class FakeOpenAI {
   constructor({ apiKey }: { apiKey: string }) { reached.push(`openai:${apiKey}`); }
   chat = {
     completions: {
-      create: async (params: { stream?: boolean }) => params.stream
+      create: async (params: { stream?: boolean; model: string }) => { reachedModels.push(params.model); return params.stream
         ? (async function* () { yield { choices: [{ delta: { content: "架空の返答です。" }, finish_reason: "stop" }] }; })()
-        : { choices: [{ message: { content: ANSWER } }] },
+        : { choices: [{ message: { content: ANSWER } }] }; },
     },
   };
-  responses = { create: async () => (async function* () { yield { type: "response.output_text.delta", delta: "架空の返答です。" }; })() };
+  responses = { create: async (params: { model: string }) => { reachedModels.push(params.model); return (async function* () { yield { type: "response.output_text.delta", delta: "架空の返答です。" }; })(); } };
 }
 class ErrorStub extends Error {}
 const mod = Module as unknown as {
@@ -72,11 +73,12 @@ const ALL = [...Object.keys(ROUTES), "synthesize"];
 
 async function call(name: string, headers: Record<string, string>) {
   reached.length = 0;
+  reachedModels.length = 0;
   const res = await route(name).POST(new Request(`http://localhost/api/${name}`, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(ROUTES[name] ?? {}) }));
   if (res.body) await res.text();
   return { status: res.status, reached: [...new Set(reached)] };
 }
-const G = keys.GEMINI_API_KEY_HEADER, O = keys.OPENAI_API_KEY_HEADER, P = keys.AI_PROVIDER_HEADER, ONLY = keys.USER_KEY_ONLY_HEADER;
+const G = keys.GEMINI_API_KEY_HEADER, O = keys.OPENAI_API_KEY_HEADER, P = keys.AI_PROVIDER_HEADER, ONLY = keys.USER_KEY_ONLY_HEADER, M = keys.AI_MODEL_HEADER;
 
 for (const name of ALL) {
   test(`${name}: a request that names no AI is refused and reaches no AI, though it carries a Gemini key and the server has one`, async () => {
@@ -115,6 +117,147 @@ for (const name of Object.keys(ROUTES)) {
 test("api-key/test checks the key typed in only, never a provided key", async () => {
   assert.deepEqual(await call("api-key/test", { [P]: "gemini" }), { status: 400, reached: [] });
 });
+
+// --- the model the user chose: it applies only when the request runs on the user's own key ---
+const USER_MODEL = "fictional-user-model-x";
+for (const name of Object.keys(ROUTES)) {
+  test(`${name}: the chosen model reaches the AI on the user's own key`, async () => {
+    await call(name, { [P]: "openai", [O]: USER_OPENAI, [M]: USER_MODEL });
+    assert.ok(reachedModels.length > 0, "the AI was called");
+    assert.ok(reachedModels.every((m) => m === USER_MODEL), `every call used the chosen model: ${reachedModels}`);
+  });
+  if (name !== "api-key/test") {
+    test(`${name}: on the Beta key the chosen model is ignored; the operator default serves`, async () => {
+      const r = await call(name, { [P]: "gemini", [M]: USER_MODEL });
+      assert.deepEqual(r.reached, [`gemini:${SERVER_GEMINI}`]);
+      assert.ok(reachedModels.length > 0, "the AI was called");
+      assert.ok(reachedModels.every((m) => m === "gemini-3.1-flash-lite"), `the default served: ${reachedModels}`);
+    });
+  }
+}
+test("resolveModel: the user's choice wins; the OpenAI default is gpt-6-luna", () => {
+  const resolve = require(path.join(ROOT, "lib/ai/resolve.js")) as typeof import("./ai/resolve");
+  assert.equal(resolve.resolveModel("openai", "chosen-model"), "chosen-model");
+  assert.equal(resolve.resolveModel("openai"), "gpt-6-luna");
+  assert.equal(resolve.resolveModel("gemini"), "gemini-3.1-flash-lite");
+  assert.equal(resolve.resolveModel("gemini", "chosen-gemini"), "chosen-gemini");
+});
+test("resolveUserModel: only a request carrying the chosen AI's own key yields the chosen model", () => {
+  const resolve = require(path.join(ROOT, "lib/ai/resolve.js")) as typeof import("./ai/resolve");
+  const req = (headers: Record<string, string>) => new Request("http://localhost", { headers });
+  assert.equal(resolve.resolveUserModel(req({ [O]: USER_OPENAI, [M]: "  gpt-6-luna  " }), "openai"), "gpt-6-luna");
+  assert.equal(resolve.resolveUserModel(req({ [M]: "gpt-6-luna" }), "openai"), undefined, "no key: the operator's resolution serves");
+  assert.equal(resolve.resolveUserModel(req({ [G]: USER_GEMINI, [M]: "gpt-6-luna" }), "openai"), undefined, "another AI's key does not count");
+  assert.equal(resolve.resolveUserModel(req({ [O]: USER_OPENAI }), "openai"), undefined, "no model chosen");
+  assert.equal(resolve.resolveUserModel(req({ [O]: USER_OPENAI, [M]: "x".repeat(201) }), "openai"), undefined, "an implausible length is no choice");
+});
+
+// --- the model list for the setup panel: fetched with the user's own key only, filtered to chat models ---
+test("ai-models: no AI named, or no own key: refused, and nothing is fetched", async () => {
+  let fetches = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { fetches += 1; throw new Error("must not be called"); };
+  try {
+    assert.deepEqual(await call("ai-models", { [G]: USER_GEMINI }), { status: 400, reached: [] });
+    assert.deepEqual(await call("ai-models", { [P]: "openai" }), { status: 400, reached: [] });
+    assert.equal(fetches, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: the list is fetched with the user's key and filtered to conversation models", async () => {
+  const originalFetch = globalThis.fetch;
+  const seen: { url: string; credential: string | undefined }[] = [];
+  globalThis.fetch = (async (url: unknown, init?: { headers?: Record<string, string> }) => {
+    const headers = init?.headers ?? {};
+    seen.push({ url: String(url), credential: headers.Authorization ?? headers["x-goog-api-key"] });
+    if (String(url).includes("api.openai.com")) {
+      return { ok: true, json: async () => ({ data: [{ id: "gpt-6-luna" }, { id: "gpt-4.1-mini" }, { id: "o4-mini" }, { id: "text-embedding-3-small" }, { id: "whisper-1" }, { id: "gpt-4o-audio-preview" }] }) };
+    }
+    return { ok: true, json: async () => ({ models: [
+      { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent", "countTokens"] },
+      { name: "models/gemini-2.5-flash-image", supportedGenerationMethods: ["generateContent"] },
+      { name: "models/gemini-embedding-001", supportedGenerationMethods: ["embedContent"] },
+      { name: "models/gemma-3-27b-it", supportedGenerationMethods: ["generateContent"] },
+    ] }) };
+  }) as typeof fetch;
+  try {
+    const openaiRes = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "openai", [O]: USER_OPENAI } }));
+    assert.deepEqual(await openaiRes.json(), { ok: true, models: ["o4-mini", "gpt-6-luna", "gpt-4.1-mini"] });
+    const geminiRes = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.deepEqual(await geminiRes.json(), { ok: true, models: ["gemini-3.1-flash-lite"] });
+    assert.deepEqual(seen, [
+      { url: "https://api.openai.com/v1/models", credential: `Bearer ${USER_OPENAI}` },
+      { url: "https://generativelanguage.googleapis.com/v1beta/models", credential: USER_GEMINI },
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: the Gemini list follows pagination across pages and collapses duplicates", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = (async (url: unknown) => {
+    urls.push(String(url));
+    if (String(url).includes("pageToken=page-2")) {
+      return { ok: true, json: async () => ({ models: [
+        { name: "models/gemini-3.8-flash", supportedGenerationMethods: ["generateContent"] },
+        { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] }, // duplicate of a page-1 entry
+      ] }) };
+    }
+    return { ok: true, json: async () => ({ models: [
+      { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent", "countTokens"] },
+    ], nextPageToken: "page-2" }) };
+  }) as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.deepEqual(await res.json(), { ok: true, models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"] });
+    assert.equal(urls.length, 2);
+    assert.equal(urls[0], "https://generativelanguage.googleapis.com/v1beta/models");
+    assert.ok(urls[1].includes("pageToken=page-2"), "the second page is requested with the token");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: a failure on a later Gemini page fails the whole list (no partial list is served)", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: unknown) => {
+    if (String(url).includes("pageToken=")) return { ok: false, status: 500, json: async () => ({}) };
+    return { ok: true, json: async () => ({ models: [
+      { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] },
+    ], nextPageToken: "page-2" }) };
+  }) as unknown as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { ok: false, error: "モデル一覧を取得できませんでした。" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: a repeated Gemini page token fails the list instead of looping", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: true, json: async () => ({ models: [
+    { name: "models/gemini-3.1-flash-lite", supportedGenerationMethods: ["generateContent"] },
+  ], nextPageToken: "same-token" }) })) as unknown as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "gemini", [G]: USER_GEMINI } }));
+    assert.equal(res.status, 502);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+test("ai-models: an upstream failure answers 502 and leaks nothing of the key or the upstream body", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => ({ ok: false, status: 401, json: async () => ({ detail: "upstream body" }) })) as unknown as typeof fetch;
+  try {
+    const res = await route("ai-models").POST(new Request("http://localhost/api/ai-models", { method: "POST", headers: { [P]: "openai", [O]: USER_OPENAI } }));
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { ok: false, error: "モデル一覧を取得できませんでした。" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 test("synthesize: Gemini with no key and OpenAI with its key pass the AI check (an empty plan then needs no call)", async () => {
   assert.equal((await call("synthesize", { [P]: "gemini" })).status, 200);
   assert.equal((await call("synthesize", { [P]: "openai", [O]: USER_OPENAI })).status, 200);
@@ -132,13 +275,20 @@ test("in the app, an automatic request is built only with a usable key of the ch
   }
   assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI, true), { [P]: "openai", [O]: USER_OPENAI, [ONLY]: "1" });
 });
+test("in the app, the chosen model rides along only when chosen, trimmed, and header-safe", () => {
+  assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI, false, "gpt-6-luna"), { [P]: "openai", [O]: USER_OPENAI, [M]: "gpt-6-luna" });
+  assert.deepEqual(keys.aiRequestHeaders("gemini", USER_GEMINI, false, "  gemini-3.8-flash "), { [P]: "gemini", [G]: USER_GEMINI, [M]: "gemini-3.8-flash" });
+  assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI, false, "架空のモデル"), { [P]: "openai", [O]: USER_OPENAI }, "a value that cannot ride a header is not sent");
+  assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI, false, "   "), { [P]: "openai", [O]: USER_OPENAI }, "a blank choice is no choice");
+  assert.deepEqual(keys.aiRequestHeaders("openai", USER_OPENAI, true, "gpt-6-luna"), { [P]: "openai", [O]: USER_OPENAI, [ONLY]: "1", [M]: "gpt-6-luna" });
+});
 
 // the app side: the choice and the key are read just before sending; a run that began with another AI sends nothing
 const store: Record<string, string | undefined> = {};
 const dbStub = {
   loadChatProvider: async () => (store.chatProvider === "openai" ? "openai" : "gemini"),
   loadApiKey: async (p: string) => store[`key:${p}`],
-  loadSelectedAi: async () => { const provider = await dbStub.loadChatProvider(); return { provider, key: store[`key:${provider}`] }; },
+  loadSelectedAi: async () => { const provider = await dbStub.loadChatProvider(); return { provider, key: store[`key:${provider}`], model: store[`model:${provider}`] }; },
 };
 test("selectedAiHeaders: the chosen AI and its key; a changed choice stops an automatic run before anything is sent", async () => {
   const withFakes = mod._load;
@@ -157,4 +307,13 @@ test("selectedAiHeaders: the chosen AI and its key; a changed choice stops an au
   assert.deepEqual(await selectedAiHeaders(), { provider: "openai", headers: { [P]: "openai" } });
   store.chatProvider = undefined;
   assert.deepEqual(await selectedAiHeaders(), { provider: "gemini", headers: { [P]: "gemini", [G]: USER_GEMINI } });
+});
+
+test("selectedAiHeaders: the model chosen for the chosen AI rides along; the other AI's model never does", async () => {
+  const { selectedAiHeaders } = require(path.join(ROOT, "lib/selectedAi.js")) as typeof import("./selectedAi");
+  Object.assign(store, { chatProvider: "openai", "key:openai": USER_OPENAI, "key:gemini": USER_GEMINI, "model:openai": "gpt-6-luna", "model:gemini": "gemini-3.8-flash" });
+  assert.deepEqual(await selectedAiHeaders(), { provider: "openai", headers: { [P]: "openai", [O]: USER_OPENAI, [M]: "gpt-6-luna" } });
+  assert.deepEqual((await selectedAiHeaders({ provider: "openai", requireUserKey: true })).headers, { [P]: "openai", [O]: USER_OPENAI, [ONLY]: "1", [M]: "gpt-6-luna" });
+  store.chatProvider = "gemini";
+  assert.deepEqual(await selectedAiHeaders(), { provider: "gemini", headers: { [P]: "gemini", [G]: USER_GEMINI, [M]: "gemini-3.8-flash" } });
 });

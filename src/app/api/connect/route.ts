@@ -1,6 +1,6 @@
 import type { LinkAxis } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import { jstDateOf } from "@/lib/dateModel";
 
 export const runtime = "nodejs";
@@ -126,7 +126,7 @@ export async function POST(request: Request) {
   let response: { text: string };
   try {
     response = await provider.generateStructured({
-      model: resolveModel(providerName),
+      model: resolveModel(providerName, resolveUserModel(request, providerName)),
       apiKey,
       systemInstruction: SYSTEM_PROMPT,
       userContent: prompt,

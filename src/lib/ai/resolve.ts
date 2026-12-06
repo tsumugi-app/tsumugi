@@ -5,7 +5,7 @@
  * - APIキー・モデル名のprovider別解決
  * route.ts側はここの関数だけを使い、`@google/genai`やGemini固有の詳細を知らない。
  */
-import { AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, USER_KEY_ONLY_HEADER } from "@/lib/apiKeyHeader";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, USER_KEY_ONLY_HEADER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
 import { geminiProvider } from "./providers/gemini";
 import { openaiProvider } from "./providers/openai";
 import type { AIProvider, AIProviderName } from "./types";
@@ -64,7 +64,7 @@ const MODEL_ENV: Partial<Record<AIProviderName, string | undefined>> = {
 /** 既定モデルは、環境変数で上書きしない限り使われる最小限のフォールバック1つだけにする。 */
 const DEFAULT_MODEL: Partial<Record<AIProviderName, string>> = {
   gemini: "gemini-3.1-flash-lite",
-  openai: "gpt-4.1-mini",
+  openai: "gpt-6-luna",
 };
 
 export function resolveModel(provider: AIProviderName, override?: string): string {
@@ -72,5 +72,25 @@ export function resolveModel(provider: AIProviderName, override?: string): strin
   if (!model) {
     throw new Error(`No default model configured for provider: ${provider}`);
   }
+  return model;
+}
+
+/**
+ * 利用者が設定で選んだモデル（`X-AI-Model`ヘッダー）。各routeが`resolveModel`の
+ * overrideとして渡すための解決で、優先順位は「利用者の選択 > 環境変数 > 既定」。
+ *
+ * 自分のキーのときだけ効く：この要求が利用者自身のキー（キーヘッダー）で動いている
+ * 場合に限る。運営側の提供キー（環境変数フォールバック）で動く要求では、利用者が
+ * 高いモデル名を送ってきても運営の請求に乗せないよう、選択は無視してundefinedを
+ * 返し、運営側の解決（環境変数→既定）に委ねる。`api-key/test`のように検証中の
+ * キー自体でしか動かないrouteでも、キーがヘッダーにあるため同じ規則で効く。
+ * モデル名としてあり得ない値（長すぎる・ヘッダーに載せられない文字）は選択なしと
+ * 同じ扱いにし、黙って既定へ倒す（エラーにはしない）。
+ */
+export function resolveUserModel(request: Request, provider: AIProviderName): string | undefined {
+  const ownKey = request.headers.get(API_KEY_HEADER_BY_PROVIDER[provider])?.trim();
+  if (!ownKey) return undefined;
+  const model = request.headers.get(AI_MODEL_HEADER)?.trim();
+  if (!model || model.length > 200 || !isSafeApiKeyHeaderValue(model)) return undefined;
   return model;
 }
