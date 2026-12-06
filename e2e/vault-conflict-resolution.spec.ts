@@ -604,16 +604,24 @@ test.describe("the app (Settings)", () => {
         await expect(page.getByTestId("vault-conflict-diff")).toContainText("手で直した");
         await expect(page.getByTestId("vault-conflict-diff")).toContainText("端末で更新");
         await expect(page.getByTestId("vault-conflict-choice-adopt-vault")).toBeVisible();
-        // 解決せず保留: nothing changes, it stays listed, and 最新 stays hidden
+        // 候補は中身と「いつ書いたか」で見せ、場所は小さな補足に落とす。選ぶボタンは「こちらを残す」
+        await expect(page.getByTestId("vault-conflict-candidate-device")).toContainText(/\d+月\d+日 \d{2}:\d{2}に書いたもの/);
+        await expect(page.getByTestId("vault-conflict-candidate-device")).toContainText("この端末で書いたもの");
+        await expect(page.getByTestId("vault-conflict-candidate-vault")).toContainText(/\d+月\d+日 \d{2}:\d{2}に書いたもの/);
+        await expect(page.getByTestId("vault-conflict-candidate-vault")).toContainText("保存先のファイルにあったもの");
+        await expect(page.getByTestId("vault-conflict-choice-adopt-device")).toContainText("こちらを残す");
+        await expect(page.getByTestId("vault-conflict-choice-adopt-vault")).toContainText("こちらを残す");
+        // 今は解決しない: nothing changes, it stays listed, and 最新 stays hidden
         await expect(page.getByTestId("vault-conflict-hold-note")).toContainText("何も変更しません");
         await page.getByTestId("vault-conflict-hold").click();
-        await expect(page.getByTestId("vault-conflict-message")).toContainText("保留にしました");
+        await expect(page.getByTestId("vault-conflict-message")).toContainText("今は解決しないことにしました");
         await expect(page.getByTestId("vault-conflicts")).toBeVisible();
         await expect(page.getByText("✓ 最新の状態です")).toHaveCount(0);
         await page.getByTestId("vault-conflict-open").click();
         await page.getByTestId("vault-conflict-choice-adopt-device").click();
-        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("端末の版で置き換えます");
-        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("通常のMarkdown");
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText(/に書いたものを残すと/);
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("端末の記録で置き換えます");
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("Obsidianで見るファイルからは無くなります");
         await page.getByTestId("vault-conflict-confirm").click();
         try { await expect(page.getByText("✓ 最新の状態です")).toBeVisible({ timeout: 90_000 }); }
         catch { throw new Error(`no 最新. The screen said: ${await page.evaluate(() => document.body.innerText.replace(/\s+/g, " ").slice(0, 1800))}`); }

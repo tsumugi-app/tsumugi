@@ -36,16 +36,20 @@ test("差分：とても長い記録でも行を落とさない（対応付け�
   assert.equal(diff.filter((l) => l.kind === "vault").length, 5000);
 });
 
-test("説明：何が変わり、何が通常の記録から無くなるかを行数つきで示す。選ばなかった版は残さず削除すること、削除できなかったときだけ残ること、バックアップは作るが取り戻す操作は無いことを示す", () => {
+test("説明：何が変わり、何が通常の記録から無くなるかを行数つきで示す。選ばなかった記録は残さず削除すること、削除できなかったときだけ残ること、バックアップは作るが取り戻す操作は無いことを示す", () => {
   const diff = conflict.lineDiff("共通\n端末だけ", "共通\n保存先だけ1\n保存先だけ2");
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).changes, /Markdownファイル.*端末の版で置き換えます/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /保存先だけにある2行.*通常のMarkdown.*無くなります/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /選ばなかった保存先の版は、保管版として残さず、解決が完了した時点で削除します/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /削除できなかったときは、保管版として残ります/);
-  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /バックアップ（ZIP）は作りますが、選ばなかった版だけを設定画面から取り戻す操作はありません/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).changes, /保存先のファイルにあるこの記録を、端末の記録で置き換えます/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /保存先だけにある2行.*Obsidianで見るファイルからは無くなります/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /選ばなかった保存先の記録は残さず、解決が完了した時点で削除します/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /削除できなかったときは、そのまま残ります/);
+  assert.match(conflict.choiceExplanation("adopt-device", { diff }).mayLose, /バックアップ（ZIP）は作りますが、選ばなかった記録だけを設定画面から取り戻す操作はありません/);
   assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /端末だけにある1行.*通常の記録から無くなります/);
-  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /選ばなかった端末の版は、保管版として残さず、解決が完了した時点で削除します/);
-  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).changes, /AIが参照する内容/);
+  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).mayLose, /選ばなかった端末の記録は残さず、解決が完了した時点で削除します/);
+  assert.match(conflict.choiceExplanation("adopt-vault", { diff }).changes, /AIが会話で使う内容/);
+  for (const choice of ["adopt-device", "adopt-vault", "resume"] as const) {
+    const e = conflict.choiceExplanation(choice, { diff });
+    assert.doesNotMatch(`${e.changes} ${e.mayLose}`, /版/, `説明に「版」を含まない (${choice})`);
+  }
 });
 
 test("選べる記録：内容が異なる記録だけ。ファイルの問題・複数の複製・他の分類は含めない。同じ記録は1回", () => {
@@ -64,14 +68,15 @@ test("解決と言うのは、確定した確認でこの記録の問題が無�
   assert.equal(conflict.confirmedResolved(report(true, [undefined]), "m1"), false, "a scan that could not read a file did not check this record");
 });
 
-test("結果の表示：「両方の版は保管しています」は、実際に保管したときだけ（「保存を再開する」は保管しない）", () => {
+test("結果の表示：「両方の記録は残しています」は、実際に残ったときだけ（「保存を再開する」は残さない）", () => {
   const done = (choice: "resume" | "adopt-device", kept: string | null, resolved: boolean, settled = true) => ({ kind: "done", choice, kept, resolved, adopted: null, after: { settled } }) as unknown as Parameters<typeof conflict.conflictOutcomeText>[0];
-  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, false)), /保管/);
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, false)), /残しています/);
   assert.match(conflict.conflictOutcomeText(done("resume", null, false)), /まだ確認が必要/);
-  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, true)), /保管/);
-  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, false, false)), /保管/);
-  assert.match(conflict.conflictOutcomeText(done("adopt-device", "kept-id", false)), /両方の版は保管しています/);
-  assert.doesNotMatch(conflict.conflictOutcomeText(done("adopt-device", null, false)), /保管/, "完了時に削除した版を「保管しています」とは言わない");
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, true)), /残しています/);
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("resume", null, false, false)), /残しています/);
+  assert.match(conflict.conflictOutcomeText(done("adopt-device", "kept-id", false)), /両方の記録は残しています/);
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("adopt-device", null, false)), /残しています/, "完了時に削除した記録を「残しています」とは言わない");
+  assert.doesNotMatch(conflict.conflictOutcomeText(done("adopt-device", "kept-id", false)), /版|保管/);
 });
 
 test("内容が異なる記録が残る間は「最新の状態です」と言わない", () => {
@@ -84,13 +89,25 @@ test("すべての理由に説明の文がある（選択肢を出さないと�
   for (const reason of ["would-lose-content", "identity-differs", "active-conversation"] as const) assert.ok(conflict.ADOPT_VAULT_BLOCK_TEXT[reason].length > 0);
 });
 
-test("表示：「両方保持」とだけは出さず、保留は何も変えないと示す", () => {
+test("表示：選択肢の名前は平易にし、「今は解決しない」は何も変えないと示す", () => {
   assert.ok(!Object.values(conflict.CHOICE_LABEL).includes("両方保持"));
-  assert.match(conflict.CHOICE_LABEL["adopt-device"], /端末の版を採用.*削除/);
-  assert.match(conflict.CHOICE_LABEL["adopt-vault"], /保存先の版を採用.*削除/);
-  assert.doesNotMatch(conflict.CHOICE_LABEL["adopt-device"], /保管/);
-  assert.doesNotMatch(conflict.CHOICE_LABEL["adopt-vault"], /保管/);
-  assert.match(conflict.HOLD_NOTE, /何も変更しません.*「最新の状態です」は表示しません/);
+  assert.equal(conflict.CHOICE_LABEL["adopt-device"], "端末の記録を残す");
+  assert.equal(conflict.CHOICE_LABEL["adopt-vault"], "保存先の記録を残す");
+  assert.equal(conflict.CHOICE_LABEL["resume"], "保存を再開する");
+  assert.equal(conflict.HOLD_LABEL, "今は解決しない");
+  assert.match(conflict.HOLD_DONE_TEXT, /今は解決しないことにしました.*何も変更していません/);
+  assert.match(conflict.HOLD_NOTE, /何も変更しません.*「最新の状態です」は表示されません/);
+});
+
+test("表示の文言：選択の流れに出る文に「版」を含まない", () => {
+  const texts: string[] = [
+    ...Object.values(conflict.CHOICE_LABEL),
+    conflict.HOLD_LABEL, conflict.HOLD_NOTE, conflict.HOLD_DONE_TEXT, conflict.STOPPED_TEXT,
+    ...Object.values(conflict.BLOCK_REASON_TEXT),
+    ...Object.values(conflict.ADOPT_VAULT_BLOCK_TEXT),
+    ...Object.values(conflict.NOT_STARTED_REASON_TEXT),
+  ];
+  for (const text of texts) assert.doesNotMatch(text, /版/, `「版」を含まない: ${text}`);
 });
 
 test("書き出し：保管した両方の版が入る", () => {
@@ -367,6 +384,14 @@ test("既存の保管版：別の記録の中断で残った保管版は、今�
   assert.equal(list.versions.length, 1, "only the other record's kept version remains");
   assert.equal(list.versions[0].id, stopped.kept);
   assert.equal(list.versions[0].recordId, "kd-other");
+});
+
+test("判定：食い違う記録では、両方について「いつ書いたか」の手がかりになる更新日時を返す", async () => {
+  const world = makeWorld();
+  const view = await seedConflict(world, "kd-dates");
+  // 端末側は端末の記録の updatedAt、保存先側はファイルに記録されている updatedAt
+  assert.equal(view.deviceUpdatedAt, "2026-10-21T00:00:00.000Z");
+  assert.equal(view.vaultUpdatedAt, "2026-10-20T01:00:00.000Z");
 });
 
 test("保存を再開する：保管版は作られない（従来どおり）", async () => {
