@@ -39,7 +39,7 @@ test("B: 確認が必要な記録あり／修復の途中 → 異常表示。「
   const repairable = deriveRecoveryUserView({ kind: "plan" }, report("attention", { repairable: 3 }, ["a", "b", "c"]));
   assert.ok(repairable.kind === "attention" && repairable.canRepair);
   assert.equal(deriveRecoveryUserView({ kind: "interrupted" }, null).kind, "interrupted");
-  assert.equal(RECOVERY_ATTENTION_TEXT, "保存先に確認が必要な記録があります"); assert.equal(RECOVERY_REPAIR_BUTTON, "修復する");
+  assert.equal(RECOVERY_ATTENTION_TEXT, "保存先に確認が必要な記録があります"); assert.equal(RECOVERY_REPAIR_BUTTON, "直す");
 });
 test("保存待ち・未確定は異常とも成功とも言わない", () => {
   const saving = deriveRecoveryUserView({ kind: "plan" }, report("saving", { saving: 4 }));

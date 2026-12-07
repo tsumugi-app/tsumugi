@@ -207,37 +207,37 @@ export async function runVaultAutoRepair(env: AutoRepairEnv): Promise<AutoRepair
 const TYPE_TEXT: Record<RepairTarget["recordType"], string> = { conversation: "会話", memory: "記録", reflection: "振り返り", source: "資料" };
 
 export const SKIP_REASON_TEXT: Record<AutoRepairSkipReason, string> = {
-  "changed-since-backup": "バックアップの後に内容が変わったため、今回は直していません。もう一度「修復する」を押すと、新しいバックアップを作ってから直します",
+  "changed-since-backup": "バックアップの後に内容が変わったため、今回は直していません。もう一度「直す」を押すと、新しいバックアップを作ってから直します",
   "record-missing": "端末に記録が見つからないため、直していません",
   tombstoned: "削除済みの記録のため、直していません",
   unreadable: "保存先のファイルを読めなかったため、直していません。時間をおいてもう一度お試しください",
-  "day-file-not-mergeable": "同じ日のファイルを日別のファイルとして読めない、またはこの記録が手で書き換えられているため、追加していません。両方とも変更せず保持しています",
-  "repair-in-progress": "別の修復の途中のため、直していません。「続きを完了する」の後にもう一度お試しください",
-  "apply-failed": "書き込んだ後の確認ができなかったため、直したことにしていません。元のデータは保持しています。もう一度「修復する」を押すと、続きから確認します",
+  "day-file-not-mergeable": "同じ日のファイルを日別のファイルとして読めない、またはこの記録が手で書き換えられているため、追加していません。両方とも変更せず、そのまま残しています",
+  "repair-in-progress": "ほかに直す作業が実行中のため、直していません。「続きを完了する」の後にもう一度お試しください",
+  "apply-failed": "書き込んだ後の確認ができなかったため、直したことにしていません。元のデータはそのまま残しています。もう一度「直す」を押すと、続きから確認します",
 };
 
 export const NOT_STARTED_TEXT: Record<AutoRepairNotStarted, string> = {
-  unsettled: "保存中のため、修復を始めませんでした。少し後にもう一度「修復する」を押してください。",
-  "backup-failed": "修復の前のバックアップを作れなかったため、修復を始めませんでした。何も変更していません。",
-  "backup-unverified": "修復の直前にバックアップを読み直して確認できなかったため、修復を始めませんでした。何も変更していません。",
-  busy: "他の操作が実行中のため、修復を始めませんでした。しばらくしてからもう一度お試しください。",
-  cancelled: "修復を中止しました。何も変更していません。",
+  unsettled: "保存中のため、直すことを始めませんでした。少し後にもう一度「直す」を押してください。",
+  "backup-failed": "直す前のバックアップを作れなかったため、直すことを始めませんでした。何も変更していません。",
+  "backup-unverified": "始める直前にバックアップを読み直して確認できなかったため、直すことを始めませんでした。何も変更していません。",
+  busy: "他の操作が実行中のため、直すことを始めませんでした。しばらくしてからもう一度お試しください。",
+  cancelled: "直すことを中止しました。何も変更していません。",
 };
 
-export const NEEDS_CHOICE_ACTION_TEXT = "どちらを残すかは自動で決めません。「内容を見る」で両方の版を確認し、安全に実行できる選択肢から選べます。選ぶまで両方の版を保持します。";
+export const NEEDS_CHOICE_ACTION_TEXT = "どちらを残すかは自動で決めません。「内容を見る」で両方の記録を確認し、安全に実行できる選択肢から選べます。選ぶまで、両方の記録はそのまま残します。";
 
 /** 残った記録の種類ごとの、次に取れる操作 */
 export const NEXT_ACTION_TEXT: Record<ConsistencyCategory, string> = {
   saving: "自動で保存されます。少し後に「もう一度確認する」で確かめられます。",
-  repairable: "もう一度「修復する」を押すと、同じ規則で続きを直します。",
-  repairLater: "今のバージョンでは自動で直せません。データは保持しています。「バックアップを作成」で退避できます。",
+  repairable: "もう一度「直す」を押すと、同じ規則で続きを直します。",
+  repairLater: "今のバージョンでは自動で直せません。データはそのまま残しています。「バックアップを作成」で書き出して残せます。",
   needsChoice: NEEDS_CHOICE_ACTION_TEXT,
   retryable: "時間をおいて「もう一度確認する」を押してください。",
-  unknown: "データは保持しています。「バックアップを作成」で退避できます。",
+  unknown: "データはそのまま残しています。「バックアップを作成」で書き出して残せます。",
 };
 
-export const OPFS_REPAIR_NOTE = "「修復する」は、始める前に端末と保存先の全体をバックアップします。この端末では、そのバックアップもアプリ内の領域に置かれ、ブラウザのデータ消去やアプリの削除で一緒に消えます。備えるには「バックアップを作成」から端末の外にも書き出してください。";
-export const OPFS_BACKUP_WARNING = "修復前のバックアップは、この端末のアプリ内の領域に保存しています。ブラウザのデータ消去やアプリの削除で一緒に消えるため、それだけでは備えになりません。「バックアップを作成」から端末の外にも書き出してください。";
+export const OPFS_REPAIR_NOTE = "「直す」は、始める前に端末と保存先の全体をバックアップします。この端末では、そのバックアップもアプリの中に置かれるため、ブラウザのデータ消去やアプリの削除で一緒に消えます。万一に備えるには、「バックアップを作成」から端末の外にも書き出してください。";
+export const OPFS_BACKUP_WARNING = "直す前のバックアップは、この端末のアプリの中に保存しています。ブラウザのデータ消去やアプリの削除で一緒に消えるため、それだけでは備えになりません。「バックアップを作成」から端末の外にも書き出してください。";
 
 export interface AutoRepairOutcomeView {
   headline: string;
@@ -257,10 +257,10 @@ export function autoRepairOutcomeView(outcome: AutoRepairOutcome, backend: strin
   const left = outcome.after.findings.length;
   const clean = outcome.after.state === "clean";
   const headline = clean
-    ? `${outcome.repaired}件を修復し、もう一度確認して問題が無いことを確かめました。`
-    : `${outcome.repaired}件を修復しました。${left}件は残っています。`;
+    ? `${outcome.repaired}件を直し、もう一度確認して問題が無いことを確かめました。`
+    : `${outcome.repaired}件を直しました。${left}件は残っています。`;
   const lines = outcome.skipped.map((s) => `${TYPE_TEXT[s.recordType]} ${s.count}件：${SKIP_REASON_TEXT[s.reason]}`);
-  if (outcome.attempted > outcome.repaired) lines.push(`${outcome.attempted - outcome.repaired}件は修復を試みましたが、確認し直すとまだ問題が残っています（下の内訳を参照）。`);
-  lines.push(`修復の前に、端末と保存先の全体をバックアップし、読み戻して確認しました（${outcome.backup.path}）。`);
+  if (outcome.attempted > outcome.repaired) lines.push(`${outcome.attempted - outcome.repaired}件は直そうとしましたが、確認し直すとまだ問題が残っています（下の内訳を参照）。`);
+  lines.push(`直す前に、端末と保存先の全体をバックアップし、読み戻して確認しました（${outcome.backup.path}）。`);
   return { headline, lines, warning, clean };
 }

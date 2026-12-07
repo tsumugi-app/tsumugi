@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // Issue #70 案B: 「詳細な管理」パネルは `?debugLog=1` なしで通常の設定画面から到達でき、
 // 復元スキャン（保存先の記録を端末へ追加）もその中で使える。通常の設定画面は、正常な保存先では
-// 「✓ 最新の状態です」だけが簡潔に出て、保管している版は出ない。架空データのみ。
+// 「✓ 最新の状態です」だけが簡潔に出て、残している記録は出ない。架空データのみ。
 import { test, expect } from "@playwright/test";
 import path from "node:path";
 
@@ -34,7 +34,7 @@ test("詳細な管理: reachable from Settings without debugLog, the restore sca
   await page.getByTestId("vault-management-open").click();
   const panel = page.getByTestId("vault-management-panel");
   await expect(panel).toBeVisible();
-  await expect(panel.getByText("保管している版はありません。")).toBeVisible({ timeout: 30_000 });
+  await expect(panel.getByText("残している記録はありません。")).toBeVisible({ timeout: 30_000 });
   // the restore scan is reachable inside the panel and its dry run writes nothing
   await expect(panel.getByText("保存先の記録を端末へ追加", { exact: true })).toBeVisible();
   await expect(panel.getByText("保存先にあり、この端末に無い記録だけを追加します。この端末にある記録は変更しません。")).toBeVisible();

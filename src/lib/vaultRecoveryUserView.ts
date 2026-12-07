@@ -12,24 +12,24 @@ import type { ConflictRef } from "./vaultConflictResolution";
 import type { ConsistencyCategory, ConsistencyGroup, ConsistencyReason, ConsistencyRecordType, ConsistencyReport } from "./vaultConsistency";
 
 export const RECOVERY_ATTENTION_TEXT = "保存先に確認が必要な記録があります";
-export const RECOVERY_REPAIR_BUTTON = "修復する";
+export const RECOVERY_REPAIR_BUTTON = "直す";
 export const RECOVERY_RECHECK_BUTTON = "もう一度確認する";
 export const RECOVERY_RESUME_BUTTON = "続きを完了する";
-export const RECOVERY_REPAIRING_TEXT = "保存先を修復しています…";
+export const RECOVERY_REPAIRING_TEXT = "保存先を直しています…";
 export const RECOVERY_CHECKING_TEXT = "保存先を確認しています…";
 export const RECOVERY_FAILED_TEXT = "保存先の状態を確認できませんでした。しばらくしてからもう一度お試しください。";
 export const RECOVERY_UNSETTLED_TEXT = "保存中のため、確認を完了できませんでした。少し後にもう一度確認します。";
-export const RECOVERY_INTERRUPTED_TEXT = "前回の修復が途中で止まっています。データは保持されています。";
+export const RECOVERY_INTERRUPTED_TEXT = "前回、直す作業が途中で止まっています。データはそのまま残っています。";
 export const RECOVERY_DATA_KEPT_TEXT = "どの記録も削除・上書きしていません。";
 export const recoverySavingText = (count: number) => `保存待ちの記録が${count}件あります。自動で保存されます。`;
 
 export const CATEGORY_TEXT: Record<ConsistencyCategory, { title: string; note: string }> = {
   saving: { title: "保存待ち", note: "自動で保存されます。" },
-  repairable: { title: "自動で直せる記録", note: "保存先へ書き出す、保存先の管理情報を更新する、または通常の保存をやり直します。記録の内容は変えず、始める前に全体をバックアップします。" },
-  repairLater: { title: "自動修復の対応待ち", note: "今のバージョンでは自動で直せません。データは変更せず保持しています。" },
-  needsChoice: { title: "どちらを残すかの確認が必要", note: "どちらが正しいかを自動では決めません。選ぶまで両方の版を変更せず保持します。" },
+  repairable: { title: "自動で直せる記録", note: "保存先へ書き出し直す、保存先の状態の記録を新しくする、または通常の保存をやり直します。記録の内容は変えず、始める前に全体をバックアップします。" },
+  repairLater: { title: "今は自動で直せない記録", note: "今のバージョンでは自動で直せません。データは変更せず、そのまま残しています。" },
+  needsChoice: { title: "どちらを残すかの確認が必要", note: "どちらが正しいかを自動では決めません。選ぶまで、両方の記録を変更せず残します。" },
   retryable: { title: "時間をおくと解決する可能性がある記録", note: "「もう一度確認する」で確認し直せます。" },
-  unknown: { title: "原因を特定できない記録", note: "データは変更せず保持しています。" },
+  unknown: { title: "原因を特定できない記録", note: "データは変更せず、そのまま残しています。" },
 };
 
 export const REASON_TEXT: Record<ConsistencyReason, string> = {
@@ -40,14 +40,14 @@ export const REASON_TEXT: Record<ConsistencyReason, string> = {
   "read-during-save": "保存中だったため、ファイルの内容を確認できませんでした",
   "record-changed": "確認している間に記録が変わりました",
   "local-only": "保存先にまだ書き出されていません",
-  metadata: "保存先の管理情報が古くなっています",
+  metadata: "保存先の状態の記録が古くなっています",
   "day-file-merge": "同じ日のファイルへの追加が必要です",
-  "registry-mismatch": "保存先の管理情報と実際のファイルが一致しません",
-  "save-held": "保存先への書き込みが保留されています",
+  "registry-mismatch": "保存先の状態の記録と、実際のファイルが一致しません",
+  "save-held": "保存先への書き込みが止められています",
   "different-content": "端末と保存先で内容が異なります",
   "multiple-copies": "保存先に同じ記録が複数あります",
   "unreadable-file": "保存先のファイルの形式を読み取れません",
-  "trace-without-file": "管理情報だけが残り、本体のファイルが見つかりません",
+  "trace-without-file": "状態の記録だけが残り、本体のファイルが見つかりません",
   "invalid-local": "端末側の記録を読み取れません",
   other: "原因を特定できません",
 };

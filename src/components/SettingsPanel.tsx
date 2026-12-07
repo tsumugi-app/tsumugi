@@ -384,7 +384,7 @@ export default function SettingsPanel({
 
           {appOutdated && (
             <div role="status" data-testid="app-outdated" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
-              <span>新しいバージョンがあります。再読み込みするまで、修復と競合の解決はできません。</span>
+              <span>新しいバージョンがあります。再読み込みするまで、直すことと、内容の食い違いの解決はできません。</span>
               <button className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1" data-testid="app-outdated-reload" onClick={() => window.location.reload()}>再読み込み</button>
             </div>
           )}
@@ -488,13 +488,13 @@ export default function SettingsPanel({
           */}
           {vaultStatus === "metadata-corrupt" && (
             <div className="rounded-xl bg-amber-50/60 px-3 py-2 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
-              保存先の管理ファイルが壊れているため、この保存先には接続していません。ファイルは自動では変更していません。
+              保存先の中の、Tsumugiが使うファイルが壊れているため、この保存先には接続していません。ファイルは自動では変更していません。
             </div>
           )}
 
           {vaultStatus === "unsupported-journal-version" && (
             <div className="rounded-xl bg-amber-50/60 px-3 py-2 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
-              保存データのバージョンを確認できません。ページを再読み込みしてください。
+              保存データの形式を確認できません。ページを再読み込みしてください。
             </div>
           )}
 
@@ -537,8 +537,8 @@ export default function SettingsPanel({
                 <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-50/60 px-3 py-2 dark:bg-amber-950/20">
                   <span>
                     {vaultStatusView.reason === "local"
-                      ? "この端末に、保存先へ反映されていない記録がある可能性があります"
-                      : "外部の変更がある可能性があります"}
+                      ? "この端末に、まだ保存先へ保存されていない記録がある可能性があります"
+                      : "保存先のファイルが、アプリの外で変更されている可能性があります"}
                   </span>
                   <button
                     onClick={onCheckVaultStatus}
@@ -1262,10 +1262,10 @@ export default function SettingsPanel({
                 <span className="text-sm text-stone-600 dark:text-stone-300">詳細な管理</span>
                 <span aria-hidden="true" className="text-lg leading-none text-stone-400 dark:text-stone-500">›</span>
               </button>
-              <span className="text-[11px] text-stone-400 dark:text-stone-500">保管している版・実行結果・保存先からの記録の追加など、必要なときだけ使う管理画面です。</span>
+              <span className="text-[11px] text-stone-400 dark:text-stone-500">残している記録・実行結果・保存先からの記録の追加など、必要なときだけ使う管理画面です。</span>
               {keptUnreadableCount > 0 && (
                 <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-amber-700 dark:bg-amber-950/20 dark:text-amber-400">
-                  <span>読み取れない保管ファイルが{keptUnreadableCount}件あります。削除はしていません。</span>
+                  <span>読み取れないファイルが{keptUnreadableCount}件あります。削除はしていません。</span>
                   <button
                     type="button"
                     onClick={onOpenVaultManagement}

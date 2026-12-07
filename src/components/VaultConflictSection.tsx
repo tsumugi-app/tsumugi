@@ -156,15 +156,15 @@ function KeptVersionItem({ version }: { version: KeptVersion }) {
   };
   return (
     <details data-testid="vault-kept-version">
-      <summary className="cursor-pointer">{RECORD_TYPE_TEXT[version.recordType]}（{version.createdAt.slice(0, 10)}に保管）</summary>
+      <summary className="cursor-pointer">{RECORD_TYPE_TEXT[version.recordType]}（{version.createdAt.slice(0, 10)}に残したもの）</summary>
       <div className="flex flex-col gap-1 pt-1">
-        <span className="font-medium">保存先の版</span>
+        <span className="font-medium">保存先の記録</span>
         <div data-testid="vault-kept-vault" className={pre}>{version.vaultText}</div>
-        <span className="font-medium">端末の版</span>
+        <span className="font-medium">端末の記録</span>
         <div data-testid="vault-kept-device" className={pre}>{version.deviceMarkdown}</div>
         <div className="flex flex-wrap gap-2">
-          <button data-testid="vault-kept-copy-vault" className={button} onClick={() => void copy(version.vaultText)}>保存先の版をコピー</button>
-          <button data-testid="vault-kept-copy-device" className={button} onClick={() => void copy(version.deviceMarkdown)}>端末の版をコピー</button>
+          <button data-testid="vault-kept-copy-vault" className={button} onClick={() => void copy(version.vaultText)}>保存先の記録をコピー</button>
+          <button data-testid="vault-kept-copy-device" className={button} onClick={() => void copy(version.deviceMarkdown)}>端末の記録をコピー</button>
           <button data-testid="vault-kept-export" className={button} onClick={exportFile}>両方をファイルに書き出す</button>
         </div>
         {message && <span role="status" data-testid="vault-kept-message">{message}</span>}
@@ -189,17 +189,17 @@ export function VaultKeptVersions({ root, refreshKey, showEmptyState = false }: 
     if (!showEmptyState) return null;
     return (
       <div data-testid="vault-kept-versions" className="flex flex-col gap-1 text-xs">
-        <span className="font-medium">保管している版</span>
-        <span className="text-stone-500 dark:text-stone-400">保管している版はありません。</span>
+        <span className="font-medium">残している記録</span>
+        <span className="text-stone-500 dark:text-stone-400">残している記録はありません。</span>
       </div>
     );
   }
   return (
     <div data-testid="vault-kept-versions" className="flex flex-col gap-1 text-xs">
-      <span className="font-medium">保管している版（{kept.versions.length}件）</span>
-      <span className="text-stone-500 dark:text-stone-400">通常の記録には出ていない版です。読む・コピーする・ファイルに書き出すことができます。</span>
+      <span className="font-medium">残している記録（{kept.versions.length}件）</span>
+      <span className="text-stone-500 dark:text-stone-400">通常の記録には出ていない、以前の内容です。読む・コピーする・ファイルに書き出すことができます。</span>
       {kept.versions.map((v) => <KeptVersionItem key={v.id} version={v} />)}
-      {kept.unreadable > 0 && <span className="text-amber-700 dark:text-amber-400">読み取れない保管ファイルが{kept.unreadable}件あります。削除はしていません。</span>}
+      {kept.unreadable > 0 && <span className="text-amber-700 dark:text-amber-400">読み取れないファイルが{kept.unreadable}件あります。削除はしていません。</span>}
     </div>
   );
 }
