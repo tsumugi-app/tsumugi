@@ -333,9 +333,7 @@ export default function SettingsPanel({
               </button>
               <button
                 onClick={() => onSelectChatProvider("openai")}
-                disabled={!keyStatusByProvider.openai}
-                title={keyStatusByProvider.openai ? undefined : "先にOpenAI APIキーを設定してください"}
-                className={`rounded-full border px-3 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                className={`rounded-full border px-3 py-1 text-xs transition ${
                   chatProvider === "openai"
                     ? "border-stone-800 bg-stone-800 text-stone-50 dark:border-stone-200 dark:bg-stone-200 dark:text-stone-900"
                     : "border-stone-300/60 text-stone-500 hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
