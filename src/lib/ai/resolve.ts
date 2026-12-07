@@ -22,11 +22,15 @@ export function getProvider(name: AIProviderName): AIProvider {
 }
 
 /**
- * Beta提供キー。Geminiを利用AIとして名指しした要求で、利用者自身のキーがないときだけ使う。
- * 他のAIには提供キーが無い（別のAIを選んだ要求が、提供キーのあるAIへ回ることも無い）。
+ * Beta提供キー。提供キーはproviderごとにあり、その環境変数が設定されている
+ * providerでのみ有効になる（どちらを提供するかは運営の環境変数だけで決まり、
+ * 環境変数を外せばそのproviderの提供は止まる。コードの変更は要らない）。
+ * 名指ししたproviderの提供キーだけを使い、別のAIの提供キーへ回ることは無い。
+ * 利用者自身のキーがないときだけ使う。
  */
 const API_KEY_ENV_FALLBACK: Partial<Record<AIProviderName, string | undefined>> = {
   gemini: process.env.GOOGLE_API_KEY,
+  openai: process.env.OPENAI_API_KEY,
 };
 
 /**

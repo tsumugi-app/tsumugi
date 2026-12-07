@@ -2061,7 +2061,7 @@ export default function ChatScreen() {
   }, []);
 
   function handleSelectChatProvider(next: SupportedChatProvider) {
-    if (next === "openai" && !keyStatusByProvider.openai) return;
+    // どちらのAIも自分のキーが無くても選べる。運営提供キーが使えるかはサーバー側のenvで決まる（Geminiと同じ扱い）。
     setChatProvider(next);
     void saveChatProvider(next);
   }
