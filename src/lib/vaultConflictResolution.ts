@@ -5,6 +5,7 @@
  *   - 自動では決めない。新旧を判断できないときは、何も変えない「解決せず保留」のままにしておける（この場合、保存は止まったままで「最新の状態です」は出ない）。
  *   - 選択肢は、そのときの実体で安全に実行できるものだけを出す。
  *   - 実行の前に、端末と保存先全体のバックアップ（読み戻して照合済みのZIP）と、この記録の両方の版（`.tsumugi/conflict-versions/`）を残す。
+ *     解決が完了したら、その解決で残した版は削除する（選ばなかった版を残さない。オーナー決定 2026-12-05）。途中で止まった場合は残り、やり直しに使える。
  *   - 実行の直前に排他区間の中で読み直し、ユーザーが見たときと少しでも違えば何も変えずに中止する。
  *   - 別に保管した版は隠しフォルダの中のJSONなので、履歴・AIの記憶・保存先の走査には現れない（同じ記録が二重にならない）。
  *   - 手順はどこで止まっても元の版が残り、続きは通常の保存か同じ操作のやり直しで完了する（journalは持たない）。
@@ -36,9 +37,9 @@ export interface ConflictRef { recordType: ConflictRecordType; recordId: string 
 type LocalRecord = Conversation | MemoryObject | Source;
 
 /**
- * adopt-device  端末の版を採用する：通常のMarkdownが端末の版に置き換わり、保存先の版は通常の記録から外れて別に保管される
- * adopt-vault   保存先の版を採用する：端末の記録が保存先の版に置き換わり、端末の版は別に保管される
- * resume        両方が既に同じ、または保存先のファイルが無い：保存を再開するだけ（どちらの版も変わらない）
+ * adopt-device  端末の記録を残す：通常のMarkdownが端末の記録に置き換わり、保存先の記録は通常の記録から外れる（解決の間だけ別に残し、完了したら削除する）
+ * adopt-vault   保存先の記録を残す：端末の記録が保存先の記録に置き換わり、端末の記録は通常の記録から外れる（解決の間だけ別に残し、完了したら削除する）
+ * resume        両方が既に同じ、または保存先のファイルが無い：保存を再開するだけ（どちらの記録も変わらない）
  */
 export type ConflictChoice = "adopt-device" | "adopt-vault" | "resume";
 
@@ -69,6 +70,10 @@ export interface ConflictView {
   snapshot?: ConflictSnapshot;
   deviceText?: string;
   vaultText?: string;
+  /** 選択肢の見せ方用：端末の記録が最後に更新された日時（記録そのものの updatedAt） */
+  deviceUpdatedAt?: string;
+  /** 選択肢の見せ方用：保存先の記録が最後に更新された日時（ファイルに記録されている updatedAt。手で編集した場合は、アプリが最後に記録した日時になる） */
+  vaultUpdatedAt?: string;
   diff?: DiffLine[];
   /** 実行できる選択肢だけ。「解決せず保留」は何も実行しないので、ここには入らない */
   choices: ConflictChoice[];
@@ -311,7 +316,9 @@ async function inspect(root: FileSystemDirectoryHandle, ref: ConflictRef, active
   if (fileWithVersion(located, record.id, deviceText) === null) return blocked("not-separable", date);
   const adoptVaultBlock = adoptVaultBlockOf(type, record, located.version, activeConversationId);
   const choices: ConflictChoice[] = ["adopt-device", ...(adoptVaultBlock ? [] : (["adopt-vault"] as const))];
-  return { view: { ref: nextRef, state: "differs", date, snapshot, deviceText, vaultText: located.version, diff: lineDiff(deviceText, located.version), adoptVaultBlock, choices }, located, device: record, fileText };
+  // 「いつ書いたか」の手がかり：端末側は記録そのものの更新日時、保存先側はファイルに記録されている更新日時
+  const vaultUpdatedAt = parseVersion(type, located.version)?.updatedAt;
+  return { view: { ref: nextRef, state: "differs", date, snapshot, deviceText, vaultText: located.version, diff: lineDiff(deviceText, located.version), adoptVaultBlock, choices, deviceUpdatedAt: record.updatedAt, ...(vaultUpdatedAt ? { vaultUpdatedAt } : {}) }, located, device: record, fileText };
 }
 
 export const inspectConflict = async (root: FileSystemDirectoryHandle, ref: ConflictRef, activeConversationId?: string | null): Promise<ConflictView> => (await inspect(root, ref, activeConversationId)).view;
@@ -319,7 +326,7 @@ export const inspectConflict = async (root: FileSystemDirectoryHandle, ref: Conf
 const sameSnapshot = (a: ConflictSnapshot, b: ConflictSnapshot | undefined) => !!b && (Object.keys(a) as (keyof ConflictSnapshot)[]).every((k) => a[k] === b[k]);
 
 // ---------------------------------------------------------------------------
-// 別に保管する版（追加するだけ。書き換えない・消さない）
+// 別に保管する版（書き換えない。削除は、解決が完了したときにその解決で作ったものだけ）
 // ---------------------------------------------------------------------------
 
 export interface KeptVersion {
@@ -379,6 +386,26 @@ async function writeKeptVersion(root: FileSystemDirectoryHandle, input: Omit<Kep
   return kept;
 }
 
+/**
+ * 解決が完了したときに、その解決で作った保管版だけを消す（オーナー決定 2026-12-05：選ばなかった版を残さない）。
+ * 呼ぶのは、適用の全書き込み（端末の記録・保存先のファイル・Outbox再投入）が終わり照合も済んだ後、
+ * 排他区間の中だけ。対象が既に無い場合は消えたのと同じ（true）。消せなかった場合は false を返し、
+ * 呼び出し側は解決の結果を変えず、実際に残った保管版として扱う。既存の他の保管版には触らない。
+ */
+async function deleteKeptVersion(root: FileSystemDirectoryHandle, id: string): Promise<boolean> {
+  try {
+    let dir = root;
+    for (const part of KEPT_VERSIONS_DIR.split("/")) dir = await dir.getDirectoryHandle(part);
+    await dir.removeEntry(`${id}.json`);
+    return true;
+  } catch (error) {
+    const name = error instanceof DOMException || error instanceof Error ? error.name : "";
+    if (name === "NotFoundError") return true;
+    console.error("[Tsumugi] conflict resolution: could not delete the kept version; it stays", error);
+    return false;
+  }
+}
+
 export interface KeptVersionList { versions: KeptVersion[]; unreadable: number }
 
 /** 保管している版の一覧（読むだけ）。読めないものは数だけ返す（無かったことにしない） */
@@ -411,7 +438,7 @@ export type ConflictOutcome =
   | { kind: "not-started"; reason: ConflictNotStarted }
   /** 途中で止まった。元の版は保管されている。もう一度開いて同じ操作をやり直せる */
   | { kind: "stopped"; stage: "kept-version" | "device" | "file" | "requeue"; kept: string | null; after: ConsistencyReport | null }
-  /** `resolved`は、もう一度確認した結果でこの記録の問題が無くなったときだけtrue */
+  /** `resolved`は、もう一度確認した結果でこの記録の問題が無くなったときだけtrue。`kept`は、保管版が実際に残っているときだけそのid（通常は解決の完了時に削除される） */
   | { kind: "done"; choice: ConflictChoice; kept: string | null; resolved: boolean; adopted: LocalRecord | null; after: ConsistencyReport };
 
 export type ConflictResolveEnv = Pick<AutoRepairEnv, "check" | "createBackup" | "withExclusive" | "readVaultFile" | "settleSaves" | "isCancelled"> & {
@@ -482,7 +509,8 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
     | { kind: "not-started"; reason: ConflictNotStarted }
     | { kind: "stale-backup" }
     | { kind: "stopped"; stage: "kept-version" | "device" | "file" | "requeue"; kept: string | null }
-    | { kind: "applied"; kept: string; adopted: LocalRecord | null };
+    /** `kept`は、実際に保管版が残っているときだけそのid（削除できなかった場合）。消えた場合はnull */
+    | { kind: "applied"; kept: string | null; adopted: LocalRecord | null };
 
   const attempt = (backup: BackupRef) => env.withExclusive<Ran>(() => withVaultSaveLock(async (): Promise<Ran> => {
     const verified = await reverifyBackup((p) => env.readVaultFile(p), backup);
@@ -550,7 +578,12 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
       }
       await env.checkpoint?.("after-requeue");
     }
-    return { kind: "applied", kept: kept.id, adopted };
+    // 適用の全書き込みが終わり、ファイルは読み戻して照合済み。ここで、この解決で作った保管版を消す
+    // （選ばなかった版を残さない。オーナー決定 2026-12-05）。まだ排他区間の中なので、別タブの解決や
+    // 通常の保存と競合しない。消せなくても解決は成立しているので結果は変えず、実際に残った場合だけ
+    // kept の id を返す（結果の文言が事実と食い違わないように）。
+    const keptGone = await deleteKeptVersion(env.root, kept.id);
+    return { kind: "applied", kept: keptGone ? null : kept.id, adopted };
   }));
 
   const newBackup = async (): Promise<BackupRef | null> => {
@@ -591,27 +624,27 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
 const countLines = (diff: DiffLine[] | undefined, kind: DiffLine["kind"]) => (diff ?? []).filter((l) => l.kind === kind).length;
 
 export const CHOICE_LABEL: Record<ConflictChoice, string> = {
-  "adopt-device": "端末の版を採用（保存先の版は保管）",
-  "adopt-vault": "保存先の版を採用（端末の版は保管）",
+  "adopt-device": "端末の記録を残す",
+  "adopt-vault": "保存先の記録を残す",
   resume: "保存を再開する",
 };
 
-export const HOLD_LABEL = "解決せず保留";
-export const HOLD_NOTE = "「解決せず保留」は何も変更しません。この記録の保存は止まったままで、解決するまで「最新の状態です」は表示しません。";
-export const HOLD_DONE_TEXT = "保留にしました。何も変更していません。この記録の保存は止まったままです。";
+export const HOLD_LABEL = "今は解決しない";
+export const HOLD_NOTE = "「今は解決しない」を選んでも、何も変更しません。この記録の保存は止まったままになり、解決するまで「最新の状態です」は表示されません。";
+export const HOLD_DONE_TEXT = "今は解決しないことにしました。何も変更していません。この記録の保存は止まったままです。";
 
-/** 実行の前に見せる説明。保管した版は設定画面で読めてコピーと書き出しができるが、通常の記録へ戻す操作は無い */
+/** 実行の前に見せる説明。選ばなかった記録は解決の完了時に削除される（実行前に端末と保存先全体のバックアップZIPは作るが、選ばなかった記録だけを設定画面から取り戻す操作は無い） */
 export function choiceExplanation(choice: ConflictChoice, view: Pick<ConflictView, "diff">): { changes: string; mayLose: string } {
   const deviceOnly = countLines(view.diff, "device"), vaultOnly = countLines(view.diff, "vault");
   if (choice === "adopt-device") return {
-    changes: "保存先の通常のMarkdownファイルのこの記録を、端末の版で置き換えます。端末の記録は変わりません。",
-    mayLose: `保存先だけにある${vaultOnly}行は、通常のMarkdown（Obsidianで見るファイル）から無くなります。元の内容は隠しフォルダ（.tsumugi/conflict-versions）に保管し、設定画面で読む・コピーする・ファイルに書き出すことができます。通常の記録へ戻す操作はありません。`,
+    changes: "保存先のファイルにあるこの記録を、端末の記録で置き換えます。端末の記録は変わりません。",
+    mayLose: `保存先だけにある${vaultOnly}行は、Obsidianで見るファイルからは無くなります。選ばなかった保存先の記録は残さず、解決が完了した時点で削除します（削除できなかったときは、そのまま残ります）。実行の前に端末と保存先全体のバックアップ（ZIP）は作りますが、選ばなかった記録だけを設定画面から取り戻す操作はありません。`,
   };
   if (choice === "adopt-vault") return {
-    changes: "端末の記録を保存先の版に置き換えます。履歴の表示とAIが参照する内容も保存先の版になります。",
-    mayLose: `端末だけにある${deviceOnly}行は、通常の記録から無くなります。元の内容は隠しフォルダ（.tsumugi/conflict-versions）に保管し、設定画面で読む・コピーする・ファイルに書き出すことができます。通常の記録へ戻す操作はありません。`,
+    changes: "端末の記録を、保存先の記録で置き換えます。履歴の表示と、AIが会話で使う内容も、保存先の記録になります。",
+    mayLose: `端末だけにある${deviceOnly}行は、通常の記録から無くなります。選ばなかった端末の記録は残さず、解決が完了した時点で削除します（削除できなかったときは、そのまま残ります）。実行の前に端末と保存先全体のバックアップ（ZIP）は作りますが、選ばなかった記録だけを設定画面から取り戻す操作はありません。`,
   };
-  return { changes: "どちらの版も変えず、止まっていた保存を再開します。", mayLose: "失われる内容はありません。" };
+  return { changes: "どちらの記録も変えず、止まっていた保存を再開します。", mayLose: "失われる内容はありません。" };
 }
 
 /** 保管した版を1つのテキストにしたもの（書き出し用。保存先には書かない） */
@@ -622,10 +655,10 @@ export function keptVersionExportText(v: KeptVersion): string {
 export const keptVersionExportName = (v: KeptVersion) => `tsumugi-kept-${v.recordType}-${v.createdAt.slice(0, 10)}-${v.id.slice(0, 12).replace(/[^a-zA-Z0-9_-]/g, "_")}.md`;
 
 export const BLOCK_REASON_TEXT: Record<ConflictBlockReason, string> = {
-  "device-missing": "端末にこの記録が見つからないため、ここでは解決できません。保存先のファイルは保持しています。",
-  tombstoned: "削除した記録のため、ここでは解決できません。保存先のファイルは保持しています。",
+  "device-missing": "端末にこの記録が見つからないため、ここでは解決できません。保存先のファイルはそのまま残しています。",
+  tombstoned: "削除した記録のため、ここでは解決できません。保存先のファイルはそのまま残しています。",
   "file-unreadable": "保存先のファイルを読めないため、選択肢を出していません。時間をおいて確認し直すか、ファイルを確認してください。",
-  "registry-unreadable": "保存先の管理情報を読めないため、選択肢を出していません。時間をおいて確認し直してください。",
+  "registry-unreadable": "保存先の状態を記録したファイルを読めないため、選択肢を出していません。時間をおいて確認し直してください。",
   "stored-elsewhere": "この記録が想定と別の場所にある可能性があるため、選択肢を出していません。どちらのファイルも変更していません。",
   "not-separable": "同じ日のファイルからこの記録の部分だけを安全に取り出せないため、選択肢を出していません。ファイルの形を直すと解決できるようになります。",
   "duplicate-in-file": "同じファイルにこの記録が複数あるため、選択肢を出していません。どちらかをファイルで直すと解決できるようになります。",
@@ -634,9 +667,9 @@ export const BLOCK_REASON_TEXT: Record<ConflictBlockReason, string> = {
 };
 
 export const ADOPT_VAULT_BLOCK_TEXT: Record<AdoptVaultBlockReason, string> = {
-  "would-lose-content": "保存先の版には、記録に取り込むと失われる部分（Tsumugiが読まない項目や文）があるため、「保存先の版を採用」は出していません。",
-  "identity-differs": "保存先の版は記録の種類・日付・作成日時・元の会話のいずれかが端末の記録と異なるため、「保存先の版を採用」は出していません。",
-  "active-conversation": "開いている会話のため、「保存先の版を採用」は出していません。会話を閉じると選べるようになります。",
+  "would-lose-content": "保存先の記録には、取り込むと失われる部分（Tsumugiが読まない項目や文）があるため、「保存先の記録を残す」は出していません。",
+  "identity-differs": "保存先の記録は、種類・日付・作成日時・元の会話のいずれかが端末の記録と異なるため、「保存先の記録を残す」は出していません。",
+  "active-conversation": "開いている会話のため、「保存先の記録を残す」は出していません。会話を閉じると選べるようになります。",
 };
 
 export const NOT_STARTED_REASON_TEXT: Record<ConflictNotStarted, string> = {
@@ -649,14 +682,14 @@ export const NOT_STARTED_REASON_TEXT: Record<ConflictNotStarted, string> = {
   "repair-in-progress": "別の修復が途中のため、始めませんでした。何も変更していません。",
 };
 
-export const STOPPED_TEXT = "途中で止まりました。両方の版は保管しています。もう一度内容を開いて、同じ操作をやり直せます。";
+export const STOPPED_TEXT = "途中で止まりました。両方の記録は残しています。もう一度内容を開いて、同じ操作をやり直せます。";
 
-/** 実行の結果の表示。「両方の版は保管しています」は、実際に保管したときだけ（「保存を再開する」は版を保管しない） */
+/** 実行の結果の表示。「両方の記録は残しています」は、実際に残ったときだけ（「保存を再開する」は記録を残さない） */
 export function conflictOutcomeText(outcome: ConflictOutcome): string {
   if (outcome.kind === "not-started") return NOT_STARTED_REASON_TEXT[outcome.reason];
   if (outcome.kind === "stopped") return STOPPED_TEXT;
   if (!outcome.resolved && !outcome.after.settled) return `「${CHOICE_LABEL[outcome.choice]}」を実行しましたが、保存中のため確認を完了できませんでした。「もう一度確認する」で確かめてください。`;
   return outcome.resolved
     ? `「${CHOICE_LABEL[outcome.choice]}」を実行し、もう一度確認して問題が無くなったことを確かめました。`
-    : `「${CHOICE_LABEL[outcome.choice]}」を実行しましたが、もう一度確認するとまだ確認が必要です。${outcome.kept ? "両方の版は保管しています。" : ""}`;
+    : `「${CHOICE_LABEL[outcome.choice]}」を実行しましたが、もう一度確認するとまだ確認が必要です。${outcome.kept ? "両方の記録は残しています。" : ""}`;
 }
