@@ -4254,7 +4254,7 @@ export default function ChatScreen() {
     } catch (error) {
       if (handleStaleVaultTabError(error)) { setRecoveryStatus({ kind: "idle" }); return; }
       console.error("[Tsumugi] auto repair failed", error);
-      setRecoveryStatus({ kind: "error", message: "修復を完了できませんでした。データは保持しています。もう一度「修復する」を押すと、同じ規則で確認し直します。" });
+      setRecoveryStatus({ kind: "error", message: "直すことを完了できませんでした。データはそのまま残しています。もう一度「直す」を押すと、同じ規則で確認し直します。" });
     } finally {
       endTask();
       vaultOperationLockRef.current = false;
@@ -5994,7 +5994,7 @@ export default function ChatScreen() {
       */}
       {vaultStatus === "unsupported-journal-version" && (
         <div className="flex shrink-0 items-center justify-between gap-3 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          <span>保存データのバージョンを確認できません。再読み込みしてください。</span>
+          <span>保存データの形式を確認できません。再読み込みしてください。</span>
           <button
             type="button"
             onClick={() => window.location.reload()}

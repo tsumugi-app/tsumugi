@@ -265,7 +265,7 @@ test("attention lines: multiple problem files are all shown and the count equals
   assert.equal(lines[0], "読み込めないファイルが3件あります");
   for (const d of diagnostics) assert.ok(lines.some((l) => l.includes(d.path)), `line for ${d.path}`);
   assert.ok(lines.some((l) => l.includes("読み取り失敗")));
-  assert.ok(lines.some((l) => l.includes("管理情報の確認不能")));
+  assert.ok(lines.some((l) => l.includes("状態を確認できませんでした")));
 });
 
 test("attention lines: diagnostics unavailable is stated explicitly, never left blank", () => {
@@ -382,7 +382,7 @@ test("end-to-end: a parseable file whose registry state cannot be confirmed is c
   assert.equal(result.counts.unreadable, 1);
   assert.deepEqual(result.unreadableDiagnostics, [{ path: "Sources/fictional.md", kind: "registry-unconfirmed" }]);
   const lines = vaultStatus.unreadableAttentionLines(result.counts.unreadable, result.unreadableDiagnostics);
-  assert.ok(lines[1].includes("Sources/fictional.md") && lines[1].includes("管理情報の確認不能"));
+  assert.ok(lines[1].includes("Sources/fictional.md") && lines[1].includes("状態を確認できませんでした"));
   assertNoLeak(lines.join("\n"), "attention lines");
   assertNoLeak(logs, "console logs");
   assert.deepEqual(v.written, []);

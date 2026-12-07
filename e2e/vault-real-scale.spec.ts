@@ -853,7 +853,7 @@ test("both sides changed: nothing is taken in automatically, both versions stay,
   await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
   await page.getByTestId("vault-management-open").click();
   await expect(page.getByTestId("vault-kept-version")).toHaveCount(0);
-  await expect(page.getByTestId("vault-kept-versions")).toContainText("保管している版はありません。");
+  await expect(page.getByTestId("vault-kept-versions")).toContainText("残している記録はありません。");
   await page.getByTestId("vault-management-close").click();
   await pressCheckIfAsked(page);
   await waitLatest(page);

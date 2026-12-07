@@ -128,7 +128,7 @@ test("順序：確認→バックアップ→排他区間（直前の再照合�
   if (outcome.kind !== "ran") return;
   assert.equal(outcome.attempted, 2); assert.equal(outcome.repaired, 2); assert.deepEqual(outcome.skipped, []);
   const view = repair.autoRepairOutcomeView(outcome, "file-system-access");
-  assert.equal(view.clean, true); assert.match(view.headline, /^2件を修復し、もう一度確認して問題が無いことを確かめました。$/);
+  assert.equal(view.clean, true); assert.match(view.headline, /^2件を直し、もう一度確認して問題が無いことを確かめました。$/);
   assert.equal(view.warning, null);
   assert.equal(repair.autoRepairOutcomeView(outcome, "opfs").warning, repair.OPFS_BACKUP_WARNING, "Android (OPFS): the backup inside the app's storage is not enough");
 });
@@ -143,8 +143,8 @@ test("修復の後も問題が残る → 「最新」とは言わない。残っ
   assert.equal(outcome.repaired, 1);
   const view = repair.autoRepairOutcomeView(outcome, null);
   assert.equal(view.clean, false);
-  assert.equal(view.headline, "1件を修復しました。1件は残っています。");
-  assert.ok(view.lines.some((l) => l.startsWith("1件は修復を試みましたが")));
+  assert.equal(view.headline, "1件を直しました。1件は残っています。");
+  assert.ok(view.lines.some((l) => l.startsWith("1件は直そうとしましたが")));
 });
 
 test("「.verified.json」があるだけでは使わない：ZIPが1バイトでも違う・無い・印が別のZIPを指す → 何も書き換えずに中止", async () => {

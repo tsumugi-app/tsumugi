@@ -633,7 +633,7 @@ test.describe("the app (Settings)", () => {
         await page.getByTestId("vault-management-open").click();
         await expect(page.getByTestId("vault-management-conflict-outcome")).toContainText("問題が無くなった");
         await expect(page.getByTestId("vault-kept-version")).toHaveCount(0);
-        await expect(page.getByTestId("vault-kept-versions")).toContainText("保管している版はありません。");
+        await expect(page.getByTestId("vault-kept-versions")).toContainText("残している記録はありません。");
         // closing the panel returns to the Settings screen
         await page.getByTestId("vault-management-close").click();
         await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
