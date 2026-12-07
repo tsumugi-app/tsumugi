@@ -824,7 +824,7 @@ test("a Memory edited outside: 確認する then 更新する takes the text in,
   expect(String((await rowOf(page, "memoryObjects", "scale-mem-010")).content)).toContain(EDIT);
 });
 
-test("both sides changed: nothing is taken in automatically, both versions stay, and the choice in Settings keeps the other version", async ({ page }) => {
+test("both sides changed: nothing is taken in automatically, both versions stay, and the choice in Settings resolves it", async ({ page }) => {
   test.setTimeout(420_000); await page.addInitScript(installTrace); await seedWorld(page);
   await page.evaluate(async () => { const { dbm } = (window as any).D; const c = await dbm.getConversation("scale-conv-010"); const at = new Date(Date.parse(c.updatedAt) + 60_000).toISOString(); await dbm.putConversationWithOutbox({ ...c, updatedAt: at, endedAt: at, turns: [...c.turns, { role: "user", content: "架空の端末の続き", timestamp: at }], metadata: { ...c.metadata, updatedAt: at } }); });
   const p = await fileOf(page, "scale-conv-010"); const t = (await textAt(page, p))!; const edited = t.replace("架空の話題", EDIT); await writeAt(page, p, edited);
@@ -842,18 +842,18 @@ test("both sides changed: nothing is taken in automatically, both versions stay,
   await restart(page, "still both");
   await expect(items).toHaveCount(1, { timeout: 240_000 });
   expect(await textAt(page, p)).toBe(edited);
-  // the user's choice: the device version, with the file's version kept
+  // the user's choice: the device version; the completed resolution deletes its kept version
   await items.first().getByTestId("vault-conflict-open").click();
   await items.first().getByTestId("vault-conflict-choice-adopt-device").click({ timeout: 60_000 });
   await pressConfirm(page, items.first().getByTestId("vault-conflict-confirm"));
   await expect(items).toHaveCount(0, { timeout: 240_000 });
   await expect.poll(async () => (await textAt(page, p))?.includes("架空の端末の続き")).toBe(true);
-  // Issue #70: the kept version lives in 「詳細な管理」, not in the normal Settings screen
+  // Issue #70: kept versions live in 「詳細な管理」, not in the normal Settings screen.
+  // Delete-on-resolution: this resolution completed, so its kept version is not there either.
   await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
   await page.getByTestId("vault-management-open").click();
-  await expect(page.getByTestId("vault-kept-version").first()).toBeVisible();
-  await page.getByTestId("vault-kept-version").first().locator("summary").click();
-  await expect(page.getByTestId("vault-kept-vault").first()).toContainText(EDIT);
+  await expect(page.getByTestId("vault-kept-version")).toHaveCount(0);
+  await expect(page.getByTestId("vault-kept-versions")).toContainText("残している記録はありません。");
   await page.getByTestId("vault-management-close").click();
   await pressCheckIfAsked(page);
   await waitLatest(page);

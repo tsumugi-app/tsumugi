@@ -91,7 +91,7 @@ export const EMPTY_LIGHT_CHECK_COUNTS: LightCheckCounts = {
 export const VAULT_UNREADABLE_KIND_TEXT: Record<VaultUnreadableFileKind, { label: string; description: string }> = {
   read: { label: "読み取り失敗", description: "ファイルを開く・読み取ることができませんでした" },
   parse: { label: "解析失敗", description: "Tsumugiの記録として内容を解釈できませんでした" },
-  "registry-unconfirmed": { label: "管理情報の確認不能", description: "保存先の管理情報の状態を確認できなかったため、このファイルは分類できませんでした" },
+  "registry-unconfirmed": { label: "状態を確認できませんでした", description: "保存先の状態を確認できなかったため、このファイルは分類できませんでした" },
   unknown: { label: "理由を特定できませんでした", description: "読み込めなかった理由を安全に分類できませんでした" },
 };
 
@@ -372,16 +372,16 @@ export async function collectVaultStatusFindings(root: FileSystemDirectoryHandle
 
   // --- 整理（管理情報だけが残っているもの／旧形式の重複） ---
   const cleanupLines: string[] = [];
-  for (const item of orphanPlan.orphans) cleanupLines.push(`本体が見つからず、復元元もない記録：${item.title}（管理情報だけが残っています）`);
+  for (const item of orphanPlan.orphans) cleanupLines.push(`本体が見つからず、元に戻すための控えもない記録：${item.title}（記録の一覧にだけ残っています）`);
   for (const r of missingCleanupRecords) cleanupLines.push(`保存先で本体が見つからず、この端末にも記録がない：${recordLabel(r)}（整理できるか確認します）`);
   const legacyExecutable = legacyPlan !== null && legacyPlan.executable;
   if (legacyPlan && legacyExecutable) {
     const files = legacyPlan.archiveMemoryFiles.length + legacyPlan.archiveConversationCopies.length;
-    if (files > 0) cleanupLines.push(`整理できる古い形式のファイル：${files}件（削除せず、退避します）`);
+    if (files > 0) cleanupLines.push(`整理できる古い形式のファイル：${files}件（削除せず、別の場所に移して残します）`);
     const restorable = legacyPlan.memoryDays.filter((i) => i.ok).length + legacyPlan.conversations.filter((i) => i.ok).length;
     if (restorable > 0) cleanupLines.push(`確認済みに戻せる記録：${restorable}件`);
-    for (const d of legacyPlan.bodyDiffs) cleanupLines.push(`古い形式の記憶（${d.day}）は、内容が新しい形式と異なるため、退避先に残ります`);
-    for (const d of legacyPlan.conversationCopyDiffs) cleanupLines.push(`重複した会話のコピー（${d.copyPath}）は、内容が正本と異なるため、退避先に残ります`);
+    for (const d of legacyPlan.bodyDiffs) cleanupLines.push(`古い形式の記憶（${d.day}）は、内容が新しい形式と異なるため、別の場所に移して残します`);
+    for (const d of legacyPlan.conversationCopyDiffs) cleanupLines.push(`重複した会話のコピー（${d.copyPath}）は、内容が元の記録と異なるため、別の場所に移して残します`);
   }
   const hasCleanup = cleanupLines.length > 0;
   if (hasCleanup) summary.push("保存先に整理できる情報があります");
@@ -393,19 +393,19 @@ export async function collectVaultStatusFindings(root: FileSystemDirectoryHandle
   for (const r of missingKept) attention.push(`保存先で本体が見つかりません（この端末には記録が残っています）：${recordLabel(r)}`);
   attention.push(...unreadableAttentionLines(counts.unreadable, unreadableDiagnostics));
   if (!legacyExecutable) {
-    if (counts.conflict > 0) attention.push(`保存先で内容の重複・食い違いが見つかった記録が${counts.conflict}件あります。どのファイルも変更していません。同じ記録が複数のファイルにある場合は、移動やコピーをしたファイルのうち余分なものを外してから、もう一度確認してください`);
+    if (counts.conflict > 0) attention.push(`保存先で、同じ記録が重なっていたり、内容が食い違っていたりする記録が${counts.conflict}件あります。どのファイルも変更していません。同じ記録が複数のファイルにある場合は、移動やコピーをしたファイルのうち余分なものを外してから、もう一度確認してください`);
     for (const p of diff.problems) {
-      if (p.status === "conflict") attention.push(`保存先で内容の重複・食い違いが見つかっています（${p.key}）`);
+      if (p.status === "conflict") attention.push(`保存先で、同じ記録が重なっていたり、内容が食い違っていたりします（${p.key}）`);
     }
   }
   if (legacyPlan && !legacyExecutable) {
     for (const b of legacyPlan.blockers.slice(0, 5)) attention.push(`古い形式のファイルの整理を実行できません：${b}`);
   }
   for (const p of diff.problems) {
-    if (p.status === "needs-resync") attention.push(`保存先で、外部での変更の確認が必要な記録があります（${p.key}）`);
+    if (p.status === "needs-resync") attention.push(`保存先で、アプリの外で変更されたかどうか確認が必要な記録があります（${p.key}）`);
     if (p.status === "missing" && p.kind === "memory-day") attention.push(`記憶の日別ファイルが見つかりません（${p.key}）`);
   }
-  if (!diff.completed) attention.push("保存先の管理情報を最後まで読み込めなかったため、確認できません。");
+  if (!diff.completed) attention.push("保存先の状態を最後まで読み込めなかったため、確認できません。");
   if (restorePlan === null && diff.completed && diff.vaultOnly.total > 0) {
     attention.push("保存先にあってこの端末に無い記録があります（内容を確認できませんでした）");
   }
@@ -415,7 +415,7 @@ export async function collectVaultStatusFindings(root: FileSystemDirectoryHandle
   if (uniqueAttention.length > 0) summary.push("確認が必要な記録があります");
 
   const details: VaultStatusDetailGroup[] = [];
-  if (fromVault.length > 0) details.push({ heading: "保存先から、この端末へ反映されます", lines: clipLines(fromVault) });
+  if (fromVault.length > 0) details.push({ heading: "保存先から、この端末へ取り込みます", lines: clipLines(fromVault) });
   if (toVault.length > 0) details.push({ heading: "この端末から、保存先へ追加されます（元の日時のまま）", lines: clipLines(toVault) });
   if (cleanupLines.length > 0) details.push({ heading: "整理されます（記憶・会話の内容は変更しません）", lines: clipLines(cleanupLines) });
   if (uniqueAttention.length > 0) details.push({ heading: "確認が必要な記録（今回は変更しません）", lines: clipLines(uniqueAttention) });
@@ -499,15 +499,15 @@ export async function applyVaultStatusUpdate(
     try {
       const outcome = await applyVaultLightCheckCandidates(root, findings.updatableRecords, findings.lightCheck.result.localSnapshots);
       if (outcome.timedOut) {
-        out.steps.push({ name: "保存先の変更を反映", ok: false, detail: "他の操作が実行中でした" });
+        out.steps.push({ name: "保存先の変更を取り込む", ok: false, detail: "他の操作が実行中でした" });
       } else {
         const problems = outcome.applyErrors.length + outcome.staleSkipped.length;
         await resettleHeldConflictsOf(root, findings.updatableRecords);
-        out.steps.push({ name: "保存先の変更を反映", ok: problems === 0, detail: problems > 0 ? `${problems}件を反映できませんでした` : undefined });
+        out.steps.push({ name: "保存先の変更を取り込む", ok: problems === 0, detail: problems > 0 ? `${problems}件を取り込めませんでした` : undefined });
         out.changed = true;
       }
     } catch (error) {
-      out.steps.push({ name: "保存先の変更を反映", ok: false, detail: message(error) });
+      out.steps.push({ name: "保存先の変更を取り込む", ok: false, detail: message(error) });
     }
   }
 
@@ -515,10 +515,10 @@ export async function applyVaultStatusUpdate(
     try {
       const { result } = await withVaultWorldRead(() => restoreMissingRecordsFromVault(root, isStale));
       out.restore = result;
-      out.steps.push({ name: "保存先の記録をこの端末へ反映", ok: !result.interrupted });
+      out.steps.push({ name: "保存先の記録をこの端末へ取り込む", ok: !result.interrupted });
       out.changed = out.changed || result.insertedMemories + result.insertedConversations + result.insertedSources > 0;
     } catch (error) {
-      out.steps.push({ name: "保存先の記録をこの端末へ反映", ok: false, detail: message(error) });
+      out.steps.push({ name: "保存先の記録をこの端末へ取り込む", ok: false, detail: message(error) });
     }
   }
 
@@ -583,15 +583,15 @@ export async function applyVaultStatusCleanup(
         const keys = plan.orphans.map((i) => i.key);
         const locked = await runVaultWorldExclusive(() => executeOrphanCleanup(root, keys, isStale));
         if (locked.timedOut || !locked.result) {
-          out.steps.push({ name: "管理情報だけが残っている記録を整理", ok: false, detail: "他の操作が実行中でした" });
+          out.steps.push({ name: "一覧だけが残っている記録を整理", ok: false, detail: "他の操作が実行中でした" });
         } else {
           out.orphan = locked.result;
-          out.steps.push({ name: "管理情報だけが残っている記録を整理", ok: locked.result.status === "complete" });
+          out.steps.push({ name: "一覧だけが残っている記録を整理", ok: locked.result.status === "complete" });
           out.changed = out.changed || locked.result.cleanedCount > 0;
         }
       }
     } catch (error) {
-      out.steps.push({ name: "管理情報だけが残っている記録を整理", ok: false, detail: message(error) });
+      out.steps.push({ name: "一覧だけが残っている記録を整理", ok: false, detail: message(error) });
     }
   }
 

@@ -270,7 +270,7 @@ for (const device of ["desktop", "android"] as const) {
   });
 }
 
-test.describe("the app (Settings 修復する)", () => {
+test.describe("the app (Settings 直す)", () => {
   /** the same fictional state at the root of OPFS (the app's Android Vault), seeded before the app starts */
   async function seedApp(page: Page) {
     await page.goto(`${BASE}/data`); await page.addScriptTag({ path: bundle });
@@ -309,12 +309,12 @@ test.describe("the app (Settings 修復する)", () => {
     test.describe(device, () => {
       if (device === "Android") test.use({ userAgent: ANDROID_UA, viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });
 
-      test("修復する: backs up, repairs the held save through the normal save, re-checks, and only then says 「✓ 最新の状態です」", async ({ page }) => {
+      test("直す: backs up, repairs the held save through the normal save, re-checks, and only then says 「✓ 最新の状態です」", async ({ page }) => {
         test.setTimeout(180_000);
         await seedApp(page);
         await openSettings(page);
-        const repairButton = page.getByTestId("vault-consistency").getByRole("button", { name: "修復する" });
-        try { await expect(repairButton).toBeVisible({ timeout: 90_000 }); } catch { throw new Error(`修復する was not offered. The screen said: ${await screen(page)}`); }
+        const repairButton = page.getByTestId("vault-consistency").getByRole("button", { name: "直す" });
+        try { await expect(repairButton).toBeVisible({ timeout: 90_000 }); } catch { throw new Error(`直す was not offered. The screen said: ${await screen(page)}`); }
         await expect(page.getByText("✓ 最新の状態です")).toHaveCount(0);
         if (device === "Android") await expect(page.getByTestId("vault-consistency")).toContainText("ブラウザのデータ消去");
         await repairButton.click();

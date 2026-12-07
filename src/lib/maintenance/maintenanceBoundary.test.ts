@@ -227,6 +227,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profileObservability(chatDiff[i])) chatDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (the debug-only selection explanation plumbing)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  // Reviewed (settings copy plain language, owner request 2026-12-06): copy-only wording changes in ChatScreen — the
+  // unsupported-format banner (「バージョン」→「形式」) and the user-repair error message (「修復する」→「直す」).
+  // No behaviour change. Exact added / removed lines only (never a pattern)
+  const settingsCopyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSettingsCopyLines.json"), "utf8")).lines);
+  const settingsCopy = (l: string) => settingsCopyLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsCopy(chatDiff[i])) chatDiff.splice(i, 1); // settingsCopy-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
@@ -354,7 +360,12 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   entries (applyRecovery / executeNarrowMemoryRepair) while any detached tail is in flight — their plans are
  *   whole-file/shard snapshots, so starting one while a normal save's tail could still land would roll the tail's
  *   record back.  vaultDeletion / vaultLegacyCleanup / vaultOrphanCleanup / vaultConflictResolution:
- *   GATED (round 4).  vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
+ *   GATED (round 4).  vaultConflictResolution's removeEntry (delete-on-resolution, owner decision 2026-12-05)
+ *   deletes only the kept-version file the same resolution created, inside the same exclusive section whose
+ *   entry already passed the common gate, after every application write has completed and been read back
+ *   verified; kept versions are never written by the save queue and are not records, so no landing tail can
+ *   resurrect or roll back what it removes, and a failed removal never changes the resolution's result.
+ *   vaultBackup / vaultRecoveryArchive: create-new-only, never overwrite an existing file.
  *   vaultIdentityAdoption: bootstrap-only write of vault-identity.json before the queue can run.
  *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.
  *   profileWillDevice: .tsumugi/profile-will.json is not a queue target and has no other writer, so no tail can
@@ -395,7 +406,7 @@ test("Vault file write surface: every production file that writes Vault files di
     "lib/profileWillDevice.ts": ["writeFileInDir"],
     "lib/vault.ts": ["createWritable", "removeEntry", "writeFileInDir"],
     "lib/vaultBackup.ts": ["writeNewFileIndependently"],
-    "lib/vaultConflictResolution.ts": ["writeFileHandleContent"],
+    "lib/vaultConflictResolution.ts": ["removeEntry", "writeFileHandleContent"],
     "lib/vaultDeletion.ts": ["createWritable", "removeEntry", "writeFileHandleContent"],
     "lib/vaultIdentityAdoption.ts": ["writeFileInDir"],
     "lib/vaultLegacyCleanup.ts": ["removeEntry", "writeFileHandleContent"],

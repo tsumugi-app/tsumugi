@@ -116,7 +116,7 @@ for (const kind of ["desktop", "android"] as const) {
   test.describe(kind, () => {
     if (kind === "android") test.use({ userAgent: ANDROID_UA, viewport: { width: 412, height: 915 }, isMobile: true, hasTouch: true });
 
-    test("Memory, 端末の版を採用: the file takes the device version, the Vault version is kept apart, nothing appears twice, and saving works again", async ({ page }) => {
+    test("Memory, 端末の版を採用: the file takes the device version, no kept version is left, nothing appears twice, and saving works again", async ({ page }) => {
       test.setTimeout(180_000);
       await setup(page);
       const edited = await editMemoryOnBothSides(page);
@@ -136,13 +136,13 @@ for (const kind of ["desktop", "android"] as const) {
       expect(entriesWith(file, "c-mem-2")[0]).toBe(entriesWith(edited, "c-mem-2")[0]);    // the other record keeps every byte
       expect(await outbox(page, "memory:c-mem-1")).toEqual({ status: "done", reason: null });
       const list: any = await kept(page);
-      expect(list.versions.length).toBe(1); expect(list.versions[0].vaultText).toContain("手で書き直した"); expect(list.versions[0].deviceMarkdown).toContain("端末で更新した");
+      expect(list.versions.length).toBe(0); expect(list.unreadable).toBe(0); expect(r.kept).toBeNull();
       expect((await device(page, "memory", "c-mem-1") as any).themeIds).toEqual(["theme-kept"]);
 
-      // the repeat is refused and changes nothing; the kept version does not multiply
+      // the repeat is refused and changes nothing; no kept version appears
       const again: any = await resolve(page, view.snapshot, "adopt-device");
       expect(again.kind).toBe("not-started"); expect(again.reason).toBe("changed");
-      expect(await read(page, DAY_FILE)).toBe(file); expect(((await kept(page)) as any).versions.length).toBe(1);
+      expect(await read(page, DAY_FILE)).toBe(file); expect(((await kept(page)) as any).versions.length).toBe(0);
       // start-ups change nothing, and the next normal save goes through
       await startUp(page); await startUp(page);
       expect(await read(page, DAY_FILE)).toBe(file);
@@ -154,7 +154,7 @@ for (const kind of ["desktop", "android"] as const) {
       expect((await check(page)).state).toBe("clean");
     });
 
-    test("Memory, 保存先の版を採用: the device takes the hand-edited text, fields Markdown does not hold stay, and the original device version is kept", async ({ page }) => {
+    test("Memory, 保存先の版を採用: the device takes the hand-edited text, fields Markdown does not hold stay, and no kept version is left", async ({ page }) => {
       test.setTimeout(180_000);
       await setup(page);
       await editMemoryOnBothSides(page);
@@ -165,7 +165,7 @@ for (const kind of ["desktop", "android"] as const) {
       expect(rec.content).toContain("手で書き直した"); expect(rec.themeIds).toEqual(["theme-kept"]); expect(rec.updatedAt > LATER).toBe(true);
       const file = await read(page, DAY_FILE);
       expect(file).toContain("手で書き直した"); expect(file).not.toContain("端末で更新した"); expect(entriesWith(file, "c-mem-1").length).toBe(1);
-      expect(((await kept(page)) as any).versions[0].deviceRaw).toContain("端末で更新した");
+      expect(((await kept(page)) as any).versions.length).toBe(0); expect(r.kept).toBeNull();
     });
 
     test("Memory, 端末側を採用, with an old Registry (no hashes at all)", async ({ page }) => {
@@ -184,10 +184,10 @@ for (const kind of ["desktop", "android"] as const) {
       const r: any = await resolve(page, view.snapshot, "adopt-device");
       expect(r.kind, JSON.stringify(r)).toBe("done"); expect(r.state, JSON.stringify(r)).toBe("clean");
       expect(await read(page, DAY_FILE)).toContain("端末で更新した");
-      expect(((await kept(page)) as any).versions[0].vaultText).toContain("手で書き直した");
+      expect(((await kept(page)) as any).versions.length).toBe(0);
     });
 
-    test("Conversation: a rewritten turn offers all choices; a hand-written note that the record can not hold is never adopted, and survives in the kept version", async ({ page }) => {
+    test("Conversation: a rewritten turn offers all choices; a hand-written note that the record can not hold is never adopted, and no kept version is left", async ({ page }) => {
       test.setTimeout(180_000);
       await setup(page);
       const pathOf = async () => (await page.evaluate(async () => { const out: string[] = []; const dir = await (window as any).__root.getDirectoryHandle("Conversations"); for await (const [n] of dir.entries()) out.push(`Conversations/${n}`); return out; }))[0];
@@ -208,7 +208,7 @@ for (const kind of ["desktop", "android"] as const) {
       const r: any = await resolve(page, view.snapshot, "adopt-device");
       expect(r.kind, JSON.stringify(r)).toBe("done"); expect(r.state, JSON.stringify(r)).toBe("clean");
       expect(await read(page, p)).toContain("架空の続き");
-      expect(((await kept(page)) as any).versions[0].vaultText).toContain("架空の手書きのメモ");
+      expect(((await kept(page)) as any).versions.length).toBe(0);
       expect((await device(page, "conversation", "c-conv") as any).turns.length).toBe(3);
     });
 
@@ -252,7 +252,7 @@ for (const kind of ["desktop", "android"] as const) {
       expect((await device(page, "source", "c-src") as any).content).toContain("手で直した");
       expect(await read(page, srcPath)).toContain("手で直した");
       expect(await read(page, reflPath)).toContain("端末で更新");
-      expect(((await kept(page)) as any).versions.length).toBe(2);
+      expect(((await kept(page)) as any).versions.length).toBe(0);
     });
 
     test("a Vault version that would change a record between Reflection and normal Memory is never adopted", async ({ page }) => {
@@ -406,12 +406,15 @@ for (const kind of ["desktop", "android"] as const) {
         expect((await check(page)).state).toBe("clean");
         const file = await read(page, DAY_FILE);
         expect(entriesWith(file, "c-mem-1").length).toBe(1); expect(file).toContain("端末で更新した");
-        expect(((await kept(page)) as any).versions.length).toBe(1);
+        // after-kept stops before anything was applied, so the finish runs the same choice again: that completed
+        // resolution deletes the kept version. after-file / after-requeue leave both sides already matching, so the
+        // finish is a resume or the normal save — no completed resolution runs, and the interrupted kept version stays.
+        expect(((await kept(page)) as any).versions.length).toBe(failAt === "after-kept" ? 0 : 1);
       });
     }
 
     for (const damage of ["empty", "cut inside a character"] as const) {
-      test(`the kept file was left incomplete (${damage}) by a closed tab: the same choice rebuilds it and completes, without a second copy`, async ({ page }) => {
+      test(`the kept file was left incomplete (${damage}) by a closed tab: the same choice rebuilds it, completes, and leaves no copy behind`, async ({ page }) => {
         test.setTimeout(180_000);
         await setup(page);
         await editMemoryOnBothSides(page);
@@ -429,8 +432,7 @@ for (const kind of ["desktop", "android"] as const) {
         const r: any = await resolve(page, view.snapshot, "adopt-device");
         expect(r.kind, JSON.stringify(r)).toBe("done"); expect(r.state, JSON.stringify(r)).toBe("clean");
         const list: any = await kept(page);
-        expect(list.unreadable).toBe(0); expect(list.versions.length).toBe(1);
-        expect(list.versions[0].vaultText).toContain("手で書き直した"); expect(list.versions[0].deviceMarkdown).toContain("端末で更新した");
+        expect(list.unreadable).toBe(0); expect(list.versions.length).toBe(0); expect(r.kept).toBeNull();
       });
     }
 
@@ -474,7 +476,7 @@ for (const kind of ["desktop", "android"] as const) {
       expect(kinds, JSON.stringify([a, b])).toEqual(["done", "not-started"]);
       const file = await read(page, DAY_FILE);
       expect(entriesWith(file, "c-mem-1").length).toBe(1);
-      expect(((await kept(page)) as any).versions.length).toBe(1);
+      expect(((await kept(page)) as any).versions.length).toBe(0);
       expect((await check(page)).state).toBe("clean");
     });
 
@@ -602,25 +604,82 @@ test.describe("the app (Settings)", () => {
         await expect(page.getByTestId("vault-conflict-diff")).toContainText("手で直した");
         await expect(page.getByTestId("vault-conflict-diff")).toContainText("端末で更新");
         await expect(page.getByTestId("vault-conflict-choice-adopt-vault")).toBeVisible();
-        // 解決せず保留: nothing changes, it stays listed, and 最新 stays hidden
+        // 候補は中身と「いつ書いたか」で見せ、場所は小さな補足に落とす。選ぶボタンは「こちらを残す」
+        await expect(page.getByTestId("vault-conflict-candidate-device")).toContainText(/\d+月\d+日 \d{2}:\d{2}に書いたもの/);
+        await expect(page.getByTestId("vault-conflict-candidate-device")).toContainText("この端末で書いたもの");
+        await expect(page.getByTestId("vault-conflict-candidate-vault")).toContainText(/\d+月\d+日 \d{2}:\d{2}に書いたもの/);
+        await expect(page.getByTestId("vault-conflict-candidate-vault")).toContainText("保存先のファイルにあったもの");
+        await expect(page.getByTestId("vault-conflict-choice-adopt-device")).toContainText("こちらを残す");
+        await expect(page.getByTestId("vault-conflict-choice-adopt-vault")).toContainText("こちらを残す");
+        // 今は解決しない: nothing changes, it stays listed, and 最新 stays hidden
         await expect(page.getByTestId("vault-conflict-hold-note")).toContainText("何も変更しません");
         await page.getByTestId("vault-conflict-hold").click();
-        await expect(page.getByTestId("vault-conflict-message")).toContainText("保留にしました");
+        await expect(page.getByTestId("vault-conflict-message")).toContainText("今は解決しないことにしました");
         await expect(page.getByTestId("vault-conflicts")).toBeVisible();
         await expect(page.getByText("✓ 最新の状態です")).toHaveCount(0);
         await page.getByTestId("vault-conflict-open").click();
         await page.getByTestId("vault-conflict-choice-adopt-device").click();
-        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("端末の版で置き換えます");
-        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("通常のMarkdown");
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText(/に書いたものを残すと/);
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("端末の記録で置き換えます");
+        await expect(page.getByTestId("vault-conflict-confirmation")).toContainText("Obsidianで見るファイルからは無くなります");
         await page.getByTestId("vault-conflict-confirm").click();
         try { await expect(page.getByText("✓ 最新の状態です")).toBeVisible({ timeout: 90_000 }); }
         catch { throw new Error(`no 最新. The screen said: ${await page.evaluate(() => document.body.innerText.replace(/\s+/g, " ").slice(0, 1800))}`); }
         await expect(page.getByTestId("vault-conflicts")).toHaveCount(0);
         await expect(page.getByTestId("vault-conflict-outcome")).toContainText("問題が無くなった");
-        // Issue #70: the kept version no longer lives in the normal Settings screen — it is in 「詳細な管理」
+        // Issue #70: the kept version no longer lives in the normal Settings screen — it is in 「詳細な管理」.
+        // Delete-on-resolution: the completed resolution left no kept version behind, in the panel or on disk.
         await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
         await page.getByTestId("vault-management-open").click();
         await expect(page.getByTestId("vault-management-conflict-outcome")).toContainText("問題が無くなった");
+        await expect(page.getByTestId("vault-kept-version")).toHaveCount(0);
+        await expect(page.getByTestId("vault-kept-versions")).toContainText("残している記録はありません。");
+        // closing the panel returns to the Settings screen
+        await page.getByTestId("vault-management-close").click();
+        await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
+        const keptFiles = await page.evaluate(async () => {
+          const root = await navigator.storage.getDirectory();
+          try {
+            const dir = await (await root.getDirectoryHandle(".tsumugi")).getDirectoryHandle("conflict-versions");
+            const out: string[] = []; for await (const [, h] of (dir as any).entries()) out.push(await (await h.getFile()).text()); return out;
+          } catch { return [] as string[]; }
+        });
+        expect(keptFiles.length).toBe(0);
+      });
+
+      test("a kept version left by an interrupted resolution can be read, copied and exported in 「詳細な管理」", async ({ page }) => {
+        test.setTimeout(240_000);
+        await page.goto(`${BASE}/data`); await page.addScriptTag({ path: bundle });
+        await page.evaluate(async () => {
+          const { dbm, bootstrap, conflict, conflictRun, lockMod } = (window as any).D; const root = await navigator.storage.getDirectory();
+          const T = new Date(Date.now() - 86_400_000).toISOString(); const LATER = new Date(Date.now() - 3_600_000).toISOString();
+          const meta = (id: string) => ({ id: `meta-${id}`, source: "ai-capture", sourceType: "chat", schemaVersion: "0.1", createdAt: T, updatedAt: T });
+          const mem = (content: string, updatedAt: string) => ({ id: "app-i-mem", date: T, types: ["conversation"], conversationId: "app-i-conv", content, summary: "架空の要約", keywords: [], themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [], links: [], createdAt: T, updatedAt, metadata: meta("app-i-mem") });
+          await dbm.saveVaultHandle(root); await dbm.markVaultEpochCommitted(0); await dbm.markVaultWorldJournalMigrated(); lockMod.setTabVaultEpoch(0);
+          await dbm.putConversationWithOutbox({ id: "app-i-conv", persona: "companion", status: "captured", startedAt: T, endedAt: T, createdAt: T, updatedAt: T, memoryObjectIds: ["app-i-mem"], turns: [{ role: "user", content: "架空の話", timestamp: T }], metadata: meta("app-i-conv") });
+          await dbm.putMemoryObjectWithOutbox(mem("架空の本文", T));
+          await bootstrap.runSaveFoundationBootstrap({ root });
+          const memories = await root.getDirectoryHandle("Memories");
+          for await (const [n, h] of (memories as any).entries()) {
+            const text = await (await h.getFile()).text();
+            const w = await h.createWritable(); await w.write(text.replace("架空の本文", "架空の本文（手で直した）")); await w.close();
+            void n;
+          }
+          await dbm.putMemoryObjectWithOutbox(mem("架空の本文（端末で更新）", LATER));
+          await bootstrap.runSaveFoundationBootstrap({ root });
+          // interrupt the resolution right after the kept version is written: that kept version stays
+          const view = await conflict.inspectConflict(root, { recordType: "memory", recordId: "app-i-mem" });
+          if (view.state !== "differs") throw new Error("conflict not ready: " + view.state);
+          const env = conflictRun.createProductionConflictEnv({ root, backend: "opfs", build: "e2e", isCancelled: () => false, checkOptions: { drainWaitMs: 1500, pollMs: 100, attempts: 3, retryDelayMs: 200 } });
+          env.checkpoint = (stage: string) => { if (stage === "after-kept") throw new Error("fictional: the tab was closed here"); };
+          try { await conflict.resolveConflict(env, view.snapshot, "adopt-device"); } catch { /* interrupted on purpose */ }
+          const list = await conflict.listKeptVersions(root);
+          if (list.versions.length !== 1) throw new Error("the interrupted resolution left no kept version");
+        });
+        await page.goto(BASE);
+        await page.getByRole("button", { name: "tsumugiを開く" }).click();
+        await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "設定" }).click();
+        await page.getByTestId("vault-management-open").click();
         await expect(page.getByTestId("vault-kept-version")).toHaveCount(1);
         // the kept version can be read, copied and exported
         await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => { (window as any).__copied = t; } } }));
@@ -636,11 +695,6 @@ test.describe("the app (Settings)", () => {
         // closing the panel returns to the Settings screen
         await page.getByTestId("vault-management-close").click();
         await expect(page.getByTestId("vault-kept-versions")).toHaveCount(0);
-        const kept = await page.evaluate(async () => {
-          const root = await navigator.storage.getDirectory(); const dir = await (await root.getDirectoryHandle(".tsumugi")).getDirectoryHandle("conflict-versions");
-          const out: string[] = []; for await (const [, h] of (dir as any).entries()) out.push(await (await h.getFile()).text()); return out;
-        });
-        expect(kept.length).toBe(1); expect(kept[0]).toContain("手で直した");
       });
     });
   }

@@ -2916,7 +2916,7 @@ test("Phase 0: states — checking keeps a known issue visible; failed is never 
   const checking = uv.deriveRecoveryUserView({ kind: "plan" }, report, { checking: true }); assert.ok(checking.kind === "attention" && checking.checking);
   assert.equal(uv.deriveRecoveryUserView({ kind: "idle" }, null, { detectionFailed: true }).kind, "unknown");
   assert.ok(uv.RECOVERY_FAILED_TEXT.length > 0);
-  assert.equal(uv.RECOVERY_REPAIRING_TEXT, "保存先を修復しています…");
+  assert.equal(uv.RECOVERY_REPAIRING_TEXT, "保存先を直しています…");
   assert.equal(uv.RECOVERY_DATA_KEPT_TEXT, "どの記録も削除・上書きしていません。");
 });
 test("Production flow: anomaly -> attention (no narrow repair from 修復する) -> fixed -> re-check clean/latest -> restart does not rescan", async () => {

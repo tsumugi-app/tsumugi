@@ -309,7 +309,7 @@ test("表示：未確認・確認中・確認できなかった・修復中・�
     const view = deriveRecoveryUserView(status, report, opts); assert.equal(view.kind, kind); assert.equal(recoveryAllowsLatest(view), false);
   }
   assert.deepEqual(deriveRecoveryUserView({ kind: "clean" }, null), { kind: "none" }, "a build/Vault already confirmed clean");
-  assert.equal(RECOVERY_ATTENTION_TEXT, "保存先に確認が必要な記録があります"); assert.equal(RECOVERY_REPAIR_BUTTON, "修復する");
+  assert.equal(RECOVERY_ATTENTION_TEXT, "保存先に確認が必要な記録があります"); assert.equal(RECOVERY_REPAIR_BUTTON, "直す");
 });
 
 test("表示：確認中も既知の結果を隠さない。修復の失敗メッセージは結果と一緒に出し、修復ボタンは出さない", () => {
