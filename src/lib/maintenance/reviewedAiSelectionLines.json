@@ -142,6 +142,7 @@
 "-options?: { requireUserKey?: boolean }",
 "+options?: AiRequestOptions",
 "-const judgments = await judgeCandidates(newMemory, candidates, options?.requireUserKey);",
-"+const judgments = await judgeCandidates(newMemory, candidates, options);"
+"+const judgments = await judgeCandidates(newMemory, candidates, options);",
+"-if (next === \"openai\" && !keyStatusByProvider.openai) return;"
 ]
 }
