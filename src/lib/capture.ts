@@ -15,7 +15,7 @@ import type { ConversationEntryKind } from "./conversationEntryKind";
 import { isSameConversation, scoreMemory, KEYWORD_WEIGHT, DEFAULT_LIMIT } from "./retrieval";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import { SCHEMA_VERSION } from "./types";
-import type { Conversation, ConversationTurn, EventTimePrecision, MemoryObject, MemoryType, Persona } from "./types";
+import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuotePosition, EvidenceSelectionRecord, MemoryObject, MemoryType, Persona } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
@@ -37,6 +37,7 @@ import { selectedAiHeaders, type AiRequestOptions } from "./selectedAi";
 import { detectMemoryCorrections } from "./correction";
 import { turnsForAi } from "./aiReplyOutcome";
 import { trustedStatedAt } from "./captureEvidence";
+import { buildEvidenceSelectionRecords, fingerprintMapFor, mergeEvidenceSelection, sanitizeStoredEvidencePositions, validateServerEvidenceIndexes } from "./evidenceSelection";
 
 const AI_PROVIDER = "gemini";
 
@@ -122,6 +123,12 @@ interface ExtractedMemory {
    * （追跡用の付随情報。summary/contentの生成・検証には関与しない）。
    */
   evidenceQuotes?: unknown;
+  /**
+   * 根拠保存 第1段階（選択レコード）。/api/captureが検証済みevidence indexをadditiveに返す。
+   * ここでは再検証し、サーバが返したquote（全文）との整合が取れたindexだけを選択レコードの
+   * 材料にする。無い応答（古いサーバ・モック）では選択レコードを付けない（従来どおり）。
+   */
+  evidenceIndexes?: unknown;
   /**
    * Temporal Phase 1B。/api/captureが、検証済みevidenceのuser turnのtimestampから決めた「ユーザーがその情報を述べた時刻」。
    * ここでは再計算せず、validなUTC ISOで実際のuser turnのtimestampと一致する場合だけ採用する（`trustedStatedAt`）。
@@ -661,19 +668,73 @@ async function captureConversationImpl(
   // Server resolves whole original User messages. Exact equality preserves whitespace;
   // storage still caps at 12 distinct quotes / 200 chars, after provenance verification.
   // This existing storage limit is not an Evidence adoption rule.
-  const originalUserMessages = new Set(conversation.turns.filter(turn => turn.role === "user").map(turn => turn.content));
-  function buildEvidenceQuotesFor(item: ExtractedMemory): string[] {
-    if (!Array.isArray(item.evidenceQuotes)) return [];
+  const userTurnsEvidence = conversation.turns.filter(turn => turn.role === "user");
+  const originalUserMessages = new Set(userTurnsEvidence.map(turn => turn.content));
+
+  // 根拠保存 第1段階（選択レコード）：検証済み index の再検証。サーバ応答に無い・壊れている
+  // 場合は undefined（選択レコードを付けない＝従来どおり）。quote の保存には影響しない。
+  function validatedIndexesFor(item: ExtractedMemory): number[] | undefined {
+    return validateServerEvidenceIndexes(item.evidenceIndexes, userTurnsEvidence.length);
+  }
+
+  function buildEvidenceQuotesFor(item: ExtractedMemory, validatedIndexes: number[] | undefined): { quotes: string[]; quoteIndexes: (number | undefined)[] } {
+    if (!Array.isArray(item.evidenceQuotes)) return { quotes: [], quoteIndexes: [] };
     const out: string[] = [];
+    const quoteIndexes: (number | undefined)[] = [];
+    const usedIndexes = new Set<number>();
     for (const raw of item.evidenceQuotes) {
       if (typeof raw !== "string") continue;
       if (!originalUserMessages.has(raw)) continue;
       const stored = raw.slice(0, EVIDENCE_QUOTE_STORE_MAX_CHARS);
-      if (!out.includes(stored)) out.push(stored);
+      if (out.includes(stored)) continue;
+      // 位置情報用：この quote の出典発言を、検証済み index の中から未使用のものを順に割り当てる。
+      // 割り当てられない quote が1件でもあれば、位置情報は全体として付けない（部分対応は保存しない）。
+      let paired: number | undefined;
+      if (validatedIndexes) {
+        for (const ix of validatedIndexes) {
+          if (usedIndexes.has(ix)) continue;
+          if (userTurnsEvidence[ix]?.content === raw) { paired = ix; break; }
+        }
+        if (paired !== undefined) usedIndexes.add(paired);
+      }
+      out.push(stored);
+      quoteIndexes.push(paired);
       if (out.length >= EVIDENCE_QUOTES_STORE_MAX) break;
+    }
+    return { quotes: out, quoteIndexes };
+  }
+
+  // 選択レコード：検証済み index のうち、サーバが返した quote（全文）と整合するものだけを材料にする。
+  // 棄却された候補・整合しない index は記録しない。フィンガープリントが得られない発言も記録しない。
+  function buildEvidenceSelectionFor(item: ExtractedMemory, validatedIndexes: number[] | undefined): EvidenceSelectionRecord[] {
+    if (!validatedIndexes) return [];
+    const rawQuotes = Array.isArray(item.evidenceQuotes) ? item.evidenceQuotes : [];
+    const consistent = validatedIndexes.filter((ix) => rawQuotes.includes(userTurnsEvidence[ix]?.content));
+    return buildEvidenceSelectionRecords(userTurnsEvidence, consistent, evidenceFingerprints);
+  }
+
+  // 位置情報：全 quote に出典 index と quote 自身のフィンガープリントが揃う場合だけ作る。
+  // 第1段階では切り出しは従来どおり先頭窓のため start は常に 0、end は保存文字列の長さ（UTF-16）。
+  function buildPositionsFor(quotes: string[], quoteIndexes: (number | undefined)[]): EvidenceQuotePosition[] | undefined {
+    if (quotes.length === 0 || quoteIndexes.length !== quotes.length) return undefined;
+    const out: EvidenceQuotePosition[] = [];
+    for (let i = 0; i < quotes.length; i++) {
+      const ix = quoteIndexes[i];
+      const fingerprint = evidenceFingerprints.get(quotes[i]);
+      if (ix === undefined || fingerprint === undefined) return undefined;
+      out.push({ index: ix, start: 0, end: quotes[i].length, fingerprint });
     }
     return out;
   }
+
+  // 根拠保存 第1段階：出典発言（全文と、先頭窓の保存文字列）と保存 quote のフィンガープリントを
+  // 先に計算する。`crypto.subtle` が使えない環境では空になり、選択レコード・位置情報は付かない
+  // （不完全なレコードは作らない。quote の保存・Capture の成否には影響しない）。
+  const evidenceFingerprintTexts: string[] = [];
+  for (const turn of userTurnsEvidence) {
+    evidenceFingerprintTexts.push(turn.content, turn.content.slice(0, EVIDENCE_QUOTE_STORE_MAX_CHARS));
+  }
+  const evidenceFingerprints = await fingerprintMapFor(evidenceFingerprintTexts);
 
   const memoryObjects: MemoryObject[] = extracted.map((item) => {
     // UPDATE対象は、このConversation自身のMemoryだけ（上のupdatableById参照）。別Conversation由来の
@@ -700,11 +761,30 @@ async function captureConversationImpl(
     const newProfileClaims = buildProfileClaimsFor(item);
     const newPersonMentions = buildPersonMentionsFor(item);
     const newTopicEvents = buildTopicEventsFor(item, resolvedTopicId);
-    const newEvidenceQuotes = buildEvidenceQuotesFor(item);
+    const validatedIndexes = validatedIndexesFor(item);
+    const { quotes: newEvidenceQuotes, quoteIndexes: newQuoteIndexes } = buildEvidenceQuotesFor(item, validatedIndexes);
+    const newEvidenceSelection = buildEvidenceSelectionFor(item, validatedIndexes);
+    const newEvidencePositions = buildPositionsFor(newEvidenceQuotes, newQuoteIndexes);
 
     if (existing) {
       // 根拠quote：追加のみ。既存のquoteは残したまま、新しいquoteを重複排除して足す（上限内）。
       const mergedEvidenceQuotes = [...(existing.evidenceQuotes ?? []), ...newEvidenceQuotes.filter((q) => !(existing.evidenceQuotes ?? []).includes(q))].slice(0, EVIDENCE_QUOTES_STORE_MAX);
+      // 根拠保存 第1段階：選択レコードは和集合でマージする。入力は「現在の保存済みレコード」と
+      // 「今回新たに検証された選択」だけであり、取り除かれたレコードは新たな検証済み選択が
+      // 無い限り戻らない（mergeEvidenceSelection のコメント参照）。
+      const mergedEvidenceSelection = mergeEvidenceSelection(existing.evidenceSelection, newEvidenceSelection);
+      // 位置情報：統合後の quote 全件に出典が割り当てられる場合だけ付け直す。割り当てられない
+      // 場合は、古い対応付けを残さず落とす（対応のずれた併記情報を有効に見せない）。
+      const positionByQuote = new Map<string, EvidenceQuotePosition>();
+      const pairInto = (quotes: string[] | undefined, positions: EvidenceQuotePosition[] | undefined) => {
+        if (!quotes || !positions || quotes.length !== positions.length) return;
+        quotes.forEach((q, i) => { if (!positionByQuote.has(q)) positionByQuote.set(q, positions[i]); });
+      };
+      pairInto(existing.evidenceQuotes, sanitizeStoredEvidencePositions(existing.evidencePositions));
+      pairInto(newEvidenceQuotes, newEvidencePositions);
+      const mergedEvidencePositions = mergedEvidenceQuotes.length > 0 && mergedEvidenceQuotes.every((q) => positionByQuote.has(q))
+        ? mergedEvidenceQuotes.map((q) => positionByQuote.get(q) as EvidenceQuotePosition)
+        : undefined;
       // Personal Profile v1：追加のみ。既存のclaimは削除せず、新しいclaimだけを重複排除して足す。
       const mergedProfileClaims = mergeProfileClaims(existing.profileClaims ? sanitizeStoredProfileClaims(existing.profileClaims) : undefined, newProfileClaims);
       // Person Memory v1：同じく追加のみ。既存のmention（Correction含む）は削除・編集しない。
@@ -724,6 +804,8 @@ async function captureConversationImpl(
         ...(mergedPersonMentions.length > 0 ? { personMentions: mergedPersonMentions } : {}),
         ...(mergedTopicEvents.length > 0 ? { topicEvents: mergedTopicEvents } : {}),
         ...(mergedEvidenceQuotes.length > 0 ? { evidenceQuotes: mergedEvidenceQuotes } : {}),
+        ...(mergedEvidenceSelection.length > 0 ? { evidenceSelection: mergedEvidenceSelection } : {}),
+        ...(mergedEvidencePositions ? { evidencePositions: mergedEvidencePositions } : existing.evidencePositions ? { evidencePositions: undefined } : {}),
         updatedAt: timestamp,
         metadata: {
           ...existing.metadata,
@@ -760,6 +842,8 @@ async function captureConversationImpl(
       ...(newPersonMentions.length > 0 ? { personMentions: newPersonMentions } : {}),
       ...(newTopicEvents.length > 0 ? { topicEvents: newTopicEvents } : {}),
       ...(newEvidenceQuotes.length > 0 ? { evidenceQuotes: newEvidenceQuotes } : {}),
+      ...(newEvidenceSelection.length > 0 ? { evidenceSelection: newEvidenceSelection } : {}),
+      ...(newEvidencePositions ? { evidencePositions: newEvidencePositions } : {}),
       createdAt: timestamp,
       updatedAt: timestamp,
       metadata: {

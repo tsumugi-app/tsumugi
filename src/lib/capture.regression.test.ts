@@ -1423,3 +1423,98 @@ test("Issue69 Capture: 直接書き込みが成功した場合はflushを駆動�
   assert.equal(vaultFake.flushCalls, 0);
   assert.ok(vaultFake.files.has("conv:I69-CONV-4"));
 });
+
+// ===========================================================================
+// 根拠保存 第1段階（選択レコード、オーナー承認 2026-12-09）
+// 守りたい不変条件：
+// - 検証済み選択は全件が選択レコードに残る（複製 quote の12件枠を超えても情報は失われない）。
+// - 複製 quote の保存上限（12件・先頭200字）と、会話・Capture・Retrieval・訂正検出の挙動は従来どおり。
+// - UPDATE の和集合は「現在の保存済みレコード＋今回の検証済み選択」だけで作る。取り除かれた
+//   レコードは、新たな検証済み選択が無い限り戻らない（復活経路を作らない）。
+// ===========================================================================
+
+const sha16 = async (text: string): Promise<string> => {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+};
+
+const SEL_USER = Array.from({ length: 13 }, (_, i) => `選択レコード確認用の発言${i}番目です。`);
+const SEL_TURNS = SEL_USER.flatMap((u) => [user(u), ai("了解しました。")]);
+const SEL_MEMORY: Json = {
+  ...BASE, topicDecision: "newTopic",
+  summary: "選択レコード確認用の記録", content: "選択レコード確認用の記録の本文。",
+  keywords: ["選択レコード"],
+  evidenceUserMessageIndexes: SEL_USER.map((_, i) => i), // 13件すべて
+};
+
+test("選択レコード: 13件の検証済み選択は、複製quoteが12件に制限されても選択レコードに全件残る", async () => {
+  const { out } = await runCapture(SEL_TURNS, [SEL_MEMORY]);
+  assert.equal(out.memoryObjects.length, 1);
+  const m = out.memoryObjects[0];
+  // 複製 quote の上限は従来どおり（12件・先頭200字）。挙動は変えない。
+  assert.equal((m.evidenceQuotes as string[]).length, 12);
+  const selection = m.evidenceSelection as { index: number; sourceChars: number; fingerprint: string; timestamp?: string }[];
+  assert.equal(selection.length, 13, "選択情報は枠を超えても全件保全される");
+  for (let i = 0; i < 13; i++) {
+    assert.equal(selection[i].index, i);
+    assert.equal(selection[i].sourceChars, Array.from(SEL_USER[i]).length);
+    assert.equal(selection[i].fingerprint, await sha16(SEL_USER[i]));
+    assert.equal(selection[i].timestamp, T0);
+  }
+  // 位置情報は保存 quote と位置で対応する（第1段階では先頭窓：start=0、end=保存文字列の長さ）。
+  const positions = m.evidencePositions as { index: number; start: number; end: number; fingerprint: string }[];
+  const quotes = m.evidenceQuotes as string[];
+  assert.equal(positions.length, quotes.length);
+  for (let i = 0; i < quotes.length; i++) {
+    assert.equal(positions[i].index, i);
+    assert.equal(positions[i].start, 0);
+    assert.equal(positions[i].end, quotes[i].length);
+    assert.equal(positions[i].fingerprint, await sha16(quotes[i]));
+  }
+  // Markdown を往復しても選択レコード・位置情報は保たれ、再シリアライズで安定する。
+  const md = markdownMod.memoryObjectToMarkdown(m);
+  const back = markdownMod.parseMemoryObjectMarkdown(md) as unknown as StoredMemory;
+  assert.deepEqual(back?.evidenceSelection, selection);
+  assert.deepEqual(back?.evidencePositions, positions);
+  // 往復の安定性は2回目の書き出し以降で見る（parse時の sourceType 推論など既存の補完が初回往復で入るため）。
+  const md2 = markdownMod.memoryObjectToMarkdown(back);
+  const back2 = markdownMod.parseMemoryObjectMarkdown(md2) as unknown as StoredMemory;
+  assert.equal(markdownMod.memoryObjectToMarkdown(back2), md2, "往復保存が安定する（書く→読む→書くで同一・2回目以降）");
+});
+
+test("選択レコード: UPDATEは選択レコードの和集合になり、quoteの統合も従来どおり行われる", async () => {
+  const first = await runCapture(SEL_TURNS, [{ ...SEL_MEMORY, evidenceUserMessageIndexes: [0] }]);
+  const own = first.out.memoryObjects[0];
+  assert.equal((own.evidenceSelection as unknown[]).length, 1);
+  const upd = await runCapture(
+    SEL_TURNS,
+    [{ ...SEL_MEMORY, existingMemoryId: own.id, topicDecision: "uncertain", summary: "更新後の記録", evidenceUserMessageIndexes: [1] }],
+    { existing: [own], allMemories: [own] },
+  );
+  assert.equal(upd.out.memoryObjects.length, 1);
+  const merged = upd.out.memoryObjects[0];
+  assert.equal(merged.id, own.id);
+  const indexes = (merged.evidenceSelection as { index: number }[]).map((r) => r.index);
+  assert.deepEqual(indexes, [0, 1], "既存の選択と新しい選択の和集合");
+  assert.deepEqual(merged.evidenceQuotes, [SEL_USER[0], SEL_USER[1]]);
+  const positions = merged.evidencePositions as { index: number }[];
+  assert.deepEqual(positions.map((p) => p.index), [0, 1], "位置情報も統合後のquoteに対応する");
+});
+
+test("選択レコード: 取り除かれたレコードは、後のUPDATEの和集合では戻らない（復活経路を作らない）", async () => {
+  const first = await runCapture(SEL_TURNS, [{ ...SEL_MEMORY, evidenceUserMessageIndexes: [0, 1] }]);
+  const own = clone(first.out.memoryObjects[0]);
+  assert.deepEqual((own.evidenceSelection as { index: number }[]).map((r) => r.index), [0, 1]);
+  // 訂正・編集・削除によって index=1 のレコードが取り除かれた状態を再現する。
+  own.evidenceSelection = (own.evidenceSelection as { index: number }[]).filter((r) => r.index !== 1);
+  own.evidenceQuotes = [SEL_USER[0]];
+  own.evidencePositions = (own.evidencePositions as { index: number }[]).filter((p) => p.index !== 1);
+  const upd = await runCapture(
+    SEL_TURNS,
+    [{ ...SEL_MEMORY, existingMemoryId: own.id, topicDecision: "uncertain", summary: "再更新後の記録", evidenceUserMessageIndexes: [0] }],
+    { existing: [own], allMemories: [own] },
+  );
+  const merged = upd.out.memoryObjects[0];
+  assert.deepEqual((merged.evidenceSelection as { index: number }[]).map((r) => r.index), [0], "取り除かれた選択は、今回の選択に含まれない限り戻らない");
+  assert.deepEqual(merged.evidenceQuotes, [SEL_USER[0]]);
+});

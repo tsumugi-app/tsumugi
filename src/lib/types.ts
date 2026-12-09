@@ -255,6 +255,41 @@ export interface MemoryCorrection {
   schemaVersion: 1;
 }
 
+/**
+ * 根拠保存 第1段階（選択レコード、オーナー承認 2026-12-09）：Evidence Boundary の検証を通過して
+ * 採用された証拠選択の全件を記録する軽量レコード。逐語の複製（`evidenceQuotes`、最大12件）は
+ * このレコードに対する「素材化されたキャッシュ」と位置づけ、複製の量の制限と「どの発言が
+ * 証拠として選択されたか」という情報の保持を分離する。棄却された候補の index は一切記録しない。
+ * フィンガープリントは出典発言の照合手段にすぎず、本人の意思や根拠の現在の有効性を保証しない。
+ */
+export interface EvidenceSelectionRecord {
+  /** 由来 Conversation のユーザー発言だけを数えた 0 始まり index（Capture の検証と同じ index 空間）。 */
+  index: number;
+  /** 出典発言全体の文字数（コードポイント単位）。 */
+  sourceChars: number;
+  /** 出典発言全体の SHA-256（hex）の先頭 16 桁。偶発的なずれの検出用であり、真正性の証明ではない。 */
+  fingerprint: string;
+  /** 出典 turn の timestamp（有効な ISO として確認できた場合のみ）。 */
+  timestamp?: ISODateString;
+}
+
+/**
+ * 根拠保存 第1段階（位置情報）：保存された `evidenceQuotes[i]` が、出典発言のどの区間の
+ * 複製かを併記する情報。`evidenceQuotes` と同じ順序で対応する。フィンガープリントが合わない
+ * 併記情報は無効として捨て、quote 自体は従来の文字列として有効に保つ（fail-soft）。
+ * 第1段階では切り出しは常に従来どおり先頭窓のため `start` は 0 になる。
+ */
+export interface EvidenceQuotePosition {
+  /** 出典発言の index（`EvidenceSelectionRecord.index` と同じ空間）。 */
+  index: number;
+  /** 出典発言内での開始オフセット（UTF-16 コード単位、`String.prototype.slice` と同じ数え方）。 */
+  start: number;
+  /** 出典発言内での終了オフセット（UTF-16 コード単位、排他）。 */
+  end: number;
+  /** 保存された quote 文字列自体の SHA-256（hex）の先頭 16 桁。 */
+  fingerprint: string;
+}
+
 export interface ProfileClaim {
   /** ULID。Tsumugiが採番する（LLMは採番しない）。 */
   id: ID;
@@ -470,6 +505,19 @@ export interface MemoryObject extends Identifiable, Timestamped {
    * 古い Vault の Memory には無い（＝従来どおり扱う）。
    */
   corrections?: MemoryCorrection[];
+  /**
+   * 根拠保存 第1段階（オーナー承認 2026-12-09）：検証を通過した証拠選択の全件記録（追加のみ。
+   * Capture UPDATEでは和集合でマージする）。複製 quote の枠（12件）を超えた選択もここには残る。
+   * `corrections`と同じ、追加のみのoptionalフィールド（IndexedDBバージョンアップ・Vault migration不要）。
+   * 古い Vault の Memory には無い（＝従来どおり扱う）。通常のRetrieval・生成・訂正検出には使わない。
+   */
+  evidenceSelection?: EvidenceSelectionRecord[];
+  /**
+   * 根拠保存 第1段階：`evidenceQuotes` と位置で対応する併記情報（追加のみ）。配列の長さが
+   * `evidenceQuotes` と一致する場合だけ意味を持つ（部分的な対応付けは保存しない）。
+   * `evidenceSelection`と同じoptionalフィールド。古い Vault の Memory には無い。
+   */
+  evidencePositions?: EvidenceQuotePosition[];
   metadata: Metadata;
 }
 

@@ -898,6 +898,9 @@ export async function POST(request: Request) {
       // サーバーが決めた値だけを使う（決められなければ付けない。他の時刻へのfallbackはしない）。
       delete grounded.statedAt;
       grounded.evidenceQuotes = result.quotes;
+      // 根拠保存 第1段階（選択レコード）：検証済み index を additive に返す。クライアントは
+      // これを再検証してから選択レコードの材料にする（付けなくても従来挙動と同一）。
+      grounded.evidenceIndexes = result.indexes;
       const statedAt = resolveStatedAtFromEvidence(userTurns, result.indexes);
       if (statedAt !== undefined) grounded.statedAt = statedAt;
       evidenceIndexesByMemory.set(grounded, result.indexes);
