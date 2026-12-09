@@ -1,5 +1,5 @@
 {
- "note": "Evidence storage Step 1 (selection records), owner approval 2026-12-09: the capture route additively returns the server-validated evidence indexes, and Capture saves all validated selections as lightweight selection records (index + source char count + timestamp + SHA-256 fingerprint head) plus per-quote position info, with UPDATE merging selections as a union. Copy caps (12 quotes / head 200 chars) and the behaviour of conversation, Capture, Retrieval, Timeline and correction detection are unchanged; the saved format only gains the two optional keys. Exact added / removed lines of src/lib/capture.ts and src/app/api/capture/route.ts only (never a pattern).",
+ "note": "Evidence storage Step 1 (selection records), owner approval 2026-12-09: the capture route additively returns the server-validated evidence indexes, and Capture saves all validated selections as lightweight selection records (index + source char count + timestamp + SHA-256 fingerprint head) plus per-quote position info, with UPDATE merging selections as a union. Copy caps (12 quotes / head 200 chars) and the behaviour of conversation, Capture, Retrieval, Timeline and correction detection are unchanged; the saved format only gains the two optional keys. Exact added / removed lines of src/lib/capture.ts and src/app/api/capture/route.ts only (never a pattern). Codex fix round on PR #92 (2026-12-09): Capture UPDATE pairing of stored positions additionally requires the position fingerprint to match the quote's own fingerprint, so stale same-length mappings left by Vault edits are dropped instead of preserved.",
  "lines": [
   "+// 根拠保存 第1段階（選択レコード）：検証済み index を additive に返す。クライアントは",
   "+// これを再検証してから選択レコードの材料にする（付けなくても従来挙動と同一）。",
@@ -89,6 +89,10 @@
   "+...(mergedEvidenceSelection.length > 0 ? { evidenceSelection: mergedEvidenceSelection } : {}),",
   "+...(mergedEvidencePositions ? { evidencePositions: mergedEvidencePositions } : existing.evidencePositions ? { evidencePositions: undefined } : {}),",
   "+...(newEvidenceSelection.length > 0 ? { evidenceSelection: newEvidenceSelection } : {}),",
-  "+...(newEvidencePositions ? { evidencePositions: newEvidencePositions } : {}),"
+  "+...(newEvidencePositions ? { evidencePositions: newEvidencePositions } : {}),",
+  "+quotes.forEach((q, i) => {",
+  "+if (positions[i].fingerprint !== evidenceFingerprints.get(q)) return;",
+  "+if (!positionByQuote.has(q)) positionByQuote.set(q, positions[i]);",
+  "+});"
  ]
 }

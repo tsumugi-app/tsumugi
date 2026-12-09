@@ -148,6 +148,28 @@ export function sanitizeStoredEvidencePositions(raw: unknown): EvidenceQuotePosi
 }
 
 /**
+ * 保存された位置情報が、保存 quote の配列と完全に対応しているか（読み込み側の保持条件）。
+ *
+ * 位置情報は quote と位置で対応する併記情報であり、対応が壊れた位置情報は「ずれた対応付けを
+ * 有効に見せる」ため、以下のいずれかなら全体を落とす（quote 自体は落とさない）：
+ * - 件数が quote と一致しない（壊れた要素が sanitize で落ちて、残りの要素が quote に対して
+ *   ずれた場合を含む）
+ * - 区間の長さが、対応する quote の長さと一致しない（Vault 編集で quote が差し替え・
+ *   並べ替えられた場合の検出）
+ *
+ * フィンガープリント自体の照合はここでは行わない（parse は同期処理のため）。quote の文字列が
+ * 同じ長さで差し替わった場合の検出は、利用側（Capture UPDATE の対応付け）が quote 自身の
+ * フィンガープリントと照合して担う。
+ */
+export function evidencePositionsCorrespondToQuotes(
+  quotes: readonly string[],
+  positions: readonly EvidenceQuotePosition[],
+): boolean {
+  if (quotes.length === 0 || positions.length !== quotes.length) return false;
+  return positions.every((p, i) => p.end - p.start === quotes[i].length);
+}
+
+/**
  * Capture UPDATE時の選択レコードの和集合マージ。
  *
  * 和集合の入力は「現在の保存済みレコード（existing）」と「今回の Capture で新たに

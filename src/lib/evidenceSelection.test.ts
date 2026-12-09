@@ -172,3 +172,45 @@ test("markdown: 未知のfrontmatterキーは従来どおり無視される（�
   assert.ok(back);
   assert.deepEqual(back?.evidenceQuotes, ["発言その1"]);
 });
+
+// ---- Codexレビュー修正（PR #92）：位置情報は quote と完全に対応する場合だけ保持する ----
+
+const Q1 = "あいうえお"; // 5文字
+const Q2 = "かきくけこさし"; // 7文字
+const POSITIONS_OK = [
+  { index: 0, start: 0, end: 5, fingerprint: FP_A },
+  { index: 1, start: 0, end: 7, fingerprint: FP_B },
+];
+
+test("evidencePositionsCorrespondToQuotes: 件数と区間の長さが quote と完全に対応する場合だけ true", () => {
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q2], POSITIONS_OK), true);
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q2], [POSITIONS_OK[0]]), false, "件数不足（sanitizeで要素が落ちてずれた場合を含む）");
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q2, Q1], POSITIONS_OK), false, "quoteの並べ替え");
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, "かきくけこ"], POSITIONS_OK), false, "quoteの差し替え（長さが変わる）");
+  assert.equal(es.evidencePositionsCorrespondToQuotes([], []), false, "空は保持しない");
+});
+
+test("markdown: Vault編集で quote が差し替わった場合、位置情報は落とし quote は残す", () => {
+  const m = mem({ evidenceQuotes: [Q1, Q2], evidencePositions: POSITIONS_OK });
+  const text = markdown.memoryObjectToMarkdown(m);
+  // 保存先で evidence の quote だけが手直しされ、位置情報は古いまま、という外部編集を再現する。
+  const editedQuotes = JSON.stringify(JSON.stringify(["あいうえおか", Q2]));
+  const edited = text.replace(/evidence: .*/, `evidence: ${editedQuotes}`);
+  const back = markdown.parseMemoryObjectMarkdown(edited);
+  assert.ok(back);
+  assert.deepEqual(back?.evidenceQuotes, ["あいうえおか", Q2], "quote 自体は編集どおり残る");
+  assert.equal(back?.evidencePositions, undefined, "対応のずれた位置情報は保持しない");
+});
+
+test("markdown: 位置情報の一部が壊れて要素がずれた場合、位置情報は全体を落とす", () => {
+  const m = mem({ evidenceQuotes: [Q1, Q2], evidencePositions: POSITIONS_OK });
+  const text = markdown.memoryObjectToMarkdown(m);
+  // 先頭の位置情報が壊れると sanitize でその要素だけ落ち、残り（Q2の位置情報）が
+  // Q1の位置にずれる。件数が quote と一致しなくなるため、全体を落とす。
+  const brokenPositions = JSON.stringify(JSON.stringify([{ index: -1 }, POSITIONS_OK[1]]));
+  const edited = text.replace(/evidencePositions: .*/, `evidencePositions: ${brokenPositions}`);
+  const back = markdown.parseMemoryObjectMarkdown(edited);
+  assert.ok(back);
+  assert.deepEqual(back?.evidenceQuotes, [Q1, Q2]);
+  assert.equal(back?.evidencePositions, undefined, "要素がずれた位置情報は保持しない");
+});

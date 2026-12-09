@@ -778,7 +778,12 @@ async function captureConversationImpl(
       const positionByQuote = new Map<string, EvidenceQuotePosition>();
       const pairInto = (quotes: string[] | undefined, positions: EvidenceQuotePosition[] | undefined) => {
         if (!quotes || !positions || quotes.length !== positions.length) return;
-        quotes.forEach((q, i) => { if (!positionByQuote.has(q)) positionByQuote.set(q, positions[i]); });
+        quotes.forEach((q, i) => {
+          // 位置情報は、その quote 自身のフィンガープリントと一致する場合だけ対応付ける。
+          // Vault編集等で quote が差し替わっていれば、長さが同じでも古い対応付けは残さない。
+          if (positions[i].fingerprint !== evidenceFingerprints.get(q)) return;
+          if (!positionByQuote.has(q)) positionByQuote.set(q, positions[i]);
+        });
       };
       pairInto(existing.evidenceQuotes, sanitizeStoredEvidencePositions(existing.evidencePositions));
       pairInto(newEvidenceQuotes, newEvidencePositions);

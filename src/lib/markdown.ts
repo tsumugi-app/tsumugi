@@ -26,7 +26,7 @@ import { sanitizeStoredProfileClaims } from "./profile";
 import { sanitizeStoredPersonMentions } from "./person";
 import { sanitizeStoredTopicEvents } from "./topicEvent";
 import { sanitizeStoredCorrections } from "./correction";
-import { sanitizeStoredEvidencePositions, sanitizeStoredEvidenceSelection } from "./evidenceSelection";
+import { evidencePositionsCorrespondToQuotes, sanitizeStoredEvidencePositions, sanitizeStoredEvidenceSelection } from "./evidenceSelection";
 import { escapeDiaryText, isDiaryDate, unescapeDiaryText } from "./realtimeDiary";
 
 function yamlScalar(value: string): string {
@@ -588,8 +588,9 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
     ...(topicEvents.length > 0 ? { topicEvents } : {}),
     ...(evidenceQuotes.length > 0 ? { evidenceQuotes } : {}),
     ...(evidenceSelection.length > 0 ? { evidenceSelection } : {}),
-    // 位置情報は quote と位置で対応する併記情報のため、quote が無ければ付けない（対応の無い位置情報は意味を持たない）。
-    ...(evidenceQuotes.length > 0 && evidencePositions.length > 0 ? { evidencePositions } : {}),
+    // 位置情報は quote と位置で対応する併記情報のため、quote と完全に対応する場合だけ付ける
+    // （対応の無い・ずれた位置情報は意味を持たない。quote 自体はそのまま残す）。
+    ...(evidencePositionsCorrespondToQuotes(evidenceQuotes, evidencePositions) ? { evidencePositions } : {}),
     ...(corrections.length > 0 ? { corrections } : {}),
     createdAt,
     updatedAt,

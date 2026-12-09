@@ -406,3 +406,57 @@ test("保存を再開する：保管版は作られない（従来どおり）",
   const list = await conflict.listKeptVersions(asRoot(world));
   assert.equal(list.versions.length, 0); assert.equal(list.unreadable, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Codexレビュー修正（PR #92）：保存先の版を採用するとき、根拠メタデータ
+// （選択レコード・位置情報）も保存先の版のものになる。保存先で消されていれば、
+// 端末の古い選択が黙って戻るのではなく、消えた状態が採用される（採用自体が
+// 「内容を失う」として拒否されることもない）。
+// ---------------------------------------------------------------------------
+
+const EV_SEL_DEVICE = [{ index: 0, sourceChars: 5, fingerprint: "0123456789abcdef", timestamp: "2026-10-20T01:00:00.000Z" }];
+const EV_POS_DEVICE = [{ index: 0, start: 0, end: 5, fingerprint: "0123456789abcdef" }];
+const EV_SEL_VAULT = [{ index: 1, sourceChars: 7, fingerprint: "fedcba9876543210", timestamp: "2026-10-20T01:00:00.000Z" }];
+const EV_POS_VAULT = [{ index: 1, start: 0, end: 7, fingerprint: "fedcba9876543210" }];
+
+async function seedEvidenceConflict(world: ConflictWorld, id: string, vaultFields: Partial<MemoryObject>) {
+  const device = {
+    ...kdRecord(id, `架空の本文（端末） ${id}`, "2026-10-21T00:00:00.000Z"),
+    evidenceQuotes: ["あいうえお"], evidenceSelection: EV_SEL_DEVICE, evidencePositions: EV_POS_DEVICE,
+  } as unknown as MemoryObject;
+  await db.putMemoryObjectWithOutbox(device, "memory", "2026-10-21T00:00:00.000Z");
+  const vault = { ...kdRecord(id, `架空の本文（保存先で手直し） ${id}`, `${KD_DAY}T01:00:00.000Z`), ...vaultFields } as unknown as MemoryObject;
+  world.vaultVersions.push(vault);
+  await writeTextTo(world.root, KD_DAY_FILE, markdown.serializeMemoryDayFile(world.vaultVersions));
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  assert.ok(view.snapshot);
+  return view;
+}
+
+test("保存先の版を採用：根拠メタデータ（選択レコード・位置情報）も保存先の版のものになる", async () => {
+  const world = makeWorld();
+  const view = await seedEvidenceConflict(world, "kd-evidence-vault", {
+    evidenceQuotes: ["かきくけこさし"], evidenceSelection: EV_SEL_VAULT, evidencePositions: EV_POS_VAULT,
+  });
+  assert.equal(view.adoptVaultBlock, undefined, "根拠メタデータの違いだけで採用が拒否されない");
+  assert.ok(view.choices.includes("adopt-vault"));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-vault");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  const record = await db.getMemoryObject("kd-evidence-vault");
+  assert.deepEqual(record?.evidenceSelection, EV_SEL_VAULT);
+  assert.deepEqual(record?.evidencePositions, EV_POS_VAULT);
+});
+
+test("保存先の版を採用：保存先で根拠メタデータが消されていれば、端末の古い選択は戻らず消えた状態が採用される", async () => {
+  const world = makeWorld();
+  const view = await seedEvidenceConflict(world, "kd-evidence-deleted", {});
+  assert.equal(view.adoptVaultBlock, undefined, "保存先での削除は「内容を失う」ではなく採用できる");
+  assert.ok(view.choices.includes("adopt-vault"));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-vault");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  const record = await db.getMemoryObject("kd-evidence-deleted");
+  assert.equal(record?.evidenceSelection, undefined, "端末の古い選択レコードは復活しない");
+  assert.equal(record?.evidencePositions, undefined);
+  assert.equal(record?.evidenceQuotes, undefined);
+});
