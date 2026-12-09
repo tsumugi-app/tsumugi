@@ -23,6 +23,7 @@ import type { ConversationEntryKind } from "@/lib/conversationEntryKind";
 import { endsWithInterruptedReply, isBlankAiReply, isSupersededTurn, newestInterruptedConversation, retryableTurns, turnsForAi } from "@/lib/aiReplyOutcome";
 import { diaryDateOf, diaryTimeLabelAt, isOpenRealtimeDiary, isRealtimeDiaryComplete, keepsEveryTurn, needsDiaryDayChange, previousDiaryDate, realtimeDiariesToFinish, resumableRealtimeDiary } from "@/lib/realtimeDiary";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
+import { ReplyText } from "@/components/ReplyText";
 import { conversationFileState } from "@/lib/conversationFileCheck";
 import { classifyAutoCaptureFailure, maySendConversationTo, parseAutoCaptureSettings, parseAutoCaptureState, withChatProvider, type AutoCaptureResult } from "@/lib/autoCapturePolicy";
 import { parseRealtimeDiaryAutoSettings, parseRealtimeDiaryAutoState, runRealtimeDiaryAutoFinish, type RealtimeDiaryAutoOutcome } from "@/lib/realtimeDiaryAuto";
@@ -7341,7 +7342,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   }
   return (
     <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
-      {turn.content}
+      <ReplyText content={turn.content} />
     </div>
   );
 }

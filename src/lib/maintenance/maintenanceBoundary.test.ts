@@ -233,6 +233,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsCopyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSettingsCopyLines.json"), "utf8")).lines);
   const settingsCopy = (l: string) => settingsCopyLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsCopy(chatDiff[i])) chatDiff.splice(i, 1); // settingsCopy-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  // Reviewed (URL linkification, owner approval 2026-12-10): the AI turn bubble renders through ReplyText (bare http/https URLs and
+  // Markdown links become tappable links; display only). Exact added / removed lines only (never a pattern)
+  const urlLinkifyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedUrlLinkifyLines.json"), "utf8")).lines);
+  const urlLinkify = (l: string) => urlLinkifyLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (urlLinkify(chatDiff[i])) chatDiff.splice(i, 1); // urlLinkify-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
