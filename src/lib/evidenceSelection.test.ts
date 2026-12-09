@@ -27,6 +27,12 @@ type MemoryObject = import("./types").MemoryObject;
 const T0 = "2026-09-25T10:00:00.000Z";
 const FP_A = "0123456789abcdef";
 const FP_B = "fedcba9876543210";
+// 位置情報のフィンガープリントは「quote 文字列自身」の SHA-256 先頭16桁（実値）。
+// parse の保持条件がフィンガープリントまで照合するため、フィクスチャも実値を使う。
+const FP_MEMO = "69bc7b32d28b4f39"; // "発言その1"
+const FP_Q1 = "fdb481ea956fdb65"; // "あいうえお"
+const FP_Q2 = "473632cc64159f5f"; // "かきくけこさし"
+const FP_Q3 = "497ea220f0324dd2"; // "さしすせそ"
 
 test("fingerprint: SHA-256の先頭16桁（既知ベクトル）", async () => {
   // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223...
@@ -34,6 +40,19 @@ test("fingerprint: SHA-256の先頭16桁（既知ベクトル）", async () => {
   const map = await es.fingerprintMapFor(["abc", "abc", ""]);
   assert.equal(map.size, 2);
   assert.equal(map.get(""), "e3b0c44298fc1c14");
+});
+
+test("fingerprint: 同期版は crypto.subtle 版と全入力で一致する（parse 時照合の前提）", async () => {
+  const samples = [
+    "", "abc", "あいうえお", "かきくけこさし", "発言その1",
+    "絵文字😀とサロゲートペアを含む文章です",
+    "長文" + "あ".repeat(300), // 複数ブロック（64バイト超・200字超）
+    "x".repeat(55), "y".repeat(56), "z".repeat(64), "w".repeat(65), // パディング境界
+    "改行\nと\tタブ、記号 !@#$%^&*() を含む文章",
+  ];
+  for (const s of samples) {
+    assert.equal(es.sha256FingerprintSync(s), await es.sha256Fingerprint(s), `不一致: ${JSON.stringify(s.slice(0, 20))}`);
+  }
 });
 
 test("validateServerEvidenceIndexes: 正常系は重複を畳み、異常が1つでもあれば全体を信用しない", () => {
@@ -120,7 +139,7 @@ test("markdown: 新キーを持つMemoryは往復で保たれ、再シリアラ�
   const m = mem({
     evidenceQuotes: ["発言その1"],
     evidenceSelection: [{ index: 0, sourceChars: 5, fingerprint: FP_A, timestamp: T0 }],
-    evidencePositions: [{ index: 0, start: 0, end: 5, fingerprint: FP_B }],
+    evidencePositions: [{ index: 0, start: 0, end: 5, fingerprint: FP_MEMO }],
   });
   const text = markdown.memoryObjectToMarkdown(m);
   assert.ok(text.includes("evidenceSelection:"));
@@ -149,7 +168,7 @@ test("markdown: 新キーの値が壊れていてもMemory本体は読み込め�
   const m = mem({
     evidenceQuotes: ["発言その1"],
     evidenceSelection: [{ index: 0, sourceChars: 5, fingerprint: FP_A, timestamp: T0 }],
-    evidencePositions: [{ index: 0, start: 0, end: 5, fingerprint: FP_B }],
+    evidencePositions: [{ index: 0, start: 0, end: 5, fingerprint: FP_MEMO }],
   });
   const text = markdown.memoryObjectToMarkdown(m);
   // JSON自体が壊れている場合：本体は読め、新キーは付かない。
@@ -177,17 +196,29 @@ test("markdown: 未知のfrontmatterキーは従来どおり無視される（�
 
 const Q1 = "あいうえお"; // 5文字
 const Q2 = "かきくけこさし"; // 7文字
+const Q3 = "さしすせそ"; // 5文字（Q1と同長・別文章）
 const POSITIONS_OK = [
-  { index: 0, start: 0, end: 5, fingerprint: FP_A },
-  { index: 1, start: 0, end: 7, fingerprint: FP_B },
+  { index: 0, start: 0, end: 5, fingerprint: FP_Q1 },
+  { index: 1, start: 0, end: 7, fingerprint: FP_Q2 },
+];
+const POSITIONS_SAME_LENGTH = [
+  { index: 0, start: 0, end: 5, fingerprint: FP_Q1 },
+  { index: 1, start: 0, end: 5, fingerprint: FP_Q3 },
 ];
 
-test("evidencePositionsCorrespondToQuotes: 件数と区間の長さが quote と完全に対応する場合だけ true", () => {
+test("evidencePositionsCorrespondToQuotes: 件数・区間の長さ・フィンガープリントが quote と完全に対応する場合だけ true", () => {
   assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q2], POSITIONS_OK), true);
   assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q2], [POSITIONS_OK[0]]), false, "件数不足（sanitizeで要素が落ちてずれた場合を含む）");
   assert.equal(es.evidencePositionsCorrespondToQuotes([Q2, Q1], POSITIONS_OK), false, "quoteの並べ替え");
   assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, "かきくけこ"], POSITIONS_OK), false, "quoteの差し替え（長さが変わる）");
   assert.equal(es.evidencePositionsCorrespondToQuotes([], []), false, "空は保持しない");
+  // 同じ長さの差し替え・並べ替えは、長さ照合だけでは検出できない。フィンガープリントで検出する。
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q3], POSITIONS_SAME_LENGTH), true, "同長ペアの正常系");
+  assert.equal(es.evidencePositionsCorrespondToQuotes(["たちつてと", Q3], POSITIONS_SAME_LENGTH), false, "同長の別文章への差し替え");
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q3, Q1], POSITIONS_SAME_LENGTH), false, "同長 quote の並べ替え");
+  // フィンガープリント自体が書き換えられている（形式は正しい hex）場合も検出する。
+  const corrupted = [{ ...POSITIONS_OK[0], fingerprint: "0000000000000000" }, POSITIONS_OK[1]];
+  assert.equal(es.evidencePositionsCorrespondToQuotes([Q1, Q2], corrupted), false, "フィンガープリントの部分破損");
 });
 
 test("markdown: Vault編集で quote が差し替わった場合、位置情報は落とし quote は残す", () => {
@@ -213,4 +244,44 @@ test("markdown: 位置情報の一部が壊れて要素がずれた場合、位�
   assert.ok(back);
   assert.deepEqual(back?.evidenceQuotes, [Q1, Q2]);
   assert.equal(back?.evidencePositions, undefined, "要素がずれた位置情報は保持しない");
+});
+
+// ---- 最終確認（2026-12-10）：同長差し替え・同長並べ替え・フィンガープリント破損 ----
+// 件数と区間の長さだけの照合では検出できないケースを、フィンガープリント照合で落とす。
+
+test("markdown: Vault編集で quote が同じ長さの別文章に差し替わった場合、位置情報は落とし quote は残す", () => {
+  const m = mem({ evidenceQuotes: [Q1, Q3], evidencePositions: POSITIONS_SAME_LENGTH });
+  const text = markdown.memoryObjectToMarkdown(m);
+  const editedQuotes = JSON.stringify(JSON.stringify(["たちつてと", Q3])); // Q1と同長（5文字）の別文章
+  const edited = text.replace(/evidence: .*/, `evidence: ${editedQuotes}`);
+  const back = markdown.parseMemoryObjectMarkdown(edited);
+  assert.ok(back);
+  assert.deepEqual(back?.evidenceQuotes, ["たちつてと", Q3], "quote 自体は編集どおり残る");
+  assert.equal(back?.evidencePositions, undefined, "同長差し替えでも古い対応付けは保持しない");
+});
+
+test("markdown: Vault編集で同じ長さの quote が並べ替えられた場合、位置情報は落とす", () => {
+  const m = mem({ evidenceQuotes: [Q1, Q3], evidencePositions: POSITIONS_SAME_LENGTH });
+  const text = markdown.memoryObjectToMarkdown(m);
+  const editedQuotes = JSON.stringify(JSON.stringify([Q3, Q1])); // 位置情報は元の順序のまま
+  const edited = text.replace(/evidence: .*/, `evidence: ${editedQuotes}`);
+  const back = markdown.parseMemoryObjectMarkdown(edited);
+  assert.ok(back);
+  assert.deepEqual(back?.evidenceQuotes, [Q3, Q1]);
+  assert.equal(back?.evidencePositions, undefined, "同長並べ替えでも古い対応付けは保持しない");
+});
+
+test("markdown: 位置情報のフィンガープリントが部分的に書き換えられた場合、位置情報は全体を落とす", () => {
+  const m = mem({ evidenceQuotes: [Q1, Q2], evidencePositions: POSITIONS_OK });
+  const text = markdown.memoryObjectToMarkdown(m);
+  // 形式は正しい hex のまま、値だけが変わっている（部分破損）。sanitize は通るが照合で落ちる。
+  const corruptedPositions = JSON.stringify(JSON.stringify([
+    { ...POSITIONS_OK[0], fingerprint: "fdb481ea956fdb66" },
+    POSITIONS_OK[1],
+  ]));
+  const edited = text.replace(/evidencePositions: .*/, `evidencePositions: ${corruptedPositions}`);
+  const back = markdown.parseMemoryObjectMarkdown(edited);
+  assert.ok(back);
+  assert.deepEqual(back?.evidenceQuotes, [Q1, Q2]);
+  assert.equal(back?.evidencePositions, undefined, "フィンガープリントの一致しない位置情報は保持しない");
 });

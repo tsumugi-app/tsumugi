@@ -415,9 +415,11 @@ test("保存を再開する：保管版は作られない（従来どおり）",
 // ---------------------------------------------------------------------------
 
 const EV_SEL_DEVICE = [{ index: 0, sourceChars: 5, fingerprint: "0123456789abcdef", timestamp: "2026-10-20T01:00:00.000Z" }];
-const EV_POS_DEVICE = [{ index: 0, start: 0, end: 5, fingerprint: "0123456789abcdef" }];
+// 位置情報のフィンガープリントは quote 自身の SHA-256 先頭16桁（実値）。parse の保持条件が
+// フィンガープリントまで照合するため、保存先の版が parse を通るには実値が必要。
+const EV_POS_DEVICE = [{ index: 0, start: 0, end: 5, fingerprint: "fdb481ea956fdb65" }]; // "あいうえお"
 const EV_SEL_VAULT = [{ index: 1, sourceChars: 7, fingerprint: "fedcba9876543210", timestamp: "2026-10-20T01:00:00.000Z" }];
-const EV_POS_VAULT = [{ index: 1, start: 0, end: 7, fingerprint: "fedcba9876543210" }];
+const EV_POS_VAULT = [{ index: 1, start: 0, end: 7, fingerprint: "473632cc64159f5f" }]; // "かきくけこさし"
 
 async function seedEvidenceConflict(world: ConflictWorld, id: string, vaultFields: Partial<MemoryObject>) {
   const device = {
