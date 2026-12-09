@@ -113,12 +113,26 @@ function backtickRun(text: string, pos: number): number {
   return n;
 }
 
-/** pos から始まるコードフェンス（行頭の ``` ）の終端（フェンス直後）を返す。なければ -1。 */
+/** pos（行頭）から始まるコードフェンスの終端（閉じフェンス直後）を返す。なければ -1。
+ * 開きフェンスは行頭（空白3つまで）の3つ以上のバッククォート列。閉じフェンスは、
+ * 単独行にある、開き以上の長さのバッククォート列だけを認める（フェンス内の文字列に
+ * 含まれる ``` や、短い列では閉じない）。閉じがなければ末尾までがフェンス内。 */
 function fencedBlockEnd(text: string, pos: number): number {
   const atLineStart = pos === 0 || text[pos - 1] === "\n";
-  if (!atLineStart || !text.startsWith("```", pos)) return -1;
-  const close = text.indexOf("```", pos + 3);
-  return close < 0 ? text.length : close + 3;
+  if (!atLineStart) return -1;
+  const open = /^ {0,3}(`{3,})[^\n`]*(?:\n|$)/.exec(text.slice(pos));
+  if (!open) return -1;
+  const openLength = open[1].length;
+  let i = pos + open[0].length;
+  while (i < text.length) {
+    const lineEnd = text.indexOf("\n", i);
+    const line = lineEnd < 0 ? text.slice(i) : text.slice(i, lineEnd);
+    const close = /^ {0,3}(`{3,}) *$/.exec(line);
+    if (close && close[1].length >= openLength) return i + line.length;
+    if (lineEnd < 0) break;
+    i = lineEnd + 1;
+  }
+  return text.length;
 }
 
 /**

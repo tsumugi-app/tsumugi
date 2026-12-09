@@ -78,6 +78,24 @@ test("コードフェンス内のURLはリンクにならない", () => {
   assert.equal(roundTrip(text), text);
 });
 
+test("フェンス内の ``` は閉じフェンスにならず、フェンス後のURLはリンクになる", () => {
+  const text = "```\nconst ticks = \"```\";\nconst u = 'https://inside.example.com';\n```\n後 https://after.example.com";
+  assert.deepEqual(hrefs(text), ["https://after.example.com"]);
+  assert.equal(roundTrip(text), text);
+});
+
+test("4つの開きフェンスは3つの列では閉じない", () => {
+  const text = "````\n```\nhttps://inside.example.com\n````\n後 https://after.example.com";
+  assert.deepEqual(hrefs(text), ["https://after.example.com"]);
+  assert.equal(roundTrip(text), text);
+});
+
+test("閉じられないフェンスは末尾までコードとして扱う", () => {
+  const text = "```\nhttps://inside.example.com";
+  assert.deepEqual(links(splitReplyText(text)), []);
+  assert.equal(roundTrip(text), text);
+});
+
 test("日本語の句読点・括弧がURLに隣接しても取り込まれない", () => {
   assert.deepEqual(hrefs("見てhttps://example.com/a。次"), ["https://example.com/a"]);
   assert.deepEqual(hrefs("（https://example.com/a）"), ["https://example.com/a"]);
