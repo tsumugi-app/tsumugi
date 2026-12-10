@@ -133,6 +133,21 @@ test("pickExcerpt(フォールバック): 切り捨てられた文末の保護�
   assert.ok(protectiveCount(fb.text) >= protectiveCount(ex.headWindowText(text)), "保存される文字列同士の比較でも先頭窓以上");
 });
 
+test("pickExcerpt(フォールバック): 上限が文の途中にかかる場合も、実際の先頭窓が残す保護形を落とさない", () => {
+  // 先頭窓（200コードポイント）は2つ目の文の途中まで届き、その文の保護形も残す。
+  // 文単位の窓だけではどちらか一方の否定を落としてしまう形。
+  const text = "部長が嫌いなわけじゃない。" + "写真の撮影が好きではない、" + "撮影記録".repeat(60) + "。";
+  const head = ex.headWindowText(text);
+  assert.ok(head.includes("好きではない"), "先頭窓は2つ目の文の保護形も残す形であること");
+  for (const content of [undefined, "写真の撮影記録"]) {
+    const fb = ex.pickExcerpt(text, { content });
+    assert.ok(fb);
+    assert.ok(fb.text.includes("部長が嫌いなわけじゃない"), "1つ目の否定が残る");
+    assert.ok(fb.text.includes("好きではない"), "2つ目の否定が残る");
+    assert.ok(protectiveCount(fb.text) >= protectiveCount(head), "先頭窓以上");
+  }
+});
+
 test("pickExcerpt(窓の素材化): 上限超過時は保護形を両端に残し、決定的に同じ結果になる", () => {
   const filler = "途中の経緯を長々と説明する文で、特に新しい情報はないのだが、場面の説明として置かれている。";
   const text = `本当は賛成じゃない。${filler}${filler}理由は時間が足りないからだ。`;

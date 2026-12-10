@@ -212,7 +212,14 @@ export function pickExcerpt(
 
   const contentBigrams = opts.content ? charBigrams(opts.content) : new Set<string>();
   const candidates: MaterialisedRange[] = [];
-  // 先頭窓：文単位で上限まで（最初の文自体が超える場合は素材化側で切る）。
+  // 現行の先頭窓そのもの（上限コードポイントでの切り捨て）を必ず候補に含める。文単位の窓は、
+  // 上限が文の途中にかかる場合に現行の先頭窓が残す保護形を落とし得るため、実際の先頭窓を
+  // 比較の土台にし、同点では先頭窓を優先する（フォールバックが現行より悪化しない保証）。
+  const actualHead = headWindowText(text, maxChars);
+  let actualHeadTo = 0;
+  for (let i = 0; i < spans.length; i += 1) if (spans[i].start < actualHead.length) actualHeadTo = i;
+  candidates.push({ from: 0, to: actualHeadTo, start: 0, end: actualHead.length, text: actualHead });
+  // 先頭窓（文単位）：文単位で上限まで（最初の文自体が超える場合は素材化側で切る）。
   let headTo = 0;
   while (headTo + 1 < spans.length && rangeLength(text, spans, 0, headTo + 1) <= maxChars) headTo += 1;
   candidates.push(materialiseRange(text, spans, 0, headTo, maxChars));
