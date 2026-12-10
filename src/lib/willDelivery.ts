@@ -291,8 +291,25 @@ export function finalCheckTopicContinuity(
 }
 
 /**
- * 明示検索の最終検査：summary・抜粋・quote が遮断 claim の言明を含む結果を落とし、
- * 件数（total）からも差し引く（存在の漏れを作らない）。自動解除はしない。
+ * 明示検索の選定前除外：summary・content・evidenceQuotes のいずれかが遮断 claim の
+ * 言明を含む記録は、検索の上限・件数を決める前に外す。content は抜粋（detail）の
+ * 出典であり、抜粋位置は検索語で決まるため、選定前判定では本文全体を見る
+ * （最終検査より安全側。明示検索経路に限る）。これにより遮断対象が結果枠を
+ * 消費せず、件数（total）にも残らない。
+ */
+export function explicitSearchMemoryBlocked(memory: MemoryObject, plan: DeliveryWillPlan): boolean {
+  if (!plan.hasActiveWill) return false;
+  return (
+    textContainsBlockedClaim(memory.summary, plan) ||
+    textContainsBlockedClaim(memory.content, plan) ||
+    (memory.evidenceQuotes ?? []).some((q) => textContainsBlockedClaim(q, plan))
+  );
+}
+
+/**
+ * 明示検索の最終検査（選定前除外の二重防御）：summary・抜粋・quote が遮断 claim の
+ * 言明を含む結果を落とし、件数（total）からも差し引く（存在の漏れを作らない）。
+ * 自動解除はしない。
  */
 export function finalCheckExplicitSearch(
   context: ExplicitSearchContext | null,

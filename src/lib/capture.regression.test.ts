@@ -610,6 +610,54 @@ test("Capture Debug: Profile section is finalized after a same-conversation refu
   });
 });
 
+test("意思：共有グループ経由の拒否は、関連情報の濾過後も保存時に届く（再形成防止）", async () => {
+  // 保存済み claim 2件が1つの前提グループに統合されている（Issue #77 の形）。
+  // 拒否記録の slot は代表でも成員でもない表記で、1対1では新しい draft に届かず、
+  // グループ文脈があって初めて届く。関連情報の濾過ビューでは遮断 claim が消えるため、
+  // 保存時チェックが濾過後の文脈を使うと拒否が届かず再保存される（Codex [P1]）。
+  const storedClaim = (id: string, slot: string, statement: string, statedAt: string, conv: string): Json => ({
+    id, category: "project", slot, statement, tense: "current", change: "none", stated: "explicit",
+    quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt, origin: "ai-extracted", schemaVersion: 1,
+  });
+  const pastA = {
+    ...pastMemory({ id: "PAST-A", conversationId: "CONV-A", content: "マラソン練習をしている。", summary: "マラソン練習をしている", keywords: ["マラソン"] }),
+    profileClaims: [storedClaim("cl-a", "project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "CONV-A")],
+  };
+  const pastB = {
+    ...pastMemory({ id: "PAST-B", conversationId: "CONV-C", content: "マラソン練習メニューを作った。", summary: "マラソン練習メニューを作った", keywords: ["マラソン"] }),
+    profileClaims: [storedClaim("cl-b", "project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "CONV-C")],
+  };
+  const will = [{ id: "w-marathon", kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] as string[], createdAt: T0, updatedAt: T0, status: "active" }];
+  const canned = [{
+    ...BASE, summary: "マラソン練習メニューの話", content: "マラソン練習メニューを作った話。", keywords: ["マラソン"], topicDecision: "uncertain",
+    profileClaims: [
+      { tense: "current", change: "none", stated: "explicit", category: "project", statement: "マラソン練習メニューを作った", key: "マラソン練習メニュー", quote: "マラソン練習メニューを作った" },
+    ],
+  }];
+  rec.allMemories = [pastA, pastB] as unknown as Json[];
+  rec.fixed = [];
+  rec.script = null;
+  rec.requests = [];
+  let requestBody = "";
+  const prevFetch = global.fetch;
+  global.fetch = (async (_url: string, init: RequestInit) => {
+    requestBody = String(init.body ?? "");
+    return new Response(JSON.stringify({ memories: canned }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const conv = { id: "CONV-B", persona: "analyst", startedAt: T0, status: "active", createdAt: T0, updatedAt: T0, memoryObjectIds: [], turns: [user("マラソン練習メニューを作った")], metadata: { id: "x", schemaVersion: "0.1", source: "user", createdAt: T0, updatedAt: T0 } };
+    const client = captureClient as unknown as { captureConversation: (conv: unknown, existing: unknown[], options?: unknown) => Promise<CaptureResult> };
+    const out = await client.captureConversation(conv, [], { profileWill: will });
+    // AI へ渡る関連情報は濾過済み（遮断された過去記録は含まれない）
+    const sent = JSON.parse(requestBody) as { relatedMemories?: { id: string }[] };
+    assert.deepEqual(sent.relatedMemories ?? [], [], "AI リクエストの関連情報に遮断記録が含まれない");
+    // 保存時チェックは未濾過のグループ文脈で届き、拒否された前提は再保存されない
+    assert.deepEqual((out.memoryObjects[0] as unknown as { profileClaims?: Json[] }).profileClaims ?? [], [], "共有グループ経由の拒否が保存時に届く");
+  } finally {
+    global.fetch = prevFetch;
+  }
+});
+
 test("Capture Debug: Profile section carries the server gate's breakdown when every candidate fell server-side", async () => {
   const turns = [user("名古屋に住んでいる。")];
   const runWithCannedResponse = async () => {

@@ -15,7 +15,7 @@ import type { ConversationEntryKind } from "./conversationEntryKind";
 import { isSameConversation, scoreMemory, KEYWORD_WEIGHT, DEFAULT_LIMIT } from "./retrieval";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import { SCHEMA_VERSION } from "./types";
-import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuotePosition, EvidenceSelectionRecord, MemoryObject, MemoryType, Persona } from "./types";
+import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuotePosition, EvidenceSelectionRecord, MemoryObject, MemoryType, Persona, ProfileClaim } from "./types";
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
@@ -514,7 +514,12 @@ export async function captureConversation(
       relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
     }
     const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
-    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedForExtraction, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? [])));
+    // 保存時の拒否チェック（グループ単位）は未濾過の claim 文脈で行う。AI へ渡す関連情報は
+    // 上の濾過ビューだが、濾過で claim が消えると、共有グループ経由で届くはずの拒否が
+    // 保存時に届かず、拒否された前提が再保存される（再形成経路）。この文脈はローカルの
+    // 照合にだけ使い、AI リクエストには含めない。
+    const profileWillGroupContext = [...ownMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);
+    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedForExtraction, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), profileWillGroupContext));
   } catch (error) {
     observeCapture(debugId, e => { e.phase += "; capture-failed"; });
     throw error;
@@ -528,7 +533,10 @@ async function captureConversationImpl(
   extraction: ExtractionResult,
   debugId?: string,
   // null は「意思記録が読み取れなかった」：Profile claim を保存しない側に倒す（fail-closed）
-  profileWillRecords: ProfileWillRecord[] | null = []
+  profileWillRecords: ProfileWillRecord[] | null = [],
+  // 保存時チェック用の未濾過 claim 文脈。relatedMemoryObjects は AI 提示用の濾過ビューであり、
+  // ここから文脈を作ると遮断 claim が消えてグループ単位の拒否が保存時に届かない。
+  profileWillGroupContextArg?: ProfileClaim[]
 ): Promise<CaptureResult> {
   // 契約の強制（M1の三重目の防御）：existingMemoryObjectsは「このConversation自身から既に生成済みのMemory」だけ。
   // 現在の唯一の呼び出し元は空配列を渡す（会話境界のCaptureは1回だけ）ため通常は何も除外されないが、将来の呼び出し元が
@@ -613,7 +621,7 @@ async function captureConversationImpl(
   const fallbackStatedAt = conversation.turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp ?? conversation.startedAt;
   // 意思のグループ単位の照合（Issue #77）の文脈：この Capture から見える保存済み claim（自分の会話の既存 Memory と関連 Memory）。
   // 保存時の遮断も、配送時の適用と同じ前提グループ単位で届くようにするためのもの（見える範囲外のグループは配送時に塞ぐ）。
-  const profileWillGroupContext = [...existingMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);
+  const profileWillGroupContext = profileWillGroupContextArg ?? [...existingMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);
   let profileBudget = PROFILE_LIMITS.perCapture;
   let profileProposed = 0;
   let profileAccepted = 0;

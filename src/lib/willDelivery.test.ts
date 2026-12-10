@@ -32,6 +32,7 @@ mod._load = function (request, parent, isMain) {
 const asm = require(path.join(ROOT, "lib/chatContextAssembly.js")) as typeof import("./chatContextAssembly");
 const wd = require(path.join(ROOT, "lib/willDelivery.js")) as typeof import("./willDelivery");
 const pw = require(path.join(ROOT, "lib/profileWill.js")) as typeof import("./profileWill");
+const ms = require(path.join(ROOT, "lib/memorySearch.js")) as typeof import("./memorySearch");
 
 type MemoryObject = import("./types").MemoryObject;
 type ProfileClaim = import("./types").ProfileClaim;
@@ -193,6 +194,45 @@ test("最終検査カナリア：全経路のペイロードに遮断 claim の�
   } as never, plan);
   assert.equal(search?.results.length, 1);
   assert.equal(search?.total, 3); // 件数からも差し引く（存在の漏れを作らない）
+});
+
+test("明示検索：遮断対象は上限・件数の前に外れ、許可された記録が枠を埋める（10件超）", () => {
+  const allowed = Array.from({ length: 12 }, (_, i) => memory({
+    id: `mem-park-${i}`,
+    conversationId: "conv-old",
+    summary: `公園の記録${i}`,
+    content: `公園へ行った記録${i}。`,
+    keywords: ["公園"],
+    date: `2026-01-${String(i + 1).padStart(2, "0")}`,
+  }));
+  const blocked = Array.from({ length: 3 }, (_, i) => memory({
+    id: `mem-blocked-${i}`,
+    conversationId: "conv-old",
+    summary: `公園で${CANARY}話${i}`,
+    content: `公園で${CANARY}と話した。`,
+    keywords: ["公園"],
+    date: `2026-02-0${i + 1}`,
+    ...(i === 0 ? { profileClaims: [claim()] } : {}),
+  }));
+  const all = [...blocked, ...allowed];
+  const plan = wd.prepareDeliveryWillPlan([willRecord()], all);
+  const query = "公園について何話した？";
+  // 対照：除外なしでは15件一致し、遮断対象が上限枠に入る
+  const unfiltered = ms.buildExplicitSearchContext(all, query, { excludeConversationId: "conv-now" })!;
+  assert.equal(unfiltered.total, 15);
+  assert.equal(unfiltered.results.length, 10);
+  // 選定前除外：件数は許可分だけ、枠は許可された記録で埋まる
+  const filtered = wd.finalCheckExplicitSearch(
+    ms.buildExplicitSearchContext(all, query, {
+      excludeConversationId: "conv-now",
+      excludeMemory: (m) => wd.explicitSearchMemoryBlocked(m, plan),
+    }),
+    plan
+  )!;
+  assert.equal(filtered.total, 12); // 遮断分が件数に残らない
+  assert.equal(filtered.results.length, 10); // 枠が遮断対象で消費されない
+  assert.ok(filtered.results.every((r) => r.id.startsWith("mem-park-")));
+  assert.ok(!JSON.stringify(filtered).includes(CANARY));
 });
 
 // ---- 組み立てレベル ----

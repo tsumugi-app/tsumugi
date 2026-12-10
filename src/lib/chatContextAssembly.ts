@@ -15,6 +15,7 @@ import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./to
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
 import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
 import {
+  explicitSearchMemoryBlocked,
   finalCheckExplicitSearch,
   finalCheckPersonContexts,
   finalCheckPersonViews,
@@ -239,7 +240,11 @@ async function assembleChatContextWithWill(
   try {
     if (memoryAnalyticsContext === null) {
       explicitSearchContext = finalCheckExplicitSearch(
-        buildExplicitSearchContext(pool, text, { excludeConversationId: input.conversationId }),
+        buildExplicitSearchContext(pool, text, {
+          excludeConversationId: input.conversationId,
+          // 遮断対象は上限・件数の前に外す（枠の消費と件数の漏れを防ぐ）
+          excludeMemory: (memory) => explicitSearchMemoryBlocked(memory, plan),
+        }),
         plan
       );
     }
