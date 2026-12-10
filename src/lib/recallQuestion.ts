@@ -54,10 +54,11 @@ const RECALL_VERB = /言っ|言わ|話し|話さ|話を|思っ|考え|書い|決
  * a recorded FACT asked back with 「だっけ」 (「千葉のお義父さんの病名ってなんだっけ？」): not what the user said, but something that was
  * recorded (an illness name, a name, a place, a date). 「だっけ」 on its own cannot tell this from everyday musing
  * (「明日の天気だっけ？」「何メートルだっけ」「あれなんだっけ」), so two conditions narrow it: the asking-back form
- * (「って（何）だっけ」 or 「何／なに だっけ」 — a bare 「〜なんだっけ」 does not count), and a topic run that can name a
- * recorded thing: two or more characters with a kanji in it (病名・名前・場所・日時 — a katakana-only run like メートル does not count).
+ * (「って（何）だっけ」, or 「何／なに だっけ」 next to a topic — a bare 「〜なんだっけ」 does not count, and the
+ * 「Xは何だっけ」 shape stays out: hasOtherActor reads it as a question about that subject), and a topic run that can
+ * name a recorded thing: two or more characters with a kanji in it (病名・名前・場所・日時 — a katakana-only run like メートル does not count).
  */
-const FACT_RECALL_FORM = /(?:って|は)\s*(?:何|なに|なん)?\s*(?:だっけ|だったっけ)|(?:何|なに)\s*(?:だっけ|だったっけ)/;
+const FACT_RECALL_FORM = /って\s*(?:何|なに|なん)?\s*(?:だっけ|だったっけ)|(?:何|なに)\s*(?:だっけ|だったっけ)/;
 const KANJI = /[一-鿿々]/;
 const hasFactTopic = (t: string) => questionTopicRuns(t).some((run) => Array.from(run).length >= 2 && KANJI.test(run));
 /** a question (「かな」 only at the end: not 「かなり」) */

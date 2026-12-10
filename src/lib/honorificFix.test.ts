@@ -110,6 +110,16 @@ test("T3 explicit: 独り言型・対象語のない文はintentにならない"
   assert.equal(ms.detectExplicitMemorySearch("会議なんだっけ？"), null); // 「って」も「何／なに」も無い形は専用経路に乗せない（recall側で受ける）
 });
 
+test("T3 explicit: 一般知識の質問は専用検索に乗らない（Codex指摘の回帰）", () => {
+  // 「は」＋「何だっけ」の形は、話題を主語にした一般知識の質問でありうるので、専用経路（「見つからなかった」を伝える強い介入）には乗せない
+  assert.equal(ms.detectExplicitMemorySearch("日本の首都は何だっけ？"), null);
+  assert.equal(ms.detectExplicitMemorySearch("病名は何だっけ？"), null);
+  // recall側でも、主語にした質問は従来どおり対象外。一般知識の質問が個人の記録探しにならない
+  assert.equal(rq.isRecallQuestion("日本の首都は何だっけ？"), false);
+  // 話題のそばの「何だっけ」（助詞なし）はrecall側で受ける
+  assert.equal(rq.isRecallQuestion("あの病名何だっけ？"), true);
+});
+
 test("T3 explicit: 事象の記録が保存済みMemoryから見つかる／無い場合は専用経路が「見つからない」を返す", () => {
   const illness = mem({
     summary: "義父の病気について病院で説明を受けた",
