@@ -123,6 +123,16 @@ test("pickExcerpt(フォールバック): content の語を繰り返すだけの
   assert.ok(!headSentences.some((s) => s.includes("わけじゃない")), "先頭窓は否定文を含まない形のフィクスチャであること");
 });
 
+test("pickExcerpt(フォールバック): 切り捨てられた文末の保護形を保持と数えず、先頭窓の否定を失わない", () => {
+  // 長い文の末尾にある保護形は、上限で切り捨てられると保存文字列には残らない。
+  // 原文の文で数えると幽霊の保護形に引きずられ、先頭窓が残す否定を捨ててしまう形。
+  const text = "部長が嫌いなわけじゃない。" + "写真の撮影記録".repeat(35) + "本当は写真の撮影が好きではない。";
+  const fb = ex.pickExcerpt(text, { content: "写真の撮影記録" });
+  assert.ok(fb);
+  assert.ok(fb.text.includes("部長が嫌いなわけじゃない"), "先頭窓が残す否定をフォールバックも残す");
+  assert.ok(protectiveCount(fb.text) >= protectiveCount(ex.headWindowText(text)), "保存される文字列同士の比較でも先頭窓以上");
+});
+
 test("pickExcerpt(窓の素材化): 上限超過時は保護形を両端に残し、決定的に同じ結果になる", () => {
   const filler = "途中の経緯を長々と説明する文で、特に新しい情報はないのだが、場面の説明として置かれている。";
   const text = `本当は賛成じゃない。${filler}${filler}理由は時間が足りないからだ。`;

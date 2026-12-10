@@ -235,8 +235,11 @@ export function pickExcerpt(
     candidates.push(materialiseRange(text, spans, around.from, around.to, maxChars));
   }
   const score = (w: MaterialisedRange): { protective: number; overlap: number } => {
+    // スコアは素材化後の文字列そのもので数える。1文が上限を超えて切り捨てられた場合に、
+    // 切り落とされた先にある保護形まで「保持した」と数えると、先頭窓が実際に残す否定より
+    // 悪い候補を選んでしまうため、原文の文ではなく保存される文字列で数える。
     let protective = 0;
-    for (let i = w.from; i <= w.to; i += 1) if (isProtectiveSentence(spanText(text, spans[i]))) protective += 1;
+    for (const span of sentenceSpansOf(w.text)) if (isProtectiveSentence(w.text.slice(span.start, span.end))) protective += 1;
     return { protective, overlap: opts.content ? bigramOverlap(w.text, contentBigrams) : 0 };
   };
   let chosen = candidates[0];
