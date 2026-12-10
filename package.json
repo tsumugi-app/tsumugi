@@ -33,6 +33,7 @@
     "test:capture": "tsc -p tsconfig.test.json && node --test .test-out/lib/capture.regression.test.js",
     "test:evidence-selection": "tsc -p tsconfig.evidence-selection.json && node --test .test-out/lib/evidenceSelection.test.js",
     "test:evidence-excerpt": "tsc -p tsconfig.evidence-excerpt.json && node --test .test-out/lib/evidenceExcerpt.test.js",
+    "test:evidence-reference": "tsc -p tsconfig.evidence-reference.json && node --test .test-out/lib/evidenceReference.test.js",
     "test:recovery-diagnostic": "tsc -p tsconfig.recovery-diagnostic.json && node --test .test-out/lib/vaultRecovery.test.js",
     "test:recovery-apply": "tsc -p tsconfig.recovery.json && node --test .test-out/lib/vaultRecoveryApply.test.js",
     "test:write-gate": "tsc -p tsconfig.write-gate.json && node --test .test-out/lib/vaultWriteGate.test.js",
