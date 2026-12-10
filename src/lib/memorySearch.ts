@@ -7,7 +7,8 @@
  * 通常のretrievalのスコア式・top-k・floorには一切触れない（このモジュールはretrieval.tsをimportしない）。
  *
  * - intent判定：deterministic（LLMを呼ばない）。「過去を探す」型の表現（何話した／記録ある？／残ってる？／
- *   前にどう考えてた？／話した内容を見たい）だけ。「さきさんと今度仕事する」「黄金湯に行きたい」は対象外。
+ *   前にどう考えてた？／話した内容を見たい）と、記録された事実の聞き返し（「〜ってなんだっけ」等、形を絞ったもの）だけ。
+ *   「さきさんと今度仕事する」「黄金湯に行きたい」は対象外。
  *   検索対象語が取り出せない（「何話した？」だけ）場合もintentにしない。
  * - 検索語の抽出：検索メタ語（最近・前に・について・何話したっけ・記録・残ってる…）を除き、対象語（名詞句）を取り出す。
  *   「AのB」型は、全体と各部分を別々の検索語にする（relation語（同僚等）は弱い検索語として扱う）。
@@ -18,6 +19,7 @@
  */
 import { normalizeKey, normalizeText } from "./profile";
 import type { MemoryObject } from "./types";
+import { stripPolitePrefix } from "./personKey";
 
 /** 検索結果として扱う最大件数（Phase 1の固定上限）。1件あたり最大でdetail約320字＋抜粋3件のため、合計でも数千字に収まる。 */
 export const EXPLICIT_SEARCH_LIMIT = 10;
@@ -43,8 +45,11 @@ const RECORD_ASK = /(?:記録|メモ|記憶|履歴)\s*(?:が|は|を|って|も)
 const SOMETHING_LEFT = /(?:何か|なにか)\s*(?:記録|メモ|記憶)?\s*(?:が)?\s*残っ(?:て(?:る|いる|ます|いない|ない|た)|た)/;
 /** 「話した内容を見たい」「書いたものを探して」。 */
 const SAID_CONTENT_ASK = /(?:話し|書い|記録し|残し|言っ)\s*(?:た|てた)\s*(?:内容|こと|話|もの)\s*(?:を|が)?\s*(?:見|教え|探|出|振り返|確認|知り)(?:たい|せて|て|られ|たかった)?/;
+/** 事実の聞き返し（「〜ってなんだっけ」「〜って何だっけ」）。「だっけ」だけの独り言（「明日の天気だっけ？」）と区別するため、
+ *  「って」で話題を受けた形か、「何／なに」を伴う形に限る。対象語が取り出せない場合は従来どおりintentにしない（下の抽出で担保）。 */
+const FACT_RECALL = /(?:何|なに)\s*(?:だっけ|だったっけ)|って\s*(?:何|なに|なん)?\s*(?:だっけ|だったっけ)/;
 
-const INTENT_PATTERNS: readonly RegExp[] = [WHAT_WAS_SAID, RECORD_ASK, SOMETHING_LEFT, SAID_CONTENT_ASK];
+const INTENT_PATTERNS: readonly RegExp[] = [WHAT_WAS_SAID, RECORD_ASK, SOMETHING_LEFT, SAID_CONTENT_ASK, FACT_RECALL];
 
 /** 検索メタ語（検索対象語ではない）。intent patternで除いた残りに現れる語。 */
 const META_WORDS = /最近|以前|前に|昔|これまで|今まで|過去(?:に|の)?|前から|この前|何か|なにか|どんな(?:こと|話)?|どういう|話した|記録|メモ|記憶|履歴|見せて|見たい|探して|教えて|出して|残って(?:る|いる)?|っけ|でしょうか|ですか|ますか|かな|かしら/g;
@@ -168,7 +173,17 @@ function stripHonorific(key: string): string {
  * （keyword「同僚」）が検索語の一部に含まれるだけで一致させると、別の同僚のMemoryまで拾ってしまうため
  * （その部分は、各部分語＝「同僚」（弱い）・「さきさん」として別に照合する）。
  */
-function matchTerm(memory: MemoryObject, term: string): { score: number; field: MatchedField } | null {
+/** 「お／御」の有無だけが違う形か（末尾敬称を外した形どうしで比べる）。外した形が別の人物キーと一致する／複数の人物から作られる場合は曖昧なので一致にしない。 */
+const politePrefixMatch = (key: string, T: string, ambiguous: ReadonlySet<string>): boolean => {
+  const keyForm = stripHonorific(key);
+  const tForm = stripHonorific(T);
+  const keyStripped = stripPolitePrefix(keyForm);
+  if (keyStripped !== null && keyStripped === tForm && !ambiguous.has(keyStripped)) return true;
+  const tStripped = stripPolitePrefix(tForm);
+  return tStripped !== null && tStripped === keyForm && !ambiguous.has(tStripped);
+};
+
+function matchTerm(memory: MemoryObject, term: string, ambiguousStrippedForms: ReadonlySet<string> = new Set()): { score: number; field: MatchedField } | null {
   const T = normalizeKey(term);
   if (!T) return null;
   const composite = term.includes("の");
@@ -184,6 +199,7 @@ function matchTerm(memory: MemoryObject, term: string): { score: number; field: 
     for (const key of keys) {
       if (key === T) consider(FIELD_SCORE.personExact, "person");
       else if (stripHonorific(key) === stripHonorific(T) && stripHonorific(T).length >= 2) consider(FIELD_SCORE.personHonorific, "person");
+      else if (politePrefixMatch(key, T, ambiguousStrippedForms)) consider(FIELD_SCORE.personHonorific, "person");
       else if (termContains(key) || (T.length >= 2 && key.includes(T))) consider(FIELD_SCORE.personLoose, "person");
     }
     if (mention.quote && normalizeKey(mention.quote).includes(T)) consider(FIELD_SCORE.personQuote, "evidence");
@@ -234,7 +250,26 @@ export function searchMemories(
   const limit = options.limit ?? EXPLICIT_SEARCH_LIMIT;
   const pool = all.filter((memory) => options.excludeConversationId === undefined || memory.conversationId !== options.excludeConversationId);
 
-  const perMemory = pool.map((memory) => intent.terms.map((term) => matchTerm(memory, term.text)));
+  // 「お／御」を外した形の曖昧さ（プール全体で判定する）: 外した形が別の人物のキー形と一致する、または2人以上のキー形から
+  // 作られる場合、その形では照合しない（父／義父のような近接ペアを誤って同一人物にしないため）
+  const personForms = new Set<string>();
+  for (const memory of pool) {
+    for (const mention of memory.personMentions ?? []) {
+      for (const raw of [normalizeKey(mention.displayName), mention.groupingKey]) {
+        const form = stripHonorific(raw);
+        if (form) personForms.add(form);
+      }
+    }
+  }
+  const strippedCounts = new Map<string, number>();
+  for (const form of personForms) {
+    const stripped = stripPolitePrefix(form);
+    if (stripped !== null) strippedCounts.set(stripped, (strippedCounts.get(stripped) ?? 0) + 1);
+  }
+  const ambiguousStrippedForms = new Set<string>();
+  for (const [form, count] of strippedCounts) if (count > 1 || personForms.has(form)) ambiguousStrippedForms.add(form);
+
+  const perMemory = pool.map((memory) => intent.terms.map((term) => matchTerm(memory, term.text, ambiguousStrippedForms)));
   const N = pool.length;
   const idf = intent.terms.map((_, i) => {
     const df = perMemory.filter((matches) => matches[i] !== null).length;
