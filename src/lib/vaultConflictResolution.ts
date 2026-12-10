@@ -218,7 +218,7 @@ function mergedVaultVersion(type: ConflictRecordType, device: LocalRecord, parse
   const d = device as MemoryObject, p = parsed as MemoryObject;
   return {
     ...d, types: p.types, keywords: p.keywords, topicId: p.topicId, eventTime: p.eventTime, eventTimePrecision: p.eventTimePrecision, statedAt: p.statedAt,
-    summary: p.summary, content: p.content, links: p.links, profileClaims: p.profileClaims, personMentions: p.personMentions, topicEvents: p.topicEvents, evidenceQuotes: p.evidenceQuotes,
+    summary: p.summary, content: p.content, links: p.links, profileClaims: p.profileClaims, personMentions: p.personMentions, topicEvents: p.topicEvents, evidenceQuotes: p.evidenceQuotes, evidenceSelection: p.evidenceSelection, evidencePositions: p.evidencePositions,
     metadata: { ...d.metadata, source: p.metadata.source, sourceType: p.metadata.sourceType, sourceDetail: p.metadata.sourceDetail, aiProvider: p.metadata.aiProvider, confidence: p.metadata.confidence, schemaVersion: p.metadata.schemaVersion, updatedAt },
     updatedAt,
   };

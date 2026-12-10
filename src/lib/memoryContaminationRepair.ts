@@ -211,6 +211,10 @@ export async function planRepairItem(item: RepairSpecItem, snapshot: RepairSnaps
     links: memory.links.filter((l) => item.links[l.id] === "keep"),
     metadata: { ...memory.metadata, updatedAt: now, sourceDetail: { ...(memory.metadata.sourceDetail ?? {}), memoryRepair: CONTAMINATION_REPAIR_VERSION } },
   };
+  // 根拠保存 第1段階：quote を差し替えるため、旧 quote に対応していた位置情報は対応が
+  // 壊れる。復元後の quote には検証済みの位置情報が無いので、古い対応付けを残さず落とす
+  // （Capture UPDATE を通らない経路でも、ずれた対応を有効に見せない）。
+  restoredAfter = withoutKeys(restoredAfter, ["evidencePositions"]);
   if (stampedAt) restoredAfter.statedAt = stampedAt;
   if (item.restored.dropEventTime) restoredAfter = withoutKeys(restoredAfter, ["eventTime", "eventTimePrecision"]);
   if (item.restored.topicId === "move-to-updating") restoredAfter = withoutKeys(restoredAfter, ["topicId"]);

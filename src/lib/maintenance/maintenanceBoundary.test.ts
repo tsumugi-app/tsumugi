@@ -133,6 +133,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Counts and reasons only (never a statement or quote); no behaviour change. Exact added / removed lines only (never a pattern)
   const profileObservabilityLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfileObservabilityLines.json"), "utf8")).lines);
   const profileObservability = (l: string) => profileObservabilityLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (evidence storage Step 1 — selection records, owner approval 2026-12-09): the capture route additively returns the
+  // server-validated evidence indexes, and Capture saves all validated selections as lightweight selection records plus per-quote
+  // position info (UPDATE merges selections as a union). Copy caps and the behaviour of conversation, Capture, Retrieval, Timeline
+  // and correction detection are unchanged; the saved format only gains two optional keys. Exact added / removed lines of
+  // capture.ts and the capture route only (never a pattern)
+  const evidenceSelectionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEvidenceSelectionLines.json"), "utf8")).lines);
+  const evidenceSelection = (l: string) => evidenceSelectionLines.has(l[0] + l.slice(1).trim());
   // Reviewed (Issue #70 detailed-management panel, owner approval 2026-12-04): the ChatScreen plumbing for the
   // 「詳細な管理」panel (open state, overlay, moved restore / local-only props), the conflictResult lift with its
   // result timestamps, and the paired autoRepairOutcomeAt / vaultStatusCheckedAt updates. Display wiring only —
@@ -144,6 +151,9 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // aggregate profileStats (counts and drop reasons only) through the opt-in captureDebug payload, so server-side gate rejections
   // are observable. Exact added / removed lines only (never a pattern); no behaviour change
   const profileObservabilityRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profileObservability(l) || profilePremise(l));
+  // Reviewed (evidence storage Step 1, owner approval 2026-12-09): the capture route may only gain the additive return of the
+  // server-validated evidence indexes (the selection-record material). Exact added lines only (never a pattern)
+  const evidenceSelectionRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => evidenceSelection(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
     for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -155,7 +165,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -202,6 +212,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profileObservability(captureDiff[i])) captureDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (debug-only aggregation in Capture)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceSelection(captureDiff[i])) captureDiff.splice(i, 1); // evidenceSelection-reviewed lines are pre-approved (Step 1 selection records in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());

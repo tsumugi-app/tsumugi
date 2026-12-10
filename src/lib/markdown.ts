@@ -26,6 +26,7 @@ import { sanitizeStoredProfileClaims } from "./profile";
 import { sanitizeStoredPersonMentions } from "./person";
 import { sanitizeStoredTopicEvents } from "./topicEvent";
 import { sanitizeStoredCorrections } from "./correction";
+import { evidencePositionsCorrespondToQuotes, sanitizeStoredEvidencePositions, sanitizeStoredEvidenceSelection } from "./evidenceSelection";
 import { escapeDiaryText, isDiaryDate, unescapeDiaryText } from "./realtimeDiary";
 
 function yamlScalar(value: string): string {
@@ -100,6 +101,9 @@ export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
     evidence: memoryObject.evidenceQuotes && memoryObject.evidenceQuotes.length > 0 ? JSON.stringify(memoryObject.evidenceQuotes) : undefined,
     // N6 訂正リンク（案B）：`evidence`と同じパターン（JSON文字列）。無いMemoryには、キー自体を書かない。
     corrections: memoryObject.corrections && memoryObject.corrections.length > 0 ? JSON.stringify(memoryObject.corrections) : undefined,
+    // 根拠保存 第1段階（選択レコード・位置情報）：`corrections`と同じパターン（JSON文字列）。無いMemoryには、キー自体を書かない。
+    evidenceSelection: memoryObject.evidenceSelection && memoryObject.evidenceSelection.length > 0 ? JSON.stringify(memoryObject.evidenceSelection) : undefined,
+    evidencePositions: memoryObject.evidencePositions && memoryObject.evidencePositions.length > 0 ? JSON.stringify(memoryObject.evidencePositions) : undefined,
     source: memoryObject.metadata.source,
     sourceType: memoryObject.metadata.sourceType,
     sourceDetail: stringifySourceDetail(memoryObject.metadata.sourceDetail),
@@ -410,6 +414,26 @@ function parseEvidenceQuotes(raw: unknown): string[] {
   }
 }
 
+/** 根拠保存 第1段階（選択レコード）：`corrections`と同じfail-soft（壊れた項目だけ捨てる。Memory本体の読み込みは必ず成功させる）。 */
+function parseEvidenceSelection(raw: unknown) {
+  if (typeof raw !== "string") return [];
+  try {
+    return sanitizeStoredEvidenceSelection(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/** 根拠保存 第1段階（位置情報）：`corrections`と同じfail-soft（壊れた項目だけ捨てる。Memory本体の読み込みは必ず成功させる）。 */
+function parseEvidencePositions(raw: unknown) {
+  if (typeof raw !== "string") return [];
+  try {
+    return sanitizeStoredEvidencePositions(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
 /** `parseLinks`と同じパターン：`stringifySourceDetail`で文字列化された値をJSON.parseし直す。 */
 function parseSourceDetail(raw: unknown): Record<string, string> | undefined {
   if (typeof raw !== "string") return undefined;
@@ -535,6 +559,8 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const personMentions = parsePersonMentions(frontmatter.person);
   const topicEvents = parseTopicEvents(frontmatter.topicEvents);
   const evidenceQuotes = parseEvidenceQuotes(frontmatter.evidence);
+  const evidenceSelection = parseEvidenceSelection(frontmatter.evidenceSelection);
+  const evidencePositions = parseEvidencePositions(frontmatter.evidencePositions);
   const corrections = parseCorrections(frontmatter.corrections);
   const statedAt = validStatedAt(frontmatter.statedAt);
 
@@ -561,6 +587,10 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
     ...(personMentions.length > 0 ? { personMentions } : {}),
     ...(topicEvents.length > 0 ? { topicEvents } : {}),
     ...(evidenceQuotes.length > 0 ? { evidenceQuotes } : {}),
+    ...(evidenceSelection.length > 0 ? { evidenceSelection } : {}),
+    // 位置情報は quote と位置で対応する併記情報のため、quote と完全に対応する場合だけ付ける
+    // （対応の無い・ずれた位置情報は意味を持たない。quote 自体はそのまま残す）。
+    ...(evidencePositionsCorrespondToQuotes(evidenceQuotes, evidencePositions) ? { evidencePositions } : {}),
     ...(corrections.length > 0 ? { corrections } : {}),
     createdAt,
     updatedAt,
