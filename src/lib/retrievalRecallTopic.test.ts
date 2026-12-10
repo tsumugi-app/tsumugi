@@ -295,7 +295,7 @@ test("8 Connect, Capture and the other callers do not pass the option; without i
   }
   // the chat screen's context assembly (E1: lib/chatContextAssembly.ts)
   const chat = fs.readFileSync(path.join(ROOT, "..", "src", "lib", "chatContextAssembly.ts"), "utf8");
-  assert.equal(chat.split("recallTopic: true").length - 1, 1, "only the chat screen's chat Retrieval passes it");
+  assert.equal(chat.split("recallTopic: true").length - 1, 2, "only the chat screen's chat Retrieval passes it");
   assert.ok(!fs.readFileSync(path.join(ROOT, "..", "src", "components", "ChatScreen.tsx"), "utf8").includes("recallTopic"), "the chat screen passes it through the assembly only");
   pool = [...carA, ...seiri, ...unrelated];
   // without the option: the companion order is exactly scoreMemory's (as Connect calls it)

@@ -19,6 +19,7 @@ import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuoteP
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
+import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -501,8 +502,19 @@ export async function captureConversation(
     // A switch in the meantime is seen by the second lock's epoch check (another tab) or waits for this tracked task (this tab).
     const ownMemoryObjects = existingMemoryObjects.filter((memory) => isSameConversation(memory.conversationId, conversation.id));
     const relatedMemoryObjects = await withVaultWorldRead(() => findRelatedMemoriesFromOtherConversations(conversation, ownMemoryObjects));
-    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedMemoryObjects, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
-    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedMemoryObjects, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? [])));
+    // 意思適用（ラインC段階1）：意思が読めない間は過去の記録を形成の材料にしない。
+    // 読める場合は前提範囲のビュー（遮断 claim・関係表示を除いた形）だけを渡し、
+    // 遮断 claim の言明を含む要約の記録は関連情報から外す。同じ話題の記録本体の
+    // 形成利用の停止は話題範囲（段階4）であり、ここでは止めない。
+    let relatedForExtraction = relatedMemoryObjects;
+    if (options?.profileWillUnavailable) {
+      relatedForExtraction = [];
+    } else if ((options?.profileWill ?? []).some((r) => r.status === "active")) {
+      const willPlan = prepareDeliveryWillPlan(options?.profileWill ?? [], [...ownMemoryObjects, ...relatedMemoryObjects]);
+      relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
+    }
+    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
+    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedForExtraction, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? [])));
   } catch (error) {
     observeCapture(debugId, e => { e.phase += "; capture-failed"; });
     throw error;

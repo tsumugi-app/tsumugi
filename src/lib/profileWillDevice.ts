@@ -7,13 +7,14 @@
 "use client";
 
 import { ulid } from "ulid";
-import { getVaultIdentityRecord, readProfileWillRaw, readProfileWillUnavailableRaw, updateProfileWillRaw, writeProfileWillUnavailableRaw } from "./db";
+import { getVaultIdentityRecord, hasAnyProfileWillDeviceState, readProfileWillRaw, readProfileWillUnavailableRaw, updateProfileWillRaw, writeProfileWillUnavailableRaw } from "./db";
 import {
   addWillRecord,
   emptyProfileWillState,
   isProfileWillMissingFileError,
   mergeProfileWillStates,
   parseProfileWillState,
+  parseProfileWillStateDetailed,
   parseProfileWillStateStrict,
   releaseWillRecord,
   removeWillRecord,
@@ -22,6 +23,7 @@ import {
   type ProfileWillState,
 } from "./profileWill";
 import { vaultProjectionPrimitives } from "./vault";
+import type { WillReadState } from "./willDelivery";
 import { isRecoveryBlockingNormalWrites } from "./vaultRecoveryJournal";
 import { withVaultSaveLock } from "./vaultSaveLock";
 
@@ -88,6 +90,37 @@ export async function loadProfileWillRecordsStrict(): Promise<ProfileWillRecord[
     return state ? state.records : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * 意思の適用側用の読み取り状態（ラインC段階1）：記録なし／読める／一部だけ読めない／
+ * 存在するが読めない、を区別する。Vault 未選択は無条件に「記録なし」としない：
+ * 端末側に意思記録の痕跡があるのに現在の Vault が特定できない場合は、以前の意思状態が
+ * 不明なものとして fail-closed に倒す（初回利用で痕跡が無い場合だけ「記録なし」）。
+ * 読み取り失敗で記録を削除・上書きすることはない（書き込み側の拒否は updateState が担う）。
+ */
+export async function loadProfileWillState(): Promise<WillReadState> {
+  try {
+    const vaultId = await currentVaultId();
+    if (!vaultId) {
+      return (await hasAnyProfileWillDeviceState())
+        ? { status: "unreadable", reason: "vault-unselected-unknown" }
+        : { status: "absent" };
+    }
+    if ((await readProfileWillUnavailableRaw(vaultId)) != null) return { status: "unreadable", reason: "vault-unavailable" };
+    const raw = await readProfileWillRaw(vaultId);
+    if (raw === null || raw === undefined || raw === "") return { status: "absent" };
+    if (parseProfileWillStateStrict(raw) === null && parseProfileWillStateDetailed(raw).droppedCount === 0) {
+      return { status: "unreadable", reason: "read-failed" };
+    }
+    const detailed = parseProfileWillStateDetailed(raw);
+    if (detailed.droppedCount > 0) {
+      return { status: "partially-unreadable", records: detailed.state.records, droppedCount: detailed.droppedCount };
+    }
+    return detailed.state.records.length === 0 ? { status: "absent" } : { status: "readable", records: detailed.state.records };
+  } catch {
+    return { status: "unreadable", reason: "read-failed" };
   }
 }
 

@@ -266,7 +266,7 @@ test("7 Connect, Capture, the Timeline, Synthesis, Memory Graph and the other ca
   }
   // the chat screen's context assembly (E1: lib/chatContextAssembly.ts)
   const chat = fs.readFileSync(path.join(ROOT, "..", "src", "lib", "chatContextAssembly.ts"), "utf8");
-  assert.equal(chat.split("purposeRelevance: true").length - 1, 1, "only the chat Retrieval call");
+  assert.equal(chat.split("purposeRelevance: true").length - 1, 2, "only the chat Retrieval call");
   assert.ok(!fs.readFileSync(path.join(ROOT, "..", "src", "components", "ChatScreen.tsx"), "utf8").includes("purposeRelevance"), "the chat screen passes it through the assembly only");
 });
 

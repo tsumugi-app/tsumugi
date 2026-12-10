@@ -14,6 +14,20 @@ import { buildRecentConversationPayload, type RecentConversationPayload } from "
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
 import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
+import {
+  finalCheckExplicitSearch,
+  finalCheckPersonContexts,
+  finalCheckPersonViews,
+  finalCheckRetrievedMemories,
+  finalCheckSynthesisContexts,
+  finalCheckTopicContinuity,
+  finalCheckTopicTimelines,
+  memoryPoolDeliveryView,
+  prepareDeliveryWillPlan,
+  provisionalWillRecordsFromTurns,
+  willReadStateIsFailClosed,
+  type WillReadState,
+} from "./willDelivery";
 import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "./person";
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
@@ -39,8 +53,9 @@ export interface ChatContextSources {
   /** 仮説を見せた記録（synthesisChat.ts の recordSynthesisShown） */
   recordSynthesisShown(hypothesisIds: string[], conversationId: string): void;
   /** 本人の意思の記録（Personal Profile の利用拒否・撤回）。任意：無い場合は前提の濾過をしない */
-  /** null は「読み取りに失敗して分からない」：前提を出さない側に倒す（fail-closed）。 */
-  loadProfileWill?: () => Promise<ProfileWillRecord[] | null>;
+  /** null は「読み取りに失敗して分からない」：過去文脈を出さない側に倒す（fail-closed）。
+   * 状態形（WillReadState）も受け付ける：記録なし／読める／一部だけ読めない／読めない、を区別する。 */
+  loadProfileWill?: () => Promise<ProfileWillRecord[] | WillReadState | null>;
 }
 
 /**
@@ -88,9 +103,243 @@ export interface AssembledChatContext {
   reflectionTrace: ReflectionTrace | null;
   /** 診断のときだけ：由来を探すための Memory 一覧（診断でなければ空） */
   memoriesForProvenance: MemoryObject[];
+  /** 意思記録が読めず過去文脈を止めたときだけ：画面の最小限の状態表示用（話題・人物は含まない） */
+  willStatus?: { status: "unreadable" | "partially-unreadable"; droppedCount?: number };
 }
 
+function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
+  if (raw === null) return { status: "unreadable", reason: "read-failed" };
+  if (Array.isArray(raw)) return raw.length === 0 ? { status: "absent" } : { status: "readable", records: raw };
+  return raw;
+}
+
+/**
+ * 意思の単一読み取りと計画の入口（ラインC段階1）。
+ * - 永続化済み意思も同一セッションの暫定意思も無い場合は、従来の組み立てをそのまま通す
+ *   （ペイロード不変。読み取り手段が無い評価フィクスチャも同じ）。
+ * - 有効な意思がある場合は、計画を一度計算し、選定前プール濾過ビューと配送直前検査を
+ *   全経路へ適用する（前提範囲）。
+ * - 意思が読めない場合は fail-closed：過去文脈を全て止め、現在の会話は続ける。
+ */
 export async function assembleChatContext(input: ChatContextInput, sources: ChatContextSources, flags: ChatContextFlags): Promise<AssembledChatContext> {
+  const provisional = provisionalWillRecordsFromTurns(input.turns);
+  let state: WillReadState | null = null;
+  if (sources.loadProfileWill) {
+    try {
+      state = normalizeWillReadState(await sources.loadProfileWill());
+    } catch {
+      state = { status: "unreadable", reason: "read-failed" };
+    }
+  }
+  const persisted =
+    state?.status === "readable" || state?.status === "partially-unreadable" ? state.records : [];
+  const records = [...persisted, ...provisional];
+  const failClosed = state !== null && willReadStateIsFailClosed(state);
+  const hasActiveWill = records.some((r) => r.status === "active");
+  if (!failClosed && !hasActiveWill) {
+    return assembleChatContextLegacy(
+      input,
+      sources,
+      flags,
+      state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
+    );
+  }
+  return assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+}
+
+async function assembleChatContextWithWill(
+  input: ChatContextInput,
+  sources: ChatContextSources,
+  flags: ChatContextFlags,
+  records: ProfileWillRecord[],
+  state: WillReadState | null,
+  failClosed: boolean
+): Promise<AssembledChatContext> {
+  const { text } = input;
+  const recentUserTurnsTexts = input.turns
+    .filter((turn) => turn.role === "user")
+    .map((turn) => turn.content.trim())
+    .filter(Boolean);
+  const refusalNotice = detectRefusalNotice(input.turns, state !== null && !failClosed);
+  const willStatus =
+    failClosed && state && (state.status === "unreadable" || state.status === "partially-unreadable")
+      ? { status: state.status, ...(state.status === "partially-unreadable" ? { droppedCount: state.droppedCount } : {}) }
+      : undefined;
+  const empty: AssembledChatContext = {
+    recentUserTurnsTexts,
+    retrievedMemories: [],
+    recentConversation: null,
+    topicContext: null,
+    profileContext: null,
+    ...(refusalNotice ? { refusalNotice } : {}),
+    personViewContext: null,
+    topicTimelineContext: null,
+    explicitSearchContext: null,
+    memoryAnalyticsContext: null,
+    memoryTimelineContext: [],
+    personGraphContext: [],
+    reflectionTrace: null,
+    memoriesForProvenance: [],
+    ...(willStatus ? { willStatus } : {}),
+  };
+  if (failClosed) {
+    console.error("Profile will records could not be read; past context is withheld for this turn");
+    return empty;
+  }
+
+  let allMemories: MemoryObject[];
+  try {
+    allMemories = await sources.loadMemories();
+  } catch (error) {
+    if (error instanceof StaleVaultTabError) throw error;
+    // 計画の材料（保存済み claim 全体）が読めないターンは、遮断を保証できないため過去文脈を止める
+    console.error("Failed to load memories for will-applied assembly; past context is withheld for this turn", error);
+    return empty;
+  }
+  const plan = prepareDeliveryWillPlan(records, allMemories);
+  const pool = memoryPoolDeliveryView(allMemories, plan);
+  const diagnosticsOn = flags.diagnostics();
+
+  const reflective = isReflectiveQuery(text);
+  const personAliases = flags.memoryGraph() ? await sources.loadConfirmedAliasLists() : [];
+  let reflectionTrace: ReflectionTrace | null = null;
+  const retrievedRaw = await sources.retrieve(text, {
+    excludeConversationId: input.conversationId,
+    limit: reflective ? REFLECTIVE_LIMIT : undefined,
+    maxLinkedAdditions: reflective ? REFLECTIVE_MAX_LINKED_ADDITIONS : undefined,
+    persona: input.persona,
+    promptedMemoryId: input.promptedMemoryId,
+    recentUserTurnsTexts,
+    includeContext: true,
+    personAliases,
+    deferReflections: true,
+    recallTopic: true,
+    purposeRelevance: true,
+    preloadedMemoryPool: pool,
+    ...(diagnosticsOn ? { onReflectionTrace: (trace: ReflectionTrace) => { reflectionTrace = trace; } } : {}),
+  });
+  const retrievedMemories = finalCheckRetrievedMemories(retrievedRaw, plan);
+
+  let recentConversation: RecentConversationPayload | null = null;
+  try {
+    const allConversations = await sources.loadConversations();
+    recentConversation = buildRecentConversationPayload(allConversations, input.conversationId, input.now());
+  } catch (recentError) {
+    if (recentError instanceof StaleVaultTabError) throw recentError;
+    console.error("Failed to load recent conversation context", recentError);
+  }
+
+  let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
+  try {
+    memoryAnalyticsContext = buildMemoryAnalyticsContext(pool, text, { excludeConversationId: input.conversationId });
+  } catch (analyticsError) {
+    console.error("Failed to run memory analytics", analyticsError);
+  }
+  let explicitSearchContext: ExplicitSearchContext | null = null;
+  try {
+    if (memoryAnalyticsContext === null) {
+      explicitSearchContext = finalCheckExplicitSearch(
+        buildExplicitSearchContext(pool, text, { excludeConversationId: input.conversationId }),
+        plan
+      );
+    }
+  } catch (searchError) {
+    console.error("Failed to run explicit memory search", searchError);
+  }
+  const topicContext = finalCheckTopicContinuity(buildTopicContinuityPayload(pool, text), plan);
+
+  let profileContext: ProfileContext | null = null;
+  try {
+    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
+    const facts = computeProfileFacts(pool);
+    const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
+    const selected = selectProfileContext(facts, { userTexts });
+    if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
+    if (diagnosticsOn && input.onProfileSelectionExplanation) {
+      try {
+        input.onProfileSelectionExplanation(explainProfileSelection(facts, { userTexts }));
+      } catch (explanationError) {
+        console.error("Failed to explain profile selection", explanationError);
+      }
+    }
+  } catch (profileError) {
+    console.error("Failed to build profile context", profileError);
+  }
+
+  let personViewContext: PersonView[] | null = null;
+  let topicTimelineContext: TopicTimeline[] | null = null;
+  try {
+    const retrievedIds = new Set(retrievedMemories.map((memory) => memory.id));
+    const relevantMemories = pool.filter((memory) => retrievedIds.has(memory.id));
+    const relevantGroupingKeys = new Set(
+      relevantMemories.flatMap((memory) => (memory.personMentions ?? []).map((mention) => mention.groupingKey))
+    );
+    if (relevantGroupingKeys.size > 0) {
+      const views = computePersonViews(pool).filter((view) => relevantGroupingKeys.has(view.groupingKey));
+      if (views.length > 0) personViewContext = finalCheckPersonViews(views.slice(0, PERSON_VIEW_CONTEXT_LIMIT), plan);
+    }
+    const relevantTopicIds = [
+      ...new Set(relevantMemories.map((memory) => memory.topicId).filter((id): id is string => Boolean(id))),
+    ].slice(0, TOPIC_TIMELINE_BUDGET.maxTopics);
+    if (relevantTopicIds.length > 0) {
+      const timelines = computeTopicTimelines(pool, relevantTopicIds);
+      if (timelines.length > 0) topicTimelineContext = finalCheckTopicTimelines(timelines, plan);
+    }
+  } catch (personTopicError) {
+    console.error("Failed to build person view / topic timeline context", personTopicError);
+  }
+
+  let personGraphContext: PersonContext[] = [];
+  if (flags.memoryGraph()) {
+    personGraphContext = finalCheckPersonContexts(
+      selectPersonContextsForTurn(pool, { userText: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), excludeConversationId: input.conversationId, alreadyGivenIds: retrievedMemories.map((memory) => memory.id), aliases: personAliases }),
+      plan
+    );
+    personViewContext = withoutCoveredPersonViews(personViewContext, personGraphContext);
+  }
+
+  let memoryTimelineContext: SynthesisThemeContext[] = [];
+  if (flags.memorySynthesis()) {
+    const synthesisTurn = await sources.synthesisContextForTurn(
+      pool.filter((memory) => memory.conversationId !== input.conversationId),
+      { userText: text, retrievedMemoryIds: retrievedMemories.map((memory) => memory.id) }
+    );
+    memoryTimelineContext = finalCheckSynthesisContexts(synthesisTurn.contexts, plan);
+    sources.recordSynthesisShown(synthesisTurn.shownIds, input.conversationId);
+  } else if (flags.memoryTimeline()) {
+    memoryTimelineContext = finalCheckSynthesisContexts(
+      safeSelectTimelineForTurn(
+        pool.filter((memory) => memory.conversationId !== input.conversationId),
+        { userText: text, retrievedMemoryIds: retrievedMemories.map((memory) => memory.id) }
+      ),
+      plan
+    );
+  }
+
+  return {
+    recentUserTurnsTexts,
+    retrievedMemories,
+    recentConversation,
+    topicContext,
+    profileContext,
+    ...(refusalNotice ? { refusalNotice } : {}),
+    personViewContext,
+    topicTimelineContext,
+    explicitSearchContext,
+    memoryAnalyticsContext,
+    memoryTimelineContext,
+    personGraphContext,
+    reflectionTrace,
+    memoriesForProvenance: diagnosticsOn ? pool : [],
+  };
+}
+
+async function assembleChatContextLegacy(
+  input: ChatContextInput,
+  sources: ChatContextSources,
+  flags: ChatContextFlags,
+  preReadWill?: { records: ProfileWillRecord[] }
+): Promise<AssembledChatContext> {
   const { text } = input;
   // Retrieval Engine（ローカルのみ・AIを呼ばない）。毎ターン実行し、
   // 使うかどうかの判断は/api/chat側のAIに委ねる（0件ならそのまま0件で渡す）。
@@ -198,17 +447,18 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       // そのため、古いデータを復元しても現在の意思で再び濾過され、拒否が巻き戻らない。
       // 意思記録が読み取れない場合は「記録なし」と取り違えず、このターンは前提自体を出さない
       // （拒否されていた前提が読み取り失敗で復活しないようにする fail-closed）。
-      const willRecords = sources.loadProfileWill ? await sources.loadProfileWill().catch(() => null) : [];
+      const willRecords = preReadWill ? preReadWill.records : sources.loadProfileWill ? await sources.loadProfileWill().catch(() => null) : [];
+      const willRecordsList = Array.isArray(willRecords) ? willRecords : null;
       // 拒否への応答が、製品の実際の保証範囲を超えて約束しないように：検出と見込みを生成層へ渡す。
       // 意思の読み取り手段が無い、または読み取れなかった場合は「記録を約束できない」側に倒す。
-      refusalNotice = detectRefusalNotice(input.turns, sources.loadProfileWill !== undefined && willRecords !== null);
-      if (willRecords === null) {
+      refusalNotice = detectRefusalNotice(input.turns, (preReadWill !== undefined || sources.loadProfileWill !== undefined) && willRecordsList !== null);
+      if (willRecordsList === null) {
         console.error("Profile will records could not be read; profile premises are withheld for this turn");
       } else {
         // グループ化は Memory をまたいで行うため、照合の文脈には保存済み claim 全体を渡す（Issue #77）。
         // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す
         const allProfileClaims = allMemoriesForTopicContinuity.flatMap((m) => m.profileClaims ?? []);
-        const willPlan = willRecords.length > 0 ? prepareWillApplication(willRecords, allProfileClaims) : null;
+        const willPlan = willRecordsList.length > 0 ? prepareWillApplication(willRecordsList, allProfileClaims) : null;
         const factsMemories = willPlan
           ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) }))
           : allMemoriesForTopicContinuity;

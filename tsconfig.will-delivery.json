@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "noEmit": false,
+    "incremental": false,
+    "isolatedModules": false,
+    "outDir": ".test-out",
+    "rootDir": "src",
+    "plugins": []
+  },
+  "include": [],
+  "files": [
+    "src/lib/willDelivery.test.ts",
+    "src/lib/willDelivery.ts",
+    "src/lib/chatContextAssembly.ts",
+    "src/lib/retrieval.ts"
+  ]
+}
