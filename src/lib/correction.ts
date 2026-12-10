@@ -24,6 +24,7 @@
  */
 import type { MemoryCorrection, MemoryObject } from "./types";
 import { CORRECTION_FORM, REASON_FORM } from "./personStance";
+import { VERBATIM_COPY_MAX_CHARS } from "./evidenceExcerpt";
 import { isReflectionSource, sentences, statesOwnReason } from "./recordRelevance";
 import { isQuestionText } from "./explicitReason";
 import { isQuestionFormTerm } from "./recallQuestion";
@@ -31,7 +32,14 @@ import { isQuestionFormTerm } from "./recallQuestion";
 /** 1つの Memory に付ける訂正リンクの上限（安全側の天井。通常は1〜2件） */
 export const MAX_CORRECTIONS_PER_MEMORY = 3;
 const MAX_STORED_CORRECTIONS = 8;
-const CORRECTION_QUOTE_MAX_CHARS = 200;
+/**
+ * 訂正文の保存上限。capture.ts の根拠 quote と同じ共有定数（VERBATIM_COPY_MAX_CHARS）を
+ * コードポイント単位で数える（根拠保存ステップC：従来は訂正側だけコードポイント、
+ * Capture 側は UTF-16 で数え方が食い違っていたものを統一した）。
+ * 位置づけ：文を途中で切るのは、その文自体がこの上限を超える場合だけである。
+ * これは複製の上限であって、理解に必要な情報の上限ではない。
+ */
+const CORRECTION_QUOTE_MAX_CHARS = VERBATIM_COPY_MAX_CHARS;
 
 const timeOf = (memory: Pick<MemoryObject, "statedAt" | "date">): number => {
   const t = Date.parse(memory.statedAt ?? memory.date);

@@ -1,4 +1,5 @@
 import { resolveStatedAtFromEvidence, validateMemoryEvidenceIndexes, type EvidenceIndexDropReason } from "@/lib/captureEvidence";
+import { computeEvidenceExcerpts } from "@/lib/evidenceExcerpt";
 import type { CaptureDebugAttempt } from "@/lib/captureDebug";
 import { PERSON_RELATIONS, type ConversationTurn, type MemoryType, type Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
@@ -263,6 +264,14 @@ evidenceUserMessageIndexes（この記憶を成立させる直接の根拠。必
 - 選択した発言全体がEvidenceになっても、Userが述べていない心理・因果・動機を追加しない。
   content/summaryは選択したUser発言の意味の範囲に限定し、引用の連結である必要はない。
 
+evidenceSentenceRanges（任意。指定しなくてよい）:
+- 各Memoryについて、根拠の発言の中で「その記録の意味の核になる文」の範囲を、文の0始まりindexで
+  指定できる（{index, from, to}。indexはevidenceUserMessageIndexesで選んだ発言、from/toはその
+  発言の中の文の位置で、toは範囲に含む）。文の区切りは「。！？」と改行。
+- 核が発言の先頭にある場合や、範囲を特定できない場合は、指定しなくてよい（省略が正常）。
+- 範囲は連続した文だけを指定する。飛び飛びの文をつなげない。引用本文は生成しない
+  （切り出しはサーバーが原文から行う）。
+
 content/summaryの境界（許可される整理 と 許可されない追加の区別。最重要）:
 Memoryは「Userの発言の意味を保存する」ものであり、「Userの発言を解釈して豊かにする」
 ものではない。この違いは、AI RESPONSESの語句を使ったかどうかとは無関係に常に適用する
@@ -427,6 +436,19 @@ const MEMORIES_SCHEMA_BASE: AISchema = {
             type: "array",
             items: { type: "number" },
             description: "根拠となるUser message配列の0始まり整数indexを1件以上（5件以上でもよい）。Conversation全turn番号ではない。引用本文は生成しない。範囲外・非整数・空白発言の参照は候補全体を拒否。",
+          },
+          evidenceSentenceRanges: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                index: { type: "number", description: "evidenceUserMessageIndexesで選んだ発言のindex" },
+                from: { type: "number", description: "その発言の中の文の0始まりindex（範囲の開始）" },
+                to: { type: "number", description: "その発言の中の文の0始まりindex（範囲の終了。この文を含む）" },
+              },
+              required: ["index", "from", "to"],
+            },
+            description: "任意。根拠の発言の中で、その記録の意味の核になる文の範囲。核が先頭にある場合や特定できない場合は省略する（省略が正常）。引用本文は生成しない。",
           },
           summary: {
             type: "string",
@@ -894,6 +916,9 @@ export async function POST(request: Request) {
       // Never accept model-produced quote text, even if it is included unexpectedly.
       const grounded = { ...memory };
       delete grounded.evidenceUserMessageIndexes;
+      // モデルが出した文範囲ヒントは、そのままでは返さない。検証済み index ごとにサーバが
+      // 原文から決定的に切り出したエクサープトだけを additive に返す（根拠保存ステップA）。
+      delete grounded.evidenceSentenceRanges;
       // Temporal Phase 1B：モデルが（未知のfieldとして）statedAtを返しても信用しない。検証済みevidenceのuser turnのtimestampから
       // サーバーが決めた値だけを使う（決められなければ付けない。他の時刻へのfallbackはしない）。
       delete grounded.statedAt;
@@ -901,6 +926,12 @@ export async function POST(request: Request) {
       // 根拠保存 第1段階（選択レコード）：検証済み index を additive に返す。クライアントは
       // これを再検証してから選択レコードの材料にする（付けなくても従来挙動と同一）。
       grounded.evidenceIndexes = result.indexes;
+      // 根拠保存 第2段階ステップA（意味の核の引用）：検証済み index ごとに、意味の核を含む
+      // 区間を原文から決定的に切り出して additive に返す。ヒント（evidenceSentenceRanges）が
+      // 壊れていても候補は破棄せず、その発言はフォールバックの窓になる。クライアントは
+      // slice 照合で再検証してから使う（付けなくても従来挙動＝先頭窓と同一）。
+      const excerpts = computeEvidenceExcerpts(userMessages, result.indexes, memory.evidenceSentenceRanges, typeof memory.content === "string" ? memory.content : undefined);
+      if (excerpts.length > 0) grounded.evidenceExcerpts = excerpts;
       const statedAt = resolveStatedAtFromEvidence(userTurns, result.indexes);
       if (statedAt !== undefined) grounded.statedAt = statedAt;
       evidenceIndexesByMemory.set(grounded, result.indexes);
