@@ -1,5 +1,6 @@
 /**
- * Recall questions: the user asks what they themselves said, thought or did before (「過去にどんな車がいいって言ったっけ？」).
+ * Recall questions: the user asks what they themselves said, thought or did before (「過去にどんな車がいいって言ったっけ？」),
+ * or asks a recorded fact back with 「だっけ」 plus a topic that can name the recorded thing (「病名ってなんだっけ？」 — see FACT_RECALL_FORM).
  * Pure functions, no AI, no storage. Used only by the chat (Retrieval with `recallTopic`, the Memory Timeline theme choice, the chat prompt).
  *
  * The TOPIC of such a question is what is left of its kanji / katakana / latin runs after the words that only shape the question
@@ -49,6 +50,17 @@ export function questionTopicRuns(text: string): string[] {
 const RECALL_ANCHOR = /過去|以前|(?<![名目事直手寝る午最生戦建空以食])前(?:に|は|回)|昔|これまで|今まで|この前|当時/;
 /** what the user said / thought / did, asked back (「言ったっけ」「話をしたっけ」「考えてた」); 「だっけ」 alone (「何メートルだっけ」) is not */
 const RECALL_VERB = /言っ|言わ|話し|話さ|話を|思っ|考え|書い|決め|選ん|たっけ|てた|ていた/;
+/**
+ * a recorded FACT asked back with 「だっけ」 (「千葉のお義父さんの病名ってなんだっけ？」): not what the user said, but something that was
+ * recorded (an illness name, a name, a place, a date). 「だっけ」 on its own cannot tell this from everyday musing
+ * (「明日の天気だっけ？」「何メートルだっけ」「あれなんだっけ」), so two conditions narrow it: the asking-back form
+ * (「って（何）だっけ」, or 「何／なに だっけ」 next to a topic — a bare 「〜なんだっけ」 does not count, and the
+ * 「Xは何だっけ」 shape stays out: hasOtherActor reads it as a question about that subject), and a topic run that can
+ * name a recorded thing: two or more characters with a kanji in it (病名・名前・場所・日時 — a katakana-only run like メートル does not count).
+ */
+const FACT_RECALL_FORM = /って\s*(?:何|なに|なん)?\s*(?:だっけ|だったっけ)|(?:何|なに)\s*(?:だっけ|だったっけ)/;
+const KANJI = /[一-鿿々]/;
+const hasFactTopic = (t: string) => questionTopicRuns(t).some((run) => Array.from(run).length >= 2 && KANJI.test(run));
 /** a question (「かな」 only at the end: not 「かなり」) */
 const QUESTION = /[?？]|っけ|かな[?？。!！]?$|かしら|でしょうか|ですか/;
 
@@ -84,9 +96,11 @@ function hasOtherActor(t: string): boolean {
 
 export function isRecallQuestion(text: string): boolean {
   const t = (text ?? "").normalize("NFKC").trim();
-  if (!t || !QUESTION.test(t) || !RECALL_VERB.test(t)) return false;
+  if (!t || !QUESTION.test(t)) return false;
   if (hasOtherActor(t)) return false;
-  return RECALL_ANCHOR.test(t.replace(ATTRIBUTIVE_ANCHOR, "　")) || /たっけ/.test(t);
+  if (RECALL_VERB.test(t)) return RECALL_ANCHOR.test(t.replace(ATTRIBUTIVE_ANCHOR, "　")) || /たっけ/.test(t);
+  // 事実の聞き返し（上の FACT_RECALL_FORM のコメント参照）。本人が言ったことの聞き返しではないので、話題語の条件で絞る
+  return FACT_RECALL_FORM.test(t) && hasFactTopic(t);
 }
 
 export interface RecallTopic {

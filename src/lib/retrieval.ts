@@ -33,10 +33,20 @@ import type { ReflectionTrace } from "./chatContextProvenance";
 import { isTopicKeyword, matchRecallTopic, recallTopicOf, withPoolEvidence, type RecallTopic } from "./recallQuestion";
 import { adjustForPurpose, asksPersonChange, isRecallOnlyRecord, purposeContextOf, recordTraitOf, sentences, type PurposeContext } from "./recordRelevance";
 import { correctionIndexOf, correctionThemeInText, isRecordRequestTurn, shareThemeKeyword } from "./correction";
+import { personMatchKeys, personNameKey } from "./personKey";
 
 /** capture.ts側の候補スコア閾値の根拠としても参照する（1キーワード一致分の重み）。 */
 export const KEYWORD_WEIGHT = 3;
 const TEXT_WEIGHT = 5;
+/**
+ * bigram重なり率の希釈に対する構造的な下限救済（R-2026-12-05 の修正 T2）。重なり率は min(発言, 記録) で割るため、
+ * 長い発言では話題の語が記録と十分に重なっていても率が小さくなり、キーワード一致の無い記録が最低点に届かない。
+ * 率は順位付けに残しつつ、「内容を持つbigram（漢字・カタカナ・英数字を含むもの）の共有数」という絶対量にも下限を持たせる。
+ * 共有10個で上限に達し、テキスト成分は最大で TEXT_WEIGHT × 0.6 = 最低点（CONVERSATION_MIN_SCORE）と同点までしか持ち上がらない
+ * （救済だけでは最低点を超えない。順位はキーワード一致と重なり率が決める）。ひらがなだけの機能語bigram（です・した・こと）は数えない。
+ */
+const TEXT_RELIEF_FULL_COUNT = 10;
+const TEXT_RELIEF_MAX_RATIO = 0.6;
 /** capture.ts側の候補件数上限の既定値としても参照する（通常会話の直接一致と同じ基準）。 */
 export const DEFAULT_LIMIT = 3;
 /** 直接一致で埋まらなかった枠を補う、Link経由の記憶の最大追加件数（通常会話）。 */
@@ -137,7 +147,7 @@ const subjectTermsOf = (topic: RecallTopic | null, subject: string): RecallTopic
 export const WEAK_RUN_MIN_CHARS = 3;
 const WEAK_RUN_COMMON_RECORDS = 5;
 const WEAK_RUN_COMMON_SHARE = 0.2;
-export function sharedTextRuns(query: string, memoryText: string): string[] {
+export function sharedTextRuns(query: string, memoryText: string, minChars: number = WEAK_RUN_MIN_CHARS): string[] {
   const text = memoryText.replace(/\s+/g, "");
   const chars = Array.from(query.replace(/\s+/g, ""));
   const runs: string[] = [];
@@ -151,7 +161,7 @@ export function sharedTextRuns(query: string, memoryText: string): string[] {
     let piece = chars.slice(p, p + len);
     if (WEAK_RUN_EDGE_PARTICLE.test(piece[0]) && isContentChar(chars[p - 1])) piece = piece.slice(1);
     if (piece.length >= 2 && WEAK_RUN_EDGE_PARTICLE.test(piece[piece.length - 1]) && isContentChar(piece[piece.length - 2])) piece = piece.slice(0, -1);
-    if (piece.length >= WEAK_RUN_MIN_CHARS) runs.push(piece.join(""));
+    if (piece.length >= minChars) runs.push(piece.join(""));
     p += len - 1;
   }
   return runs;
@@ -167,10 +177,25 @@ function poolCount(run: string, poolTexts: readonly string[]): number {
 }
 /** the shared runs of a weak record that are not common in the pool */
 export function distinctSharedRuns(query: string, memory: MemoryObject, poolTexts: readonly string[]): string[] {
+  return distinctSharedRunsMin(query, memory, poolTexts, WEAK_RUN_MIN_CHARS);
+}
+/** distinctSharedRuns with a different minimum run length (the rarity rule is the same) */
+export function distinctSharedRunsMin(query: string, memory: MemoryObject, poolTexts: readonly string[], minChars: number): string[] {
   const common = Math.max(WEAK_RUN_COMMON_RECORDS, Math.ceil(poolTexts.length * WEAK_RUN_COMMON_SHARE));
-  return sharedTextRuns(query, `${memory.summary} ${memory.content}`).filter((run) => poolCount(run, poolTexts) < common);
+  return sharedTextRuns(query, `${memory.summary} ${memory.content}`, minChars).filter((run) => poolCount(run, poolTexts) < common);
 }
 export const hasDistinctSharedRun = (query: string, memory: MemoryObject, poolTexts: readonly string[]) => distinctSharedRuns(query, memory, poolTexts).length > 0;
+/**
+ * キーワード一致があるのに、一般語の減点（genericKeywordPenalty）や目的の調整で最低点を割り込んだ記録の救済（修正 T2）。
+ * 発言と記録の両方にそのまま現れる、記録集合の中で珍しい2文字の内容語（漢字・カタカナ・英数字だけの2文字。例：発言と記録の「病名」）がある場合に限る。
+ * キーワード一致が無い記録は救済しない（文字の重なりだけで選ぶ基準は従来どおり3文字以上の distinct run のまま）。
+ */
+export const hasKeywordBackedShortRun = (query: string, memory: MemoryObject, poolTexts: readonly string[]): boolean =>
+  memory.keywords.some((keyword) => keyword && query.includes(keyword)) &&
+  distinctSharedRunsMin(query, memory, poolTexts, 2).some((run) => {
+    const chars = Array.from(run);
+    return chars.length === 2 && chars.every((c) => isContentChar(c));
+  });
 /**
  * a reason question about a past act (「旅行をやめたのは、雨のせいだったのかな？」): a weak record counts only through a distinct run inside the act asked
  * about (the subject) that has a kanji / katakana / letter / digit (「未来がないと言った理由は？」 keeps 「…未来がないと話した」; 「やめた」 alone does not
@@ -191,14 +216,28 @@ function entityScore(): number {
   return 0;
 }
 
+/** 内容を持つbigram（少なくとも一方が漢字・カタカナ・英数字）の共有数。ひらがなだけの機能語bigramは数えない（TEXT_RELIEF_* 参照）。 */
+function sharedContentBigrams(a: string, b: string): number {
+  const setA = toBigrams(a);
+  const setB = toBigrams(b);
+  let shared = 0;
+  for (const gram of setA) {
+    if (!setB.has(gram)) continue;
+    if (Array.from(gram).some((c) => isContentChar(c))) shared += 1;
+  }
+  return shared;
+}
+
 /** 通常の関連度スコア（キーワード一致＋bigram重なり）。既存のretrieveRelevantMemoriesと
- * クリエイト専用のretrieveCreativeMemoriesの両方から使う、挙動を変えない共通処理。
+ * クリエイト専用のretrieveCreativeMemoriesの両方から使う共通処理。
  * capture.ts（別Conversationからの類似Memory候補探し）からも読み取り専用で再利用する。
- * ロジック自体はここでは変更しない。 */
+ * テキスト成分は、重なり率と絶対量の下限救済（TEXT_RELIEF_*）のうち大きい方を使う。 */
 export function scoreMemory(memory: MemoryObject, trimmed: string): number {
   const keywordHits = memory.keywords.filter((keyword) => keyword && trimmed.includes(keyword)).length;
-  const textOverlap = bigramOverlap(trimmed, `${memory.summary} ${memory.content}`);
-  return keywordHits * KEYWORD_WEIGHT + textOverlap * TEXT_WEIGHT + entityScore();
+  const memoryText = `${memory.summary} ${memory.content}`;
+  const textOverlap = bigramOverlap(trimmed, memoryText);
+  const relief = TEXT_RELIEF_MAX_RATIO * Math.min(sharedContentBigrams(trimmed, memoryText) / TEXT_RELIEF_FULL_COUNT, 1);
+  return keywordHits * KEYWORD_WEIGHT + TEXT_WEIGHT * Math.max(textOverlap, relief) + entityScore();
 }
 
 /**
@@ -344,6 +383,7 @@ export function applyRelativeStrengthFilter(
  * （調査ラウンドで実データから確認済み：1位は常に無条件採用される設計のため）。
  * このセクションは、既存のscoreMemory()自体は一切変更せず、その計算結果を
  * 「使う前に補正する」薄いレイヤーとして追加する：
+ * （後の修正 T2 で scoreMemory のテキスト成分には希釈の下限救済が入った。このセクションの補正レイヤー自体は、従来どおり scoreMemory を読み取り専用で使う。）
  *
  *   conversationScore = scoreMemory()の値
  *                        - genericKeywordPenalty（コーパス内で頻出する一般的なkeywordの
@@ -505,12 +545,6 @@ export interface ConversationPersonFocus {
 }
 
 /** 表記ゆれを吸収した人物名のkey：NFKC・空白除去・末尾の敬称（さん/ちゃん/くん/様/氏）を外す（外した残りが2文字以上のときだけ）。 */
-function personNameKey(name: string): string {
-  const base = name.normalize("NFKC").replace(/\s+/g, "").trim();
-  const stripped = base.replace(/(さん|ちゃん|くん|君|様|氏)$/, "");
-  return Array.from(stripped).length >= 2 ? stripped : base;
-}
-
 /** 既知の人物名（既存MemoryのpersonMentions由来）。続柄・1文字の呼び方は引き継ぎ対象から外す。 */
 function carriablePersonNames(pool: MemoryObject[]): string[] {
   const names = new Set<string>();
@@ -609,7 +643,7 @@ export interface ConversationCandidateScore {
 
 /**
  * poolの各Memoryについて、Conversation Retrieval用の補正後スコアと内訳を計算する。
- * scoreMemory()は変更せず読み取り専用で呼ぶだけ。ConversationDebugからも
+ * scoreMemory()はこの関数からは変更せず、読み取り専用で呼ぶだけ。ConversationDebugからも
  * 同じ関数を再利用し、実際の選定ロジックとログの内訳を常に一致させる。
  */
 export function scoreConversationCandidates(
@@ -681,9 +715,12 @@ export function selectConversationDirectMatches(
   const personFocus = deriveConversationPersonFocus(recentUserTurnsTexts, pool);
   const allScored = scoreConversationCandidates(pool, trimmed, anchors, keywordFrequency, personFocus, recall, purpose);
 
-  const aboveFloor = allScored.filter((entry) => entry.conversationScore >= CONVERSATION_MIN_SCORE);
+  // キーワード一致があり、発言と記録に珍しい2文字の内容語を共有する記録は、一般語の減点で最低点を割り込んでも候補に残す（修正 T2 の救済）
+  const poolTexts = pool.map((memory) => `${memory.summary} ${memory.content}`.replace(/\s+/g, ""));
+  const rescuedByShortRun = (entry: ConversationCandidateScore) => hasKeywordBackedShortRun(trimmed, entry.memory, poolTexts);
+  const aboveFloor = allScored.filter((entry) => entry.conversationScore >= CONVERSATION_MIN_SCORE || rescuedByShortRun(entry));
   const droppedByFloor = allScored
-    .filter((entry) => entry.conversationScore > 0 && entry.conversationScore < CONVERSATION_MIN_SCORE)
+    .filter((entry) => entry.conversationScore > 0 && entry.conversationScore < CONVERSATION_MIN_SCORE && !rescuedByShortRun(entry))
     .sort((a, b) => b.conversationScore - a.conversationScore);
 
   // 同点なら、質問の目的で後ろに回した記録を後に（目的が無ければdemotedは常にfalse＝従来どおり）
@@ -758,12 +795,18 @@ function isNameOccurrence(text: string, index: number, key: string): boolean {
 export function personKeysInText(text: string, keys: string[]): string[] {
   let rest = nfkcCompact(text);
   const found: string[] = [];
-  for (const key of [...keys].sort((a, b) => Array.from(b).length - Array.from(a).length)) {
+  // 照合候補（元のキー＋「お／御」を外した形。personKey.ts）: 候補の長い順に照合し、一致したら元のキーを返す。
+  // 保存名・同一性は変えず、表示・帰属は常に元のキー（保存名）で行う。衝突する候補は personMatchKeys が作らない。
+  const matchKeys = personMatchKeys(keys);
+  const candidates: { candidate: string; key: string }[] = [];
+  for (const key of keys) for (const candidate of matchKeys.get(key) ?? [key]) candidates.push({ candidate, key });
+  candidates.sort((a, b) => Array.from(b.candidate).length - Array.from(a.candidate).length);
+  for (const { candidate, key } of candidates) {
     let named = false;
-    for (let index = rest.indexOf(key); index !== -1; index = rest.indexOf(key, index + key.length)) if (isNameOccurrence(rest, index, key)) named = true;
-    if (named) found.push(key);
+    for (let index = rest.indexOf(candidate); index !== -1; index = rest.indexOf(candidate, index + candidate.length)) if (isNameOccurrence(rest, index, candidate)) named = true;
+    if (named && !found.includes(key)) found.push(key);
     // 長い名前の中の短い名前を拾わないよう、名前として読めなくても長い順に伏せる
-    rest = rest.split(key).join("\u25A0".repeat(key.length));
+    rest = rest.split(candidate).join("\u25A0".repeat(candidate.length));
   }
   return found;
 }
@@ -1699,8 +1742,9 @@ export async function retrieveRelevantMemoriesImpl(
     })
     // スコア0（関連なし）は返さない。無理に件数を埋めない（MEMORY_ENGINE.md 7.4）。
     .filter((entry) => entry.score > 0)
-    // 会話の画面だけ：キーワード・話題・人物のどれにも一致しない最低点未満の弱い記録は、珍しい続いた文字列を共有するときだけ（hasDistinctSharedRun）
-    .filter((entry) => !weakGate || entry.score >= CONVERSATION_MIN_SCORE || entry.onTopic || entry.reasonAnswer || namesPerson(entry.memory) || hasDistinctSharedRun(trimmed, entry.memory, poolTexts))
+    // 会話の画面だけ：キーワード・話題・人物のどれにも一致しない最低点未満の弱い記録は、珍しい続いた文字列を共有するときだけ（hasDistinctSharedRun）。
+    // キーワード一致がある記録は、珍しい2文字の内容語の共有でも残す（hasKeywordBackedShortRun、修正 T2）
+    .filter((entry) => !weakGate || entry.score >= CONVERSATION_MIN_SCORE || entry.onTopic || entry.reasonAnswer || namesPerson(entry.memory) || hasDistinctSharedRun(trimmed, entry.memory, poolTexts) || hasKeywordBackedShortRun(trimmed, entry.memory, poolTexts))
     // 段階2：別の人物だけの記録は候補に入れない（人物が特定できたときだけ）
     .filter((entry) => !personRes || !otherOnly(entry.memory))
     // P4：深い過去の除外（ゲートが閉じているときだけ。除外した記録は診断に残す）
@@ -1716,7 +1760,7 @@ export async function retrieveRelevantMemoriesImpl(
   // （hasSubjectRun。「旅行をやめた」に「転職をやめた」は入れない）。本人の理由・訂正（reasonAnswer）は最低点＋1キーワード分あるので残る
   const reasonOnly = !topic && !purpose?.purpose && purpose?.reasonAsked === true && Boolean(purpose.reasonSubject);
   const ranked = (topic || purpose?.purpose || reasonOnly
-    ? candidates.filter((entry) => entry.onTopic || entry.score >= CONVERSATION_MIN_SCORE || (reasonOnly && (namesPerson(entry.memory) || hasSubjectRun(entry.memory, poolTexts, purpose!.reasonSubject!))))
+    ? candidates.filter((entry) => entry.onTopic || entry.score >= CONVERSATION_MIN_SCORE || (!reasonOnly && weakGate && hasKeywordBackedShortRun(trimmed, entry.memory, poolTexts)) || (reasonOnly && (namesPerson(entry.memory) || hasSubjectRun(entry.memory, poolTexts, purpose!.reasonSubject!))))
     : candidates)
     .sort((a, b) => b.score - a.score || Number(a.demoted) - Number(b.demoted))
     .map(({ memory, score, reasonAnswer }) => ({ memory, score, reasonAnswer }));
