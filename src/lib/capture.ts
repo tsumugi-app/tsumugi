@@ -38,6 +38,7 @@ import { detectMemoryCorrections } from "./correction";
 import { turnsForAi } from "./aiReplyOutcome";
 import { trustedStatedAt } from "./captureEvidence";
 import { buildEvidenceSelectionRecords, fingerprintMapFor, mergeEvidenceSelection, sanitizeStoredEvidencePositions, validateServerEvidenceIndexes } from "./evidenceSelection";
+import { headWindowText, validateServerEvidenceExcerpts, VERBATIM_COPY_MAX_CHARS, type EvidenceExcerpt } from "./evidenceExcerpt";
 
 const AI_PROVIDER = "gemini";
 
@@ -130,6 +131,13 @@ interface ExtractedMemory {
    */
   evidenceIndexes?: unknown;
   /**
+   * 根拠保存 第2段階ステップA（意味の核の引用）。/api/captureが検証済みindexごとに、
+   * 意味の核を含む区間（出典発言内のstart/endとその文字列）をadditiveに返す。
+   * ここでは手元の原文とのslice一致を再検証し、一致したものだけを保存quoteとして使う。
+   * 無い応答（古いサーバ・モック）では先頭窓の従来どおり。
+   */
+  evidenceExcerpts?: unknown;
+  /**
    * Temporal Phase 1B。/api/captureが、検証済みevidenceのuser turnのtimestampから決めた「ユーザーがその情報を述べた時刻」。
    * ここでは再計算せず、validなUTC ISOで実際のuser turnのtimestampと一致する場合だけ採用する（`trustedStatedAt`）。
    */
@@ -160,9 +168,14 @@ export interface CaptureOutcome {
   partialDrop: boolean;
 }
 
-/** 根拠quoteの保存上限（保存サイズの抑制のみ。検証は件数によらず全件行う）。 */
+/**
+ * 根拠quoteの保存上限（保存サイズの抑制のみ。検証は件数によらず全件行う）。
+ * 文字数の数え方はコードポイント単位で、訂正側（correction.ts）と共有定数
+ * （VERBATIM_COPY_MAX_CHARS）に統一する（根拠保存ステップC。従来はCapture側だけ
+ * UTF-16のsliceで数えていた）。これは複製の上限であり、情報の上限ではない。
+ */
 const EVIDENCE_QUOTES_STORE_MAX = 12;
-const EVIDENCE_QUOTE_STORE_MAX_CHARS = 200;
+const EVIDENCE_QUOTE_STORE_MAX_CHARS = VERBATIM_COPY_MAX_CHARS;
 
 /**
  * 別Conversationからの類似Memory候補の件数上限。retrieval.tsのDEFAULT_LIMIT
@@ -677,16 +690,15 @@ async function captureConversationImpl(
     return validateServerEvidenceIndexes(item.evidenceIndexes, userTurnsEvidence.length);
   }
 
-  function buildEvidenceQuotesFor(item: ExtractedMemory, validatedIndexes: number[] | undefined): { quotes: string[]; quoteIndexes: (number | undefined)[] } {
-    if (!Array.isArray(item.evidenceQuotes)) return { quotes: [], quoteIndexes: [] };
+  function buildEvidenceQuotesFor(item: ExtractedMemory, validatedIndexes: number[] | undefined, excerpts: Map<number, EvidenceExcerpt>): { quotes: string[]; quoteIndexes: (number | undefined)[]; quoteSpans: ({ start: number; end: number } | undefined)[] } {
+    if (!Array.isArray(item.evidenceQuotes)) return { quotes: [], quoteIndexes: [], quoteSpans: [] };
     const out: string[] = [];
     const quoteIndexes: (number | undefined)[] = [];
+    const quoteSpans: ({ start: number; end: number } | undefined)[] = [];
     const usedIndexes = new Set<number>();
     for (const raw of item.evidenceQuotes) {
       if (typeof raw !== "string") continue;
       if (!originalUserMessages.has(raw)) continue;
-      const stored = raw.slice(0, EVIDENCE_QUOTE_STORE_MAX_CHARS);
-      if (out.includes(stored)) continue;
       // 位置情報用：この quote の出典発言を、検証済み index の中から未使用のものを順に割り当てる。
       // 割り当てられない quote が1件でもあれば、位置情報は全体として付けない（部分対応は保存しない）。
       let paired: number | undefined;
@@ -695,13 +707,19 @@ async function captureConversationImpl(
           if (usedIndexes.has(ix)) continue;
           if (userTurnsEvidence[ix]?.content === raw) { paired = ix; break; }
         }
-        if (paired !== undefined) usedIndexes.add(paired);
       }
+      // 根拠保存ステップA：出典発言に再検証済みエクサープトがあれば、その区間を保存 quote に
+      // する（意味の核を含む逐語）。無ければ先頭窓（コードポイント単位。ステップC）。
+      const excerpt = paired !== undefined ? excerpts.get(paired) : undefined;
+      const stored = excerpt ? excerpt.text : headWindowText(raw, EVIDENCE_QUOTE_STORE_MAX_CHARS);
+      if (out.includes(stored)) continue;
+      if (paired !== undefined) usedIndexes.add(paired);
       out.push(stored);
       quoteIndexes.push(paired);
+      quoteSpans.push(excerpt ? { start: excerpt.start, end: excerpt.end } : undefined);
       if (out.length >= EVIDENCE_QUOTES_STORE_MAX) break;
     }
-    return { quotes: out, quoteIndexes };
+    return { quotes: out, quoteIndexes, quoteSpans };
   }
 
   // 選択レコード：検証済み index のうち、サーバが返した quote（全文）と整合するものだけを材料にする。
@@ -714,29 +732,44 @@ async function captureConversationImpl(
   }
 
   // 位置情報：全 quote に出典 index と quote 自身のフィンガープリントが揃う場合だけ作る。
-  // 第1段階では切り出しは従来どおり先頭窓のため start は常に 0、end は保存文字列の長さ（UTF-16）。
-  function buildPositionsFor(quotes: string[], quoteIndexes: (number | undefined)[]): EvidenceQuotePosition[] | undefined {
+  // エクサープトの quote は出典発言内の実際の区間（start/end）を指し、先頭窓の quote は
+  // 従来どおり start=0、end は保存文字列の長さ（UTF-16）。
+  function buildPositionsFor(quotes: string[], quoteIndexes: (number | undefined)[], quoteSpans: ({ start: number; end: number } | undefined)[]): EvidenceQuotePosition[] | undefined {
     if (quotes.length === 0 || quoteIndexes.length !== quotes.length) return undefined;
     const out: EvidenceQuotePosition[] = [];
     for (let i = 0; i < quotes.length; i++) {
       const ix = quoteIndexes[i];
       const fingerprint = evidenceFingerprints.get(quotes[i]);
       if (ix === undefined || fingerprint === undefined) return undefined;
-      out.push({ index: ix, start: 0, end: quotes[i].length, fingerprint });
+      const span = quoteSpans[i];
+      out.push({ index: ix, start: span?.start ?? 0, end: span?.end ?? quotes[i].length, fingerprint });
     }
     return out;
   }
 
+  // 根拠保存ステップA：サーバが返したエクサープトを、手元の原文との slice 照合で再検証する
+  // （項目単位の fail-soft。照合できない項目の発言は先頭窓になる。Capture 自体は落とさない）。
+  const userMessageTexts = userTurnsEvidence.map((turn) => turn.content);
+  const validatedExcerptsByItem = extracted.map((item) => validateServerEvidenceExcerpts(item.evidenceExcerpts, userMessageTexts));
+
   // 根拠保存 第1段階：出典発言（全文と、先頭窓の保存文字列）と保存 quote のフィンガープリントを
   // 先に計算する。`crypto.subtle` が使えない環境では空になり、選択レコード・位置情報は付かない
   // （不完全なレコードは作らない。quote の保存・Capture の成否には影響しない）。
+  // ステップA以降は、エクサープトの文字列と、UPDATE で統合される既存 quote の文字列も対象に
+  // 加える（位置情報の対応付けは quote 自身のフィンガープリント一致が条件のため）。
   const evidenceFingerprintTexts: string[] = [];
   for (const turn of userTurnsEvidence) {
-    evidenceFingerprintTexts.push(turn.content, turn.content.slice(0, EVIDENCE_QUOTE_STORE_MAX_CHARS));
+    evidenceFingerprintTexts.push(turn.content, headWindowText(turn.content, EVIDENCE_QUOTE_STORE_MAX_CHARS));
+  }
+  for (const excerpts of validatedExcerptsByItem) {
+    for (const excerpt of excerpts.values()) evidenceFingerprintTexts.push(excerpt.text);
+  }
+  for (const memory of updatableById.values()) {
+    for (const q of memory.evidenceQuotes ?? []) if (typeof q === "string") evidenceFingerprintTexts.push(q);
   }
   const evidenceFingerprints = await fingerprintMapFor(evidenceFingerprintTexts);
 
-  const memoryObjects: MemoryObject[] = extracted.map((item) => {
+  const memoryObjects: MemoryObject[] = extracted.map((item, itemIndex) => {
     // UPDATE対象は、このConversation自身のMemoryだけ（上のupdatableById参照）。別Conversation由来の
     // 候補のidが返ってきても一致しない＝undefined＝新規Memoryとして保存される（コード側の保証。
     // LLMの指示違反があっても、過去のConversationのMemoryは書き換えられない）。
@@ -762,9 +795,9 @@ async function captureConversationImpl(
     const newPersonMentions = buildPersonMentionsFor(item);
     const newTopicEvents = buildTopicEventsFor(item, resolvedTopicId);
     const validatedIndexes = validatedIndexesFor(item);
-    const { quotes: newEvidenceQuotes, quoteIndexes: newQuoteIndexes } = buildEvidenceQuotesFor(item, validatedIndexes);
+    const { quotes: newEvidenceQuotes, quoteIndexes: newQuoteIndexes, quoteSpans: newQuoteSpans } = buildEvidenceQuotesFor(item, validatedIndexes, validatedExcerptsByItem[itemIndex]);
     const newEvidenceSelection = buildEvidenceSelectionFor(item, validatedIndexes);
-    const newEvidencePositions = buildPositionsFor(newEvidenceQuotes, newQuoteIndexes);
+    const newEvidencePositions = buildPositionsFor(newEvidenceQuotes, newQuoteIndexes, newQuoteSpans);
 
     if (existing) {
       // 根拠quote：追加のみ。既存のquoteは残したまま、新しいquoteを重複排除して足す（上限内）。

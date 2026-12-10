@@ -278,6 +278,8 @@ export interface EvidenceSelectionRecord {
  * 複製かを併記する情報。`evidenceQuotes` と同じ順序で対応する。フィンガープリントが合わない
  * 併記情報は無効として捨て、quote 自体は従来の文字列として有効に保つ（fail-soft）。
  * 第1段階では切り出しは常に従来どおり先頭窓のため `start` は 0 になる。
+ * 第2段階ステップA（意味の核の引用）以降、quote がエクサープトの場合は `start`／`end` が
+ * 出典発言内の実際の区間を指す（先頭窓の quote は従来どおり `start` は 0）。
  */
 export interface EvidenceQuotePosition {
   /** 出典発言の index（`EvidenceSelectionRecord.index` と同じ空間）。 */

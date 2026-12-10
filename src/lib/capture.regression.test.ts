@@ -1518,3 +1518,149 @@ test("選択レコード: 取り除かれたレコードは、後のUPDATEの和
   assert.deepEqual((merged.evidenceSelection as { index: number }[]).map((r) => r.index), [0], "取り除かれた選択は、今回の選択に含まれない限り戻らない");
   assert.deepEqual(merged.evidenceQuotes, [SEL_USER[0]]);
 });
+
+// ---- 根拠保存 第2段階ステップA/C：意味の核の引用・数え方の統一（2026-12-10 承認） ----
+// F11（Capture Luna 実測）と同じ形状：意味の核（否定・理由）が200字より後ろにある発言。
+const AC_U1 = "今日は午前中に歯医者に行って、午後は買い物をして、それから銀行で住所変更の手続きをしてきた。歯医者では奥歯の詰め物が取れかけていると言われて、来週もう一度行くことになった。買い物では頼まれていた洗剤と、切らしていた醤油と味噌を買った。銀行では手続きに思ったより時間がかかって、窓口で40分くらい待たされた。帰りに駅前の本屋に寄って、予約していた本を受け取ってきた。そんな一日だったんだけど、一つだけ言っておきたいことがある。誤解しないでほしいんだけど、部長が嫌いなわけじゃないんだ。評価の付け方に納得がいかないだけで、部長本人への不満じゃない。";
+const AC_U2 = "週末の同窓会の幹事を頼まれたんだけど、結局断ってしまった。幹事を頼んできたのは高校時代の友人で、卒業以来ずっと年賀状のやり取りだけは続いていた人だ。同窓会自体は3年に一度くらいのペースで開かれていて、前回は仕事で行けなかった。会場は昔よく通った駅前の店になるらしいと聞いているし、懐かしい顔ぶれにも会いたい気持ちはある。当日の進行や会費の集め方など、幹事の仕事は思ったより多いとも聞いた。みんなには申し訳なかったけど、断った理由はお金がもったいないからじゃないんだ。来月から母の介護が始まるから、週末は実家に通うことになっていて、幹事の仕事まで引き受ける余裕がないんだ。";
+const AC_TURNS = [
+  { role: "user", content: AC_U1 },
+  { role: "assistant", content: "そうだったんですね。" },
+];
+const AC_EXCERPT1 = "誤解しないでほしいんだけど、部長が嫌いなわけじゃないんだ。評価の付け方に納得がいかないだけで、部長本人への不満じゃない。";
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+test("根拠A: 文範囲ヒントがあると、意味の核を含む区間が保存 quote になり、位置情報が実区間を指す", async () => {
+  const rec = await runCapture(AC_TURNS, [{
+    ...BASE, topicDecision: "newTopic", summary: "部長本人への不満ではなく、評価の付け方に納得していない",
+    content: "部長が嫌いなわけではなく、評価の付け方に納得がいかない。部長本人への不満ではない。",
+    keywords: ["部長", "評価"], evidenceUserMessageIndexes: [0],
+    evidenceSentenceRanges: [{ index: 0, from: 6, to: 7 }],
+  }]);
+  const m = rec.out.memoryObjects[0];
+  assert.deepEqual(m.evidenceQuotes, [AC_EXCERPT1], "ヒントの区間がそのまま保存される");
+  const pos = m.evidencePositions as { index: number; start: number; end: number; fingerprint: string }[];
+  assert.equal(pos.length, 1);
+  assert.ok(pos[0].start > 200, "先頭窓では届かない位置から始まる");
+  assert.equal(AC_U1.slice(pos[0].start, pos[0].end), AC_EXCERPT1, "位置情報が原文の実区間を指す");
+  assert.equal(pos[0].fingerprint, await sha16(AC_EXCERPT1), "フィンガープリントは quote 自身のもの");
+  const selection = m.evidenceSelection as { index: number; sourceChars: number }[];
+  assert.equal(selection.length, 1, "選択レコードは第1段階のまま付く");
+  assert.equal(selection[0].sourceChars, Array.from(AC_U1).length, "sourceChars は発言全体のコードポイント数");
+});
+
+test("根拠A: ヒントが無くても、意味の核を含む窓が選ばれ、先頭窓の喪失が起きない", async () => {
+  const rec = await runCapture(AC_TURNS, [{
+    ...BASE, topicDecision: "newTopic", summary: "部長本人への不満ではなく、評価の付け方に納得していない",
+    content: "部長が嫌いなわけではなく、評価の付け方に納得がいかない。部長本人への不満ではない。",
+    keywords: ["部長", "評価"], evidenceUserMessageIndexes: [0],
+  }]);
+  const m = rec.out.memoryObjects[0];
+  const quote = (m.evidenceQuotes as string[])[0];
+  assert.ok(quote.includes("部長が嫌いなわけじゃないんだ"), "否定文が保存される");
+  assert.ok(quote.includes("部長本人への不満じゃない"), "否定の対象を含む文が保存される");
+  assert.ok(AC_U1.includes(quote), "保存 quote は原文の連続部分文字列");
+  assert.ok(!quote.startsWith("今日は午前中"), "先頭窓ではない");
+});
+
+test("根拠A: 壊れたヒントは候補を落とさず、ヒント無しと同じ結果になる", async () => {
+  const mem = {
+    ...BASE, topicDecision: "newTopic", summary: "部長本人への不満ではなく、評価の付け方に納得していない",
+    content: "部長が嫌いなわけではなく、評価の付け方に納得がいかない。部長本人への不満ではない。",
+    keywords: ["部長", "評価"], evidenceUserMessageIndexes: [0],
+  };
+  const broken = await runCapture(AC_TURNS, [{ ...mem, evidenceSentenceRanges: [{ index: 0, from: 99, to: 100 }] }]);
+  const noHint = await runCapture(AC_TURNS, [mem]);
+  assert.equal(broken.out.memoryObjects.length, 1, "候補は落とされない");
+  assert.deepEqual(broken.out.memoryObjects[0].evidenceQuotes, noHint.out.memoryObjects[0].evidenceQuotes, "ヒント無しと同一の quote");
+});
+
+test("根拠C: サロゲートペア境界でも保存 quote は200コードポイントで割れない", async () => {
+  const utterance = "あ".repeat(199) + "𐮷" + "い".repeat(30) + "。";
+  const rec = await runCapture([
+    { role: "user", content: utterance },
+    { role: "assistant", content: "はい。" },
+  ], [{
+    ...BASE, topicDecision: "newTopic", summary: "文字の確認をした", content: "文字の確認をした。",
+    keywords: ["確認"], evidenceUserMessageIndexes: [0],
+  }]);
+  const quote = (rec.out.memoryObjects[0].evidenceQuotes as string[])[0];
+  assert.equal(Array.from(quote).length, 200, "200コードポイント");
+  assert.ok(!LONE_SURROGATE_RE.test(quote), "サロゲートペアを割らない");
+  assert.ok(quote.endsWith("𐮷"), "ペアは丸ごと入る（旧来のUTF-16 sliceでは割れていた）");
+});
+
+test("根拠A: UPDATE でエクサープト quote が統合されても、位置情報と quote の対応が保たれる", async () => {
+  const turns = [
+    { role: "user", content: AC_U1 },
+    { role: "assistant", content: "そうだったんですね。" },
+    { role: "user", content: AC_U2 },
+    { role: "assistant", content: "なるほど。" },
+  ];
+  const first = await runCapture(turns, [{
+    ...BASE, topicDecision: "newTopic", summary: "部長本人への不満ではない",
+    content: "部長が嫌いなわけではなく、評価の付け方に納得がいかない。",
+    keywords: ["部長", "評価"], evidenceUserMessageIndexes: [0],
+    evidenceSentenceRanges: [{ index: 0, from: 6, to: 7 }],
+  }]);
+  const own = first.out.memoryObjects[0];
+  const upd = await runCapture(turns, [{
+    ...BASE, topicDecision: "newTopic", existingMemoryId: own.id, summary: "幹事を断った理由は介護",
+    content: "同窓会の幹事を断った。理由はお金がもったいないからではなく、来月から母の介護が始まるため。",
+    keywords: ["同窓会", "介護"], evidenceUserMessageIndexes: [1],
+    evidenceSentenceRanges: [{ index: 1, from: 5, to: 6 }],
+  }], { existing: [own], allMemories: [own] });
+  const merged = upd.out.memoryObjects[0];
+  const quotes = merged.evidenceQuotes as string[];
+  assert.equal(quotes.length, 2, "既存 quote が先、新規 quote が後");
+  assert.equal(quotes[0], AC_EXCERPT1);
+  assert.ok(quotes[1].includes("来月から母の介護が始まるから"), "理由の対象を含む新規エクサープト");
+  const positions = merged.evidencePositions as { index: number; start: number; end: number; fingerprint: string }[];
+  assert.equal(positions.length, 2, "統合後も全 quote に対応する位置情報が残る");
+  for (let i = 0; i < positions.length; i++) {
+    const p = positions[i];
+    assert.equal(p.fingerprint, await sha16(quotes[i]), `位置情報${i}のフィンガープリントが quote と一致`);
+    assert.equal(p.end - p.start, quotes[i].length, `位置情報${i}の長さが quote と一致`);
+  }
+  assert.ok(positions[0].start > 200, "既存エクサープトの実区間が UPDATE 後も保たれる");
+  assert.equal(positions[1].index, 1);
+});
+
+test("根拠A: 200字より後ろの訂正文がエクサープト経由で保存され、訂正検知が届く", async () => {
+  const reasonTarget = {
+    ...pastMemory({
+      id: "01TARGETREASON0000000000C", conversationId: "CONV-AC-A",
+      content: "転職はやめた。給料が下がるから", summary: "転職はやめることにした。理由は給料が下がるからだと話した。",
+      keywords: ["転職", "給料"],
+    }),
+    evidenceQuotes: ["転職はやめた。理由は給料が下がるからだ"], statedAt: "2026-09-21T16:42:43.000Z",
+  };
+  const filler = [
+    "今日の午前中は会議が二つ続いて、資料の修正に追われていた。",
+    "昼休みは同僚と近くの店で定食を食べて、午後の打ち合わせの段取りを話した。",
+    "午後は新しい企画書のたたき台を作って、上司に一度見てもらった。",
+    "そのあと取引先からの問い合わせに対応して、見積書を送り直した。",
+    "夕方になってから、来週の出張の手配と宿の確認をした。",
+    "帰り道では週末の買い物リストを考えながら電車に乗っていた。",
+    "夕食のあとは洗濯物を畳んで、明日の準備を済ませた。",
+    "家に着いてから、転職のことを少し考えていた。",
+  ];
+  const correctionSentence = "給料って言ったけど、本当は今のチームを離れたくなかったからなんだ。";
+  const utterance = [...filler, correctionSentence].join("");
+  const rec = await runCapture([
+    { role: "user", content: utterance },
+    { role: "assistant", content: "そうだったんですね。" },
+  ], [{
+    ...BASE, topicDecision: "newTopic", summary: "転職をやめた理由を言い直した",
+    content: "転職をやめた理由は、給料ではなく今のチームを離れたくなかったからだ。",
+    keywords: ["転職", "チーム"], evidenceUserMessageIndexes: [0],
+    evidenceSentenceRanges: [{ index: 0, from: 8, to: 8 }],
+  }], { allMemories: [reasonTarget] });
+  const created = rec.out.memoryObjects[0];
+  assert.deepEqual(created.evidenceQuotes, [correctionSentence], "訂正文だけがエクサープトとして保存される");
+  const positions = created.evidencePositions as { start: number }[];
+  assert.ok(positions[0].start > 200, "訂正文は先頭窓の外にある");
+  const corrections = created.corrections as { targetMemoryId: string }[] | undefined;
+  assert.equal(corrections?.length, 1, "訂正リンクが付く（先頭200字しか無かった従来は届かなかった）");
+  assert.equal(corrections?.[0].targetMemoryId, reasonTarget.id);
+});
