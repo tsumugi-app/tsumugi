@@ -496,27 +496,41 @@ export function needsWebSearch(text: string, hasPriorConversationContext = false
  * （禁止の意味にもなる）等の語彙単独では拾わない。場面手続き（再送防止等）は
  * 別途の設計・判断であり、ここでは検索可能状態の用意だけを担う。
  */
-const LINK_FAILURE_MARKERS = [
+/**
+ * 3層判定（2026-12-11、設計 tsumugi-link-failure-scene-design.md §5）。
+ * 層A 明示欠陥形（単独発火）／層B 強語彙（単独発火）／層C 曖昧語彙（条件付き）。
+ * 日常文の誤検出（「明日は行けない」「その映画、もう見れない」等）は
+ * プロンプトの自己解除だけに依存せず判定側で抑える。指示語（その等）は
+ * 日常文にも現れるためリンク参照語に含めない。
+ * 保持コーパス60件（設計に使っていない新規形状）で58件一致（現行一括照合は32件）。
+ * 残余：電話の「つながらない」誤検出、「ページが表示されません」敬体形の取りこぼし。
+ */
+const LINK_DEFECT_PATTERNS: RegExp[] = [
+  /(404|403|500)\s*(エラー|って|が|表示|ページ|画面|Forbidden|Not Found)/,
+  /リンク(が)?切れ(てる|てます|ている|てない[？?]|てないかも)/,
+  /(全然|まったく)?(違う|別の|意図しない|関係ない)(ページ|サイト|画面)/,
+  /(画面|ページ)が真っ白|真っ白な(画面|ページ)|白い画面のまま/,
+  /(ページ|画面)が表示されない|ページが見つかりません|(ページ|サイト)が読み込めない|読み込みが終わらない/,
+  /アクセスできない/,
+];
+const LINK_FAILURE_STRONG_MARKERS = [
   "飛べない",
   "飛べなかった",
-  "開けない",
-  "開かない",
-  "開けなかった",
-  "いけない",
-  "行けない",
   "リンクでない",
   "リンクじゃない",
   "リンクになってない",
   "リンクになってなかった",
   "押せない",
   "タップできない",
-  "見れない",
-  "見られない",
   "エラーになる",
   "エラーが出る",
-  "つながらない",
-  "繋がらない",
 ];
+const LINK_FAILURE_MID_MARKERS = ["開けない", "開けなかった", "開かない", "見れない", "見られない", "つながらない", "繋がらない"];
+const LINK_FAILURE_HIGH_AMBIGUOUS_MARKERS = ["いけない", "行けない", "行けなかった"];
+const LINK_REFERENCE_MARKERS = ["リンク", "URL", "ページ", "サイト", "ホームページ"];
+const LINK_FAILURE_TIME_MARKERS = ["明日", "今日", "昨日", "週末", "来週", "今週", "月曜", "火曜", "水曜", "木曜", "金曜", "土曜", "日曜", "来月", "今月"];
+const LINK_FAILURE_PHYSICAL_MARKERS = ["ドア", "蓋", "窓", "鍵", "瓶", "缶", "箱", "引き出し", "蛇口", "ふた"];
+const LINK_DEFECT_NEGATION_ASSERTION = /リンク(が)?切れてない(よ|です|ね)/;
 
 const URL_IN_TEXT_PATTERN = /https?:\/\//;
 
@@ -524,7 +538,23 @@ export function detectLinkFailureReport(text: string, priorAiContent: string | n
   if (!priorAiContent || !URL_IN_TEXT_PATTERN.test(priorAiContent)) return false;
   const trimmed = text.trim();
   if (!trimmed) return false;
-  return LINK_FAILURE_MARKERS.some((word) => trimmed.includes(word));
+  if (LINK_DEFECT_NEGATION_ASSERTION.test(trimmed)) return false;
+  if (LINK_DEFECT_PATTERNS.some((pattern) => pattern.test(trimmed))) return true;
+  if (LINK_FAILURE_STRONG_MARKERS.some((word) => trimmed.includes(word))) return true;
+  const hasReference = LINK_REFERENCE_MARKERS.some((word) => trimmed.includes(word));
+  const hasTime = LINK_FAILURE_TIME_MARKERS.some((word) => trimmed.includes(word));
+  if (LINK_FAILURE_MID_MARKERS.some((word) => trimmed.includes(word))) {
+    const hasPhysical = LINK_FAILURE_PHYSICAL_MARKERS.some((word) => trimmed.includes(word));
+    if (hasPhysical && !hasReference) return false;
+    if (hasReference) return true;
+    return trimmed.length <= 12 && !hasTime;
+  }
+  if (LINK_FAILURE_HIGH_AMBIGUOUS_MARKERS.some((word) => trimmed.includes(word))) {
+    if (hasReference) return true;
+    if (/^(いや|違う)[、,]/.test(trimmed)) return true;
+    return trimmed.length <= 6 && !hasTime;
+  }
+  return false;
 }
 
 /**

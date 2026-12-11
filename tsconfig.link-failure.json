@@ -1,0 +1,1 @@
+{"compilerOptions":{"incremental":false,"isolatedModules":false,"module":"commonjs","moduleResolution":"node","noEmit":false,"outDir":".test-out","plugins":[],"rootDir":"src"},"extends":"./tsconfig.json","files":["src/lib/linkFailureScene.test.ts","src/lib/linkFailureScene.ts","src/lib/needsWebSearch.ts"],"include":[]}

@@ -8,6 +8,7 @@ import type { TopicContinuityMemoryRef } from "@/lib/topicContinuity";
 import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from "@/lib/types";
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
+import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -267,7 +268,7 @@ const MEMORY_ANALYTICS_SHARED_BULLET = `
   再計算・変更しない。集計結果が存在するのに「全体は分からない」「一部のMemoryしか見えていないので
   ランキングできない」「正確な回数は分からない」と答えない`;
 
-function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false): string {
+function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false, linkFailureSceneSection = ""): string {
   return `
 あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
 普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
@@ -354,7 +355,7 @@ function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive 
 記録を継続するのは、現在のユーザー発言に「記録」「整理」「追加」「更
 新」「残して」など、記録を求める明示的な意図がある場合のみとする。
 
-${buildWebSearchSection(searchAvailable)}
+${buildWebSearchSection(searchAvailable)}${linkFailureSceneSection}
 
 **過去のAI発言と外部事実の区別。** AI自身の過去の発言だけを外部事実の根拠にしない
 （Evidence Boundary参照）。今回Web検索が有効なら、過去の発言に関わらず今回の検索結果を
@@ -1149,7 +1150,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
+  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null, buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded))}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /
