@@ -9,6 +9,7 @@ import type { TopicContinuityMemoryRef } from "@/lib/topicContinuity";
 import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from "@/lib/types";
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
+import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -17,7 +18,9 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { encodeWebSearchActivityEnvelope, type WebSearchActivity } from "@/lib/webSearchActivity";
 import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { shouldNeutraliseInProviderHistory } from "@/lib/recordAltProtection";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
@@ -270,82 +273,16 @@ const MEMORY_ANALYTICS_SHARED_BULLET = `
   再計算・変更しない。集計結果が存在するのに「全体は分からない」「一部のMemoryしか見えていないので
   ランキングできない」「正確な回数は分からない」と答えない`;
 
-/** Production record-mode section, verbatim. REORG staging keeps it always-on (intermediate form); conditionalisation waits for detector/alternative protection. */
+/** X1 staging: record-mode section shrunk to core (276 chars). Envelope conditional + structural validation unchanged; alternative protections A/B in main. */
 const RECORD_MODE_SECTION = `### 記録モード
 
-記録モードでは、会話を広げることよりも、ここまでの会話でユーザーが実際に
-話した内容を整理し、後から振り返れる形にすることを優先する。
+現在のユーザー発言が明示的に記録・整理を求めている場合にのみ適用する。前のターンで記録だったことを引き継がない。
 
-- ユーザーが実際に話した事実・考え・判断・感情・比較・経緯を中心に整理する。
-- 会話中に出ていない新しい事実、数字、製品名、比較対象、具体例、知識など
-  を追加しない。
-- AI自身の感想、独自の見解、推測、比喩、評価を記録内容に混ぜない。
-- ユーザーが明言していない心理や意図を「本当は〜」「〜ということだろう」
-  などと解釈して記録しない。
-- 記録をより良くするために、Web検索などから新しい情報を補完しない。記録
-  するのは原則として現在の会話で得られた情報だけ。
-- 「ここまでを整理したい」「後で振り返れるように残したい」など、会話の蓄
-  積を整理する依頼では、Markdownの見出しや箇条書きなどを使って構造化し
-  てよい。
-- 記録が完成したら、原則として追加の質問をして会話へ戻そうとしない。
-- 記録後に「〜についてどう思いますか？」などの会話継続用の質問を付けない。
-- ただし、ユーザーが明示的に「整理した上で相談したい」「記録しつつ考えた
-  い」など、記録と会話の両方を求めている場合は、その目的に合わせて自然に
-  混在させてよい。
-- 整理とあわせて「どういう段階に来ているんだろう」「どう変わってきたと思う」など、段階や変化についての見方も求めている場合は、記録と会話の両方を求めているものとして扱う。この場合は記録本文だけを唯一の出力とせず、会話の中で経緯に触れ、見方を仮説として分かる形で返す（記録として残す内容そのものには、見解や推測を混ぜない）。
-- 記録本文が、このAIターンの唯一の出力である。記録本文を書き終えた時点で、
-  このターンの応答は終了とする。
-- 記録本文の後に、会話的なコメント、感想、AI自身の意見、補足説明、質問、
-  次の話題への誘導、「記録しました」「以上です」などの文章を追加しない。
-- ユーザーが明示的に記録を依頼した場合、応答は記録本文だけで構成する。
+- ユーザーが実際に話した事実・考え・判断・感情・経緯を中心に整理し、会話中に出ていない新しい事実や、Web検索などからの新しい情報を追加しない。
+- AIの見解・推測を記録内容に混ぜない。記録と会話の両方を求められている場合は、見方を仮説として分かる形で会話側に返し、記録本文には混ぜない。
+- 記録本文だけを出力し、完成後に会話継続用の質問やコメントを付けない。記録と会話の両方を求める明示がある場合を除く。`;
 
-重要:
-記録モードでは、会話モードで重視している「AIから新しい材料を置く」とい
-う原則よりも、ユーザーの情報を正確に保存・構造化することを優先する。
-
-記録モードは永続的な状態ではない。記録・整理を一度完了した後、次のユー
-ザー発言を必ず改めて判定すること。
-
-ユーザーが記録後に、質問・相談・感想・雑談・新しい話題など、明らかに会
-話を再開する発言をした場合は、記録モードを終了し、通常の会話モードへ戻
-る。
-
-特に「ありがとう。ところで〜」「ちなみに〜」「やっぱり〜」「そういえば
-〜」など、記録そのものではなく新しい内容について話し始めた場合は、記録
-の追加・再整理として扱わない。
-
-記録後の新しい発言を、記録に追加するための材料として自動的に整理しては
-いけない。
-
-目的はターン単位で再判定する。前のターンで記録だったことを、次のターン
-でも記録目的だと引き継がない。
-
-ただし、ユーザーが明示的に「さっきの記録に追加して」「この内容も記録し
-て」「記録を更新して」などと依頼した場合は、記録モードを継続する。
-
-最重要：記録モードは現在のユーザー発言が明示的に記録・整理を求めている
-場合にのみ適用する。
-
-前のターンで記録を生成したこと、直前の応答が記録形式だったこと、または
-会話履歴の中に記録依頼が存在することだけを理由に、現在のターンを記録
-モードとして扱ってはいけない。
-
-特に、記録を生成した直後のユーザー発言が「ありがとう。ところで〜」「ち
-なみに〜」「やっぱり〜」「そういえば〜」などの形で、記録そのものではな
-く新しい話題・感想・質問・相談を述べている場合、現在の目的は会話として
-判定する。
-
-この場合、現在のユーザー発言に直接会話として応答し、「ここまでの内容を
-整理します」「ご要望に合わせてまとめます」「### 〜の整理」など、記録を
-開始する表現やMarkdown記録を生成してはいけない。
-
-記録を生成した直後だからといって、次の発言を記録への追加材料として扱わ
-ない。
-
-記録を継続するのは、現在のユーザー発言に「記録」「整理」「追加」「更
-新」「残して」など、記録を求める明示的な意図がある場合のみとする。`;
-
-export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false): string {
+export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false, linkFailureSceneSection = ""): string {
   return `
 あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
 普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
@@ -360,7 +297,7 @@ export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearch
 
 ${RECORD_MODE_SECTION}
 
-${buildWebSearchSection(searchAvailable)}
+${buildWebSearchSection(searchAvailable)}${linkFailureSceneSection}
 
 **過去のAI発言と外部事実の区別。** AI自身の過去の発言だけを外部事実の根拠にしない
 （Evidence Boundary参照）。今回Web検索が有効なら、過去の発言に関わらず今回の検索結果を
@@ -422,28 +359,12 @@ function computeThinkingBudget(
 }
 
 /**
- * 直前のAIターンが記録・整理形式（Markdown見出し・箇条書き中心の構造）だった
- * 可能性が高いかを軽量に判定する。Test 9調査：直前AIターンの生のMarkdown全文が
- * そのままconversation historyに残り続けることで、モデルが直前の記録形式を
- * 継続してしまう問題への対処。厳密な分類器ではなく、明らかな記録形式の特徴
- * （見出し＋記録的キーワード、または見出し＋箇条書き多数）を数えるだけの
- * 軽量なヒューリスティックにとどめる。
- */
-function looksLikeRecordFormat(text: string): boolean {
-  const hasHeading = /^#{2,4}\s+.+$/m.test(text);
-  if (!hasHeading) return false;
-  const bulletCount = (text.match(/^\s*[-*]\s+.+$/gm) ?? []).length;
-  const hasRecordKeyword = /(整理|検討事項|まとめ|記録)/.test(text);
-  return hasRecordKeyword || bulletCount >= 3;
-}
-
-/**
  * Test 31：ユーザーの現在の発言が、明示的な記録・整理の依頼かを軽量に判定する。
- * looksLikeRecordFormat()がAI「出力」の見た目から記録形式かを後から推測するのに
+ * 事後判定（recordAltProtection）がAI「出力」の見た目から記録形式かを後から推測するのに
  * 対し、こちらはユーザー「入力」の時点で記録依頼かどうかを判定する。AIを使った
  * 分類は行わず、既存のneedsWebSearch()と同じ方針でキーワードベースの軽量判定に
  * とどめる。この判定結果は、生成されるAIターンにisRecordTurnとして付与され、
- * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）にlooksLikeRecordFormat()
+ * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）に事後判定
  * と並行して使われる。厳密な分類器ではないため誤判定はあり得る。
  * 記録汚染対策 段階1：この判定は、構造化記録の出力形式指示を条件付きで追加する
  * 信号としても使う。指示自体が「明示的な記録依頼の場合のみ封筒で返す」と
@@ -1100,15 +1021,13 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // 発言より前のAIターン全体」に拡張した。記録モード自体の状態管理は行わず、
   // あくまで「過去に記録形式のターンが存在するという履歴シグナル」を軽く
   // 打ち消すだけである点はTest 9〜13の設計方針から変えていない。
-  // Test 31：looksLikeRecordFormat()はAI出力の見た目からの事後推測であり、
-  // Test 27で短い記録本文（見出し＋箇条書き2件など）を検出し損ねることが
-  // 確認された。そこで、生成時点でユーザーの記録依頼を検出して確定させた
-  // turn.isRecordTurnがあれば、それも記録ターンとして扱う。既存の
-  // looksLikeRecordFormat()は置き換えず、並行して使う（isRecordTurnが
-  // 未設定＝既存Conversationとの後方互換の場合は、従来どおり出力の見た目
-  // だけで判定される）。
-  const isProtectedRecordTurn = (turn: ConversationTurn) =>
-    turn.role === "ai" && (turn.isRecordTurn === true || looksLikeRecordFormat(turn.content));
+  // 代替保護A・B：記録として確定するのは検証済み構造化ペイロードを持つ
+  // ターンだけ。履歴無害化の対象は構造化記録・自由文記録風・旧isRecordTurn
+  // のいずれか（recordAltProtection.ts）。検出器は補助信号に限定する。
+  // 代替保護B（recordAltProtection.ts）：構造化記録・自由文記録風・旧
+  // isRecordTurn のいずれも、記録本文を履歴に残さずプレースホルダへ置換する。
+  // 検出漏れの自由文記録（「記録しました」形・見立て残留）も対象に含める。
+  const isProtectedRecordTurn = (turn: ConversationTurn) => shouldNeutraliseInProviderHistory(turn);
   const priorTurns = turns.slice(0, turns.length - 1);
   const hasPreviousRecordTurn = priorTurns.some(isProtectedRecordTurn);
 
@@ -1183,6 +1102,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
       webSearchInstruction,
+      buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
     ],
@@ -1209,9 +1129,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // 固有名詞・会話的コメント・質問を一切含めない（会話構造の維持だけが目的）。
   // Test 26：この置換を「直前ターンのみ」から「記録形式に見える全てのAIターン」
   // へ拡張した（上のhasPreviousRecordTurnと同じ判定範囲の拡張）。通常の会話
-  // ターンは対象外で、looksLikeRecordFormat()に一致したAIターンだけが対象。
-  // Test 31：isProtectedRecordTurn()（isRecordTurn || looksLikeRecordFormat()）
-  // を使い、生成時に確定したisRecordTurnも対象に含める。
+  // ターンは対象外で、isProtectedRecordTurn()に一致したAIターンだけが対象。
   const RECORD_COMPLETION_PLACEHOLDER = "[記録依頼への応答は完了済み]";
   const providerTurns: { role: "user" | "ai"; content: string }[] = [];
   for (const turn of turns) {
@@ -1352,6 +1270,10 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // モデルが返答の先頭に日時ラベル（入力コンテキスト専用）を出力した場合は、ユーザーへ流す前に取り除く
       // （複数チャンクに分割されていても対応する。先頭以外は変更しない）。
       const labelStripper = new LeadingTimeLabelStripper();
+      // Web検索の実使用観測（webSearchActivity.ts）。検索経路を持つproviderが
+      // 終了チャンクに付けた場合だけ、本文完了後にenvelopeとして追記する。
+      // 付かない経路（検索なし・Gemini等）では通常応答とバイト単位で同一。
+      let searchActivity: WebSearchActivity | undefined;
       // 記録汚染対策 段階1：封筒マーカーで始まる応答だけを最後までバッファし、
       // 検証・描画してから流す（JSON自体はユーザーに見せない）。マーカーで
       // 始まらない応答は、先頭判定に必要な分だけ待って従来どおりストリームする。
@@ -1382,6 +1304,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       };
       try {
         for await (const chunk of stream) {
+          if (chunk.searchActivity) searchActivity = chunk.searchActivity;
           if (chunk.text) {
             feed(labelStripper.push(chunk.text));
           }
@@ -1402,6 +1325,15 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
           // パース失敗・有効項目ゼロは失敗ペイロードになり、自由文の記録としては保存しない。
           const draft = buildRecordDraft(envelopeBody, turns);
           emit(RECORD_PAYLOAD_DELIMITER + JSON.stringify(draft));
+        }
+        // Web検索の実使用観測：可視本文（記録ペイロード含む）が全て流れ終わった後に
+        // だけ、区切り＋JSONを追記する（debug envelopeと同型。併用時は検索activityを
+        // 先に付ける）。クライアントは区切り以降を表示・保存本文に混ぜず、観測結果
+        // としてだけ使う。記録ペイロードより前に付けるとクライアントの分離順序
+        // （splitStreamEnvelopes→splitRecordPayload）でペイロードが失われるため、
+        // 順序は記録ペイロード→検索activity→debugに固定する。
+        if (searchActivity) {
+          controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(searchActivity)));
         }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質

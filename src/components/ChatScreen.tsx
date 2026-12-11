@@ -12,8 +12,11 @@ import { getJstTodayDateString } from "@/lib/jstDate";
 import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib/timeLabel";
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
-import { renderRecordDraft, splitRecordPayload, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
-import { RecordDraftDetails } from "@/components/RecordDraftDetails";
+import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
+import { recordDraftBodyMatches, renderRecordDraft, splitRecordPayload, withRecordBodyHash, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { RecordDraftDetails, RecordProvenanceMissingDetails } from "@/components/RecordDraftDetails";
+import { missingProvenanceNoteForTurn } from "@/lib/recordAltProtection";
+import { observeRecordDetectorShadow } from "@/lib/recordDetectorShadow";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -5212,6 +5215,8 @@ export default function ChatScreen() {
     const text = (overrideText ?? "").trim();
     // Vault境界の安全性：切替処理中・stale判定中は新規の送信を開始させない。
     if (!text || busy || sendInFlightRef.current || isVaultSwitchingRef.current || crossTabStale) return;
+    // 三値記録検出器の影観測（件数のみ・挙動不変。結果は使わない）
+    observeRecordDetectorShadow(text, { prior: latestConversationRef.current.turns.length > 0, prevRecord: latestConversationRef.current.turns[latestConversationRef.current.turns.length - 1]?.isRecordTurn === true });
     sendInFlightRef.current = true;
     const activePersona = overridePersona ?? persona;
     // Entry Type / Persona分離（2026-10-01）：overridePersonaと同じ理由
@@ -5302,8 +5307,12 @@ export default function ChatScreen() {
       // 過去の文脈（記憶の検索・直前の会話・話題・人物・経緯など）の組み立て。自動評価基盤 E1 で chatContextAssembly.ts へ切り出した（処理は同じ）
       // Profile 選択の説明（診断 ?debugLog=1 のときだけ組み立て側から受け取る。このターンの [D] 表示にだけ使う）
       let profileSelectionExplanation: ProfileFactExplanation[] | null = null;
+      // 再送（retry）でも組み立て入力は再送用turnsに揃える。配送ビュー（話題範囲・
+      // fail-closed の履歴除外）が再送経路で迂回され、拒否対象の過去文脈が
+      // 再配送されることがないようにする（段階2a）。
+      const assemblyTurns = retryTurns ?? updated.turns;
       const assembled = await assembleChatContext(
-        { text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5386,7 +5395,7 @@ export default function ChatScreen() {
       if (generationId) {
         try {
           // S-2：routeの検索可能状態決定（decideSearchState）を診断でも鏡映するため、直前AIターンを渡す
-          const sentTurns = turnsForAi(retryTurns ?? updated.turns);
+          const sentTurns = turnsForAi(assembled.deliveryTurns ?? assemblyTurns);
           const priorAiTurn = [...sentTurns.slice(0, Math.max(sentTurns.map((t) => t.role).lastIndexOf("user"), 0))].reverse().find((t) => t.role === "ai");
           contextBuilderReport = buildContextBuilderReport(
             { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: sentTurns.length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn, priorAiTurn: priorAiTurn ? { content: priorAiTurn.content, webSearchRequested: priorAiTurn.webSearchRequested } : null },
@@ -5408,7 +5417,8 @@ export default function ChatScreen() {
           persona: activePersona,
           // リアルタイム日記の会話だけ、専用の返し方（conversationVoice.ts）。通常の日記・会話は送らない（これまでと同じ指示）
           ...(updated.realtimeDiary ? { conversationVoiceMode: "realtime-diary" } : {}),
-          turns: turnsForAi(retryTurns ?? updated.turns),
+          // 話題範囲（段階2a）・fail-closed では、保存済み履歴ではなく配送ビューを送る
+          turns: turnsForAi(assembled.deliveryTurns ?? assemblyTurns),
           // 過去の文脈の部分（キーの順序・空のときに送らない規則は切り出す前と同じ。chatContextAssembly.ts）
           ...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),
         }),
@@ -5442,13 +5452,16 @@ export default function ChatScreen() {
           const { done, value } = await reader.read();
           if (done) break;
           full += decoder.decode(value, { stream: true });
-          // Conversation Debugger v1：generationIdを送った場合だけ、サーバーが応答末尾に
-          // 付け足すdebug envelope区切りを探し、表示にはその手前までしか使わない
-          // （通常ユーザーの表示は従来通りfullをそのまま使う＝区切りが見つかることが無い）。
+          // 応答末尾のenvelope（検索実使用の観測／debug）と記録ペイロードは表示に
+          // 混ぜない。検索activity envelopeは検索経路の応答にだけ付き、debug
+          // envelopeはgenerationIdを送った場合だけ付く。区切りの部分一致（チャンク
+          // 境界で割れた断片）も表示から保留する（streamEnvelopeStart）。
           // 記録汚染対策 段階1：構造化記録ペイロードの区切り以降も表示には使わない。
-          const delimiterIdx = generationId ? full.indexOf(DEBUG_ENVELOPE_DELIMITER) : -1;
+          // どれも無い通常応答では区切りが見つかることが無く、表示は従来通りfullを
+          // そのまま使う。
+          const envelopeIdx = streamEnvelopeStart(full, generationId ? DEBUG_ENVELOPE_DELIMITER : "", [RECORD_PAYLOAD_DELIMITER]);
           const recordDelimiterIdx = full.indexOf(RECORD_PAYLOAD_DELIMITER);
-          const displayEnd = [delimiterIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;
+          const displayEnd = [envelopeIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;
           const displayText = displayEnd === -1 ? full : full.slice(0, displayEnd);
           // サーバーが先頭の日時ラベル（入力専用）を取り除くが、念のためクライアントでも表示前に防御する。
           shownText = stripLeadingTimeLabelsForDisplay(displayText);
@@ -5463,20 +5476,22 @@ export default function ChatScreen() {
         full = shownText;
       }
 
-      // Conversation Debugger v1：最終的なfullから、可視本文とdebug envelopeを分離する。
-      // generationIdを送っていない通常リクエストでは、サーバーは区切りを一切付け足さない
-      // ため、delimiterIdxは常に-1＝visibleTextは従来のfullと完全に同じになる。
-      let visibleText = full;
+      // 最終的なfullから、可視本文と末尾envelope（検索実使用の観測／debug）を分離する。
+      // 検索activity envelopeは検索経路の応答にだけ付き、debug envelopeは
+      // generationIdを送った場合だけ付く。どちらも無い通常応答ではvisibleTextは
+      // 従来のfullと完全に同じになる。中断時（interrupted）はenvelopeを受け取って
+      // いないため観測結果は付かない＝unknownとして扱う（検索未実行とは扱わない）。
+      const split = interrupted
+        ? { text: full, activity: undefined, debugTail: "" }
+        : splitStreamEnvelopes(full, generationId ? DEBUG_ENVELOPE_DELIMITER : "");
+      const visibleText = split.text;
+      const webSearchActivity = split.activity;
       let debugEnvelope: GenerationDebugEnvelope | null = null;
-      if (generationId && !interrupted) {
-        const delimiterIdx = full.indexOf(DEBUG_ENVELOPE_DELIMITER);
-        if (delimiterIdx !== -1) {
-          visibleText = full.slice(0, delimiterIdx);
-          try {
-            debugEnvelope = JSON.parse(full.slice(delimiterIdx + DEBUG_ENVELOPE_DELIMITER.length)) as GenerationDebugEnvelope;
-          } catch (error) {
-            console.warn("[GenerationDebug] failed to parse debug envelope", error);
-          }
+      if (generationId && split.debugTail) {
+        try {
+          debugEnvelope = JSON.parse(split.debugTail.slice(DEBUG_ENVELOPE_DELIMITER.length)) as GenerationDebugEnvelope;
+        } catch (error) {
+          console.warn("[GenerationDebug] failed to parse debug envelope", error);
         }
       }
 
@@ -5486,17 +5501,21 @@ export default function ChatScreen() {
       // isRecordTurn は検出器ではなく、封筒が実際に生成された場合にだけ付ける。
       const recordSplit = interrupted ? { visibleText, draft: null } : splitRecordPayload(visibleText);
       const recordDraft = recordSplit.draft
-        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(retryTurns ?? updated.turns)) ?? recordSplit.draft)
+        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(assembled.deliveryTurns ?? assemblyTurns)) ?? recordSplit.draft)
         : null;
       // 保存（IndexedDB・Vault Markdown・以降のCapture）へ日時ラベルが混入しないよう、保存直前にも正規化する。
       const replyText = normalizeAiResponseText(recordDraft ? renderRecordDraft(recordDraft) : recordSplit.visibleText);
+      // 出所メタデータ 方式A：保存される本文に対してハッシュを付け、後の表示・
+      // Capture・再統合で本文との対応を照合できるようにする。
+      const storedRecordDraft = recordDraft ? withRecordBodyHash(recordDraft, replyText) : null;
       const aiTurn: ConversationTurn = {
         role: "ai",
         content: replyText,
         timestamp: new Date().toISOString(),
         ...(webSearchRequested !== undefined ? { webSearchRequested } : {}),
+        ...(webSearchActivity !== undefined ? { webSearchActivity } : {}),
         ...(interrupted ? { interrupted: true } : {}),
-        ...(recordDraft ? { isRecordTurn: true, recordDraft } : {}),
+        ...(storedRecordDraft ? { isRecordTurn: true, recordDraft: storedRecordDraft } : {}),
       };
       // 新保存基盤 Phase 3-2：User turn送信からGemini応答までの間にcanonicalが
       // （このタブの別処理等で）先へ進んでいる可能性を考慮し、React state（`updated`、
@@ -7364,10 +7383,36 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
       </div>
     );
   }
+  const citations = searchCitationsForDisplay(turn.webSearchActivity);
   return (
     <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
       <ReplyText content={turn.content} />
-      {turn.recordDraft ? <RecordDraftDetails draft={turn.recordDraft} /> : null}
+      {citations && (
+        <div className="mt-2 text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+          <div>{SEARCH_CITATIONS_LABEL}</div>
+          <ul className="list-none">
+            {citations.map((citation, index) => (
+              <li key={index}>
+                <a
+                  href={citation.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-blue-700 underline decoration-blue-300 underline-offset-2 [overflow-wrap:anywhere] hover:decoration-current dark:text-blue-400 dark:decoration-blue-600"
+                >
+                  {citation.title ?? citation.url}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {turn.recordDraft && recordDraftBodyMatches(turn.recordDraft, turn.content) ? (
+        <RecordDraftDetails draft={turn.recordDraft} />
+      ) : turn.recordDraft || turn.recordProvenanceMissing ? (
+        <RecordProvenanceMissingDetails />
+      ) : !turn.recordDraft && missingProvenanceNoteForTurn(turn) ? (
+        <div className="mt-1 text-xs text-stone-400 dark:text-stone-500">{missingProvenanceNoteForTurn(turn)}</div>
+      ) : null}
     </div>
   );
 }

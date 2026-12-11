@@ -106,3 +106,46 @@ test("根拠ターンの位置が確認できない項目があるペイロー�
   assert.ok(merged);
   assert.equal(merged.turns[2].recordDraft, undefined);
 });
+
+test("方式A：失効検出時は欠落マーカーが残り、本文は保持される", () => {
+  const f = conversation([
+    { role: "user", content: "駅の近くで少し休める場所を探している。" },
+    { role: "user", content: "記録しておいて。" },
+    { role: "ai", content: "外部で編集された記録本文。" },
+  ]);
+  const merged = mergeConversationForApply(f, localConversation());
+  assert.ok(merged);
+  assert.equal(merged.turns[2].recordDraft, undefined);
+  assert.equal(merged.turns[2].recordProvenanceMissing, true);
+  assert.equal(merged.turns[2].content, "外部で編集された記録本文。");
+  // 通常ターンには欠落マーカーが付かない
+  assert.equal(merged.turns[0].recordProvenanceMissing, undefined);
+  assert.equal(merged.turns[1].recordProvenanceMissing, undefined);
+});
+
+test("方式A：旧ペイロードは対応確認が取れた場合にハッシュ付きで移行する", () => {
+  const f = conversation([
+    { role: "user", content: "駅の近くで少し休める場所を探している。" },
+    { role: "user", content: "記録しておいて。" },
+    { role: "ai", content: "駅の近くで少し休める場所を探している。" },
+  ]);
+  const merged = mergeConversationForApply(f, localConversation());
+  assert.ok(merged);
+  assert.match(merged.turns[2].recordDraft?.bodyHash ?? "", /^[0-9a-f]{16}$/);
+  assert.equal(merged.turns[2].recordProvenanceMissing, undefined);
+});
+
+test("方式A：欠落マーカーは再統合を跨いで保持される", () => {
+  const l = localConversation();
+  delete l.turns[2].recordDraft;
+  l.turns[2].recordProvenanceMissing = true;
+  const f = conversation([
+    { role: "user", content: "駅の近くで少し休める場所を探している。" },
+    { role: "user", content: "記録しておいて。" },
+    { role: "ai", content: "駅の近くで少し休める場所を探している。" },
+  ]);
+  const merged = mergeConversationForApply(f, l);
+  assert.ok(merged);
+  assert.equal(merged.turns[2].recordDraft, undefined);
+  assert.equal(merged.turns[2].recordProvenanceMissing, true);
+});

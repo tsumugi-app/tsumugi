@@ -5,6 +5,14 @@
  * - refuse-profile：Profileへ保存しない（会話記録そのものは残る）
  * - refuse-use：保存はされているが、今後の会話の前提として使わない
  * - retract：過去の事実の撤回（再抽出でも復活させない。再許可で解除できる）
+ * - refuse-delivery：話題範囲（ラインC段階2a、機構のみ。作成経路は未有効化）。
+ *   明示対象（確認済み人物参照・確認済み対象語・対象記録id）に当たる過去記録を配送しない。
+ *   前提範囲の3種の意味は変えず、既存記録を話題範囲へ遡及拡大しない。
+ *
+ * 切り戻し注意：refuse-delivery を知らない旧コードは未知 kind を検証落ちとして数え、
+ * 厳密読み取りでは fail-closed（過去文脈停止）に倒れ、書き込み・同期も拒否されるため、
+ * 話題範囲記録が黙って失われることはない。切り戻し期間中は過去文脈が止まった状態になる。
+ * 復旧は新コードへ戻すこと（意思ファイルのバックアップ取得を推奨。手順は PR 説明に明記）。
  *
  * 記録は Memory の外に置き、読み取り時（Capture の保存前・facts 計算時）に適用する。
  * そのため、古いデータを復元しても、現在の意思で再び濾過され、拒否が巻き戻らない。
@@ -18,7 +26,11 @@
 // slot の統合判定とグループ化だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
 import { assignCanonicalSlots, slotsMergeTogether } from "./profile";
 
-export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract";
+export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
+
+/** 話題範囲（refuse-delivery）の人物対象の適用範囲。本人が指定し、既定値は置かない。 */
+export type WillPersonScope = "person-background" | "person-topic";
+export type WillTargetField = "summary" | "keywords" | "personName" | "content" | "quote";
 
 export interface ProfileWillRecord {
   id: string;
@@ -26,13 +38,32 @@ export interface ProfileWillRecord {
   /** 照合の主軸（例："household:child"）。 */
   slot?: string;
   category?: string;
-  /** 照合用の正規化キー断片のみ（文面は保持しない）。 */
+  /** 照合用の正規化キー断片のみ（文面は保持しない）。話題範囲記録では照合根拠にしない。 */
   anchorTerms: string[];
   createdAt: string;
   updatedAt: string;
   sourceConversationId?: string;
   status: "active" | "released" | "removed";
   releasedAt?: string;
+  /** 人物対象（話題範囲のみ）。personKey は呼称正規化キーであり、確認済み同一性の証明ではない。
+   * 本人が作成時に記録群を確認したことを前提とし、照合は構造的一致のみで行う。 */
+  targetPerson?: {
+    personKey: string;
+    /** 本人が確認した同一人物の呼び方のみ。未確認の呼称・別名は含めない。 */
+    confirmedNames?: string[];
+    scope: WillPersonScope;
+  };
+  /** 本人が確認した対象語（話題範囲のみ）。推測抽出の anchor とは別物。 */
+  targetTerms?: string[];
+  /** 対象語の複合条件。一般語単独で広く遮断する既定を避けるための限定。 */
+  targetCondition?: {
+    allOf?: boolean;
+    fields?: WillTargetField[];
+  };
+  /** 特定記録の明示対象（型のみ。作成経路は後段）。 */
+  targetRecordIds?: string[];
+  /** 補助 slot。単独では遮断根拠にしない。 */
+  targetSlot?: string;
 }
 
 export interface ProfileWillState {
@@ -44,7 +75,57 @@ export function emptyProfileWillState(): ProfileWillState {
   return { version: 1, records: [] };
 }
 
-const KINDS: readonly string[] = ["refuse-profile", "refuse-use", "retract"];
+const KINDS: readonly string[] = ["refuse-profile", "refuse-use", "retract", "refuse-delivery"];
+const TARGET_FIELDS: readonly string[] = ["summary", "keywords", "personName", "content", "quote"];
+
+function stringList(value: unknown, max: number): string[] | null {
+  if (!Array.isArray(value)) return null;
+  if (!value.every((t) => typeof t === "string" && t.length > 0)) return null;
+  return value.slice(0, max);
+}
+
+/** 話題範囲フィールドの検証。検証できない記録は黙って捨てず、件数として数える（fail-closed）。 */
+function parseTopicFields(r: Record<string, unknown>): Partial<ProfileWillRecord> | null {
+  const out: Partial<ProfileWillRecord> = {};
+  if (r.targetPerson !== undefined) {
+    const p = r.targetPerson as Record<string, unknown> | null;
+    if (typeof p !== "object" || p === null || Array.isArray(p)) return null;
+    if (typeof p.personKey !== "string" || !p.personKey) return null;
+    // scope 欠落・不明は検証落ち（範囲不明のまま広くも狭くも効かせない）
+    if (p.scope !== "person-background" && p.scope !== "person-topic") return null;
+    const names = p.confirmedNames === undefined ? undefined : stringList(p.confirmedNames, 16);
+    if (names === null) return null;
+    out.targetPerson = { personKey: p.personKey, ...(names ? { confirmedNames: names } : {}), scope: p.scope };
+  }
+  if (r.targetTerms !== undefined) {
+    const terms = stringList(r.targetTerms, 32);
+    if (terms === null) return null;
+    out.targetTerms = terms;
+  }
+  if (r.targetCondition !== undefined) {
+    const c = r.targetCondition as Record<string, unknown> | null;
+    if (typeof c !== "object" || c === null || Array.isArray(c)) return null;
+    if (c.allOf !== undefined && typeof c.allOf !== "boolean") return null;
+    let fields: WillTargetField[] | undefined;
+    if (c.fields !== undefined) {
+      if (!Array.isArray(c.fields) || !c.fields.every((f) => typeof f === "string" && TARGET_FIELDS.includes(f))) return null;
+      fields = c.fields as WillTargetField[];
+    }
+    out.targetCondition = { ...(c.allOf !== undefined ? { allOf: c.allOf } : {}), ...(fields ? { fields } : {}) };
+  }
+  if (r.targetRecordIds !== undefined) {
+    const ids = stringList(r.targetRecordIds, 256);
+    if (ids === null) return null;
+    out.targetRecordIds = ids;
+  }
+  if (r.targetSlot !== undefined) {
+    if (typeof r.targetSlot !== "string" || !r.targetSlot) return null;
+    out.targetSlot = r.targetSlot;
+  }
+  // 話題範囲記録は明示対象を少なくとも1つ持つこと。対象の無い記録は検証落ち（広域遮断に変換しない）。
+  if (r.kind === "refuse-delivery" && !out.targetPerson && !(out.targetTerms && out.targetTerms.length > 0) && !(out.targetRecordIds && out.targetRecordIds.length > 0)) return null;
+  return out;
+}
 
 /** 保存された状態を読む（fail-soft：壊れた記録は捨て、全体は落とさない）。 */
 export function parseProfileWillState(raw: unknown): ProfileWillState {
@@ -76,6 +157,8 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
     if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) { droppedCount++; continue; }
     if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") { droppedCount++; continue; }
     if (r.status !== "active" && r.status !== "released" && r.status !== "removed") { droppedCount++; continue; }
+    const topicFields = parseTopicFields(r);
+    if (topicFields === null) { droppedCount++; continue; }
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
@@ -87,6 +170,7 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
       ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
       status: r.status,
       ...(typeof r.releasedAt === "string" && r.releasedAt ? { releasedAt: r.releasedAt } : {}),
+      ...topicFields,
     });
   }
   return { state: { version: 1, records }, droppedCount };
@@ -162,6 +246,8 @@ export interface WillMatchTarget {
  */
 export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
   if (record.status !== "active") return false;
+  // 話題範囲記録は前提範囲の照合には使わない（既存記録の意味を遡及拡大しない。anchor も無視する）
+  if (record.kind === "refuse-delivery") return false;
   if (record.slot && record.slot === target.slot) return true;
   if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
   const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
@@ -227,11 +313,28 @@ function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, 
 /** Capture の保存前：保存拒否・撤回に一致する draft は保存しない。
  * groupContext（保存済み claim など）を渡すと、前提グループ単位でも照合する（Issue #77）：
  * 記録の slot と draft の slot が1対1では届かなくても、同じ前提グループなら遮断する。 */
+/**
+ * 話題範囲の対象語がテキスト群に一致するか（正規化部分文字列一致のみ。
+ * 類似度・読みの同一視・連想は持ち込まない。正規化部分一致は意味的同一性を保証しない）。
+ * allOf の場合は全ての対象語がテキスト群のいずれかに現れた場合のみ一致。
+ */
+export function topicTermsMatchTexts(record: ProfileWillRecord, texts: readonly (string | undefined)[]): boolean {
+  if (record.kind !== "refuse-delivery" || record.status !== "active") return false;
+  const terms = (record.targetTerms ?? []).map(normalizeForMatch).filter((t) => t.length > 0);
+  if (terms.length === 0) return false;
+  const haystacks = texts.filter((t): t is string => typeof t === "string" && t.length > 0).map(normalizeForMatch);
+  const hit = (term: string) => haystacks.some((h) => h.includes(term));
+  return record.targetCondition?.allOf ? terms.every(hit) : terms.some(hit);
+}
+
 export function draftBlockedByWill(
   records: readonly ProfileWillRecord[],
   draft: WillMatchTarget,
   groupContext?: readonly WillMatchTarget[]
 ): boolean {
+  // 話題範囲：対象話題の claim は保存しない（Memory 本体の保存は止めない）。
+  // targetSlot 単独では遮断しない。人物対象は claim 単体では構造的一致を判定できないため対象語のみ見る。
+  if (records.some((r) => topicTermsMatchTexts(r, [draft.statement, draft.value, draft.key]))) return true;
   if (matchesAny(records, ["refuse-profile", "retract"], draft)) return true;
   if (!groupContext || groupContext.length === 0) return false;
   const canonicalBySlot = canonicalMapFor([draft], groupContext);

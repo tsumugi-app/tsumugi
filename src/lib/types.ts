@@ -7,6 +7,7 @@
  * ここでは型としての参照（ID配列）のみを持つ。Phase 1 では常に空配列になる。
  */
 
+import type { WebSearchActivity } from "./webSearchActivity";
 import type { RecordDraft } from "./recordDraft";
 
 /** ULID。ソート可能かつ衝突しにくく、Obsidianのファイル名にも使える文字種。 */
@@ -103,6 +104,15 @@ export interface ConversationTurn {
    * 既存Conversationとの後方互換性のためoptional（未設定＝不明として扱う）。
    */
   webSearchRequested?: boolean;
+  /**
+   * このAIターンでのWeb検索の実使用観測と、プロバイダーが検索結果として返した出典
+   * （webSearchActivity.ts、OpenAI先行）。webSearchRequested（検索可能だった）とは別に、
+   * 実際に検索したか・どの出典が提示されたかを保持する。出典URLの実在・内容・正確性の
+   * 保証ではない。会話データへのadditive保持のみでMarkdownには書かない
+   * （端末変更・Vault復元では失われ、その場合は観測情報なし＝unknownとして扱う。
+   * 検索未実行とは扱わない）。role: "user"のturnには設定しない。optional（後方互換）。
+   */
+  webSearchActivity?: WebSearchActivity;
   /** このAIターンは生成の途中で止まった（届いた分だけの本文）。Markdownにはfrontmatterの`interruptedTurns`で保存する。未設定＝完了した応答。 */
   interrupted?: boolean;
   /**
@@ -121,6 +131,14 @@ export interface ConversationTurn {
    * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
    */
   recordDraft?: RecordDraft;
+  /**
+   * 出所メタデータ 方式A：同一端末で記録ペイロードの失効（外部編集・本文編集・
+   * 根拠ターン編集等）を検出した痕跡。欠落表示にだけ使う additive フィールドで、
+   * Markdown へは書かない。端末変更・Vault復元では痕跡自体が無く表示できない
+   * （本文の見た目から記録ターンと推定することはしない）。
+   * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
+   */
+  recordProvenanceMissing?: boolean;
 }
 
 export interface Conversation extends Identifiable, Timestamped {
@@ -168,6 +186,14 @@ export interface Conversation extends Identifiable, Timestamped {
    * 終了日時（endedAt）が無い間は「書きかけ」で、会話の区切り・起動時の自動処理でMemoryを作らない（realtimeDiary.ts）。
    */
   realtimeDiary?: RealtimeDiary;
+  /**
+   * 出所メタデータ方式Bの先行導入（recordDraftsCompat.ts）：Vault Markdown
+   * frontmatter の `recordDrafts` キーの生文字列。互換性保護のためだけに保持し、
+   * 保存時に素通しで書き戻す。新しいペイロードの書き出しはまだ行わず
+   * （方式Bの書き込み開始は別途判断）、表示・Capture・形成にも使わない。
+   * ファイルにキーが無い会話では undefined（キー自体を書かない）。
+   */
+  preservedRecordDrafts?: string;
   metadata: Metadata;
 }
 
