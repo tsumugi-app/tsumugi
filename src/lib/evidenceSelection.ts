@@ -4,8 +4,10 @@ import type { EvidenceQuotePosition, EvidenceSelectionRecord } from "./types";
  * 根拠保存 第1段階（選択レコード、オーナー承認 2026-12-09）。
  *
  * 目的は1つだけ：Evidence Boundary の検証を通過して採用された証拠選択の「全件」を、
- * 逐語の複製（evidenceQuotes、最大12件・先頭200字）とは別に、軽量なレコードとして保持する。
- * これにより「複製の量の制限」と「選択されたという情報の喪失」を分離する。
+ * 逐語の複製（evidenceQuotes）とは別に、軽量なレコードとして保持する。
+ * 根拠保存 再設計（2026-12-11、保持契約の再確定）：evidenceQuotes は保存上限なしで
+ * 全文字列を保持する（旧設計の保存12件・退去は廃止）。12件は用途別採用上限の暫定値
+ * として採用層（evidenceAdoption.ts）が担う。
  *
  * 境界（絶対条件）：
  * - レコードは、サーバが検証した index の集合からのみ作る。棄却された候補の index は記録しない。
@@ -18,8 +20,12 @@ import type { EvidenceQuotePosition, EvidenceSelectionRecord } from "./types";
 const FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
 /** 壊れた保存データが無制限に膨らまないための上限（通常の選択件数は会話の発言数以下）。 */
 export const MAX_STORED_EVIDENCE_SELECTION = 512;
-/** 位置情報は保存 quote（最大12件）と対になるもの。通常値を大きく超えたら壊れている。 */
-export const MAX_STORED_EVIDENCE_POSITIONS = 64;
+/**
+ * 位置情報の保存上限（暫定512件、選択レコード上限と揃える。2026-12-11 再設計で
+ * 64件から引き上げ）。上限超過時は位置情報が対応しなくなり位置情報だけが落ちる。
+ * quote 文字列自体は上限によらず全件保持される（超過が quote 喪失につながらない）。
+ */
+export const MAX_STORED_EVIDENCE_POSITIONS = 512;
 
 const isValidIso = (v: unknown): v is string => typeof v === "string" && v.length > 0 && Number.isFinite(Date.parse(v));
 

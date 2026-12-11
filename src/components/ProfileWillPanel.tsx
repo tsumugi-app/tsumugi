@@ -17,7 +17,8 @@ import { useCallback, useEffect, useState } from "react";
 import { getAllMemoryObjects } from "@/lib/db";
 import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
 import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
-import { addProfileWillRecord, loadProfileWillRecords, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
+import { addProfileWillRecord, loadProfileWillRecords, loadProfileWillState, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
+import type { WillReadState } from "@/lib/willDelivery";
 
 const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-profile": "個人の前提として保存しない",
@@ -28,16 +29,20 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
 export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
+  const [willState, setWillState] = useState<WillReadState | null>(null);
   const [loaded, setLoaded] = useState(false);
 
   const reload = useCallback(async () => {
     try {
-      const [memories, will] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords()]);
+      const [memories, will, state] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords(), loadProfileWillState()]);
+      setWillState(state);
       const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
       // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す（Issue #77）
       const willPlan = will.length > 0 ? prepareWillApplication(will, allClaims) : null;
       const filtered = willPlan ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) })) : memories;
-      setFacts(computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
+      // 意思が読めない間は前提を表示しない（過去文脈の停止と表示を一致させる）
+      const willUnreadable = state.status === "unreadable" || state.status === "partially-unreadable";
+      setFacts(willUnreadable ? [] : computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
       setRecords(will);
     } catch {
       // 読めない場合は空のまま（この画面自体は止めない）
@@ -82,7 +87,17 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
             会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
           </p>
 
-          {loaded && facts.length === 0 && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
+          {willState?.status === "unreadable" && (
+            <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+              意思の記録が読み取れないため、過去の記録は会話に使われていません。記録は削除も上書きもされていません。保存先を再接続すると読み直されます。直らない場合は、保存先の状態をご確認ください。
+            </p>
+          )}
+          {willState?.status === "partially-unreadable" && (
+            <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+              意思の記録の一部（{willState.droppedCount}件）が読み取れないため、過去の記録は会話に使われていません。記録は削除も上書きもされていません。保存先を再接続すると読み直されます。
+            </p>
+          )}
+          {loaded && facts.length === 0 && willState?.status !== "unreadable" && willState?.status !== "partially-unreadable" && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
           {facts.map((fact) => (
             <div key={fact.slot} className="flex items-center justify-between gap-2">
               <span className="text-sm text-stone-700 dark:text-stone-300">

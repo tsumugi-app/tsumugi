@@ -12,6 +12,8 @@ import { getJstTodayDateString } from "@/lib/jstDate";
 import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib/timeLabel";
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { renderRecordDraft, splitRecordPayload, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { RecordDraftDetails } from "@/components/RecordDraftDetails";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -1103,6 +1105,7 @@ export default function ChatScreen() {
    * `vaultStatus === "checking"`の間だけ（下のバナー参照）なので、初期化が終われば自動的に消える。
    */
   const [vaultPreparingNotice, setVaultPreparingNotice] = useState(false);
+  const [willContextStopped, setWillContextStopped] = useState(false);
   // 非同期に遅れて呼ばれるhandleStaleVaultTabErrorが、古いrenderのvaultStatusを見ないよう、最新値をrefへ持つ。
   const vaultStatusRef = useRef<VaultStatus>("checking");
   useEffect(() => {
@@ -5319,6 +5322,7 @@ export default function ChatScreen() {
         reflectionTrace,
         memoriesForProvenance,
       } = assembled;
+      setWillContextStopped(assembled.willStatus !== undefined);
 
       // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用。`?debugLog=1`が
       // 無い場合は即returnするため（conversationDebugLog.ts参照）、通常のユーザーには
@@ -5381,8 +5385,11 @@ export default function ChatScreen() {
       let contextBuilderReport: ContextBuilderReport | null = null;
       if (generationId) {
         try {
+          // S-2：routeの検索可能状態決定（decideSearchState）を診断でも鏡映するため、直前AIターンを渡す
+          const sentTurns = turnsForAi(retryTurns ?? updated.turns);
+          const priorAiTurn = [...sentTurns.slice(0, Math.max(sentTurns.map((t) => t.role).lastIndexOf("user"), 0))].reverse().find((t) => t.role === "ai");
           contextBuilderReport = buildContextBuilderReport(
-            { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: turnsForAi(retryTurns ?? updated.turns).length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn },
+            { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: sentTurns.length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn, priorAiTurn: priorAiTurn ? { content: priorAiTurn.content, webSearchRequested: priorAiTurn.webSearchRequested } : null },
             memoriesForProvenance
           );
         } catch (error) {
@@ -5438,8 +5445,11 @@ export default function ChatScreen() {
           // Conversation Debugger v1：generationIdを送った場合だけ、サーバーが応答末尾に
           // 付け足すdebug envelope区切りを探し、表示にはその手前までしか使わない
           // （通常ユーザーの表示は従来通りfullをそのまま使う＝区切りが見つかることが無い）。
+          // 記録汚染対策 段階1：構造化記録ペイロードの区切り以降も表示には使わない。
           const delimiterIdx = generationId ? full.indexOf(DEBUG_ENVELOPE_DELIMITER) : -1;
-          const displayText = delimiterIdx === -1 ? full : full.slice(0, delimiterIdx);
+          const recordDelimiterIdx = full.indexOf(RECORD_PAYLOAD_DELIMITER);
+          const displayEnd = [delimiterIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;
+          const displayText = displayEnd === -1 ? full : full.slice(0, displayEnd);
           // サーバーが先頭の日時ラベル（入力専用）を取り除くが、念のためクライアントでも表示前に防御する。
           shownText = stripLeadingTimeLabelsForDisplay(displayText);
           setStreamingText(shownText);
@@ -5470,14 +5480,23 @@ export default function ChatScreen() {
         }
       }
 
+      // 記録汚染対策 段階1：構造化記録ペイロードがあれば分離し、保存前に意思の
+      // 決定的最終検査を通してから描画し直す（遮断言明を含む項目は保存しない。
+      // 本人が現在の会話で明示的に述べた内容は現在の記録として保持する）。
+      // isRecordTurn は検出器ではなく、封筒が実際に生成された場合にだけ付ける。
+      const recordSplit = interrupted ? { visibleText, draft: null } : splitRecordPayload(visibleText);
+      const recordDraft = recordSplit.draft
+        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(retryTurns ?? updated.turns)) ?? recordSplit.draft)
+        : null;
       // 保存（IndexedDB・Vault Markdown・以降のCapture）へ日時ラベルが混入しないよう、保存直前にも正規化する。
-      const replyText = normalizeAiResponseText(visibleText);
+      const replyText = normalizeAiResponseText(recordDraft ? renderRecordDraft(recordDraft) : recordSplit.visibleText);
       const aiTurn: ConversationTurn = {
         role: "ai",
         content: replyText,
         timestamp: new Date().toISOString(),
         ...(webSearchRequested !== undefined ? { webSearchRequested } : {}),
         ...(interrupted ? { interrupted: true } : {}),
+        ...(recordDraft ? { isRecordTurn: true, recordDraft } : {}),
       };
       // 新保存基盤 Phase 3-2：User turn送信からGemini応答までの間にcanonicalが
       // （このタブの別処理等で）先へ進んでいる可能性を考慮し、React state（`updated`、
@@ -5954,6 +5973,11 @@ export default function ChatScreen() {
       {vaultPreparingNotice && vaultStatus === "checking" && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
           保存先を準備中です。少し待ってからもう一度お試しください。
+        </div>
+      )}
+      {willContextStopped && (
+        <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。設定の「前提と記憶の意思」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -7343,6 +7367,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   return (
     <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
       <ReplyText content={turn.content} />
+      {turn.recordDraft ? <RecordDraftDetails draft={turn.recordDraft} /> : null}
     </div>
   );
 }

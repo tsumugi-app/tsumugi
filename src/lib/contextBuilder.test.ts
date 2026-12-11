@@ -344,7 +344,7 @@ test("9 diagnostics on or off: the same request values, the same prompt, the sam
   const fetchAt = screen.indexOf('const res = await fetch("/api/chat"');
   assert.ok(call > 0 && fetchAt > call, "built before the request");
   const guard = screen.lastIndexOf("if (generationId) {", call);
-  assert.ok(guard > 0 && screen.slice(guard, call).split("\n").length <= 4, "inside the debug (?debugLog=1) block");
+  assert.ok(guard > 0 && screen.slice(guard, call).split("\n").length <= 7, "inside the debug (?debugLog=1) block (S-2: prior AI turn lookup for mirroring decideSearchState)");
   assert.ok(screen.slice(call, fetchAt).includes("} catch (error) {"), "a failure is caught: the message is still sent");
   const body = screen.slice(fetchAt, screen.indexOf("if (!res.ok || !res.body)", fetchAt));
   assert.ok(!/contextBuilder|ContextBuilder/.test(body), "the fetch body does not use the report");

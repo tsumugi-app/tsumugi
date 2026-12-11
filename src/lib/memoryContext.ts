@@ -16,6 +16,7 @@ import type { MemoryObject, RetrievedMemory } from "./types";
 import { isAllowedTrait, onReasonSubject, reasonSubjectOf } from "./recordRelevance";
 import { isQuestionText, reasonAnswerScore, reasonFocusOf, reasonSentenceOf } from "./explicitReason";
 import { CORRECTION_FORM, REASON_FORM } from "./personStance";
+import { representativeEvidenceQuotes } from "./evidenceAdoption";
 
 export const MEMORY_CONTEXT_MAX_QUOTES = 3;
 export const MEMORY_CONTEXT_QUOTE_MAX_CHARS = 80;
@@ -62,7 +63,7 @@ export function memoryPersons(memory: Pick<MemoryObject, "personMentions">): str
  * P1-H: when the current turn (conversationTexts[0]) asks for the reason of something said before, the user's sentence that states that reason or
  * corrects it comes first (explicitReason.ts), even when the AI summary covers it (the summary is not the user's words). None: as before.
  */
-export function memoryQuote(memory: Pick<MemoryObject, "summary" | "evidenceQuotes"> & Partial<Pick<MemoryObject, "topicEvents" | "keywords">>, conversationTexts: string[]): string | undefined {
+export function memoryQuote(memory: Pick<MemoryObject, "summary" | "evidenceQuotes"> & Partial<Pick<MemoryObject, "topicEvents" | "keywords" | "evidencePositions">>, conversationTexts: string[]): string | undefined {
   const latest = conversationTexts[0] ?? "";
   const focus = reasonFocusOf(latest);
   const reason = focus ? reasonSentenceOf(memory, focus) : undefined;
@@ -97,8 +98,10 @@ export function memoryQuote(memory: Pick<MemoryObject, "summary" | "evidenceQuot
   const summary = bigrams(memory.summary ?? "");
   const turn = bigrams(conversationTexts.join(" "));
   let best: { text: string; relevance: number; novelty: number } | undefined;
-  for (const quote of memory.evidenceQuotes ?? []) {
-    if (typeof quote !== "string") continue;
+  // 根拠保存 再設計：候補は発言単位の代表に絞る（同一発言の複数 quote が候補を
+  // 占有して多様性が下がるのを防ぐ。理由・訂正の経路は全件走査のまま）。
+  for (const adopted of representativeEvidenceQuotes(memory)) {
+    const quote = adopted.text;
     for (const sentence of sentencesOf(quote)) {
       const grams = bigrams(sentence);
       const novelty = 1 - coverage(grams, summary);

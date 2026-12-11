@@ -33,6 +33,7 @@
     "test:capture": "tsc -p tsconfig.test.json && node --test .test-out/lib/capture.regression.test.js",
     "test:evidence-selection": "tsc -p tsconfig.evidence-selection.json && node --test .test-out/lib/evidenceSelection.test.js",
     "test:evidence-excerpt": "tsc -p tsconfig.evidence-excerpt.json && node --test .test-out/lib/evidenceExcerpt.test.js",
+    "test:evidence-reference": "tsc -p tsconfig.evidence-reference.json && node --test .test-out/lib/evidenceReference.test.js",
     "test:recovery-diagnostic": "tsc -p tsconfig.recovery-diagnostic.json && node --test .test-out/lib/vaultRecovery.test.js",
     "test:recovery-apply": "tsc -p tsconfig.recovery.json && node --test .test-out/lib/vaultRecoveryApply.test.js",
     "test:write-gate": "tsc -p tsconfig.write-gate.json && node --test .test-out/lib/vaultWriteGate.test.js",
@@ -60,7 +61,13 @@
     "test:correction": "tsc -p tsconfig.correction.json && node --test .test-out/lib/correction.test.js",
     "test:correction-delivery": "tsc -p tsconfig.correction-delivery.json && node --test .test-out/lib/correctionDelivery.test.js",
     "test:vault-permission": "tsc -p tsconfig.vault-permission.json && node --test .test-out/lib/vaultPermission.test.js",
-    "test:profile-premise": "tsc -p tsconfig.profile-premise.json && node --test .test-out/lib/profilePremise.test.js"
+    "test:profile-premise": "tsc -p tsconfig.profile-premise.json && node --test .test-out/lib/profilePremise.test.js",
+    "test:will-delivery": "tsc -p tsconfig.will-delivery.json && node --test .test-out/lib/willDelivery.test.js",
+    "test:record-draft": "tsc -p tsconfig.record-draft.json && node --test .test-out/lib/recordDraft.test.js",
+    "test:record-stage1-vault": "tsc -p tsconfig.record-stage1-vault.json && node --test .test-out/lib/recordStage1VaultMerge.test.js",
+    "test:search-state": "tsc -p tsconfig.search-state.json && node --test .test-out/lib/needsWebSearch.test.js",
+    "test:evidence-adoption": "tsc -p tsconfig.evidence-adoption.json && node --test .test-out/lib/evidenceAdoption.test.js",
+    "test:reorg-candidate": "tsc -p tsconfig.reorg-candidate.json && node --test .test-out/lib/reorgCandidatePrompt.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",

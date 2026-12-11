@@ -321,6 +321,46 @@ const CORRECTION_MARKERS = [
 const CORRECTION_MAX_LEN = 18;
 
 /**
+ * 短い訂正のうち「違う／ちがう」単独形（「違う。ブランドの」「いや、違う」等）。
+ * 「気持ちが違う」のような述語用法まで拾わないよう、文頭・句読点の直後にある
+ * 訂正の切り出しだけを対象にする（CORRECTION_MAX_LEN以内の短い発言に限る）。
+ */
+const BARE_CORRECTION_PATTERN = /(^|[、。！？\s])(違う|ちがう)([、。！？\s]|$)/;
+
+/**
+ * 検索可能状態を用意すべき場面の形（S-1：判定器の網羅拡大、2026-12-11）。
+ * 目的は「検索するかどうかを細かく決める」ことではなく、モデルが必要なときに
+ * 検索できる状態を適切に用意すること。実際に検索するかはモデル判断のまま
+ * （tool_choiceは指定しない。Geminiは仕様上強制不可）。
+ *
+ * - 最近の発売・登場（「最近新しく出てきたSUVについて考えたい」）：「考えたい」は
+ *   INTENT_MARKERSに入れていない（一般語への部分一致を避けるため）ので、
+ *   「最近／新しく＋出てきた／登場／発売」という現在情報の形そのもので拾う。
+ * - 金額・予算を伴う候補検討（「500万円未満でおすすめある？」「諸経費込みで
+ *   500万円」「250万で年式5年以内」）：金額表現単独（日記の支出等）では拾わず、
+ *   候補・条件の語を伴うときだけ拾う。
+ * - おすすめ・比較の要求（「おすすめのカフェある？」「AとBどっちがいい？」）。
+ * - URL・出典・公式サイト・地図の要求（「URLとかない？」「地図出せる？」）。
+ *   内部知識のURLを保証なく出させるより、検索可能な状態で出させる。
+ * - スペック・仕様・燃費の確認。
+ */
+const RECENT_RELEASE_PATTERNS = [
+  /(最近|新しく|新たに).{0,16}(出てきた|出た|登場|発売|リリース|発表)/,
+  /(出てきた|登場した|発売された|リリースされた)(ばかり|ところ)/,
+];
+
+const AMOUNT_PATTERN = /[0-9０-９]+(?:\.[0-9]+)?\s*(?:万円|万|円)/;
+const BUDGET_SCENE_MARKERS = ["おすすめ", "候補", "比較", "比べ", "未満", "以内", "以下", "込み", "予算", "探し", "探して"];
+
+const RECOMMENDATION_MARKERS = ["おすすめ", "お勧め", "オススメ"];
+const COMPARISON_MARKERS = ["比較", "比べ", "どっちがいい", "どちらがいい", "どっちが良い", "どちらが良い"];
+
+const SOURCE_REQUEST_TARGETS = ["URL", "url", "リンク", "出典", "公式サイト", "公式ページ", "地図"];
+const SOURCE_REQUEST_VERBS = ["出して", "教えて", "ない？", "ない?", "ないかな", "欲しい", "ちょうだい", "出せる", "見たい", "貼って", "送って", "ある？", "ある?"];
+
+const SPEC_MARKERS = ["スペック", "仕様", "燃費"];
+
+/**
  * 「今」は「現在」を表す語として拾いたいが、「今回」のような別の意味の語には反応させない。
  * 単純な部分一致（`includes("今")`）ではこの区別ができないため、「今」の直後に「回」が
  * 続く場合だけを除外する正規表現で判定する（「今日」「今週」等は別途WEAK_TRIGGERSの
@@ -374,6 +414,35 @@ export function needsWebSearch(text: string, hasPriorConversationContext = false
   if (trimmed.length <= CORRECTION_MAX_LEN && CORRECTION_MARKERS.some((word) => trimmed.includes(word))) {
     return true;
   }
+  if (trimmed.length <= CORRECTION_MAX_LEN && BARE_CORRECTION_PATTERN.test(trimmed)) {
+    return true;
+  }
+
+  // 検索可能状態を用意すべき場面の形（上のRECENT_RELEASE_PATTERNS等のコメント参照）。
+  if (RECENT_RELEASE_PATTERNS.some((pattern) => pattern.test(trimmed))) return true;
+  if (
+    (AMOUNT_PATTERN.test(trimmed) || trimmed.includes("予算")) &&
+    BUDGET_SCENE_MARKERS.some((word) => trimmed.includes(word))
+  ) {
+    return true;
+  }
+
+  const hasIntentMarker = INTENT_MARKERS.some((marker) => trimmed.includes(marker));
+
+  if (RECOMMENDATION_MARKERS.some((word) => trimmed.includes(word)) && hasIntentMarker) return true;
+  if (
+    COMPARISON_MARKERS.some((word) => trimmed.includes(word)) &&
+    (hasIntentMarker || trimmed.includes("たい"))
+  ) {
+    return true;
+  }
+  if (
+    SOURCE_REQUEST_TARGETS.some((word) => trimmed.includes(word)) &&
+    SOURCE_REQUEST_VERBS.some((word) => trimmed.includes(word))
+  ) {
+    return true;
+  }
+  if (SPEC_MARKERS.some((word) => trimmed.includes(word)) && hasIntentMarker) return true;
 
   // 対象が同じ発言内に直接書かれた状態で、明確に説明・外部事実を求めている
   // （「について」「気になる」だけで止まる話題提示とは区別する）。指示語の解決も
@@ -385,8 +454,6 @@ export function needsWebSearch(text: string, hasPriorConversationContext = false
   const hasReferenceWord = REFERENCE_WORDS.some((word) => trimmed.includes(word));
   const hasFollowupWord = CURRENT_INFO_FOLLOWUP_WORDS.some((word) => trimmed.includes(word));
   if (hasReferenceWord && hasFollowupWord) return true;
-
-  const hasIntentMarker = INTENT_MARKERS.some((marker) => trimmed.includes(marker));
 
   // 実在人物・会社・製品について「何者か／どこか／存在するか」という具体的な外部事実を尋ねている。
   const hasExternalFactQuery = EXTERNAL_FACT_QUERY_MARKERS.some((word) => trimmed.includes(word));
@@ -420,4 +487,149 @@ export function needsWebSearch(text: string, hasPriorConversationContext = false
   if (!hasWeakTrigger) return false;
 
   return hasIntentMarker;
+}
+
+/**
+ * リンク失敗報告の検出（S-1/S-2と共有する単一の判定器。リンク失敗場面の設計
+ * tsumugi-search-annotation-linkfailure-design.md §3.2）。失敗報告の語彙＋
+ * 直前AIターンにURLが含まれていたこと、の組み合わせで判定する。「いけない」
+ * （禁止の意味にもなる）等の語彙単独では拾わない。場面手続き（再送防止等）は
+ * 別途の設計・判断であり、ここでは検索可能状態の用意だけを担う。
+ */
+const LINK_FAILURE_MARKERS = [
+  "飛べない",
+  "飛べなかった",
+  "開けない",
+  "開かない",
+  "開けなかった",
+  "いけない",
+  "行けない",
+  "リンクでない",
+  "リンクじゃない",
+  "リンクになってない",
+  "リンクになってなかった",
+  "押せない",
+  "タップできない",
+  "見れない",
+  "見られない",
+  "エラーになる",
+  "エラーが出る",
+  "つながらない",
+  "繋がらない",
+];
+
+const URL_IN_TEXT_PATTERN = /https?:\/\//;
+
+export function detectLinkFailureReport(text: string, priorAiContent: string | null | undefined): boolean {
+  if (!priorAiContent || !URL_IN_TEXT_PATTERN.test(priorAiContent)) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return LINK_FAILURE_MARKERS.some((word) => trimmed.includes(word));
+}
+
+/**
+ * 検索可能状態の決定（S-2：話題継続、2026-12-11）。
+ *
+ * 目的は「Tsumugiが検索するかどうかを細かく決める」ことではなく、モデルが
+ * 必要なときに検索できる状態を適切に用意すること。検索可能状態の維持と
+ * 毎ターン実際に検索を行うことは区別する（実際に検索するかはモデル判断）。
+ *
+ * - detector：この発言自体が現在情報を求めている（needsWebSearch）。
+ * - link-failure：直前AIターンのURLへの失敗報告。再確認の手段を用意する。
+ * - continuity：直前AIターンが検索可能状態で、この発言が同じ話題の追撃・
+ *   条件変更・追加質問の形をしている。検索話題の追撃ターンで手段が消える
+ *   問題（カフェ件の再送、SUV件の条件変更）への対処。状態は保存せず、
+ *   毎リクエスト turns から決定的に再計算する（直前AIターンの
+ *   webSearchRequested が前ターンの検索可能状態を表す。未設定＝不明の
+ *   旧Conversationでは継続は働かず、detectorのみになる）。
+ * - none：検索可能状態にしない。話題変更・記録依頼・締めの挨拶では解除する。
+ *
+ * 費用・副作用の境界：検索可能でもモデルが検索しなければ検索費用は発生しない
+ * （有効側の検索節が入る分の入力トークン増はある）。Memoryフィルタ
+ * （時間依存Memoryの除外）は detector のときだけ従来どおり外し、continuity／
+ * link-failure では外さない——検索可能状態を広げてもMemory配送は広げず、
+ * 個人的なMemoryが検索クエリへ入る経路を増やさない（route.ts側で適用）。
+ */
+export interface SearchPriorTurn {
+  role: "user" | "ai";
+  content: string;
+  webSearchRequested?: boolean;
+}
+
+export type SearchStateReason = "detector" | "link-failure" | "continuity" | "none";
+
+export interface SearchStateDecision {
+  searchable: boolean;
+  reason: SearchStateReason;
+}
+
+/** 記録依頼（route.ts の looksLikeRecordRequest と同じ語彙。記録場面では検索状態を継続しない）。 */
+const RECORD_REQUEST_PATTERN = /記録|整理して.*(残し|おき|欲し)/;
+
+/** 話題変更・締めの合図（検索可能状態を解除する）。 */
+const TOPIC_RELEASE_MARKERS = ["話は変わ", "話変わ", "別の話", "関係ないけど", "関係ない話"];
+const CLOSING_PATTERN = /^(ありがとう|ありがと|助かった|助かりました|了解|りょうかい|オッケー|ok|OK)[。！!〜~]*$/;
+
+/**
+ * 同じ話題の追撃らしい形：質問・指示語・条件変更・短い肯定否定・続きの要求。
+ * 長い自己完結した報告（日記の出来事等）は、質問も指示語も無ければ追撃としない。
+ */
+const FOLLOWUP_QUESTION_MARKERS = ["？", "?", "かな", "だろう", "かしら", "ですか", "ますか", "何", "どこ", "いつ", "どう", "どれ", "どっち", "どちら", "いくら", "なぜ", "なんで"];
+const FOLLOWUP_REFERENCE_MARKERS = ["それ", "あれ", "そこ", "その", "この", "あの", "同じ", "やつ", "さっき", "今の"];
+const FOLLOWUP_CONDITION_MARKERS = [
+  "もっと",
+  "もう少し",
+  "やっぱり",
+  "じゃあ",
+  "だったら",
+  "なら",
+  "込みで",
+  "以内",
+  "未満",
+  "以下",
+  "ありだが",
+  "なしで",
+  "続き",
+  "詳しく",
+];
+const SHORT_RESPONSE_PATTERN = /^(うん|そう|あってる|合ってる|違う|ちがう|いや|なるほど|へえ|ほんと|本当)[。！!、,\s]*.{0,8}$/;
+const FOLLOWUP_MAX_LEN = 80;
+
+function looksLikeFollowup(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (RECORD_REQUEST_PATTERN.test(trimmed)) return false;
+  if (TOPIC_RELEASE_MARKERS.some((word) => trimmed.includes(word))) return false;
+  if (CLOSING_PATTERN.test(trimmed)) return false;
+  if (SHORT_RESPONSE_PATTERN.test(trimmed)) return true;
+  const hasQuestion = FOLLOWUP_QUESTION_MARKERS.some((word) => trimmed.includes(word));
+  const hasReference = FOLLOWUP_REFERENCE_MARKERS.some((word) => trimmed.includes(word));
+  const hasCondition = FOLLOWUP_CONDITION_MARKERS.some((word) => trimmed.includes(word));
+  if (trimmed.length > FOLLOWUP_MAX_LEN && !hasQuestion && !hasReference) return false;
+  return hasQuestion || hasReference || hasCondition;
+}
+
+/**
+ * このターンを検索可能状態にするかを、直近発言と直前までのturnsから決定的に決める。
+ * priorTurns は今回のユーザー発言より前のturns（古い順）。AIは呼ばない。
+ */
+export function decideSearchState(
+  latestUserMessage: string,
+  priorTurns: readonly SearchPriorTurn[]
+): SearchStateDecision {
+  const hasPriorConversationContext = priorTurns.length > 0;
+  if (needsWebSearch(latestUserMessage, hasPriorConversationContext)) {
+    return { searchable: true, reason: "detector" };
+  }
+
+  const priorAiTurn = [...priorTurns].reverse().find((turn) => turn.role === "ai");
+  if (priorAiTurn && detectLinkFailureReport(latestUserMessage, priorAiTurn.content)) {
+    return { searchable: true, reason: "link-failure" };
+  }
+
+  if (priorAiTurn?.webSearchRequested === true && looksLikeFollowup(latestUserMessage)) {
+    return { searchable: true, reason: "continuity" };
+  }
+
+  return { searchable: false, reason: "none" };
 }

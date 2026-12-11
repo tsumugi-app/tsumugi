@@ -18,6 +18,7 @@
  *   異なる呼称を推測で同一人物にしない（person.tsのgroupingKeyの方針と同じ）。
  */
 import { normalizeKey, normalizeText } from "./profile";
+import { representativeEvidenceQuotes } from "./evidenceAdoption";
 import type { MemoryObject } from "./types";
 import { stripPolitePrefix } from "./personKey";
 
@@ -246,10 +247,15 @@ export interface ExplicitSearchHit {
 export function searchMemories(
   all: readonly MemoryObject[],
   intent: ExplicitSearchIntent,
-  options: { limit?: number; excludeConversationId?: string } = {}
+  options: { limit?: number; excludeConversationId?: string; excludeMemory?: (memory: MemoryObject) => boolean } = {}
 ): { hits: ExplicitSearchHit[]; total: number } {
   const limit = options.limit ?? EXPLICIT_SEARCH_LIMIT;
-  const pool = all.filter((memory) => options.excludeConversationId === undefined || memory.conversationId !== options.excludeConversationId);
+  // excludeMemory（意思適用など呼び出し側の除外）は、スコア・相対閾値・上限・件数の
+  // すべてより前に適用する。後段で差し引くと、除外対象が結果枠を消費し、件数にも残る。
+  const pool = all.filter((memory) =>
+    (options.excludeConversationId === undefined || memory.conversationId !== options.excludeConversationId) &&
+    !(options.excludeMemory?.(memory) ?? false)
+  );
 
   // 「お／御」を外した形の曖昧さ（プール全体で判定する）: 外した形が別の人物のキー形と一致する、または2人以上のキー形から
   // 作られる場合、その形では照合しない（父／義父のような近接ペアを誤って同一人物にしないため）
@@ -357,8 +363,13 @@ function detailSnippet(content: string, terms: readonly string[]): string {
 function pickQuotes(memory: MemoryObject, terms: readonly string[]): string[] {
   const quotes = (memory.evidenceQuotes ?? []).filter((q) => typeof q === "string" && q.trim());
   const keys = terms.map((term) => normalizeKey(term)).filter(Boolean);
+  // 一致判定は保存全件（採用枠外の一致も拾う）。配送は上限付きで、補充分は
+  // 発言単位の代表を優先し、同一発言の複数 quote が枠を占有しないようにする。
   const matching = quotes.filter((q) => keys.some((k) => normalizeKey(q).includes(k)));
-  const rest = quotes.filter((q) => !matching.includes(q));
+  const representatives = new Set(representativeEvidenceQuotes(memory).map((q) => q.text));
+  const rest = quotes
+    .filter((q) => !matching.includes(q))
+    .sort((a, b) => Number(representatives.has(b)) - Number(representatives.has(a)));
   return [...matching, ...rest].slice(0, EXPLICIT_SEARCH_QUOTES_PER_MEMORY).map((q) => clip(q, EXPLICIT_SEARCH_QUOTE_MAX));
 }
 
@@ -370,7 +381,7 @@ function pickQuotes(memory: MemoryObject, terms: readonly string[]): string[] {
 export function buildExplicitSearchContext(
   all: readonly MemoryObject[],
   userText: string,
-  options: { excludeConversationId?: string } = {}
+  options: { excludeConversationId?: string; excludeMemory?: (memory: MemoryObject) => boolean } = {}
 ): ExplicitSearchContext | null {
   const intent = detectExplicitMemorySearch(userText);
   if (!intent) return null;

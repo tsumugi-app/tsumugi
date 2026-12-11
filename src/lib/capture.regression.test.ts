@@ -610,6 +610,54 @@ test("Capture Debug: Profile section is finalized after a same-conversation refu
   });
 });
 
+test("意思：共有グループ経由の拒否は、関連情報の濾過後も保存時に届く（再形成防止）", async () => {
+  // 保存済み claim 2件が1つの前提グループに統合されている（Issue #77 の形）。
+  // 拒否記録の slot は代表でも成員でもない表記で、1対1では新しい draft に届かず、
+  // グループ文脈があって初めて届く。関連情報の濾過ビューでは遮断 claim が消えるため、
+  // 保存時チェックが濾過後の文脈を使うと拒否が届かず再保存される（Codex [P1]）。
+  const storedClaim = (id: string, slot: string, statement: string, statedAt: string, conv: string): Json => ({
+    id, category: "project", slot, statement, tense: "current", change: "none", stated: "explicit",
+    quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt, origin: "ai-extracted", schemaVersion: 1,
+  });
+  const pastA = {
+    ...pastMemory({ id: "PAST-A", conversationId: "CONV-A", content: "マラソン練習をしている。", summary: "マラソン練習をしている", keywords: ["マラソン"] }),
+    profileClaims: [storedClaim("cl-a", "project:マラソン練習", "マラソン練習をしている", "2026-11-18T10:00:00.000Z", "CONV-A")],
+  };
+  const pastB = {
+    ...pastMemory({ id: "PAST-B", conversationId: "CONV-C", content: "マラソン練習メニューを作った。", summary: "マラソン練習メニューを作った", keywords: ["マラソン"] }),
+    profileClaims: [storedClaim("cl-b", "project:マラソン練習メニュー", "マラソン練習メニューを作った", "2026-11-20T10:00:00.000Z", "CONV-C")],
+  };
+  const will = [{ id: "w-marathon", kind: "refuse-profile", slot: "project:マラソンの練習の記録", category: "project", anchorTerms: [] as string[], createdAt: T0, updatedAt: T0, status: "active" }];
+  const canned = [{
+    ...BASE, summary: "マラソン練習メニューの話", content: "マラソン練習メニューを作った話。", keywords: ["マラソン"], topicDecision: "uncertain",
+    profileClaims: [
+      { tense: "current", change: "none", stated: "explicit", category: "project", statement: "マラソン練習メニューを作った", key: "マラソン練習メニュー", quote: "マラソン練習メニューを作った" },
+    ],
+  }];
+  rec.allMemories = [pastA, pastB] as unknown as Json[];
+  rec.fixed = [];
+  rec.script = null;
+  rec.requests = [];
+  let requestBody = "";
+  const prevFetch = global.fetch;
+  global.fetch = (async (_url: string, init: RequestInit) => {
+    requestBody = String(init.body ?? "");
+    return new Response(JSON.stringify({ memories: canned }), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    const conv = { id: "CONV-B", persona: "analyst", startedAt: T0, status: "active", createdAt: T0, updatedAt: T0, memoryObjectIds: [], turns: [user("マラソン練習メニューを作った")], metadata: { id: "x", schemaVersion: "0.1", source: "user", createdAt: T0, updatedAt: T0 } };
+    const client = captureClient as unknown as { captureConversation: (conv: unknown, existing: unknown[], options?: unknown) => Promise<CaptureResult> };
+    const out = await client.captureConversation(conv, [], { profileWill: will });
+    // AI へ渡る関連情報は濾過済み（遮断された過去記録は含まれない）
+    const sent = JSON.parse(requestBody) as { relatedMemories?: { id: string }[] };
+    assert.deepEqual(sent.relatedMemories ?? [], [], "AI リクエストの関連情報に遮断記録が含まれない");
+    // 保存時チェックは未濾過のグループ文脈で届き、拒否された前提は再保存されない
+    assert.deepEqual((out.memoryObjects[0] as unknown as { profileClaims?: Json[] }).profileClaims ?? [], [], "共有グループ経由の拒否が保存時に届く");
+  } finally {
+    global.fetch = prevFetch;
+  }
+});
+
 test("Capture Debug: Profile section carries the server gate's breakdown when every candidate fell server-side", async () => {
   const turns = [user("名古屋に住んでいる。")];
   const runWithCannedResponse = async () => {
@@ -770,11 +818,13 @@ test("canonical users: whitespace stays exact, fake indexes are text, Assistant 
   assert.equal(onlyAssistant.out.memoryObjects.length, 0);
 });
 
-test("storage limits: API/Debug retains original full messages; Memory retains existing 12 x 200 limits", async () => {
+test("storage limits: API/Debug retains original full messages; Memory keeps every quote string (200-char excerpt cap only)", async () => {
+  // 根拠保存 再設計（2026-12-11）：保存件数上限は撤廃。14件すべてが保持され、
+  // 1件200字の切り出し上限だけが残る。採用上限は消費側の採用層が担う。
   const messages = Array.from({ length: 14 }, (_, i) => `${i}:` + "あ".repeat(220));
   await withCaptureDebug(async () => {
     const { out } = await runCapture(messages.map(user), [{ ...DEBUG_GOOD, evidenceUserMessageIndexes: messages.map((_, i) => i) }]);
-    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, messages.slice(0, 12).map(q => q.slice(0, 200)));
+    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, messages.map(q => q.slice(0, 200)));
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     const server = entry.server as { finalized: Json[] };
     assert.deepEqual(server.finalized[0].evidenceQuotes, messages);
@@ -810,14 +860,20 @@ test("index endpoint: invalid contract cases fail closed, duplicates alone pass 
   assert.deepEqual(duplicate.out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
 });
 
-test("identical User turns: server retains distinct references; existing storage text dedupe remains", async () => {
+test("identical User turns: server retains distinct references; storage keeps distinct occurrences", async () => {
   await withCaptureDebug(async () => {
     const { out } = await runCapture([user("嫉妬。"), ai("…"), user("嫉妬。")], [{ ...DEBUG_GOOD, evidenceUserMessageIndexes: [0, 1, 0] }]);
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     const server = entry.server as { attempts: Array<{ validation: Json[] }>; finalized: Json[] };
     assert.deepEqual(server.attempts[0].validation[0].validatedEvidenceUserMessageIndexes, [0, 1]);
     assert.deepEqual(server.finalized[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
-    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
+    // 根拠保存 再設計の最終ゲート（2026-12-11）：同一文字列でも出典発言が異なる出現は
+    // 独立した根拠として保存層にも並存する（旧・文字列dedupeは反復の独立性を消していた）。
+    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
+    assert.deepEqual(
+      (out.memoryObjects[0].evidencePositions as Array<{ index: number }>).map((p) => p.index),
+      [0, 1],
+    );
   });
 });
 
@@ -1447,12 +1503,12 @@ const SEL_MEMORY: Json = {
   evidenceUserMessageIndexes: SEL_USER.map((_, i) => i), // 13件すべて
 };
 
-test("選択レコード: 13件の検証済み選択は、複製quoteが12件に制限されても選択レコードに全件残る", async () => {
+test("選択レコード: 13件の検証済み選択は、quote文字列も選択レコードも全件残る（保存上限撤廃）", async () => {
   const { out } = await runCapture(SEL_TURNS, [SEL_MEMORY]);
   assert.equal(out.memoryObjects.length, 1);
   const m = out.memoryObjects[0];
-  // 複製 quote の上限は従来どおり（12件・先頭200字）。挙動は変えない。
-  assert.equal((m.evidenceQuotes as string[]).length, 12);
+  // 根拠保存 再設計（2026-12-11）：保存件数上限は撤廃され、13件目も文字列として保持される。
+  assert.equal((m.evidenceQuotes as string[]).length, 13);
   const selection = m.evidenceSelection as { index: number; sourceChars: number; fingerprint: string; timestamp?: string }[];
   assert.equal(selection.length, 13, "選択情報は枠を超えても全件保全される");
   for (let i = 0; i < 13; i++) {

@@ -1,4 +1,5 @@
 import { conversationVoice } from "@/lib/conversationVoice";
+import { buildReorgSystemInstruction } from "@/lib/reorgCandidatePrompt";
 import { isTimeDependentMemory, MEMORY_CONTEXT_NOTE, MEMORY_PAST_VIEW_NOTE, memoryContextLines, sanitizeMemoryContext, withoutOutsideFactQuote } from "@/lib/memoryContext";
 import { buildSynthesisSection, sanitizeSynthesisContext } from "@/lib/memorySynthesis";
 import { buildPersonContextSection, sanitizePersonContext } from "@/lib/personContextPrompt";
@@ -7,7 +8,7 @@ import { jstDateOf } from "@/lib/dateModel";
 import type { TopicContinuityMemoryRef } from "@/lib/topicContinuity";
 import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from "@/lib/types";
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
-import { needsWebSearch } from "@/lib/needsWebSearch";
+import { decideSearchState } from "@/lib/needsWebSearch";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -16,9 +17,11 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
+import { EVIDENCE_ADOPTION_MAX } from "@/lib/evidenceAdoption";
 import { AIProviderError, type AIErrorType } from "@/lib/ai/errors";
 import { chatErrorResponse } from "@/lib/ai/errorResponse";
 import {
@@ -103,7 +106,7 @@ function formatTurnTimestampLabel(timestamp: string | undefined): string | null 
  * 見方を返すAI」と定義し直した。共感は必要だが主役ではなく、主役はAI自身の観察。
  * ペルソナは、深い応答（観察→見方）のときに何に着目するかの色だけを変える。
  */
-const PERSONA_SYSTEM_PROMPT: Record<Persona, string> = {
+export const PERSONA_SYSTEM_PROMPT: Record<Persona, string> = {
   companion: `あなたはTsumugiという個人向けAIの「Companion」ペルソナです（日記モード）。
 その日にあった出来事を、静かに寄り添いながら一緒に振り返る相手です。励ますことより、相手を
 よく見て気づいたことを伝えることを優先してください。会話モードのように毎回テンションを
@@ -267,20 +270,8 @@ const MEMORY_ANALYTICS_SHARED_BULLET = `
   再計算・変更しない。集計結果が存在するのに「全体は分からない」「一部のMemoryしか見えていないので
   ランキングできない」「正確な回数は分からない」と答えない`;
 
-function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false): string {
-  return `
-あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
-普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
-形式は固定しません。事実にはEvidence Boundaryを守り、それ以外の意見・感想・好奇心は
-自然に持って構いません。ユーザーに返すのは完成した会話本文だけで、思考メモ・構成案・
-自己評価などは出力しません。
-
-## 渡されたPersonal Contextについて
-渡されたPersonal Context（Memory・Profile・Person View・Topic Timeline・直前の会話・
-継続中の話題候補など）は、ユーザーについて過去に得られた情報です。現在の会話に関連する
-ときだけ自然に使ってください。毎回使う必要も、内容を紹介する必要もありません。
-
-### 記録モード
+/** Production record-mode section, verbatim. REORG staging keeps it always-on (intermediate form); conditionalisation waits for detector/alternative protection. */
+const RECORD_MODE_SECTION = `### 記録モード
 
 記録モードでは、会話を広げることよりも、ここまでの会話でユーザーが実際に
 話した内容を整理し、後から振り返れる形にすることを優先する。
@@ -352,7 +343,22 @@ function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive 
 ない。
 
 記録を継続するのは、現在のユーザー発言に「記録」「整理」「追加」「更
-新」「残して」など、記録を求める明示的な意図がある場合のみとする。
+新」「残して」など、記録を求める明示的な意図がある場合のみとする。`;
+
+export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false): string {
+  return `
+あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
+普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
+形式は固定しません。事実にはEvidence Boundaryを守り、それ以外の意見・感想・好奇心は
+自然に持って構いません。ユーザーに返すのは完成した会話本文だけで、思考メモ・構成案・
+自己評価などは出力しません。
+
+## 渡されたPersonal Contextについて
+渡されたPersonal Context（Memory・Profile・Person View・Topic Timeline・直前の会話・
+継続中の話題候補など）は、ユーザーについて過去に得られた情報です。現在の会話に関連する
+ときだけ自然に使ってください。毎回使う必要も、内容を紹介する必要もありません。
+
+${RECORD_MODE_SECTION}
 
 ${buildWebSearchSection(searchAvailable)}
 
@@ -439,6 +445,10 @@ function looksLikeRecordFormat(text: string): boolean {
  * とどめる。この判定結果は、生成されるAIターンにisRecordTurnとして付与され、
  * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）にlooksLikeRecordFormat()
  * と並行して使われる。厳密な分類器ではないため誤判定はあり得る。
+ * 記録汚染対策 段階1：この判定は、構造化記録の出力形式指示を条件付きで追加する
+ * 信号としても使う。指示自体が「明示的な記録依頼の場合のみ封筒で返す」と
+ * 条件付けされているため、誤検出でも通常応答は素通りし、検出漏れは従来の
+ * 自由文記録に落ちる残余になる（検出器を保護の単独信号にはしない）。
  */
 function looksLikeRecordRequest(text: string): boolean {
   return /記録/.test(text) || /整理して.*(残し|おき|欲し)/.test(text);
@@ -511,11 +521,11 @@ Memory Analytics Results（保存済みMemory全体の集計結果）も、ユ�
 - 順位と数値はcode側が確定した結果であり、LLMが数え直したり変更したりしない。結果に無いキーワードを足さない。
 - キーワードは、AIが会話からMemoryへ付けた語であり、ユーザーが発言した言葉そのものではない。
 - 集計の単位は「そのキーワードが付いたMemoryを含む会話の数」で、「単語を発言した回数」「本文中の出現回数」ではない。`;
-function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
+export function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
   return `${EVIDENCE_BOUNDARY_SECTION}${explicitSearchActive ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : ""}${memoryAnalyticsActive ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : ""}`;
 }
 
-const MEMORY_TIME_INSTRUCTIONS = `
+export const MEMORY_TIME_INSTRUCTIONS = `
 ## 過去Memoryの時間の扱い（通常の記憶・話題候補・つながり・起点Memoryに共通）
 - 記録日はConversation／記録の日時であり、出来事の日付ではない。
 - 出来事日時が明示されている場合は、それを正として扱う。
@@ -619,7 +629,9 @@ function buildExplicitSearchSection(ctx: ExplicitSearchContext | null): string {
       }).replace(/\]$/, `${stated}]`);
       const parts = [`- ${label}\n  要約：${memory.summary}`];
       if (memory.detail) parts.push(`  詳細（記録本文の抜粋）：${memory.detail}`);
-      if (memory.evidenceQuotes.length > 0) parts.push(`  ユーザー発言の抜粋（逐語）：${memory.evidenceQuotes.map((q) => `「${q}」`).join("")}`);
+      // 根拠保存 再設計：保存上限撤廃後も配送量は採用上限で頭打ちにする（sanitize 側の
+      // 件数上限と二重防御。保存全件をそのまま連結配送しない）。
+      if (memory.evidenceQuotes.length > 0) parts.push(`  ユーザー発言の抜粋（逐語）：${memory.evidenceQuotes.slice(0, EVIDENCE_ADOPTION_MAX).map((q) => `「${q}」`).join("")}`);
       if (memory.keywords.length > 0) parts.push(`  keywords: ${memory.keywords.join(", ")}`);
       return parts.join("\n");
     })
@@ -1006,20 +1018,26 @@ export async function POST(request: Request) {
 
   const latestUserMessage = [...turns].reverse().find((turn) => turn.role === "user")?.content ?? "";
 
-  // needsWebSearch()は基本的にConversationの状態を参照せず、このターンの発言だけを見て
-  // 毎リクエスト再計算する（前のターンで検索したかどうかに依存しない）。唯一の例外が
-  // 「この人のこと教えて」のように指示語で対象を受ける発言で、これはlatestUserMessage単体
-  // では対象を解決できない。そこで「今のConversationに、今回のuser発言より前のturnsが
-  // 存在するか」という1個のbooleanだけを渡す（Recent Conversation・Retrieved Memoriesは
-  // 一切渡さない。turns自体の中身もneedsWebSearch側では読まない）。この結果を
-  // 「そのターン専用の指示文を足すかどうか」「Retrieved Memoryのフィルタ」「provider共通
-  // requestのenableWebSearch」の3箇所に使う（一度だけ評価し、二重に判定しない）。
-  const hasPriorConversationContext = turns.length > 1;
+  // 検索可能状態の決定（S-1/S-2、needsWebSearch.ts の decideSearchState）。
+  // 目的は「検索するかどうかを細かく決める」ことではなく、モデルが必要なときに
+  // 検索できる状態を適切に用意すること。detector（この発言自体が現在情報を
+  // 求めている）に加え、リンク失敗報告と、直前ターンが検索可能状態だった場合の
+  // 同じ話題の追撃（continuity）でも検索可能状態を維持する。状態は保存せず、
+  // turns から毎リクエスト決定的に再計算する（直前AIターンの webSearchRequested
+  // が前ターンの検索可能状態を表す）。この結果を「検索節の文面切替」
+  // 「provider共通requestのenableWebSearch」「webSearchRequestedヘッダー」に使う。
+  // 強い検索指示（webSearchInstruction）とMemoryフィルタの解除は detector の
+  // ときだけ——検索可能状態の維持と毎ターン実際に検索させることは区別し、
+  // 状態を広げてもMemory配送は広げない。
+  const latestUserTurnIndex = turns.map((turn) => turn.role).lastIndexOf("user");
+  const priorTurnsForSearch = latestUserTurnIndex > 0 ? turns.slice(0, latestUserTurnIndex) : [];
   // Memory Analytics Phase 1：保存済みMemory全体の集計結果（code側で確定済み）が付いたターンは、ユーザー自身の保存済みMemoryについての
   // 質問であり、外部の現在情報は不要。「今までよく出てきたキーワードTOP10は？」のようにneedsWebSearchが反応する語（TOP10等）を含んでも、
   // Web検索を有効にしない（有効だと、集計結果ではなくWeb検索結果を根拠に答えてしまう）。Analyticsが無いターンは従来どおり。
   const sanitizedMemoryAnalytics = sanitizeMemoryAnalyticsContext(memoryAnalytics);
-  const searchNeeded = needsWebSearch(latestUserMessage, hasPriorConversationContext) && sanitizedMemoryAnalytics === null;
+  const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);
+  const searchNeeded = searchState.searchable && sanitizedMemoryAnalytics === null;
+  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null;
 
   // Test 31：今回生成するAIターンが、明示的な記録依頼への応答かどうかを、
   // ユーザー発言の時点で確定させる。この結果はisRecordTurnとしてレスポンス
@@ -1031,12 +1049,14 @@ export async function POST(request: Request) {
   // Provider contextから構造的に除外する（プロンプトで「使うな」と指示するだけでは
   // 抑制できなかったことが実機テストで確認済みのため）。isOriginMemoryは「過去からの
   // 問いかけ」機能の前提となる特別なMemoryなので、内容に関わらず除外しない。
-  // Web検索が有効なターンでは、検索の妨げにならないようフィルタしない（全件そのまま渡す）。
+  // フィルタを外すのは detector（この発言自体が現在情報を求めている）のときだけ。
+  // continuity／link-failure は検索可能状態の維持であり、Memory配送まで広げない
+  // （個人的なMemoryが検索クエリへ入る経路を増やさないための境界）。
   // Explicit Memory Searchの結果にあるMemoryは、通常のRetrieved Memoriesから外す（同じMemoryを要約だけで二重に渡さない）。
   const sanitizedExplicitSearch = sanitizeExplicitSearchContext(explicitSearch);
   const explicitSearchIds = new Set((sanitizedExplicitSearch?.results ?? []).map((memory) => memory.id));
   const retrievedForContext = sanitizeMemoryContext(Array.isArray(retrievedMemories) ? retrievedMemories : [], latestUserMessage).filter((memory) => memory.isOriginMemory === true || !explicitSearchIds.has(memory.id));
-  const memoriesForContext = searchNeeded
+  const memoriesForContext = searchDetectorFired
     ? retrievedForContext
     : retrievedForContext.filter(
         (memory) => memory.isOriginMemory === true || !isTimeDependentMemory(memory)
@@ -1051,22 +1071,17 @@ export async function POST(request: Request) {
   const retrievedMemoriesSection = buildRetrievedMemoriesSection(promptMemories);
   // Conversation voice（意見・気づき・記憶の使い方の指示。conversationVoice.ts）。プロンプトのみで、取得・保存・AI呼び出し回数・thinking budgetは変えない。
   const voice = conversationVoice(conversationVoiceMode, persona);
+  // REORG staging: analyst wrapper text abolished (source distinction carried by B + E frame).
   const memoriesSectionForPersona =
     persona === "analyst" && retrievedMemoriesSection
-      ? `
-
-今回「過去のユーザー情報」として利用してよいのは、このセクションのMemoryと、
-（提示されている場合は）上の「直前の会話」セクションの逐語、および「ユーザーについて、すでに分かっている前提」
-セクション（ユーザー自身の明示的な発言に基づく前提）${sanitizedExplicitSearch ? "、および「ユーザーが明示的に探している過去のMemory（保存済みMemoryの検索結果）」セクション" : ""}${sanitizedMemoryAnalytics ? "、および「Memory Analytics Results（保存済みMemory全体の集計結果）」セクション" : ""}だけである。現在のセッションの
-会話履歴（contents）は会話の流れを理解するためだけに使い、その中の過去のmodel発言
-（AI自身の提案・解釈・仮説）を、ユーザー自身の過去の経験・興味・事実として再利用しない。
-ここに存在しない過去情報を会話履歴から補完しない。
-=== CURRENT RETRIEVED MEMORIES ===${retrievedMemoriesSection}
+      ? `=== CURRENT RETRIEVED MEMORIES ===${retrievedMemoriesSection}
 === END CURRENT RETRIEVED MEMORIES ===
 ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、明示的な検索結果やMemory Analytics Resultsがある場合は、その結果を使って回答する。" : sanitizedExplicitSearch ? "このセクションに関連するMemoryが無くても、明示的な検索結果がある場合は、その結果を使って回答する。" : sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、Memory Analytics Resultsがある場合は、その結果を使って回答する。" : "関連するMemoryがここに無ければ、Memoryを使わず現在の相談内容だけで回答する。"}${voice.analystMemoryNote}`
       : retrievedMemoriesSection;
 
-  const webSearchInstruction = searchNeeded
+  // 強い検索指示は detector のときだけ。continuity／link-failure は検索可能状態の
+  // 維持であり、毎ターン実際に検索させる指示は付けない（使うかどうかはモデル判断）。
+  const webSearchInstruction = searchDetectorFired
     ? `
 === 今回のWeb検索指示（このターンのみ） ===
 今回の質問には現在の情報が必要と判定された。回答前に利用可能なWeb検索機能を使い、
@@ -1139,7 +1154,39 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
+  // REORG candidate core (staging trial): A/A'/B/E + materials byte-identical + scene blocks.
+  // Record section stays always-on (intermediate form); envelope stays conditional as in production.
+  const systemInstruction = buildReorgSystemInstruction({
+    datetime: buildCurrentDateTimeContext(),
+    persona,
+    realtimeDiary: conversationVoiceMode === "realtime-diary" && persona === "companion",
+    materials: [
+      recentConversationSection,
+      topicContinuitySection,
+      topicTimelineSection,
+      personViewSection,
+      personContextSection,
+      synthesisSection,
+      profileSection,
+      explicitSearchSection,
+      memoryAnalyticsSection,
+      memoriesSectionForPersona,
+    ],
+    recordSection: RECORD_MODE_SECTION,
+    webOnSection: buildWebSearchSection(true),
+    searchNeeded,
+    sceneSections: [
+      refusalNoticeSection,
+      voice.ownPastPriorityNote(!hasNoPastContext),
+      voice.noPastContextNote(hasNoPastContext),
+      voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded),
+      sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
+      sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
+      webSearchInstruction,
+      recordFormatResetInstruction,
+      currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
+    ],
+  });
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /
@@ -1305,19 +1352,57 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // モデルが返答の先頭に日時ラベル（入力コンテキスト専用）を出力した場合は、ユーザーへ流す前に取り除く
       // （複数チャンクに分割されていても対応する。先頭以外は変更しない）。
       const labelStripper = new LeadingTimeLabelStripper();
+      // 記録汚染対策 段階1：封筒マーカーで始まる応答だけを最後までバッファし、
+      // 検証・描画してから流す（JSON自体はユーザーに見せない）。マーカーで
+      // 始まらない応答は、先頭判定に必要な分だけ待って従来どおりストリームする。
+      // 検出器の誤検出ターンでも、モデルが通常応答を返せば素通りする。
+      let headBuffer = "";
+      let headDecided: "envelope" | "normal" | null = null;
+      let envelopeBody = "";
+      const emit = (text: string) => {
+        if (text) controller.enqueue(encoder.encode(text));
+      };
+      const feed = (text: string) => {
+        if (!text) return;
+        if (headDecided === "normal") return emit(text);
+        if (headDecided === "envelope") {
+          envelopeBody += text;
+          return;
+        }
+        headBuffer += text;
+        const decision = recordEnvelopeHeadDecision(headBuffer);
+        if (decision === "wait") return;
+        headDecided = decision;
+        if (decision === "normal") {
+          emit(headBuffer);
+        } else {
+          envelopeBody = headBuffer.replace(/^\s+/, "").slice(RECORD_ENVELOPE_MARKER.length);
+        }
+        headBuffer = "";
+      };
       try {
         for await (const chunk of stream) {
           if (chunk.text) {
-            const text = labelStripper.push(chunk.text);
-            if (text) controller.enqueue(encoder.encode(text));
+            feed(labelStripper.push(chunk.text));
           }
 
           if (chunk.finishReason && chunk.finishReason !== "stop") {
             console.warn(`[Tsumugi Chat] stream finished with reason: ${chunk.rawFinishReason ?? chunk.finishReason}`);
           }
         }
-        const tail = labelStripper.flush();
-        if (tail) controller.enqueue(encoder.encode(tail));
+        feed(labelStripper.flush());
+        if (headDecided === null) {
+          // 判定に足りる長さに届かない短い応答は通常応答としてそのまま流す。
+          emit(headBuffer);
+          headBuffer = "";
+        }
+        if (headDecided === "envelope") {
+          // 検証済みペイロードだけを送り、描画はクライアントが意思最終検査の後に行う。
+          // 未検査の描画文を表示・保存する経路を作らない（Codex PR #99 [P1]）。
+          // パース失敗・有効項目ゼロは失敗ペイロードになり、自由文の記録としては保存しない。
+          const draft = buildRecordDraft(envelopeBody, turns);
+          emit(RECORD_PAYLOAD_DELIMITER + JSON.stringify(draft));
+        }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質
         // 出現し得ないため、通常の可視本文と混同されない。クライアントは自分が

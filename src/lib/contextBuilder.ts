@@ -35,7 +35,7 @@ import { sanitizeSynthesisContext } from "./memorySynthesis";
 import { sanitizePersonContext } from "./personContextPrompt";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET } from "./topicEvent";
 import { isTimeDependentMemory, sanitizeMemoryContext, withoutOutsideFactQuote } from "./memoryContext";
-import { needsWebSearch } from "./needsWebSearch";
+import { decideSearchState } from "./needsWebSearch";
 import { stripLeadingTimeLabels } from "./timeLabel";
 import { purposeContextOf, textSaysPurpose, type QuestionPurpose } from "./recordRelevance";
 import { questionTopicRuns } from "./recallQuestion";
@@ -246,6 +246,8 @@ export interface ContextBuilderInput {
   persona?: string;
   /** 段階2-A：the reduction flag the request carries (true: the server takes the exact duplicates out of the prompt) */
   contextDedupe?: boolean;
+  /** S-2：the previous AI turn's searchable state (its webSearchRequested) and content, for mirroring the route's decideSearchState. Absent = detector only. */
+  priorAiTurn?: { content: string; webSearchRequested?: boolean } | null;
 }
 
 /** the device's Memories (the same list the chat screen already read): ids for the routes without ids, people and keywords of a Memory */
@@ -321,11 +323,21 @@ export function collectContextUnits(input: ContextBuilderInput, memories: readon
 
   // the route's checks, in its order (route.ts POST)
   const analytics = sanitizeMemoryAnalyticsContext(body.memoryAnalytics);
-  const searchNeeded = needsWebSearch(input.question ?? "", input.turnCount > 1) && analytics === null;
+  // S-1/S-2：mirror the route's search-state decision. The Memory filter lifts only on detector,
+  // exactly as in route.ts; continuity/link-failure keep the filter.
+  const searchState = decideSearchState(
+    input.question ?? "",
+    input.priorAiTurn
+      ? [{ role: "ai" as const, content: input.priorAiTurn.content, webSearchRequested: input.priorAiTurn.webSearchRequested }]
+      : input.turnCount > 1
+        ? [{ role: "user" as const, content: "" }]
+        : []
+  );
+  const searchDetectorFired = searchState.reason === "detector" && analytics === null;
   const explicit = sanitizeExplicitSearchContext(body.explicitSearch);
   const explicitIds = new Set((explicit?.results ?? []).map((m) => m.id));
   const retrievedForContext = sanitizeMemoryContext(Array.isArray(body.retrievedMemories) ? (body.retrievedMemories as RetrievedMemory[]) : [], input.question ?? "").filter((m) => m.isOriginMemory === true || !explicitIds.has(m.id));
-  const memoriesForContext = searchNeeded ? retrievedForContext : retrievedForContext.filter((m) => m.isOriginMemory === true || !isTimeDependentMemory(m)).map(withoutOutsideFactQuote);
+  const memoriesForContext = searchDetectorFired ? retrievedForContext : retrievedForContext.filter((m) => m.isOriginMemory === true || !isTimeDependentMemory(m)).map(withoutOutsideFactQuote);
   const sentRetrieved = Array.isArray(body.retrievedMemories) ? body.retrievedMemories.length : 0;
   // 段階2-A：the route's reduction of exact duplicates (the same function); with the flag ON the current input is what remains after it
   const graphContext = sanitizePersonContext(body.personContext);
