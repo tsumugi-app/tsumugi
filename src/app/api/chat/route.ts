@@ -17,6 +17,7 @@ import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/l
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
 import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { shouldNeutraliseInProviderHistory } from "@/lib/recordAltProtection";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
@@ -418,28 +419,12 @@ function computeThinkingBudget(
 }
 
 /**
- * 直前のAIターンが記録・整理形式（Markdown見出し・箇条書き中心の構造）だった
- * 可能性が高いかを軽量に判定する。Test 9調査：直前AIターンの生のMarkdown全文が
- * そのままconversation historyに残り続けることで、モデルが直前の記録形式を
- * 継続してしまう問題への対処。厳密な分類器ではなく、明らかな記録形式の特徴
- * （見出し＋記録的キーワード、または見出し＋箇条書き多数）を数えるだけの
- * 軽量なヒューリスティックにとどめる。
- */
-function looksLikeRecordFormat(text: string): boolean {
-  const hasHeading = /^#{2,4}\s+.+$/m.test(text);
-  if (!hasHeading) return false;
-  const bulletCount = (text.match(/^\s*[-*]\s+.+$/gm) ?? []).length;
-  const hasRecordKeyword = /(整理|検討事項|まとめ|記録)/.test(text);
-  return hasRecordKeyword || bulletCount >= 3;
-}
-
-/**
  * Test 31：ユーザーの現在の発言が、明示的な記録・整理の依頼かを軽量に判定する。
- * looksLikeRecordFormat()がAI「出力」の見た目から記録形式かを後から推測するのに
+ * 事後判定（recordAltProtection）がAI「出力」の見た目から記録形式かを後から推測するのに
  * 対し、こちらはユーザー「入力」の時点で記録依頼かどうかを判定する。AIを使った
  * 分類は行わず、既存のneedsWebSearch()と同じ方針でキーワードベースの軽量判定に
  * とどめる。この判定結果は、生成されるAIターンにisRecordTurnとして付与され、
- * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）にlooksLikeRecordFormat()
+ * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）に事後判定
  * と並行して使われる。厳密な分類器ではないため誤判定はあり得る。
  * 記録汚染対策 段階1：この判定は、構造化記録の出力形式指示を条件付きで追加する
  * 信号としても使う。指示自体が「明示的な記録依頼の場合のみ封筒で返す」と
@@ -1103,15 +1088,13 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // 発言より前のAIターン全体」に拡張した。記録モード自体の状態管理は行わず、
   // あくまで「過去に記録形式のターンが存在するという履歴シグナル」を軽く
   // 打ち消すだけである点はTest 9〜13の設計方針から変えていない。
-  // Test 31：looksLikeRecordFormat()はAI出力の見た目からの事後推測であり、
-  // Test 27で短い記録本文（見出し＋箇条書き2件など）を検出し損ねることが
-  // 確認された。そこで、生成時点でユーザーの記録依頼を検出して確定させた
-  // turn.isRecordTurnがあれば、それも記録ターンとして扱う。既存の
-  // looksLikeRecordFormat()は置き換えず、並行して使う（isRecordTurnが
-  // 未設定＝既存Conversationとの後方互換の場合は、従来どおり出力の見た目
-  // だけで判定される）。
-  const isProtectedRecordTurn = (turn: ConversationTurn) =>
-    turn.role === "ai" && (turn.isRecordTurn === true || looksLikeRecordFormat(turn.content));
+  // 代替保護A・B：記録として確定するのは検証済み構造化ペイロードを持つ
+  // ターンだけ。履歴無害化の対象は構造化記録・自由文記録風・旧isRecordTurn
+  // のいずれか（recordAltProtection.ts）。検出器は補助信号に限定する。
+  // 代替保護B（recordAltProtection.ts）：構造化記録・自由文記録風・旧
+  // isRecordTurn のいずれも、記録本文を履歴に残さずプレースホルダへ置換する。
+  // 検出漏れの自由文記録（「記録しました」形・見立て残留）も対象に含める。
+  const isProtectedRecordTurn = (turn: ConversationTurn) => shouldNeutraliseInProviderHistory(turn);
   const priorTurns = turns.slice(0, turns.length - 1);
   const hasPreviousRecordTurn = priorTurns.some(isProtectedRecordTurn);
 
@@ -1180,9 +1163,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // 固有名詞・会話的コメント・質問を一切含めない（会話構造の維持だけが目的）。
   // Test 26：この置換を「直前ターンのみ」から「記録形式に見える全てのAIターン」
   // へ拡張した（上のhasPreviousRecordTurnと同じ判定範囲の拡張）。通常の会話
-  // ターンは対象外で、looksLikeRecordFormat()に一致したAIターンだけが対象。
-  // Test 31：isProtectedRecordTurn()（isRecordTurn || looksLikeRecordFormat()）
-  // を使い、生成時に確定したisRecordTurnも対象に含める。
+  // ターンは対象外で、isProtectedRecordTurn()に一致したAIターンだけが対象。
   const RECORD_COMPLETION_PLACEHOLDER = "[記録依頼への応答は完了済み]";
   const providerTurns: { role: "user" | "ai"; content: string }[] = [];
   for (const turn of turns) {
