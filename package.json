@@ -68,7 +68,8 @@
     "test:search-state": "tsc -p tsconfig.search-state.json && node --test .test-out/lib/needsWebSearch.test.js",
     "test:web-search-activity": "tsc -p tsconfig.web-search-activity.json && node --test .test-out/lib/webSearchActivity.test.js",
     "test:evidence-adoption": "tsc -p tsconfig.evidence-adoption.json && node --test .test-out/lib/evidenceAdoption.test.js",
-    "test:link-failure": "tsc -p tsconfig.link-failure.json && node --test .test-out/lib/linkFailureScene.test.js"
+    "test:link-failure": "tsc -p tsconfig.link-failure.json && node --test .test-out/lib/linkFailureScene.test.js",
+    "test:record-alt-protection": "tsc -p tsconfig.record-alt-protection.json && node --test .test-out/lib/recordAltProtection.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",
