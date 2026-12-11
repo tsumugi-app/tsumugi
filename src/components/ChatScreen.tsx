@@ -15,6 +15,7 @@ import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationD
 import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
 import { recordDraftBodyMatches, renderRecordDraft, splitRecordPayload, withRecordBodyHash, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { RecordDraftDetails, RecordProvenanceMissingDetails } from "@/components/RecordDraftDetails";
+import { missingProvenanceNoteForTurn } from "@/lib/recordAltProtection";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -7401,6 +7402,8 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
         <RecordDraftDetails draft={turn.recordDraft} />
       ) : turn.recordDraft || turn.recordProvenanceMissing ? (
         <RecordProvenanceMissingDetails />
+      ) : !turn.recordDraft && missingProvenanceNoteForTurn(turn) ? (
+        <div className="mt-1 text-xs text-stone-400 dark:text-stone-500">{missingProvenanceNoteForTurn(turn)}</div>
       ) : null}
     </div>
   );
