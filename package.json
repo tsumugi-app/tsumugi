@@ -66,7 +66,9 @@
     "test:record-draft": "tsc -p tsconfig.record-draft.json && node --test .test-out/lib/recordDraft.test.js",
     "test:record-stage1-vault": "tsc -p tsconfig.record-stage1-vault.json && node --test .test-out/lib/recordStage1VaultMerge.test.js",
     "test:search-state": "tsc -p tsconfig.search-state.json && node --test .test-out/lib/needsWebSearch.test.js",
+    "test:web-search-activity": "tsc -p tsconfig.web-search-activity.json && node --test .test-out/lib/webSearchActivity.test.js",
     "test:evidence-adoption": "tsc -p tsconfig.evidence-adoption.json && node --test .test-out/lib/evidenceAdoption.test.js",
+    "test:link-failure": "tsc -p tsconfig.link-failure.json && node --test .test-out/lib/linkFailureScene.test.js",
     "test:record-alt-protection": "tsc -p tsconfig.record-alt-protection.json && node --test .test-out/lib/recordAltProtection.test.js"
   },
   "dependencies": {

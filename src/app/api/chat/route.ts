@@ -8,6 +8,7 @@ import type { TopicContinuityMemoryRef } from "@/lib/topicContinuity";
 import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from "@/lib/types";
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
+import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -16,6 +17,7 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { encodeWebSearchActivityEnvelope, type WebSearchActivity } from "@/lib/webSearchActivity";
 import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { shouldNeutraliseInProviderHistory } from "@/lib/recordAltProtection";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
@@ -270,7 +272,7 @@ const MEMORY_ANALYTICS_SHARED_BULLET = `
   再計算・変更しない。集計結果が存在するのに「全体は分からない」「一部のMemoryしか見えていないので
   ランキングできない」「正確な回数は分からない」と答えない`;
 
-function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false): string {
+function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false, linkFailureSceneSection = ""): string {
   return `
 あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
 普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
@@ -357,7 +359,7 @@ function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive 
 記録を継続するのは、現在のユーザー発言に「記録」「整理」「追加」「更
 新」「残して」など、記録を求める明示的な意図がある場合のみとする。
 
-${buildWebSearchSection(searchAvailable)}
+${buildWebSearchSection(searchAvailable)}${linkFailureSceneSection}
 
 **過去のAI発言と外部事実の区別。** AI自身の過去の発言だけを外部事実の根拠にしない
 （Evidence Boundary参照）。今回Web検索が有効なら、過去の発言に関わらず今回の検索結果を
@@ -1140,7 +1142,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}${currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : ""}`;
+  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null, buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded))}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}${currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : ""}`;
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /
@@ -1304,6 +1306,10 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // モデルが返答の先頭に日時ラベル（入力コンテキスト専用）を出力した場合は、ユーザーへ流す前に取り除く
       // （複数チャンクに分割されていても対応する。先頭以外は変更しない）。
       const labelStripper = new LeadingTimeLabelStripper();
+      // Web検索の実使用観測（webSearchActivity.ts）。検索経路を持つproviderが
+      // 終了チャンクに付けた場合だけ、本文完了後にenvelopeとして追記する。
+      // 付かない経路（検索なし・Gemini等）では通常応答とバイト単位で同一。
+      let searchActivity: WebSearchActivity | undefined;
       // 記録汚染対策 段階1：封筒マーカーで始まる応答だけを最後までバッファし、
       // 検証・描画してから流す（JSON自体はユーザーに見せない）。マーカーで
       // 始まらない応答は、先頭判定に必要な分だけ待って従来どおりストリームする。
@@ -1334,6 +1340,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       };
       try {
         for await (const chunk of stream) {
+          if (chunk.searchActivity) searchActivity = chunk.searchActivity;
           if (chunk.text) {
             feed(labelStripper.push(chunk.text));
           }
@@ -1354,6 +1361,15 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
           // パース失敗・有効項目ゼロは失敗ペイロードになり、自由文の記録としては保存しない。
           const draft = buildRecordDraft(envelopeBody, turns);
           emit(RECORD_PAYLOAD_DELIMITER + JSON.stringify(draft));
+        }
+        // Web検索の実使用観測：可視本文（記録ペイロード含む）が全て流れ終わった後に
+        // だけ、区切り＋JSONを追記する（debug envelopeと同型。併用時は検索activityを
+        // 先に付ける）。クライアントは区切り以降を表示・保存本文に混ぜず、観測結果
+        // としてだけ使う。記録ペイロードより前に付けるとクライアントの分離順序
+        // （splitStreamEnvelopes→splitRecordPayload）でペイロードが失われるため、
+        // 順序は記録ペイロード→検索activity→debugに固定する。
+        if (searchActivity) {
+          controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(searchActivity)));
         }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質
