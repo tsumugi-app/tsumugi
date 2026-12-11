@@ -19,7 +19,8 @@ import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuoteP
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
-import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
+import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim, type DeliveryWillPlan } from "./willDelivery";
+import { selectEvidenceFrame } from "./evidenceAdoption";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -507,10 +508,14 @@ export async function captureConversation(
     // 遮断 claim の言明を含む要約の記録は関連情報から外す。同じ話題の記録本体の
     // 形成利用の停止は話題範囲（段階4）であり、ここでは止めない。
     let relatedForExtraction = relatedMemoryObjects;
+    // 根拠保存ステップ B の意思見送り判定用プラン。未濾過の own＋related を宇宙にして計算する
+    // （濾過ビューから計算すると共有グループ経由の遮断 claim が消える。保存時チェックと同じ理由）。
+    let evidenceWillPlan: DeliveryWillPlan | undefined;
     if (options?.profileWillUnavailable) {
       relatedForExtraction = [];
     } else if ((options?.profileWill ?? []).some((r) => r.status === "active")) {
       const willPlan = prepareDeliveryWillPlan(options?.profileWill ?? [], [...ownMemoryObjects, ...relatedMemoryObjects]);
+      evidenceWillPlan = willPlan;
       relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
     }
     const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
@@ -519,7 +524,7 @@ export async function captureConversation(
     // 保存時に届かず、拒否された前提が再保存される（再形成経路）。この文脈はローカルの
     // 照合にだけ使い、AI リクエストには含めない。
     const profileWillGroupContext = [...ownMemoryObjects, ...relatedMemoryObjects].flatMap((memory) => memory.profileClaims ?? []);
-    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedForExtraction, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), profileWillGroupContext));
+    return await withVaultWorldRead(() => captureConversationImpl(conversation, ownMemoryObjects, relatedForExtraction, extraction, debugId, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), profileWillGroupContext, evidenceWillPlan));
   } catch (error) {
     observeCapture(debugId, e => { e.phase += "; capture-failed"; });
     throw error;
@@ -536,7 +541,9 @@ async function captureConversationImpl(
   profileWillRecords: ProfileWillRecord[] | null = [],
   // 保存時チェック用の未濾過 claim 文脈。relatedMemoryObjects は AI 提示用の濾過ビューであり、
   // ここから文脈を作ると遮断 claim が消えてグループ単位の拒否が保存時に届かない。
-  profileWillGroupContextArg?: ProfileClaim[]
+  profileWillGroupContextArg?: ProfileClaim[],
+  // 根拠保存ステップ B の意思見送り判定用プラン（未濾過の宇宙で計算済み。意思が無い回は undefined）
+  evidenceWillPlan?: DeliveryWillPlan
 ): Promise<CaptureResult> {
   // 契約の強制（M1の三重目の防御）：existingMemoryObjectsは「このConversation自身から既に生成済みのMemory」だけ。
   // 現在の唯一の呼び出し元は空配列を渡す（会話境界のCaptureは1回だけ）ため通常は何も除外されないが、将来の呼び出し元が
@@ -843,6 +850,31 @@ async function captureConversationImpl(
       const mergedEvidencePositions = mergedEvidenceQuotes.length > 0 && mergedEvidenceQuotes.every((q) => positionByQuote.has(q))
         ? mergedEvidenceQuotes.map((q) => positionByQuote.get(q) as EvidenceQuotePosition)
         : undefined;
+      // 根拠保存ステップ B（採用枠の再素材化）：位置情報が完全対応する Memory でのみ、
+      // ピン留め・優先順位・退去証明・補充で枠（最大12件）を選び直す。作用条件を満たさない
+      // 場合と、意思が読み取れない／対象 Memory・由来会話に遮断材料が含まれる場合は
+      // 見送り（null）、上の従来マージで保存する。見送りは保存の失敗ではない。
+      const evidenceWillSkip =
+        profileWillRecords === null ||
+        ((profileWillRecords ?? []).some((r) => r.status === "active") &&
+          (evidenceWillPlan === undefined ||
+            (existing.profileClaims ?? []).some((c) => evidenceWillPlan.blockedClaimIds.has(c.id)) ||
+            (existing.personMentions ?? []).some((m) => m.relation !== undefined && evidenceWillPlan.blockedRelations.has(m.relation)) ||
+            textContainsBlockedClaim(existing.summary, evidenceWillPlan) ||
+            textContainsBlockedClaim(existing.content, evidenceWillPlan) ||
+            (existing.evidenceQuotes ?? []).some((q) => textContainsBlockedClaim(q, evidenceWillPlan)) ||
+            userTurnsEvidence.some((t) => textContainsBlockedClaim(t.content, evidenceWillPlan))));
+      const evidenceFrame = selectEvidenceFrame({
+        existingQuotes: existing.evidenceQuotes,
+        existingPositions: existing.evidencePositions,
+        selection: mergedEvidenceSelection,
+        newQuotes: newEvidenceQuotes.map((text, i) => ({ text, index: newQuoteIndexes[i], span: newQuoteSpans[i] })),
+        userTurns: userTurnsEvidence.map((t) => ({ content: t.content, timestamp: t.timestamp })),
+        willSkip: evidenceWillSkip,
+        fingerprints: evidenceFingerprints,
+      });
+      const finalEvidenceQuotes = evidenceFrame ? evidenceFrame.quotes : mergedEvidenceQuotes;
+      const finalEvidencePositions = evidenceFrame ? evidenceFrame.positions : mergedEvidencePositions;
       // Personal Profile v1：追加のみ。既存のclaimは削除せず、新しいclaimだけを重複排除して足す。
       const mergedProfileClaims = mergeProfileClaims(existing.profileClaims ? sanitizeStoredProfileClaims(existing.profileClaims) : undefined, newProfileClaims);
       // Person Memory v1：同じく追加のみ。既存のmention（Correction含む）は削除・編集しない。
@@ -861,9 +893,9 @@ async function captureConversationImpl(
         ...(mergedProfileClaims.length > 0 ? { profileClaims: mergedProfileClaims } : {}),
         ...(mergedPersonMentions.length > 0 ? { personMentions: mergedPersonMentions } : {}),
         ...(mergedTopicEvents.length > 0 ? { topicEvents: mergedTopicEvents } : {}),
-        ...(mergedEvidenceQuotes.length > 0 ? { evidenceQuotes: mergedEvidenceQuotes } : {}),
+        ...(finalEvidenceQuotes.length > 0 ? { evidenceQuotes: finalEvidenceQuotes } : {}),
         ...(mergedEvidenceSelection.length > 0 ? { evidenceSelection: mergedEvidenceSelection } : {}),
-        ...(mergedEvidencePositions ? { evidencePositions: mergedEvidencePositions } : existing.evidencePositions ? { evidencePositions: undefined } : {}),
+        ...(finalEvidencePositions ? { evidencePositions: finalEvidencePositions } : existing.evidencePositions ? { evidencePositions: undefined } : {}),
         updatedAt: timestamp,
         metadata: {
           ...existing.metadata,

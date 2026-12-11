@@ -229,6 +229,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceSelection(captureDiff[i])) captureDiff.splice(i, 1); // evidenceSelection-reviewed lines are pre-approved (Step 1 selection records in Capture)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceExcerpt(captureDiff[i])) captureDiff.splice(i, 1);
   for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
+  // Reviewed (evidence storage step B, owner conditional approval 2026-12-11): Capture UPDATE chooses the evidence quote
+  // frame via lib/evidenceAdoption.ts (pins never evicted; eviction only with D-0 span-exact proof plus the meaning gate;
+  // skipped entirely on will-unreadable / blocked material, falling back to the legacy merge). Exact lines only
+  const evidenceBLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEvidenceBLines.json"), "utf8")).lines);
+  const evidenceB = (l: string) => evidenceBLines.has(l[0] + l.slice(1).trim());
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceB(captureDiff[i])) captureDiff.splice(i, 1); // evidenceB-reviewed lines are pre-approved (step B frame selection in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
