@@ -16,6 +16,7 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { encodeWebSearchActivityEnvelope, type WebSearchActivity } from "@/lib/webSearchActivity";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
@@ -1315,8 +1316,13 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // モデルが返答の先頭に日時ラベル（入力コンテキスト専用）を出力した場合は、ユーザーへ流す前に取り除く
       // （複数チャンクに分割されていても対応する。先頭以外は変更しない）。
       const labelStripper = new LeadingTimeLabelStripper();
+      // Web検索の実使用観測（webSearchActivity.ts）。検索経路を持つproviderが
+      // 終了チャンクに付けた場合だけ、本文完了後にenvelopeとして追記する。
+      // 付かない経路（検索なし・Gemini等）では通常応答とバイト単位で同一。
+      let searchActivity: WebSearchActivity | undefined;
       try {
         for await (const chunk of stream) {
+          if (chunk.searchActivity) searchActivity = chunk.searchActivity;
           if (chunk.text) {
             const text = labelStripper.push(chunk.text);
             if (text) controller.enqueue(encoder.encode(text));
@@ -1328,6 +1334,12 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
         }
         const tail = labelStripper.flush();
         if (tail) controller.enqueue(encoder.encode(tail));
+        // Web検索の実使用観測：可視本文が全て流れ終わった後にだけ、区切り＋JSONを
+        // 追記する（debug envelopeと同型。併用時は検索activityを先に付ける）。
+        // クライアントは区切り以降を表示・保存本文に混ぜず、観測結果としてだけ使う。
+        if (searchActivity) {
+          controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(searchActivity)));
+        }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質
         // 出現し得ないため、通常の可視本文と混同されない。クライアントは自分が

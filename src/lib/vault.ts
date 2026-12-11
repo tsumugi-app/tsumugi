@@ -6755,6 +6755,7 @@ function mergeConversationForApply(f: Conversation, l: Conversation): Conversati
       content: fTurn.content,
       timestamp: lTurn.timestamp,
       webSearchRequested: lTurn.webSearchRequested,
+      webSearchActivity: lTurn.webSearchActivity,
       isRecordTurn: lTurn.isRecordTurn,
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };
