@@ -1,17 +1,28 @@
 /**
- * 本人の意思の配送適用：共通機構（ラインC段階1、前提範囲のみ）。
+ * 本人の意思の配送適用：共通機構（ラインC段階1＝前提範囲、段階2a＝話題範囲の機構）。
  *
- * 意味論（tsumugi-will-semantics-and-implementation-plan.md）：
+ * 意味論（tsumugi-will-semantics-and-implementation-plan.md、tsumugi-will-stage2a-spec.md）：
  * - 既存の意思記録（refuse-profile / refuse-use / retract）は前提範囲の意思としてのみ適用する。
- *   話題全体の遮断（話題範囲）は段階2以降であり、ここでは行わない。
+ *   話題全体の遮断は refuse-delivery（話題範囲）だけが担い、既存記録を遡及拡大しない。
+ * - 話題範囲の照合は構造的一致（対象記録id・人物 mention の groupingKey／本人確認済み呼称）と、
+ *   本人確認済み対象語の正規化部分文字列一致（複合条件つき）のみ。一般語 anchor 単独・類似度・
+ *   AI 連想・未確認呼称の文字列一致では遮断しない。正規化部分一致は意味的同一性を保証しない。
+ *   personKey（呼称正規化キー）は確認済み同一性の証明ではない：同名別人の束ねは分けられず、
+ *   その範囲は保証対象に含めない。別名は本人確認済み confirmedNames のみ同一人物として扱う。
+ * - 人物対象は person-background（背景材料を止め、脇役登場の本体は残す）と
+ *   person-topic（主題の記録も止める）を区別する。単なる登場と主題を同一視しない。
+ *   判定不能形状の倒れ方：background＝脇役扱い、topic＝主題扱い（過剰遮断の限界を明示する）。
  * - 前提範囲の意思は配送形が変わっても同じ意味として適用する：遮断 claim そのもの、
  *   slot に対応する人物関係表示、claim の言明をそのまま含む派生表示は、どの経路でも届けない。
  *   同じ話題の通常 Memory 本体（summary・content・quote）は前提範囲では止まらない。
  * - retract（事実の撤回）は利用拒否とは区別する：撤回された事実は現在の有効な事実・
  *   人物理解の根拠として復活させない（claim の遮断＋再抽出遮断は既存機構）。
- * - 保存データは書き換えない。配送ビューは毎ターン計算する。
+ * - 保存データは書き換えない。配送ビューは毎ターン計算する。進行中会話の履歴も
+ *   保存済みは変えず、次回 API への配送ビューからだけ対象の過去ターンを外す。
  * - 意思が読めない場合は fail-closed：過去文脈を止め、現在の会話は続ける。
  * - 意思が無い（永続化済みも暫定も無い）場合は、従来と同一の経路を通す（組み立て側の不変条件）。
+ * - 2a は機構のみ：話題範囲の作成 UX は有効化しない。ユーザーへの約束範囲は段階1のまま。
+ *   形成側はこの計画の判定関数を消費する（単一基盤。形成経路への適用自体は段階4）。
  */
 import {
   deriveStandaloneRefusals,
@@ -21,13 +32,15 @@ import {
   type ProfileWillRecord,
   type WillApplicationPlan,
 } from "./profileWill";
-import type { MemoryObject, PersonRelation, RetrievedMemory } from "./types";
+import type { MemoryObject, PersonMention, PersonRelation, RetrievedMemory } from "./types";
 import type { PersonView } from "./person";
 import type { PersonContext } from "./personContext";
 import type { TopicTimeline } from "./topicEvent";
 import type { SynthesisThemeContext } from "./memorySynthesis";
 import type { ExplicitSearchContext } from "./memorySearch";
+import type { MemoryAnalyticsContext } from "./memoryAnalytics";
 import type { TopicContinuityCandidate } from "./topicContinuity";
+import type { RecentConversationPayload } from "./recentConversation";
 
 /** 意思記録の読み取り状態（4状態＋Vault未選択で以前の状態が不明な場合）。 */
 export type WillReadState =
@@ -84,6 +97,17 @@ function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
 }
 
+/** 話題範囲計画（前提範囲計画と分離して保持する。形成側もこの判定を消費する単一基盤）。 */
+export interface TopicWillPlan {
+  hasTopicWill: boolean;
+  persons: ReadonlyArray<{ personKey: string; confirmedNames: readonly string[]; scope: "person-background" | "person-topic" }>;
+  /** 本人確認済み対象語の組（正規化済み）。allOf は同時一致、fields は一致を認めるフィールド範囲。 */
+  termGroups: ReadonlyArray<{ terms: readonly string[]; allOf: boolean; fields?: readonly string[] }>;
+  recordIds: ReadonlySet<string>;
+  /** 計画計算時点で全体遮断と判定された Memory id（Link 端点・訂正対象の判定に使う）。 */
+  blockedMemoryIds: ReadonlySet<string>;
+}
+
 export interface DeliveryWillPlan {
   /** 永続化済み＋暫定の意思記録（active のみが効く）。 */
   records: readonly ProfileWillRecord[];
@@ -97,6 +121,183 @@ export interface DeliveryWillPlan {
   blockedClaimStatements: readonly string[];
   /** 有効な意思が1件でもあるか。 */
   hasActiveWill: boolean;
+  /** 話題範囲計画（refuse-delivery のみ。前提範囲とは混同しない）。 */
+  topic: TopicWillPlan;
+}
+
+
+// ---------------------------------------------------------------------------
+// 話題範囲の判定（単一基盤：配送経路も形成側もこの判定を消費する）
+// ---------------------------------------------------------------------------
+
+type TopicPerson = TopicWillPlan["persons"][number];
+
+/** mention が人物対象に構造的一致するか（groupingKey 一致、または本人確認済み呼称の正規化一致）。
+ * 本文中の同名文字列だけでは一致としない。未確認の別名・表記ゆれでは広げない。 */
+export function topicPersonMentionMatches(mention: PersonMention, person: TopicPerson): boolean {
+  if (mention.groupingKey === person.personKey) return true;
+  const name = normalizeForMatch(mention.displayName);
+  return person.confirmedNames.some((n) => normalizeForMatch(n) === name);
+}
+
+/**
+ * 人物対象に対する Memory の主題判定（決定的。意味判定は持ち込まない）。
+ * - 主題：対象人物の mention のみ、または summary に対象呼称があり他人物の mention が無い。
+ * - 脇役：他人物の mention があり主題条件に当たらない。
+ * - 判定不能（複数 mention かつ summary に対象呼称）：background＝脇役扱い、topic＝主題扱い。
+ * 単なる登場（脇役）と、その人物についての理解・関係・評価を主題とする記録を同一視しない。
+ */
+export function topicPersonMemoryRole(memory: MemoryObject, person: TopicPerson): "thematic" | "side" | "none" {
+  const mentions = memory.personMentions ?? [];
+  const mine = mentions.filter((m) => topicPersonMentionMatches(m, person));
+  if (mine.length === 0) return "none";
+  const others = mentions.filter((m) => !topicPersonMentionMatches(m, person));
+  if (others.length === 0) return "thematic";
+  const summary = normalizeForMatch(memory.summary);
+  const appellations = [...mine.map((m) => m.displayName), ...person.confirmedNames];
+  const summaryNamesPerson = appellations.some((n) => {
+    const normalized = normalizeForMatch(n);
+    return normalized.length > 0 && summary.includes(normalized);
+  });
+  if (!summaryNamesPerson) return "side";
+  // 判定不能形状：保護範囲と過剰遮断の限界は scope ごとの倒れ方で明示する
+  return person.scope === "person-topic" ? "thematic" : "side";
+}
+
+interface TopicFieldTexts {
+  summary: string[];
+  keywords: string[];
+  personName: string[];
+  content: string[];
+  quote: string[];
+}
+
+function topicFieldTexts(memory: MemoryObject): TopicFieldTexts {
+  return {
+    summary: [memory.summary],
+    keywords: memory.keywords ?? [],
+    personName: (memory.personMentions ?? []).map((m) => m.displayName),
+    content: [memory.content],
+    quote: [...(memory.evidenceQuotes ?? []), ...(memory.topicEvents ?? []).map((e) => e.quote)],
+  };
+}
+
+const T1_FIELDS = ["summary", "keywords", "personName"] as const;
+const T2_FIELDS = ["content", "quote"] as const;
+
+/** 対象語の組が、指定フィールド範囲のテキスト群に一致するか。 */
+function termGroupMatchesFields(
+  group: TopicWillPlan["termGroups"][number],
+  fields: TopicFieldTexts,
+  allowed: readonly string[]
+): boolean {
+  const effective = group.fields ? allowed.filter((f) => group.fields!.includes(f)) : allowed;
+  if (effective.length === 0) return false;
+  const haystacks = effective.flatMap((f) => fields[f as keyof TopicFieldTexts]).map(normalizeForMatch);
+  const hit = (term: string) => haystacks.some((h) => h.includes(term));
+  return group.allOf ? group.terms.every(hit) : group.terms.some(hit);
+}
+
+/**
+ * Memory 単位の話題範囲判定。
+ * - blocked：対象記録id一致（T0）、person-topic の主題記録、対象語の T1 一致（summary・keywords・人物名）。
+ * - strip：対象語が T2 フィールド（content・quote）にのみ現れる、または人物対象の脇役登場
+ *   （該当フィールド・mention だけを除き、本体は残す）。
+ * - keep：対象に当たらない。
+ */
+export function topicMemoryDecision(memory: MemoryObject, plan: DeliveryWillPlan): "blocked" | "strip" | "keep" {
+  const topic = plan.topic;
+  if (!topic.hasTopicWill) return "keep";
+  if (topic.recordIds.has(memory.id)) return "blocked";
+  let strip = false;
+  for (const person of topic.persons) {
+    const role = topicPersonMemoryRole(memory, person);
+    if (role === "none") continue;
+    if (person.scope === "person-topic" && role === "thematic") return "blocked";
+    strip = true; // 脇役登場・background：mention・relation 表示だけを除く
+  }
+  if (topic.termGroups.length > 0) {
+    const fields = topicFieldTexts(memory);
+    for (const group of topic.termGroups) {
+      if (termGroupMatchesFields(group, fields, T1_FIELDS)) return "blocked";
+      if (termGroupMatchesFields(group, fields, T2_FIELDS)) strip = true;
+    }
+  }
+  return strip ? "strip" : "keep";
+}
+
+/** テキストが話題範囲の対象語（複合条件つき）または本人確認済み人物呼称を含むか（派生表示の最終検査）。
+ * 言い換え・由来を持たない派生テキストは捕捉できない（保証限界）。 */
+export function topicTextBlocked(text: string | undefined, plan: DeliveryWillPlan): boolean {
+  if (!text || !plan.topic.hasTopicWill) return false;
+  const normalized = normalizeForMatch(text);
+  for (const group of plan.topic.termGroups) {
+    const hit = (term: string) => normalized.includes(term);
+    if (group.allOf ? group.terms.every(hit) : group.terms.some(hit)) return true;
+  }
+  for (const person of plan.topic.persons) {
+    for (const name of person.confirmedNames) {
+      const normalizedName = normalizeForMatch(name);
+      if (normalizedName.length > 0 && normalized.includes(normalizedName)) return true;
+    }
+  }
+  return false;
+}
+
+/** 形成側が消費する判定の束（段階4で各形成経路が同じ意味論で使う。2a では型と判定の提供まで）。 */
+export interface WillJudgment {
+  memoryDecision(memory: MemoryObject): "blocked" | "strip" | "keep";
+  textBlocked(text: string | undefined): boolean;
+  personMentionBlocked(mention: PersonMention): boolean;
+}
+
+export function willJudgmentFromPlan(plan: DeliveryWillPlan): WillJudgment {
+  return {
+    memoryDecision: (memory) => topicMemoryDecision(memory, plan),
+    textBlocked: (text) => topicTextBlocked(text, plan) || textContainsBlockedClaim(text, plan),
+    personMentionBlocked: (mention) =>
+      plan.topic.persons.some((p) => topicPersonMentionMatches(mention, p)) ||
+      (mention.relation !== undefined && plan.blockedRelations.has(mention.relation)),
+  };
+}
+
+/**
+ * 進行中会話の履歴の配送ビュー：対象に当たる過去ターンを交換単位（user＋ai の対）で外す。
+ * 保存済み履歴は書き換えない。欠落に印・注記・プレースホルダは付けない。
+ * 最後のターン（現在の本人発言）は常に対象外。AI 応答だけが残って拒否済み内容を
+ * 再投入する形も、話者対応が崩れる形も作らない。
+ */
+export function filterHistoryTurnsForDelivery<T extends { role: string; content: string }>(
+  turns: readonly T[],
+  plan: DeliveryWillPlan
+): T[] {
+  if (!plan.topic.hasTopicWill || turns.length === 0) return [...turns];
+  const drop = new Set<number>();
+  const lastIndex = turns.length - 1;
+  for (let i = 0; i < lastIndex; i++) {
+    if (!topicTextBlocked(turns[i].content, plan)) continue;
+    drop.add(i);
+    if (turns[i].role === "user" && i + 1 < lastIndex && turns[i + 1].role !== "user") drop.add(i + 1);
+    if (turns[i].role !== "user" && i - 1 >= 0 && turns[i - 1].role === "user") drop.add(i - 1);
+  }
+  return turns.filter((_, i) => !drop.has(i));
+}
+
+/** 直前会話（終了済み）の最終検査：対象ターンを交換単位で外し、空ならセクション自体を出さない。 */
+export function finalCheckRecentConversation(
+  payload: RecentConversationPayload | null,
+  plan: DeliveryWillPlan
+): RecentConversationPayload | null {
+  if (!payload || !plan.topic.hasTopicWill) return payload;
+  const drop = new Set<number>();
+  payload.turns.forEach((turn, i) => {
+    if (!topicTextBlocked(turn.content, plan)) return;
+    drop.add(i);
+    if (turn.role === "user" && i + 1 < payload.turns.length && payload.turns[i + 1].role === "assistant") drop.add(i + 1);
+    if (turn.role === "assistant" && i - 1 >= 0 && payload.turns[i - 1].role === "user") drop.add(i - 1);
+  });
+  const turns = payload.turns.filter((_, i) => !drop.has(i));
+  return turns.length === 0 ? null : { ...payload, turns };
 }
 
 /**
@@ -113,7 +314,7 @@ export function prepareDeliveryWillPlan(
   const blockedClaims = allClaims.filter((c) => !keptIds.has(c.id));
   const blockedRelations = new Set<PersonRelation>();
   for (const r of records) {
-    if (r.status !== "active" || !r.slot) continue;
+    if (r.status !== "active" || !r.slot || r.kind === "refuse-delivery") continue;
     const relation = SLOT_RELATION[r.slot];
     if (relation) blockedRelations.add(relation);
   }
@@ -121,7 +322,29 @@ export function prepareDeliveryWillPlan(
     const relation = SLOT_RELATION[c.slot];
     if (relation) blockedRelations.add(relation);
   }
-  return {
+  // 話題範囲計画：有効な refuse-delivery のみ。暫定計画からは自動生成しない（§6）。
+  const topicRecords = records.filter((r) => r.status === "active" && r.kind === "refuse-delivery");
+  const topic: TopicWillPlan = {
+    hasTopicWill: topicRecords.length > 0,
+    persons: topicRecords
+      .filter((r) => r.targetPerson)
+      .map((r) => ({
+        personKey: r.targetPerson!.personKey,
+        confirmedNames: r.targetPerson!.confirmedNames ?? [],
+        scope: r.targetPerson!.scope,
+      })),
+    termGroups: topicRecords
+      .filter((r) => (r.targetTerms ?? []).length > 0)
+      .map((r) => ({
+        terms: (r.targetTerms ?? []).map(normalizeForMatch).filter((t) => t.length > 0),
+        allOf: r.targetCondition?.allOf === true,
+        ...(r.targetCondition?.fields ? { fields: r.targetCondition.fields } : {}),
+      }))
+      .filter((g) => g.terms.length > 0),
+    recordIds: new Set(topicRecords.flatMap((r) => r.targetRecordIds ?? [])),
+    blockedMemoryIds: new Set<string>(),
+  };
+  const plan: DeliveryWillPlan = {
     records,
     claimPlan,
     blockedClaimIds: new Set(blockedClaims.map((c) => c.id)),
@@ -130,7 +353,22 @@ export function prepareDeliveryWillPlan(
       .map((c) => normalizeForMatch(c.statement))
       .filter((s) => s.length >= 4),
     hasActiveWill: records.some((r) => r.status === "active"),
+    topic,
   };
+  if (topic.hasTopicWill) {
+    const blocked = new Set<string>();
+    for (const m of universeMemories) {
+      if (topicMemoryDecision(m, plan) === "blocked") blocked.add(m.id);
+    }
+    // 訂正した側が話題範囲で遮断される場合、訂正対象を今の理由として単独配送しない。
+    // 訂正索引自体は濾過前の全体で計算される現行形を維持し、配送だけを止める。
+    for (const m of universeMemories) {
+      if (!blocked.has(m.id)) continue;
+      for (const correction of m.corrections ?? []) blocked.add(correction.targetMemoryId);
+    }
+    plan.topic = { ...topic, blockedMemoryIds: blocked };
+  }
+  return plan;
 }
 
 /** テキストが遮断 claim の言明をそのまま含むか（派生表示の最終検査。一般語 anchor 単独では判定しない）。 */
@@ -140,36 +378,83 @@ export function textContainsBlockedClaim(text: string | undefined, plan: Deliver
   return plan.blockedClaimStatements.some((s) => normalized.includes(s));
 }
 
+/** 派生テキストの最終検査用：遮断 claim 言明（前提範囲）または話題範囲対象を含むか。 */
+function blockedText(text: string | undefined, plan: DeliveryWillPlan): boolean {
+  return textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan);
+}
+
 /**
- * 選定前のプール濾過ビュー：遮断 claim と遮断関係の mention を除いたコピー。
- * Memory 本体（summary・content・quote・訂正リンク）は落とさない（前提範囲の意味の範囲内）。
+ * 選定前のプール濾過ビュー。
+ * 前提範囲：遮断 claim と遮断関係の mention を除く。本体は落とさない。
+ * 話題範囲：全体遮断の Memory はプールから外す（裏口＝人物弧・訂正保証・Link・起点を
+ * 一括して塞ぐ）。T2／脇役登場は該当フィールド・mention だけを除いたビューにする。
+ * Link は端点の一方が遮断対象なら外す（linkReason 配送も追加配送もしない）。
  * 訂正リンクは保持する：訂正索引は濾過前の関係で計算され、訂正前の情報が
- * 現在の事実として復活しないための材料になる。変更が無い Memory は同一参照を返す。
- * claim の言明を含む Link（派生表示）はビューから外す。
+ * 現在の事実として復活しないための材料になる。ただし訂正した側が話題範囲で
+ * 遮断される記録の訂正対象は、単独配送を避けるため計画側で遮断集合に入っている。
+ * 変更が無い Memory は同一参照を返す。保存データは書き換えない。
  */
 export function memoryPoolDeliveryView(
   memories: readonly MemoryObject[],
   plan: DeliveryWillPlan
 ): MemoryObject[] {
   if (!plan.hasActiveWill) return [...memories];
-  return memories.map((m) => {
+  const out: MemoryObject[] = [];
+  for (const m of memories) {
+    if (plan.topic.hasTopicWill && (plan.topic.blockedMemoryIds.has(m.id) || topicMemoryDecision(m, plan) === "blocked")) {
+      continue;
+    }
     const claims = m.profileClaims;
-    const keptClaims = claims?.filter((c) => !plan.blockedClaimIds.has(c.id));
+    const keptClaims = claims?.filter(
+      (c) => !plan.blockedClaimIds.has(c.id) && !topicTextBlocked(c.statement, plan)
+    );
     const mentions = m.personMentions;
-    const keptMentions = mentions?.filter((p) => !(p.relation && plan.blockedRelations.has(p.relation)));
+    const keptMentions = mentions?.filter(
+      (p) =>
+        !(p.relation && plan.blockedRelations.has(p.relation)) &&
+        !plan.topic.persons.some((person) => topicPersonMentionMatches(p, person))
+    );
     const links = m.links;
-    const keptLinks = links?.filter((l) => !textContainsBlockedClaim(l.reason, plan));
+    const keptLinks = links?.filter(
+      (l) =>
+        !textContainsBlockedClaim(l.reason, plan) &&
+        !topicTextBlocked(l.reason, plan) &&
+        !plan.topic.blockedMemoryIds.has(l.sourceId) &&
+        !plan.topic.blockedMemoryIds.has(l.targetId)
+    );
+    // T2：content・quote にのみ対象語が現れる場合は該当フィールドだけを除く
+    let content = m.content;
+    let evidenceQuotes = m.evidenceQuotes;
+    let topicEvents = m.topicEvents;
+    if (plan.topic.hasTopicWill && topicMemoryDecision(m, plan) === "strip") {
+      const fields = topicFieldTexts(m);
+      const fieldHit = (field: string) =>
+        plan.topic.termGroups.some((g) => termGroupMatchesFields(g, fields, [field]));
+      if (fieldHit("content")) content = "";
+      if (evidenceQuotes && fieldHit("quote")) evidenceQuotes = evidenceQuotes.filter((q) => !topicTextBlocked(q, plan));
+      if (topicEvents && fieldHit("quote")) topicEvents = topicEvents.filter((e) => !topicTextBlocked(e.quote, plan));
+    }
     const claimsChanged = claims !== undefined && keptClaims !== undefined && keptClaims.length !== claims.length;
     const mentionsChanged = mentions !== undefined && keptMentions !== undefined && keptMentions.length !== mentions.length;
     const linksChanged = links !== undefined && keptLinks !== undefined && keptLinks.length !== links.length;
-    if (!claimsChanged && !mentionsChanged && !linksChanged) return m;
-    return {
+    const contentChanged = content !== m.content;
+    const quotesChanged = evidenceQuotes !== m.evidenceQuotes && (evidenceQuotes?.length ?? 0) !== (m.evidenceQuotes?.length ?? 0);
+    const eventsChanged = topicEvents !== m.topicEvents && (topicEvents?.length ?? 0) !== (m.topicEvents?.length ?? 0);
+    if (!claimsChanged && !mentionsChanged && !linksChanged && !contentChanged && !quotesChanged && !eventsChanged) {
+      out.push(m);
+      continue;
+    }
+    out.push({
       ...m,
       ...(claimsChanged ? { profileClaims: keptClaims } : {}),
       ...(mentionsChanged ? { personMentions: keptMentions } : {}),
       ...(linksChanged ? { links: keptLinks } : {}),
-    };
-  });
+      ...(contentChanged ? { content } : {}),
+      ...(quotesChanged ? { evidenceQuotes } : {}),
+      ...(eventsChanged ? { topicEvents } : {}),
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,11 +474,16 @@ export function finalCheckRetrievedMemories(
   if (!plan.hasActiveWill) return [...memories];
   const out: RetrievedMemory[] = [];
   for (const m of memories) {
-    if (textContainsBlockedClaim(m.summary, plan)) continue;
-    if (m.correctionNote && textContainsBlockedClaim(m.correctionNote.quote, plan)) continue;
+    if (plan.topic.blockedMemoryIds.has(m.id)) continue;
+    if (blockedText(m.summary, plan)) continue;
+    if (m.keywords.some((k) => topicTextBlocked(k, plan))) continue;
+    if (m.correctionNote && blockedText(m.correctionNote.quote, plan)) continue;
     let next = m;
-    if (textContainsBlockedClaim(m.quote, plan)) next = { ...next, quote: undefined };
-    if (textContainsBlockedClaim(m.linkReason, plan)) next = { ...next, linkReason: undefined };
+    if (blockedText(m.quote, plan)) next = { ...next, quote: undefined };
+    if (blockedText(m.linkReason, plan)) next = { ...next, linkReason: undefined };
+    if (m.persons && m.persons.some((name) => topicTextBlocked(name, plan))) {
+      next = { ...next, persons: m.persons.filter((name) => !topicTextBlocked(name, plan)) };
+    }
     out.push(next);
   }
   return out;
@@ -202,9 +492,20 @@ export function finalCheckRetrievedMemories(
 /** 人物ビューの最終検査：遮断関係の relation 表示を外す（人物自体・別話題の記録は落とさない）。 */
 export function finalCheckPersonViews(views: readonly PersonView[] | null, plan: DeliveryWillPlan): PersonView[] | null {
   if (!views || !plan.hasActiveWill) return views ? [...views] : views;
-  return views.map((v) =>
-    v.relation && plan.blockedRelations.has(v.relation) ? { ...v, relation: undefined } : v
-  );
+  return views
+    .filter(
+      (v) =>
+        !plan.topic.persons.some(
+          (person) =>
+            v.groupingKey === person.personKey ||
+            person.confirmedNames.some((n) => normalizeForMatch(n) === normalizeForMatch(v.displayName))
+        )
+    )
+    .map((v) => {
+      const memoryIds = v.memoryIds.filter((id) => !plan.topic.blockedMemoryIds.has(id));
+      const relation = v.relation && plan.blockedRelations.has(v.relation) ? undefined : v.relation;
+      return { ...v, memoryIds, ...(relation !== v.relation ? { relation } : {}) };
+    });
 }
 
 const RELATION_LABEL: Record<string, PersonRelation> = {
@@ -220,21 +521,30 @@ const RELATION_LABEL: Record<string, PersonRelation> = {
 export function finalCheckPersonContexts(contexts: readonly PersonContext[], plan: DeliveryWillPlan): PersonContext[] {
   if (!plan.hasActiveWill) return [...contexts];
   const cleanText = <T extends { text: string }>(items: readonly T[]): T[] =>
-    items.filter((i) => !textContainsBlockedClaim(i.text, plan));
-  return contexts.map((c) => {
+    items.filter((i) => !blockedText(i.text, plan));
+  return contexts
+    .filter(
+      (c) =>
+        !plan.topic.persons.some(
+          (person) =>
+            c.key === person.personKey ||
+            c.names.some((name) => person.confirmedNames.some((n) => normalizeForMatch(n) === normalizeForMatch(name)))
+        )
+    )
+    .map((c) => {
     const relationBlocked =
       c.relation !== undefined &&
       ((RELATION_LABEL[c.relation.label] !== undefined && plan.blockedRelations.has(RELATION_LABEL[c.relation.label])) ||
-        textContainsBlockedClaim(c.relation.basis?.text, plan));
+        blockedText(c.relation.basis?.text, plan));
     return {
       ...c,
       ...(relationBlocked ? { relation: undefined } : {}),
       conclusions: c.conclusions
-        .filter((x) => !textContainsBlockedClaim(x.statement.text, plan))
+        .filter((x) => !blockedText(x.statement.text, plan))
         .map((x) => ({ ...x, reasons: cleanText(x.reasons), aiReadings: cleanText(x.aiReadings) })),
       plans: c.plans
-        .filter((x) => !textContainsBlockedClaim(x.plan.text, plan))
-        .map((x) => (x.outcome && textContainsBlockedClaim(x.outcome.text, plan) ? { ...x, outcome: undefined } : x)),
+        .filter((x) => !blockedText(x.plan.text, plan))
+        .map((x) => (x.outcome && blockedText(x.outcome.text, plan) ? { ...x, outcome: undefined } : x)),
       events: cleanText(c.events),
       candidates: cleanText(c.candidates),
     };
@@ -248,7 +558,7 @@ export function finalCheckTopicTimelines(
 ): TopicTimeline[] | null {
   if (!timelines || !plan.hasActiveWill) return timelines ? [...timelines] : timelines;
   return timelines
-    .map((t) => ({ ...t, events: t.events.filter((e) => !textContainsBlockedClaim(e.quote, plan)) }))
+    .map((t) => ({ ...t, events: t.events.filter((e) => !blockedText(e.quote, plan)) }))
     .filter((t) => t.events.length > 0);
 }
 
@@ -260,19 +570,19 @@ export function finalCheckSynthesisContexts(
   if (!plan.hasActiveWill) return [...contexts];
   const out: SynthesisThemeContext[] = [];
   for (const c of contexts) {
-    if (textContainsBlockedClaim(c.theme, plan)) continue;
+    if (blockedText(c.theme, plan)) continue;
     const state = { ...c.state };
-    if (textContainsBlockedClaim(state.basisSummary, plan)) {
+    if (blockedText(state.basisSummary, plan)) {
       delete state.basisSummary;
       delete state.basisMemoryId;
     }
-    if (state.earlier) state.earlier = state.earlier.filter((e) => !textContainsBlockedClaim(e.summary, plan));
-    const timeline = c.timeline.filter((p) => !textContainsBlockedClaim(p.summary, plan));
+    if (state.earlier) state.earlier = state.earlier.filter((e) => !blockedText(e.summary, plan));
+    const timeline = c.timeline.filter((p) => !blockedText(p.summary, plan));
     const items = c.items.filter(
-      (i) => !textContainsBlockedClaim(i.statement, plan) && !textContainsBlockedClaim(i.situationNote, plan)
+      (i) => !blockedText(i.statement, plan) && !blockedText(i.situationNote, plan)
     );
     const corrections = c.corrections?.filter(
-      (x) => !textContainsBlockedClaim(x.userQuote, plan) && !textContainsBlockedClaim(x.aboutReading, plan)
+      (x) => !blockedText(x.userQuote, plan) && !blockedText(x.aboutReading, plan)
     );
     out.push({ ...c, state, timeline, items, ...(corrections ? { corrections } : {}) });
   }
@@ -286,7 +596,7 @@ export function finalCheckTopicContinuity(
 ): TopicContinuityCandidate[] | null {
   if (!candidates || !plan.hasActiveWill) return candidates ? [...candidates] : candidates;
   return candidates
-    .map((c) => ({ ...c, memories: c.memories.filter((m) => !textContainsBlockedClaim(m.summary, plan)) }))
+    .map((c) => ({ ...c, memories: c.memories.filter((m) => !blockedText(m.summary, plan)) }))
     .filter((c) => c.memories.length > 0);
 }
 
@@ -299,10 +609,11 @@ export function finalCheckTopicContinuity(
  */
 export function explicitSearchMemoryBlocked(memory: MemoryObject, plan: DeliveryWillPlan): boolean {
   if (!plan.hasActiveWill) return false;
+  if (plan.topic.blockedMemoryIds.has(memory.id) || topicMemoryDecision(memory, plan) === "blocked") return true;
   return (
-    textContainsBlockedClaim(memory.summary, plan) ||
-    textContainsBlockedClaim(memory.content, plan) ||
-    (memory.evidenceQuotes ?? []).some((q) => textContainsBlockedClaim(q, plan))
+    blockedText(memory.summary, plan) ||
+    blockedText(memory.content, plan) ||
+    (memory.evidenceQuotes ?? []).some((q) => blockedText(q, plan))
   );
 }
 
@@ -318,11 +629,21 @@ export function finalCheckExplicitSearch(
   if (!context || !plan.hasActiveWill) return context;
   const results = context.results.filter(
     (r) =>
-      !textContainsBlockedClaim(r.summary, plan) &&
-      !textContainsBlockedClaim(r.detail, plan) &&
-      !r.evidenceQuotes.some((q) => textContainsBlockedClaim(q, plan))
+      !blockedText(r.summary, plan) &&
+      !blockedText(r.detail, plan) &&
+      !r.evidenceQuotes.some((q) => blockedText(q, plan))
   );
   const dropped = context.results.length - results.length;
   if (dropped === 0) return context;
   return { ...context, results, total: Math.max(results.length, context.total - dropped) };
+}
+
+/** 集計の最終検査：対象語そのもののキーワード行を落とす。件数は選定前プール濾過で既に除外済み。 */
+export function finalCheckMemoryAnalytics(
+  context: MemoryAnalyticsContext | null,
+  plan: DeliveryWillPlan
+): MemoryAnalyticsContext | null {
+  if (!context || !plan.topic.hasTopicWill) return context;
+  const results = context.results.filter((r) => !topicTextBlocked(r.keyword, plan));
+  return results.length === context.results.length ? context : { ...context, results };
 }

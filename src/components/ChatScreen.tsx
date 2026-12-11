@@ -5408,7 +5408,8 @@ export default function ChatScreen() {
           persona: activePersona,
           // リアルタイム日記の会話だけ、専用の返し方（conversationVoice.ts）。通常の日記・会話は送らない（これまでと同じ指示）
           ...(updated.realtimeDiary ? { conversationVoiceMode: "realtime-diary" } : {}),
-          turns: turnsForAi(retryTurns ?? updated.turns),
+          // 話題範囲（段階2a）・fail-closed では、保存済み履歴ではなく配送ビューを送る
+          turns: turnsForAi(retryTurns ?? assembled.deliveryTurns ?? updated.turns),
           // 過去の文脈の部分（キーの順序・空のときに送らない規則は切り出す前と同じ。chatContextAssembly.ts）
           ...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),
         }),

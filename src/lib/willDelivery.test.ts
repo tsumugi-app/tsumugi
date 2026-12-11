@@ -322,3 +322,233 @@ test("永続化済み意思：全経路ペイロードにカナリアが現れ�
   assert.ok(!payload.includes(CANARY), "遮断 claim の言明がペイロードに無い");
   assert.deepEqual(out.retrievedMemories.map((m) => m.id), ["mem-2"]); // 同じ話題の本体は残る
 });
+
+// ---- ラインC段階2a（話題範囲の機構。作成は未有効化、フィクスチャでのみ記録を作る）----
+const TOPIC_CANARY = "造語カナリア話題";
+const topicRecord = (over: Partial<ProfileWillRecord> = {}): ProfileWillRecord => ({
+  id: "will-topic-1",
+  kind: "refuse-delivery",
+  anchorTerms: [],
+  createdAt: "2026-01-02T00:00:00.000Z",
+  updatedAt: "2026-01-02T00:00:00.000Z",
+  status: "active",
+  targetTerms: [TOPIC_CANARY],
+  ...over,
+});
+const mention = (groupingKey: string, displayName: string) =>
+  ({ groupingKey, displayName, assertion: "explicit", quote: `${displayName}が`, statedAt: "2026-01-01T00:00:00.000Z", sourceConversationId: "conv-old", recordedAt: "2026-01-01T00:00:00.000Z" }) as never;
+
+test("2a 記録型：検証・未知kind fail-closed・前提範囲への非拡大", () => {
+  const raw = JSON.stringify({ version: 1, records: [topicRecord(), { ...topicRecord({ id: "will-future" }), kind: "future-kind" }] });
+  const detailed = pw.parseProfileWillStateDetailed(raw);
+  assert.equal(detailed.droppedCount, 1); // 未知 kind は黙って捨てない
+  assert.equal(detailed.state.records.length, 1);
+  assert.equal(pw.parseProfileWillStateStrict(raw), null);
+  // scope 欠落の人物対象・対象の無い話題範囲記録は検証落ち
+  const noScope = JSON.stringify({ version: 1, records: [{ ...topicRecord(), targetTerms: undefined, targetPerson: { personKey: "k" } }] });
+  assert.equal(pw.parseProfileWillStateDetailed(noScope).droppedCount, 1);
+  const noTarget = JSON.stringify({ version: 1, records: [{ ...topicRecord(), targetTerms: undefined }] });
+  assert.equal(pw.parseProfileWillStateDetailed(noTarget).droppedCount, 1);
+  // 前提範囲記録は話題範囲として効かない（D1）。話題範囲記録は前提照合に使わない
+  const premisePlan = wd.prepareDeliveryWillPlan([willRecord()], universe());
+  assert.equal(premisePlan.topic.hasTopicWill, false);
+  assert.equal(wd.topicMemoryDecision(universe()[1], premisePlan), "keep");
+  const topicPlan = wd.prepareDeliveryWillPlan([topicRecord({ anchorTerms: ["子ども"], slot: "household:child" })], universe());
+  assert.deepEqual(topicPlan.blockedClaimIds.size, 0); // anchor・slot では前提 claim を止めない
+  assert.equal(wd.memoryPoolDeliveryView(universe(), topicPlan).length, 2);
+});
+
+test("2a 対象語：T1全体遮断・T2フィールド除去・複合条件・一般語・否定文脈・類似語", () => {
+  const mems = [
+    memory({ id: "t1", summary: `${TOPIC_CANARY}の話`, content: "本文" }),
+    memory({ id: "t2", summary: "普通の要約", content: `${TOPIC_CANARY}を含む本文`, evidenceQuotes: [`${TOPIC_CANARY}の発言`, "普通の発言"] }),
+    memory({ id: "keep", summary: "別の話", content: "造語カナリア話に似た語" }),
+    memory({ id: "neg", summary: `${TOPIC_CANARY}ではない話` }),
+  ];
+  const plan = wd.prepareDeliveryWillPlan([topicRecord()], mems);
+  const view = wd.memoryPoolDeliveryView(mems, plan);
+  assert.deepEqual(view.map((m) => m.id), ["t2", "keep"]); // T1 と否定文脈（意味区別なし）は全体遮断
+  assert.equal(view[0].content, ""); // T2 は該当フィールドだけ除く
+  assert.deepEqual(view[0].evidenceQuotes, ["普通の発言"]);
+  assert.equal(view[0].summary, "普通の要約");
+  assert.equal(mems[1].content.includes(TOPIC_CANARY), true); // 保存データは書き換えない
+
+  // 複合条件 allOf：単独一致では止まらず同時一致で止まる
+  const allOf = topicRecord({ targetTerms: [TOPIC_CANARY, "同時語"], targetCondition: { allOf: true } });
+  const mems2 = [memory({ id: "single", summary: `${TOPIC_CANARY}だけ` }), memory({ id: "both", summary: `${TOPIC_CANARY}と同時語` })];
+  const view2 = wd.memoryPoolDeliveryView(mems2, wd.prepareDeliveryWillPlan([allOf], mems2));
+  assert.deepEqual(view2.map((m) => m.id), ["single"]);
+  // フィールド範囲限定：範囲外フィールドの一致では止まらない
+  const fieldLimited = topicRecord({ targetCondition: { fields: ["quote"] } });
+  const mems3 = [memory({ id: "sum", summary: `${TOPIC_CANARY}の要約`, content: "本文", evidenceQuotes: ["普通"] })];
+  const view3 = wd.memoryPoolDeliveryView(mems3, wd.prepareDeliveryWillPlan([fieldLimited], mems3));
+  assert.equal(view3.length, 1);
+  assert.equal(view3[0].summary.includes(TOPIC_CANARY), true);
+  // 未確認の一般語では止まらない（anchor・lexicon 由来語は対象語ではない）
+  const general = wd.prepareDeliveryWillPlan([topicRecord({ targetTerms: ["未確認の造語"] })], mems);
+  assert.equal(wd.memoryPoolDeliveryView(mems, general).length, 4);
+});
+
+test("2a 人物対象：background/topic・脇役・判定不能・同名・表記ゆれ・解除", () => {
+  const person = (scope: "person-background" | "person-topic") =>
+    topicRecord({ targetTerms: undefined, targetPerson: { personKey: "key-saki", confirmedNames: ["咲さん"], scope } });
+  const mems = [
+    memory({ id: "thematic", summary: "咲さんとの相談", personMentions: [mention("key-saki", "咲さん")] }),
+    memory({ id: "side", summary: "会議の話", personMentions: [mention("key-saki", "咲さん"), mention("key-other", "別人さん")] }),
+    memory({ id: "ambiguous", summary: "咲さんと別人さんの話", personMentions: [mention("key-saki", "咲さん"), mention("key-other", "別人さん")] }),
+    memory({ id: "same-name", summary: "咲さんの話（同名別人）", personMentions: [mention("key-different", "咲さん")] }),
+    memory({ id: "no-mention", summary: "咲さんの名前だけの話" }),
+    memory({ id: "alias", summary: "さきさんの話", personMentions: [mention("key-alias", "さきさん")] }),
+  ];
+  // person-topic：主題と判定不能は止まり、脇役は本体が残り mention だけ除かれる。
+  // 同名でも groupingKey が違い confirmedNames 一致の mention は構造的一致として止まる点に注意：
+  // ここでは confirmedNames=["咲さん"] のため same-name も一致する（確認済み呼称の範囲）。
+  const topicPlan = wd.prepareDeliveryWillPlan([person("person-topic")], mems);
+  const topicView = wd.memoryPoolDeliveryView(mems, topicPlan);
+  assert.deepEqual(topicView.map((m) => m.id), ["side", "no-mention", "alias"]);
+  assert.deepEqual(topicView[0].personMentions?.map((p) => p.groupingKey), ["key-other"]);
+  // person-background：主題記録の本体も落とさず mention を除く。判定不能は脇役扱い
+  const bgPlan = wd.prepareDeliveryWillPlan([person("person-background")], mems);
+  const bgView = wd.memoryPoolDeliveryView(mems, bgPlan);
+  assert.deepEqual(bgView.map((m) => m.id), ["thematic", "side", "ambiguous", "same-name", "no-mention", "alias"]);
+  assert.deepEqual(bgView[0].personMentions, []);
+  // PersonView は両 scope で対象人物自体を出さない
+  const views = [
+    { groupingKey: "key-saki", displayName: "咲さん", relationContested: false, memoryIds: ["thematic"] },
+    { groupingKey: "key-other", displayName: "別人さん", relationContested: false, memoryIds: ["side"] },
+  ] as never[];
+  assert.deepEqual(wd.finalCheckPersonViews(views, bgPlan)?.map((v) => v.groupingKey), ["key-other"]);
+  // 解除後は次ターンから戻る
+  const released = wd.prepareDeliveryWillPlan([{ ...person("person-topic"), status: "released" }], mems);
+  assert.equal(released.topic.hasTopicWill, false);
+  assert.equal(wd.memoryPoolDeliveryView(mems, released).length, 6);
+});
+
+test("2a 経路横断カナリア：Retrieval・経緯・タイムライン・話題継続・明示検索・集計・Link", () => {
+  const mems = [
+    memory({ id: "blocked", summary: `${TOPIC_CANARY}の記録`, keywords: [TOPIC_CANARY], content: `${TOPIC_CANARY}本文` }),
+    memory({
+      id: "linked", summary: "公園の記録", keywords: ["公園"], content: "公園へ行った。",
+      links: [{ id: "l1", sourceId: "linked", targetId: "blocked", axis: "theme", reason: "関係する", contrast: false, strength: 0.8, createdBy: "ai-inference", createdAt: "2026-01-01T00:00:00.000Z" } as never],
+    }),
+  ];
+  const plan = wd.prepareDeliveryWillPlan([topicRecord()], mems);
+  const pool = wd.memoryPoolDeliveryView(mems, plan);
+  assert.deepEqual(pool.map((m) => m.id), ["linked"]);
+  assert.deepEqual(pool[0].links, []); // 端点が遮断対象の Link は外す
+  const retrieved = wd.finalCheckRetrievedMemories([
+    { id: "blocked", summary: "普通", keywords: [], date: "2026-01-01" } as never,
+    { id: "x", summary: `${TOPIC_CANARY}の要約`, keywords: [], date: "2026-01-01" } as never,
+    { id: "y", summary: "公園", keywords: [], date: "2026-01-01", quote: TOPIC_CANARY, linkReason: TOPIC_CANARY } as never,
+  ], plan);
+  assert.deepEqual(retrieved.map((r) => r.id), ["y"]);
+  assert.equal(retrieved[0].quote, undefined);
+  const synthesis = wd.finalCheckSynthesisContexts([{
+    theme: TOPIC_CANARY, state: {}, timeline: [], items: [],
+  }, {
+    theme: "公園", state: { basisSummary: TOPIC_CANARY },
+    timeline: [{ summary: TOPIC_CANARY }, { summary: "別の経緯" }],
+    items: [{ statement: TOPIC_CANARY }, { statement: "別の仮説" }],
+    corrections: [{ userQuote: TOPIC_CANARY }],
+  }] as never[], plan);
+  assert.equal(synthesis.length, 1);
+  assert.equal(synthesis[0].state.basisSummary, undefined);
+  assert.equal(synthesis[0].timeline.length, 1);
+  const timelines = wd.finalCheckTopicTimelines([{ topicId: "t", events: [{ quote: TOPIC_CANARY }, { quote: "別の出来事" }] } as never], plan);
+  assert.equal(timelines?.[0].events.length, 1);
+  const continuity = wd.finalCheckTopicContinuity([{ topicId: "t", memories: [{ summary: TOPIC_CANARY }, { summary: "別の記録" }] } as never], plan);
+  assert.equal(continuity?.[0].memories.length, 1);
+  // 明示検索：遮断対象は件数にも枠にも現れない。名指しでも戻らない（自動解除なし）
+  const search = wd.finalCheckExplicitSearch(
+    ms.buildExplicitSearchContext(pool, `${TOPIC_CANARY}について何話した？`, { excludeConversationId: "conv-now", excludeMemory: (m) => wd.explicitSearchMemoryBlocked(m, plan) }),
+    plan
+  );
+  // terms は現在の本人発言由来の検索語そのもの。過去記録の結果・件数に遮断対象が現れないことを見る
+  assert.ok(!JSON.stringify(search?.results ?? []).includes(TOPIC_CANARY));
+  assert.equal(search?.total ?? 0, 0);
+  const analytics = wd.finalCheckMemoryAnalytics({
+    intent: "x", metric: "y", requestedLimit: 10, scope: { memoryCount: 1, conversationCount: 1 },
+    results: [{ rank: 1, keyword: TOPIC_CANARY, conversationCount: 1, memoryCount: 1, firstDate: null, lastDate: null }],
+  } as never, plan);
+  assert.deepEqual(analytics?.results, []);
+});
+
+test("2a 進行中会話・直前会話：交換単位の除外、現在発言は対象外、保存履歴不変", () => {
+  const plan = wd.prepareDeliveryWillPlan([topicRecord()], []);
+  const turns = [
+    { role: "user", content: `${TOPIC_CANARY}の話` },
+    { role: "ai", content: "そうですね" },
+    { role: "user", content: "公園の話" },
+    { role: "ai", content: `${TOPIC_CANARY}ですね` },
+    { role: "user", content: `${TOPIC_CANARY}について今話したい` },
+  ];
+  const view = wd.filterHistoryTurnsForDelivery(turns, plan);
+  assert.deepEqual(view.map((t) => t.content), [`${TOPIC_CANARY}について今話したい`]);
+  assert.equal(turns.length, 5); // 保存済み履歴は書き換えない
+  const recent = wd.finalCheckRecentConversation({
+    id: "conv-prev", endedAt: "2026-01-01T00:00:00.000Z", elapsedMs: 1,
+    turns: [
+      { role: "user", content: "公園の話" },
+      { role: "assistant", content: "いいですね" },
+      { role: "user", content: `${TOPIC_CANARY}の話` },
+      { role: "assistant", content: "分かりました" },
+    ],
+  }, plan);
+  assert.deepEqual(recent?.turns.map((t) => t.content), ["公園の話", "いいですね"]);
+  // 前提範囲のみでは履歴を書き換えない
+  const premisePlan = wd.prepareDeliveryWillPlan([willRecord()], universe());
+  assert.equal(wd.filterHistoryTurnsForDelivery(turns, premisePlan).length, 5);
+});
+
+test("2a 訂正・撤回・Capture保存時・暫定計画", () => {
+  // 訂正した側が話題範囲で遮断される場合、訂正対象も単独配送しない
+  const mems = [
+    memory({ id: "target", summary: "古い解釈の記録" }),
+    memory({
+      id: "fixer", summary: `${TOPIC_CANARY}の訂正`,
+      corrections: [{ id: "c1", targetMemoryId: "target", quote: "さっきの話は違う", statedAt: "2026-01-03T00:00:00.000Z", sourceConversationId: "conv-old" } as never],
+    }),
+    memory({ id: "other", summary: "別の記録" }),
+  ];
+  const plan = wd.prepareDeliveryWillPlan([topicRecord()], mems);
+  assert.deepEqual(wd.memoryPoolDeliveryView(mems, plan).map((m) => m.id), ["other"]);
+  // Capture 保存時：対象話題の claim は保存しない。targetSlot 単独では止めない
+  const draft = { slot: "household:child", category: "household", statement: `${TOPIC_CANARY}に関する前提` };
+  assert.equal(pw.draftBlockedByWill([topicRecord()], draft), true);
+  assert.equal(pw.draftBlockedByWill([topicRecord({ targetTerms: undefined, targetSlot: "household:child", targetRecordIds: ["x"] })], draft), false);
+  // 暫定計画：会話中の拒否から話題範囲は自動生成されない
+  const provisional = wd.provisionalWillRecordsFromTurns([{ role: "user", content: "子どものことは覚えないで" }]);
+  assert.ok(provisional.every((r) => r.kind !== "refuse-delivery"));
+});
+
+test("2a 組み立て：話題範囲で配送ビューと過去文脈が濾過され、現在発言は残る", async () => {
+  const mems = [
+    memory({ id: "blocked", summary: `${TOPIC_CANARY}の記録`, content: `${TOPIC_CANARY}本文`, keywords: [TOPIC_CANARY] }),
+    memory({ id: "park", summary: "公園の記録", content: "公園へ行った。", keywords: ["公園"] }),
+  ];
+  const turns = [
+    { role: "user", content: `${TOPIC_CANARY}の話をした` },
+    { role: "ai", content: "そうですね" },
+    { role: "user", content: "公園の話をしよう" },
+  ];
+  const { sources, calls } = makeSources({
+    loadMemories: async () => mems,
+    loadProfileWill: async () => ({ status: "readable" as const, records: [topicRecord()] }),
+    retrieve: async (_text, options) => {
+      calls.retrieveOptions.push(options);
+      return [{ id: "park", summary: "公園の記録", keywords: [], date: "2026-01-01" } as never];
+    },
+  });
+  const out = await asm.assembleChatContext(input(turns), sources, flags);
+  const pool = (calls.retrieveOptions[0] as { preloadedMemoryPool?: MemoryObject[] }).preloadedMemoryPool;
+  assert.deepEqual(pool?.map((m) => m.id), ["park"]);
+  assert.deepEqual(out.deliveryTurns?.map((t) => t.content), ["公園の話をしよう"]);
+  assert.deepEqual(out.recentUserTurnsTexts, ["公園の話をしよう"]);
+  assert.ok(!JSON.stringify({ ...out, deliveryTurns: undefined }).includes(TOPIC_CANARY));
+  // fail-closed では現在の発言のみ配送し、現在の会話は続く
+  const fc = makeSources({ loadProfileWill: async () => ({ status: "partially-unreadable" as const, records: [topicRecord()], droppedCount: 1 }) });
+  const fcOut = await asm.assembleChatContext(input(turns), fc.sources, flags);
+  assert.deepEqual(fcOut.deliveryTurns?.map((t) => t.content), ["公園の話をしよう"]);
+  assert.ok(fcOut.willStatus);
+  assert.ok(!JSON.stringify(fcOut.willStatus).includes(TOPIC_CANARY)); // 状態表示に内容示唆なし
+});
