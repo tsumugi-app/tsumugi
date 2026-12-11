@@ -36,6 +36,7 @@ import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memo
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
 import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonContext } from "./personContext";
 import { StaleVaultTabError } from "./vaultWorldLock";
+import { applyRecordWillFinalCheck, type RecordDraft } from "./recordDraft";
 import type { ReflectionTrace } from "./chatContextProvenance";
 import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory } from "./types";
 
@@ -106,6 +107,14 @@ export interface AssembledChatContext {
   memoriesForProvenance: MemoryObject[];
   /** 意思記録が読めず過去文脈を止めたときだけ：画面の最小限の状態表示用（話題・人物は含まない） */
   willStatus?: { status: "unreadable" | "partially-unreadable"; droppedCount?: number };
+  /**
+   * 記録汚染対策 段階1：構造化記録の保存前・意思最終検査（端末内でのみ使う。
+   * /api/chat へは送らない）。遮断 claim 言明そのものは組み立て結果に置かず、
+   * 検査クロージャとしてだけ渡す（配送ペイロードに遮断言明が現れない不変条件）。
+   * 有効な意思があるときだけ存在する。fail-closed では遮断言明が不明なため
+   * 検査は行わず、過去文脈停止のもと現在の会話だけから記録が作られる。
+   */
+  recordWillCheck?: { apply: (draft: RecordDraft, turns: readonly ConversationTurn[]) => RecordDraft };
 }
 
 function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
@@ -336,6 +345,11 @@ async function assembleChatContextWithWill(
     personGraphContext,
     reflectionTrace,
     memoriesForProvenance: diagnosticsOn ? pool : [],
+    // 記録の意思最終検査用（端末内のみ。遮断言明はクロージャ内に閉じ、リクエスト本文には含めない）
+    recordWillCheck: {
+      apply: (draft: RecordDraft, turns: readonly ConversationTurn[]) =>
+        applyRecordWillFinalCheck(draft, plan.blockedClaimStatements, turns),
+    },
   };
 }
 

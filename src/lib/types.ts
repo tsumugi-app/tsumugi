@@ -7,6 +7,8 @@
  * ここでは型としての参照（ID配列）のみを持つ。Phase 1 では常に空配列になる。
  */
 
+import type { RecordDraft } from "./recordDraft";
+
 /** ULID。ソート可能かつ衝突しにくく、Obsidianのファイル名にも使える文字種。 */
 export type ID = string;
 
@@ -111,6 +113,14 @@ export interface ConversationTurn {
    * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
    */
   isRecordTurn?: boolean;
+  /**
+   * 記録汚染対策 段階1：構造化記録の検証済みペイロード（項目・出所・状態・根拠引用）。
+   * 会話データへの additive 保持のみで、Vault Markdown へは書かない（往復で失われる。
+   * その場合 content の描画済み記録本文だけが残り、出所は失われる）。
+   * 派生物であり、本人の新しい発言・独立した証拠として扱わない（recordDraft.ts）。
+   * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
+   */
+  recordDraft?: RecordDraft;
 }
 
 export interface Conversation extends Identifiable, Timestamped {
