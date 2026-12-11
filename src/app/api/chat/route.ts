@@ -19,6 +19,7 @@ import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/ge
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
+import { EVIDENCE_ADOPTION_MAX } from "@/lib/evidenceAdoption";
 import { AIProviderError, type AIErrorType } from "@/lib/ai/errors";
 import { chatErrorResponse } from "@/lib/ai/errorResponse";
 import {
@@ -619,7 +620,9 @@ function buildExplicitSearchSection(ctx: ExplicitSearchContext | null): string {
       }).replace(/\]$/, `${stated}]`);
       const parts = [`- ${label}\n  要約：${memory.summary}`];
       if (memory.detail) parts.push(`  詳細（記録本文の抜粋）：${memory.detail}`);
-      if (memory.evidenceQuotes.length > 0) parts.push(`  ユーザー発言の抜粋（逐語）：${memory.evidenceQuotes.map((q) => `「${q}」`).join("")}`);
+      // 根拠保存 再設計：保存上限撤廃後も配送量は採用上限で頭打ちにする（sanitize 側の
+      // 件数上限と二重防御。保存全件をそのまま連結配送しない）。
+      if (memory.evidenceQuotes.length > 0) parts.push(`  ユーザー発言の抜粋（逐語）：${memory.evidenceQuotes.slice(0, EVIDENCE_ADOPTION_MAX).map((q) => `「${q}」`).join("")}`);
       if (memory.keywords.length > 0) parts.push(`  keywords: ${memory.keywords.join(", ")}`);
       return parts.join("\n");
     })
