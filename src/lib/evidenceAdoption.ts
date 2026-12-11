@@ -96,14 +96,24 @@ const CONTRAST_FORM = /けど|けれど|しかし|一方で|それでも|なの�
 const POSITIVE_FEELING = /嬉し|うれし|楽し|安心|ほっと|好き|良かった|よかった/;
 const NEGATIVE_FEELING = /つらい|辛い|苦し|しんどい|寂し|さみし|悲し|不安|怖い|こわい|モヤモヤ|もやもや|イライラ|落ち込|悔し|切ない|せつない|虚し|むなし|嫌|きらい/;
 
+const VIEW_FORM = /思う|思っ|感じ|気持ち|気がする|考え|信じ|希望|期待|納得|後悔|諦め|決め|つもり/;
+
 export function isMeaningSentence(sentence: string): boolean {
+  // stanceOf の role を "thought" に固定すると全ての文が view になり、状況説明まで
+  // 意味の核になってしまう。判断・願い・気持ち・迷いの分類だけを採用し、考えの文は
+  // 形式マーカーで拾う。状況説明（「今日は会議の日です。」等）は核に含めない。
+  const stance = stanceOf(sentence, "other").stance;
   return (
     isProtectiveSentence(sentence) ||
     CONDITION_FORM.test(sentence) ||
     CONTRAST_FORM.test(sentence) ||
     POSITIVE_FEELING.test(sentence) ||
     NEGATIVE_FEELING.test(sentence) ||
-    stanceOf(sentence, "thought").stance !== "situation"
+    VIEW_FORM.test(sentence) ||
+    stance === "decision" ||
+    stance === "wish" ||
+    stance === "feeling" ||
+    stance === "uncertain"
   );
 }
 
@@ -265,9 +275,13 @@ export function selectEvidenceFrame(input: EvidenceFrameInput): EvidenceFrameRes
     const resolved = verify(record, position);
     const original = resolved.status === "resolved" ? resolved.text : "";
     const fallback = pickExcerpt(original);
+    // 退去の可否は、将来の補充そのものが通るゲート（previousQuote 無し）も含めて判定する。
+    // 以前の quote 基準だけでは、原文の別の場所にある意味の核が窓から落ちる複製を退去させ、
+    // 空きスロットができても二度と補充できない形を作ってしまうため。
     const evictable =
       fallback !== undefined &&
-      replenishmentPreservesMeaning(original, text, fallback);
+      replenishmentPreservesMeaning(original, text, fallback) &&
+      replenishmentPreservesMeaning(original, null, fallback);
     const candidate: Candidate = {
       kind: "existing",
       record,

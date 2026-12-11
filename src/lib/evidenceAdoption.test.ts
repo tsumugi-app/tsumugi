@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { replenishmentPreservesMeaning, selectEvidenceFrame, type EvidenceFrameInput } from "./evidenceAdoption";
+import { isMeaningSentence, replenishmentPreservesMeaning, selectEvidenceFrame, type EvidenceFrameInput } from "./evidenceAdoption";
 import { sha256FingerprintSync } from "./evidenceSelection";
 import type { EvidenceQuotePosition, EvidenceSelectionRecord } from "./types";
 
@@ -304,4 +304,36 @@ test("規模：選択レコード 512 件でも決定的に枠が決まる（事
   assert.ok(frame);
   assert.equal(frame.quotes.length, 12);
   assert.deepEqual(selectEvidenceFrame(input), frame);
+});
+
+test("意味の核の判定：状況説明の文は核に含めない（stanceOf の role を固定しない）", () => {
+  assert.equal(isMeaningSentence("今日は会議の日です。"), false);
+  assert.equal(isMeaningSentence("今日は朝から会議が続いていた一日だった。"), false);
+  assert.equal(isMeaningSentence("でも不安もあった。"), true);
+  assert.equal(isMeaningSentence("行きたくない。"), true);
+});
+
+test("退去ゲートは補充ゲートと同一：補充し直せない複製は退去しない（Codex P2）", () => {
+  // 以前の quote は先頭窓そのものだが、原文の後方に意味の核の文があり、
+  // ヒント無しフォールバックでは補充できない。退去させると二度と戻らないためピン留めする。
+  const filler = "今日は朝から会議が続いて、資料の確認と連絡の対応に追われていた一日だった。";
+  const original = filler.repeat(6) + "でも不安もあった。";
+  const headQuote = Array.from(original).slice(0, 200).join("");
+  const texts = [...Array.from({ length: 10 }, (_, i) => shortText(i)), original, shortText(11), protectiveText(12)];
+  const frame = selectEvidenceFrame({
+    existingQuotes: [...texts.slice(0, 10), headQuote, shortText(11)],
+    existingPositions: [
+      ...texts.slice(0, 10).map((q, i) => positionFor(i, q)),
+      positionFor(10, headQuote),
+      positionFor(11, shortText(11)),
+    ],
+    selection: texts.map((t, i) => recordFor(i, t)),
+    newQuotes: [],
+    userTurns: turnsOf(texts),
+    willSkip: false,
+  });
+  assert.ok(frame);
+  assert.ok(frame.quotes.includes(headQuote), "補充し直せない複製は退去しない");
+  assert.ok(frame.quotes.includes(protectiveText(12)));
+  assert.equal(frame.evictedCount, 1, "退去するのは補充可能な複製だけ");
 });
