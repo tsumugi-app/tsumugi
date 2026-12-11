@@ -458,20 +458,45 @@ export function applyRecordWillFinalCheck(
     return blocked.some((s) => normalized.includes(s));
   };
   let dropped = 0;
+  const droppedIds = new Set<string>();
   const keptItems = draft.items.filter((item) => {
     if (!containsBlocked(item.text)) return true;
     const evidenceTurn =
       item.evidenceTurnIndex !== undefined ? turns[item.evidenceTurnIndex] : undefined;
+    // 項目に含まれる遮断言明のすべてが、根拠となった現在の本人発言に含まれている
+    // 場合だけ現在の記録として保持する（1件でも根拠の無い遮断言明があれば落とす）。
+    const blockedInItem = blocked.filter((s) => normalizeForMatch(item.text).includes(s));
     const statedNow =
       evidenceTurn?.role === "user" &&
-      blocked.some(
-        (s) =>
-          normalizeForMatch(item.text).includes(s) &&
-          normalizeForMatch(evidenceTurn.content).includes(s)
-      );
+      blockedInItem.every((s) => normalizeForMatch(evidenceTurn.content).includes(s));
     if (statedNow && item.provenance !== "ai_proposal") return true;
     dropped++;
+    droppedIds.add(item.id);
     return false;
+  });
+  // 最終検査で落ちた項目への依存を伝播させる（検証時の group 除外と同じ規則。
+  // 条件・否定・訂正の項目だけが落ちて、残りが無条件の記録になる形を防ぐ）。
+  const droppedGroups = new Set(
+    draft.items.filter((i) => droppedIds.has(i.id) && i.group).map((i) => i.group as string)
+  );
+  const severedQuotes = new Set(
+    draft.items
+      .filter((i) => droppedIds.has(i.id) && ["negated", "corrected", "conditional"].includes(i.state))
+      .map((i) => normalizeForMatch(i.evidenceQuote))
+  );
+  const propagatedItems = keptItems.filter((item) => {
+    const severingSurvives = keptItems.some(
+      (other) =>
+        ["negated", "corrected", "conditional"].includes(other.state) &&
+        normalizeForMatch(other.evidenceQuote) === normalizeForMatch(item.evidenceQuote)
+    );
+    const dropByGroup = item.group !== undefined && droppedGroups.has(item.group);
+    const dropBySevering = severedQuotes.has(normalizeForMatch(item.evidenceQuote)) && !severingSurvives;
+    if (dropByGroup || dropBySevering) {
+      dropped++;
+      return false;
+    }
+    return true;
   });
   const keptOpinion = draft.opinionItems.filter((o) => {
     if (!containsBlocked(o.text)) return true;
@@ -479,7 +504,7 @@ export function applyRecordWillFinalCheck(
     return false;
   });
   if (dropped === 0) return draft;
-  const recordItems = keptItems.filter((item) => item.provenance !== "ai_proposal");
+  const recordItems = propagatedItems.filter((item) => item.provenance !== "ai_proposal");
   if (recordItems.length === 0) {
     return {
       version: 1,
@@ -496,7 +521,7 @@ export function applyRecordWillFinalCheck(
   return {
     ...draft,
     status: "partial",
-    items: keptItems,
+    items: propagatedItems,
     opinionItems: keptOpinion,
     validation: {
       droppedItemCount: draft.validation.droppedItemCount + dropped,
@@ -599,10 +624,21 @@ export function splitRecordPayload(fullText: string): { visibleText: string; dra
   const idx = fullText.indexOf(RECORD_PAYLOAD_DELIMITER);
   if (idx === -1) return { visibleText: fullText, draft: null };
   const visibleText = fullText.slice(0, idx);
+  const payloadText = fullText.slice(idx + RECORD_PAYLOAD_DELIMITER.length);
   try {
-    const draft = sanitizeRecordDraft(JSON.parse(fullText.slice(idx + RECORD_PAYLOAD_DELIMITER.length)));
+    const draft = sanitizeRecordDraft(JSON.parse(payloadText));
     return { visibleText, draft };
   } catch {
+    // debug envelope が後続する場合は、その区切り（NUL）で切って再試行する。
+    const nul = payloadText.indexOf("\u0000");
+    if (nul !== -1) {
+      try {
+        const draft = sanitizeRecordDraft(JSON.parse(payloadText.slice(0, nul)));
+        return { visibleText, draft };
+      } catch {
+        return { visibleText, draft: null };
+      }
+    }
     return { visibleText, draft: null };
   }
 }

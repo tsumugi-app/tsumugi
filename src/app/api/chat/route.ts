@@ -16,7 +16,7 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
-import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, renderRecordDraft, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
@@ -1355,10 +1355,10 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
           headBuffer = "";
         }
         if (headDecided === "envelope") {
-          // 検証を通った項目だけを描画し、ペイロードは区切り以降に付ける。
-          // パース失敗・有効項目ゼロは失敗表示になり、自由文の記録としては保存しない。
+          // 検証済みペイロードだけを送り、描画はクライアントが意思最終検査の後に行う。
+          // 未検査の描画文を表示・保存する経路を作らない（Codex PR #99 [P1]）。
+          // パース失敗・有効項目ゼロは失敗ペイロードになり、自由文の記録としては保存しない。
           const draft = buildRecordDraft(envelopeBody, turns);
-          emit(renderRecordDraft(draft));
           emit(RECORD_PAYLOAD_DELIMITER + JSON.stringify(draft));
         }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋

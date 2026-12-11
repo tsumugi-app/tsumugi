@@ -6756,8 +6756,12 @@ function mergeConversationForApply(f: Conversation, l: Conversation): Conversati
       timestamp: lTurn.timestamp,
       webSearchRequested: lTurn.webSearchRequested,
       isRecordTurn: lTurn.isRecordTurn,
-      // 記録汚染対策 段階1：構造化記録ペイロードもMarkdown非往復fieldとして端末側を保持する
-      ...(lTurn.recordDraft ? { recordDraft: lTurn.recordDraft } : {}),
+      // 記録汚染対策 段階1：構造化記録ペイロードもMarkdown非往復fieldとして端末側を保持する。
+      // ただしMarkdown側で本文・役割が編集されていた場合は、古いペイロードを失効させる
+      // （編集・削除が下流の抽出や根拠表示で静かに巻き戻らないようにする）。
+      ...(lTurn.recordDraft && fTurn.role === lTurn.role && fTurn.content === lTurn.content
+        ? { recordDraft: lTurn.recordDraft }
+        : {}),
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };
   });

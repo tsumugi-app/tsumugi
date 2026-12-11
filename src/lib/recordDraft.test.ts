@@ -189,6 +189,41 @@ test("意思最終検査：見立ての遮断言明は例外なく落ちる", ()
   assert.ok(!renderRecordDraft(checked).includes("二人暮らし"));
 });
 
+test("意思最終検査：項目内の遮断言明すべてに現在の根拠が無ければ落ちる", () => {
+  const currentTurns: RecordTurnLike[] = [
+    { role: "user", content: "配偶者と二人暮らしをしている。今日は図書館で調べ物をした。" },
+    { role: "user", content: "記録しておいて。" },
+  ];
+  const draft = buildRecordDraft(
+    envelope([
+      { text: "配偶者と二人暮らしをしており、長男は東京に住んでいる。", provenance: "person_fact", state: "stated", evidenceQuote: "配偶者と二人暮らしをしている" },
+      { text: "今日は図書館で調べ物をした。", provenance: "person_fact", state: "experienced", evidenceQuote: "図書館で調べ物をした" },
+    ]),
+    currentTurns
+  );
+  const checked = applyRecordWillFinalCheck(draft, ["配偶者と二人暮らし", "長男は東京に住んでいる"], currentTurns);
+  assert.equal(checked.items.length, 1);
+  assert.ok(!renderRecordDraft(checked).includes("長男"));
+});
+
+test("意思最終検査：条件項目が落ちたら group の残りも落ちる", () => {
+  const groupTurns: RecordTurnLike[] = [
+    { role: "user", content: "週末に植物園へ行くかどうかは、都合次第だ。" },
+    { role: "user", content: "今日は図書館で調べ物をした。" },
+    { role: "user", content: "記録して。" },
+  ];
+  const draft = buildRecordDraft(
+    envelope([
+      { text: "週末に植物園へ行く。", provenance: "undecided_plan_wish", state: "conditional", evidenceQuote: "週末に植物園へ行くかどうか", group: "g1" },
+      { text: "配偶者と二人暮らしの都合次第である。", provenance: "person_fact", state: "conditional", evidenceQuote: "図書館で調べ物をした", group: "g1" },
+      { text: "今日は図書館で調べ物をした。", provenance: "person_fact", state: "experienced", evidenceQuote: "今日は図書館" },
+    ]),
+    groupTurns
+  );
+  const checked = applyRecordWillFinalCheck(draft, ["配偶者と二人暮らし"], groupTurns);
+  assert.deepEqual(checked.items.map((i) => i.text), ["今日は図書館で調べ物をした。"]);
+});
+
 test("Capture接続：構造化記録は派生物として明示され、見立ては渡らない", () => {
   const draft = buildRecordDraft(
     envelope(
