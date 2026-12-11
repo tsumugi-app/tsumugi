@@ -5307,8 +5307,12 @@ export default function ChatScreen() {
       // 過去の文脈（記憶の検索・直前の会話・話題・人物・経緯など）の組み立て。自動評価基盤 E1 で chatContextAssembly.ts へ切り出した（処理は同じ）
       // Profile 選択の説明（診断 ?debugLog=1 のときだけ組み立て側から受け取る。このターンの [D] 表示にだけ使う）
       let profileSelectionExplanation: ProfileFactExplanation[] | null = null;
+      // 再送（retry）でも組み立て入力は再送用turnsに揃える。配送ビュー（話題範囲・
+      // fail-closed の履歴除外）が再送経路で迂回され、拒否対象の過去文脈が
+      // 再配送されることがないようにする（段階2a）。
+      const assemblyTurns = retryTurns ?? updated.turns;
       const assembled = await assembleChatContext(
-        { text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5391,7 +5395,7 @@ export default function ChatScreen() {
       if (generationId) {
         try {
           // S-2：routeの検索可能状態決定（decideSearchState）を診断でも鏡映するため、直前AIターンを渡す
-          const sentTurns = turnsForAi(retryTurns ?? updated.turns);
+          const sentTurns = turnsForAi(assembled.deliveryTurns ?? assemblyTurns);
           const priorAiTurn = [...sentTurns.slice(0, Math.max(sentTurns.map((t) => t.role).lastIndexOf("user"), 0))].reverse().find((t) => t.role === "ai");
           contextBuilderReport = buildContextBuilderReport(
             { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: sentTurns.length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn, priorAiTurn: priorAiTurn ? { content: priorAiTurn.content, webSearchRequested: priorAiTurn.webSearchRequested } : null },
@@ -5413,7 +5417,8 @@ export default function ChatScreen() {
           persona: activePersona,
           // リアルタイム日記の会話だけ、専用の返し方（conversationVoice.ts）。通常の日記・会話は送らない（これまでと同じ指示）
           ...(updated.realtimeDiary ? { conversationVoiceMode: "realtime-diary" } : {}),
-          turns: turnsForAi(retryTurns ?? updated.turns),
+          // 話題範囲（段階2a）・fail-closed では、保存済み履歴ではなく配送ビューを送る
+          turns: turnsForAi(assembled.deliveryTurns ?? assemblyTurns),
           // 過去の文脈の部分（キーの順序・空のときに送らない規則は切り出す前と同じ。chatContextAssembly.ts）
           ...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),
         }),
@@ -5496,7 +5501,7 @@ export default function ChatScreen() {
       // isRecordTurn は検出器ではなく、封筒が実際に生成された場合にだけ付ける。
       const recordSplit = interrupted ? { visibleText, draft: null } : splitRecordPayload(visibleText);
       const recordDraft = recordSplit.draft
-        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(retryTurns ?? updated.turns)) ?? recordSplit.draft)
+        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(assembled.deliveryTurns ?? assemblyTurns)) ?? recordSplit.draft)
         : null;
       // 保存（IndexedDB・Vault Markdown・以降のCapture）へ日時ラベルが混入しないよう、保存直前にも正規化する。
       const replyText = normalizeAiResponseText(recordDraft ? renderRecordDraft(recordDraft) : recordSplit.visibleText);

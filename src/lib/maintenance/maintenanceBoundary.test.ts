@@ -330,6 +330,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePanel(chatDiff[i])) chatDiff.splice(i, 1); // profilePanel-reviewed lines are pre-approved
   for (let i = chatDiff.length - 1; i >= 0; i--) if (searchState(chatDiff[i])) chatDiff.splice(i, 1); // searchState-reviewed lines are pre-approved (prior AI turn for the debug mirror)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (annotation(chatDiff[i])) chatDiff.splice(i, 1); // annotation-reviewed lines are pre-approved (search actual-use observation)
+  // Reviewed (will application stage 2a, owner approval 2026-12-11): topic-scope delivery view in the
+  // ChatScreen send path, including retry turns. Exact added / removed lines of ChatScreen.tsx only (never a pattern)
+  const willStage2aLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedWillStage2aLines.json"), "utf8")).lines);
+  const willStage2a = (l: string) => willStage2aLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (willStage2a(chatDiff[i])) chatDiff.splice(i, 1); // willStage2a-reviewed lines are pre-approved (topic-scope delivery view)
   // Reviewed (record detector shadow, owner approval 2026-12-11): observation-only three-value
   // classification counts on device (no body/person/search-term collection, external sending
   // default OFF, behaviour unchanged). Exact added lines of ChatScreen.tsx only (never a pattern)
