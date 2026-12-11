@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  carryWebSearchActivityOnMerge,
   createWebSearchActivityTracker,
   encodeWebSearchActivityEnvelope,
   sanitizeWebSearchActivity,
@@ -189,4 +190,53 @@ test("表示: プロバイダー出典だけを出し、保証を主張する文
   const citations = [{ url: "https://example.com/a", origin: "provider" as const }];
   assert.deepEqual(searchCitationsForDisplay({ execution: "executed", executionCount: 1, citations }), citations);
   assert.ok(!/確認済み|正しい|保証|検証済み/.test(SEARCH_CITATIONS_LABEL));
+});
+
+test("envelope: チャンク境界が区切りの途中でも断片は表示に混ざらない", () => {
+  const activity = { execution: "executed" as const, executionCount: 1, citations: [{ url: "https://example.com/a", origin: "provider" as const }] };
+  const full = "本文です。" + encodeWebSearchActivityEnvelope(activity) + DEBUG_DELIMITER + "{}";
+  // 全ての分割位置で、表示側（ChatScreenと同じ切り捨て）に区切り断片が残らない
+  for (let cut = 1; cut < full.length; cut++) {
+    const received = full.slice(0, cut);
+    const idx = streamEnvelopeStart(received, DEBUG_DELIMITER);
+    const shown = idx === -1 ? received : received.slice(0, idx);
+    assert.ok(!shown.includes("\u0000"), `cut=${cut} shown must not contain separator fragment`);
+    assert.ok("本文です。".startsWith(shown) || shown === "本文です。", `cut=${cut} shown=${JSON.stringify(shown)}`);
+  }
+  // 区切り前半だけ届いた形（再現形状）
+  const partial = "本文です。" + "\u0000TSUMUGI_WEB";
+  assert.equal(streamEnvelopeStart(partial, DEBUG_DELIMITER), "本文です。".length);
+  const partialDebug = "本文です。" + "\u0000TSUMUGI_DEBUG_ENV";
+  assert.equal(streamEnvelopeStart(partialDebug, DEBUG_DELIMITER), "本文です。".length);
+  // debug無効時はdebug区切りの断片を保留しない（activity区切りだけが対象）
+  assert.equal(streamEnvelopeStart("本文" + "\u0000TSUMUGI_DEBUG", ""), -1);
+  // 通常本文は保留されない
+  assert.equal(streamEnvelopeStart("通常の応答です。", DEBUG_DELIMITER), -1);
+});
+
+test("envelope: 区切り途中で中断しても保存本文に断片が残らない", () => {
+  // ChatScreenの中断経路の形：表示済み本文（shownText）がそのまま保存本文になる
+  const chunks = ["本文です。", "\u0000TSUMUGI_WEB"];
+  let full = "";
+  let shownText = "";
+  for (const chunk of chunks) {
+    full += chunk;
+    const idx = streamEnvelopeStart(full, DEBUG_DELIMITER);
+    shownText = idx === -1 ? full : full.slice(0, idx);
+  }
+  // ここでread失敗→中断。保存されるのはshownText
+  assert.equal(shownText, "本文です。");
+  assert.ok(!shownText.includes("\u0000"));
+});
+
+test("表示・引き継ぎ: 保存済みの壊れた値は検証を通し、本文編集で失効する", () => {
+  const broken = { execution: "executed", executionCount: 1, citations: [{ url: "javascript:alert(1)" }, { url: "https://example.com/ok" }] } as never;
+  assert.deepEqual(searchCitationsForDisplay(broken), [{ url: "https://example.com/ok", origin: "provider" }]);
+  assert.equal(searchCitationsForDisplay({ execution: "bogus", citations: [{ url: "https://example.com/a" }] } as never), null);
+
+  const saved = { execution: "executed", executionCount: 1, citations: [{ url: "https://example.com/a", origin: "provider" }] };
+  assert.deepEqual(carryWebSearchActivityOnMerge(saved, true), saved);
+  assert.equal(carryWebSearchActivityOnMerge(saved, false), undefined);
+  assert.equal(carryWebSearchActivityOnMerge({ execution: "bogus" }, true), undefined);
+  assert.equal(carryWebSearchActivityOnMerge(undefined, true), undefined);
 });

@@ -43,6 +43,7 @@ import {
   setVaultSyncState,
 } from "./db";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
+import { carryWebSearchActivityOnMerge } from "./webSearchActivity";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import { logTimingEvent } from "./debugTimingLog";
 import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
@@ -6755,7 +6756,9 @@ function mergeConversationForApply(f: Conversation, l: Conversation): Conversati
       content: fTurn.content,
       timestamp: lTurn.timestamp,
       webSearchRequested: lTurn.webSearchRequested,
-      webSearchActivity: lTurn.webSearchActivity,
+      // 検索実使用の観測は保存済み値を検証して引き継ぐ。本文が外部編集で
+      // 変わっている場合は出典との対応が崩れているため失効させる。
+      webSearchActivity: carryWebSearchActivityOnMerge(lTurn.webSearchActivity, fTurn.content === lTurn.content),
       isRecordTurn: lTurn.isRecordTurn,
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };

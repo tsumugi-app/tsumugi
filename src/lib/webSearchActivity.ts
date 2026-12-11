@@ -232,13 +232,37 @@ export function splitStreamEnvelopes(full: string, debugDelimiter: string): Spli
   return { text, activity, debugTail };
 }
 
-/** ストリーミング表示用：区切り以降を表示に混ぜないための切り捨て位置。 */
+/**
+ * ストリーミング表示用：区切り以降を表示に混ぜないための切り捨て位置。
+ * ネットワークチャンクの境界が区切りの途中に来ると、区切りの前半だけが
+ * 末尾に残る（例："\u0000TSUMUGI_WEB"）。完全な区切りだけを見るとその断片が
+ * 表示本文に混ざり、中断時に表示済み本文として保存されると会話・Vault
+ * Markdown・以降のAI文脈に恒久的に残る。そのため末尾が区切りの真の接頭辞
+ * （1文字以上・区切り未満）に一致する場合は、その部分も表示から保留する。
+ * 保留分は次のチャンクで区切り完成か通常本文か確定する。通常完了時は
+ * splitStreamEnvelopes が全文から分離するため本文は失われない。中断時は
+ * 保留分ごと捨てられる（区切り断片か本文か確定できないため安全側）。
+ * 区切りはNUL始まりでモデル出力に実質出現しないため、通常本文の保留は起きない。
+ */
 export function streamEnvelopeStart(full: string, debugDelimiter: string): number {
-  const activityIdx = full.indexOf(WEB_SEARCH_ACTIVITY_DELIMITER);
-  const debugIdx = debugDelimiter ? full.indexOf(debugDelimiter) : -1;
-  if (activityIdx === -1) return debugIdx;
-  if (debugIdx === -1) return activityIdx;
-  return Math.min(activityIdx, debugIdx);
+  const delimiters = debugDelimiter
+    ? [WEB_SEARCH_ACTIVITY_DELIMITER, debugDelimiter]
+    : [WEB_SEARCH_ACTIVITY_DELIMITER];
+  let start = -1;
+  for (const delimiter of delimiters) {
+    const idx = full.indexOf(delimiter);
+    if (idx !== -1 && (start === -1 || idx < start)) start = idx;
+    // 末尾の部分一致（区切りの真の接頭辞）を保留する。最長の一致を取る。
+    const maxPrefix = Math.min(delimiter.length - 1, full.length);
+    for (let len = maxPrefix; len >= 1; len--) {
+      if (full.endsWith(delimiter.slice(0, len))) {
+        const partialIdx = full.length - len;
+        if (start === -1 || partialIdx < start) start = partialIdx;
+        break;
+      }
+    }
+  }
+  return start;
 }
 
 /**
@@ -249,8 +273,24 @@ export function streamEnvelopeStart(full: string, debugDelimiter: string): numbe
 export function searchCitationsForDisplay(
   activity: WebSearchActivity | undefined
 ): WebSearchCitation[] | null {
-  if (!activity || activity.citations.length === 0) return null;
-  return activity.citations;
+  // 保存済みの値は読み込み時に壊れている可能性を排除できないため、表示前に
+  // 必ず検証を通す。不正な値は出典なし（＝unknown）として扱い、表示しない。
+  const sanitized = sanitizeWebSearchActivity(activity);
+  if (!sanitized || sanitized.citations.length === 0) return null;
+  return sanitized.citations;
+}
+
+/**
+ * 外部編集の再統合（edited merge）でローカル側の観測結果を引き継ぐか決める。
+ * 保存済みの値は検証を通し、本文が外部編集で変わっている場合は出典と本文の
+ * 対応が崩れているため失効させる（undefined＝unknown。検索未実行とは扱わない）。
+ */
+export function carryWebSearchActivityOnMerge(
+  localActivity: unknown,
+  contentUnchanged: boolean
+): WebSearchActivity | undefined {
+  if (!contentUnchanged) return undefined;
+  return sanitizeWebSearchActivity(localActivity);
 }
 
 /** 出典表示の見出し。保証（確認済み・正しいリンク等）を主張しない文言に固定する。 */
