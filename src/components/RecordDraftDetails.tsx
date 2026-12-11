@@ -31,3 +31,20 @@ export function RecordDraftDetails({ draft }: { draft: RecordDraft }) {
     </details>
   );
 }
+
+/**
+ * 出所メタデータ 方式A：欠落表示。同一端末でペイロード失効を検出した場合
+ * （recordProvenanceMissing）、または本文ハッシュ照合が通らない場合にだけ出す。
+ * 記録本文はそのまま見せ、出所を推測で補わない。端末変更・Vault復元では
+ * 痕跡自体が無く、この表示は出ない（本文の見た目から推定しない）。
+ */
+export function RecordProvenanceMissingDetails() {
+  return (
+    <details className="mt-1 text-xs text-stone-500 dark:text-stone-400">
+      <summary className="cursor-pointer select-none">根拠を見る</summary>
+      <div className="mt-1">
+        出所情報がありません（外部編集や端末移行で失われた可能性があります）。記録本文はそのまま残っています。
+      </div>
+    </details>
+  );
+}

@@ -13,8 +13,8 @@ import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
 import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
-import { renderRecordDraft, splitRecordPayload, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
-import { RecordDraftDetails } from "@/components/RecordDraftDetails";
+import { recordDraftBodyMatches, renderRecordDraft, splitRecordPayload, withRecordBodyHash, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { RecordDraftDetails, RecordProvenanceMissingDetails } from "@/components/RecordDraftDetails";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -5496,6 +5496,9 @@ export default function ChatScreen() {
         : null;
       // 保存（IndexedDB・Vault Markdown・以降のCapture）へ日時ラベルが混入しないよう、保存直前にも正規化する。
       const replyText = normalizeAiResponseText(recordDraft ? renderRecordDraft(recordDraft) : recordSplit.visibleText);
+      // 出所メタデータ 方式A：保存される本文に対してハッシュを付け、後の表示・
+      // Capture・再統合で本文との対応を照合できるようにする。
+      const storedRecordDraft = recordDraft ? withRecordBodyHash(recordDraft, replyText) : null;
       const aiTurn: ConversationTurn = {
         role: "ai",
         content: replyText,
@@ -5503,7 +5506,7 @@ export default function ChatScreen() {
         ...(webSearchRequested !== undefined ? { webSearchRequested } : {}),
         ...(webSearchActivity !== undefined ? { webSearchActivity } : {}),
         ...(interrupted ? { interrupted: true } : {}),
-        ...(recordDraft ? { isRecordTurn: true, recordDraft } : {}),
+        ...(storedRecordDraft ? { isRecordTurn: true, recordDraft: storedRecordDraft } : {}),
       };
       // 新保存基盤 Phase 3-2：User turn送信からGemini応答までの間にcanonicalが
       // （このタブの別処理等で）先へ進んでいる可能性を考慮し、React state（`updated`、
@@ -7394,7 +7397,11 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
           </ul>
         </div>
       )}
-      {turn.recordDraft ? <RecordDraftDetails draft={turn.recordDraft} /> : null}
+      {turn.recordDraft && recordDraftBodyMatches(turn.recordDraft, turn.content) ? (
+        <RecordDraftDetails draft={turn.recordDraft} />
+      ) : turn.recordDraft || turn.recordProvenanceMissing ? (
+        <RecordProvenanceMissingDetails />
+      ) : null}
     </div>
   );
 }
