@@ -1,0 +1,16 @@
+{
+  "lines": [
+    "+...(preservedRecordDrafts !== undefined ? { preservedRecordDrafts } : { preservedRecordDrafts: undefined }),",
+    "+// 両方確認済みで食い違う場合は寄せず、conflict として表面化させる。",
+    "+// 出所メタデータ方式Bの先行導入：`recordDrafts` の保持値は欠落・マーカー・",
+    "+// 出所メタデータ方式Bの先行導入：`recordDrafts` は比較対象に含めるが、欠落は",
+    "+// 削除として扱わない（§9.2）。差分になるのは、両方確認済みで食い違い",
+    "+// 欠落・マーカー・確認済みの順序でも解決できない場合だけであり、混在期間の",
+    "+// 片側欠落や失効マーカーとの差で偽競合を作らない。",
+    "+// 確認済みの順序で解決する（欠落は上書きせず、失効マーカーは復活させない）。",
+    "+const preservedRecordDrafts = resolvePreservedRecordDrafts(f.preservedRecordDrafts, l.preservedRecordDrafts);",
+    "+if (preservedRecordDrafts === null) return null;",
+    "+if (resolvePreservedRecordDrafts(a.preservedRecordDrafts, b.preservedRecordDrafts) === null) return false;",
+    "+import { resolvePreservedRecordDrafts } from \"./recordDraftsCompat\";"
+  ]
+}

@@ -20,6 +20,7 @@ import {
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import { findRecordInVault } from "./dataLifecycle";
 import { conversationToMarkdown, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
+import { resolvePreservedRecordDrafts } from "./recordDraftsCompat";
 import type { Conversation, MemoryObject, Source } from "./types";
 import { dayFileNameFor, dayFileRegistryKey, fileNameFor, hasAnyDetachedVaultWriteInFlightAnyTab, isReflectionSummary, vaultRegistryBucketOf } from "./vault";
 import { reverifyBackup, type AutoRepairEnv } from "./vaultAutoRepair";
@@ -205,6 +206,11 @@ function mergedVaultVersion(type: ConflictRecordType, device: LocalRecord, parse
         return same && same.role === turn.role && same.content === turn.content ? { ...same, timestamp: turn.timestamp } : turn;
       }),
       chatProviders: chatProvidersAfterAdopting(d, p.turns),
+      // 出所メタデータ方式Bの先行導入：`recordDrafts` は欠落・マーカー・確認済みの
+      // 順序で解決する。保存先の版を採用する場合でも、端末側の失効マーカーが
+      // 保存先の確認済みペイロードに勝ち、意図的失効は復活しない。両方確認済みで
+      // 食い違う場合（解決不能）は、利用者が選んだ保存先側の値を保持する。
+      preservedRecordDrafts: resolvePreservedRecordDrafts(p.preservedRecordDrafts, d.preservedRecordDrafts) ?? p.preservedRecordDrafts,
       // リアルタイム日記：保存先の版に日記本文があればそれを（本文を書いたAIは端末の記録にだけある）。無ければ端末の値を保つ
       realtimeDiary: p.realtimeDiary?.text ? { ...d.realtimeDiary, ...p.realtimeDiary } : (d.realtimeDiary ?? p.realtimeDiary),
       metadata: { ...d.metadata, schemaVersion: p.metadata.schemaVersion, source: p.metadata.source, sourceType: p.metadata.sourceType, sourceDetail: p.metadata.sourceDetail, updatedAt },
