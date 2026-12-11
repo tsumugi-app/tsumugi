@@ -200,3 +200,31 @@ test("revert 形状：13件以上の保存データは旧 parse でも読める�
   const oldMerge = [...roundTripped, "新しい発言。"].slice(0, 12);
   assert.equal(oldMerge.length, 12); // 旧マージが走ると13件目以降が消える（手順で防ぐ）
 });
+
+test("採用：両極の組が枠境界で分断されない（組ごと見送る）", () => {
+  const singles = Array.from({ length: 11 }, (_, i) => `行きたくなかった${i}。理由は事情${i}があったからだ。`);
+  const pair = ["嬉しいだけじゃない。不安もあった。", "不安だけじゃない。嬉しさもあった。"];
+  const quotes = [...plain(20), ...singles, ...pair];
+  const indexes = [...Array.from({ length: 20 }, (_, i) => i), ...Array.from({ length: 11 }, (_, i) => 20 + i), 31, 31];
+  const adopted = adoptEvidenceQuotes({ evidenceQuotes: quotes, evidencePositions: positionsFor(quotes, indexes) });
+  const texts = adopted.map((q) => q.text);
+  assert.equal(adopted.length, EVIDENCE_ADOPTION_MAX);
+  // 片側だけ入る分断は起きない（組ごと見送られ、残り枠は代表で埋まる）
+  assert.equal(texts.includes(pair[0]), texts.includes(pair[1]));
+  assert.ok(!texts.includes(pair[0]));
+});
+
+test("dedupe：同一文字列でも出典発言が異なる出現は独立に保持される", () => {
+  const quotes = ["疲れていた。", "疲れていた。", ...plain(13)];
+  const indexes = [3, 40, ...Array.from({ length: 13 }, (_, i) => i + 10)];
+  const adopted = adoptEvidenceQuotes(
+    { evidenceQuotes: quotes, evidencePositions: positionsFor(quotes, indexes) },
+    { max: 99 },
+  );
+  const occurrences = adopted.filter((q) => q.text === "疲れていた。");
+  assert.equal(occurrences.length, 2);
+  assert.deepEqual(occurrences.map((q) => q.index), [3, 40]);
+  // 出所不明の重複は同一出現かどうか確認できないため文字列で畳む
+  const unknown = adoptEvidenceQuotes({ evidenceQuotes: ["疲れていた。", "疲れていた。"] }, { max: 99 });
+  assert.equal(unknown.length, 1);
+});

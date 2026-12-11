@@ -62,8 +62,11 @@ const hasProtective = (text: string): boolean =>
 /**
  * 保存 quote 全件を、出典確認済み／出所不明の区別つきで候補化する。
  * 文字列でない要素・空文字列は候補にしない（保存層の文字列自体には触れない）。
- * 重複文字列は保存側で除去される前提だが、ここでも最初の1件だけを候補にする
- * （同一文字列の重複は情報ではない。保存層の配列は変更しない）。
+ * 重複文字列は保存側で除去される前提だが、ここでも候補化の段階で畳む。ただし
+ * 同一文字列でも出典発言（位置情報の index）が異なるものは、異なる時点の独立した
+ * 出現として畳まない（反復は理解形成の独立証拠であり、dedupe で消してはならない）。
+ * 出所不明の重複は同一出現かどうか確認できないため文字列で畳む（保存層の配列は
+ * 変更しない）。
  */
 function candidatesOf(source: EvidenceAdoptionSource): QuoteCandidate[] {
   const quotes = (source.evidenceQuotes ?? []).filter(
@@ -76,9 +79,10 @@ function candidatesOf(source: EvidenceAdoptionSource): QuoteCandidate[] {
   const seen = new Set<string>();
   const out: QuoteCandidate[] = [];
   quotes.forEach((text, order) => {
-    if (seen.has(text)) return;
-    seen.add(text);
     const position = correspond ? positions[order] : undefined;
+    const dedupeKey = position ? `index:${position.index}\n${text}` : `unknown\n${text}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
     out.push({
       text,
       order,
@@ -169,8 +173,12 @@ export function adoptEvidenceQuotes(
   const protectiveGroupList = [...protectiveGroups.values()].sort((a, b) => byPriority(a[0], b[0]));
   for (const group of protectiveGroupList) {
     if (chosen.size >= max) break;
-    // 対で入らない場合は、確認済み・保存順の早いものから入れる（片側だけでも
-    // 保護形自体は落とさない方が、誤解の方向として安全側）。
+    // 同一発言の保護形の組（否定・理由・両極・訂正）は分断しない。組ごと枠に
+    // 入らない場合は片側だけを渡さず、組全体を今回の採用から見送る（保存層には
+    // 残る）。片側だけの配送は反証・理由を欠いた誤解を招くため、見送りの方が安全。
+    // 例外は、まだ何も選ばれておらず組自体が上限を超える場合のみ（その場合は
+    // 保護形を全て落とすより上限まで入れる）。
+    if (chosen.size + group.length > max && chosen.size > 0) continue;
     for (const candidate of [...group].sort(byPriority)) {
       if (chosen.size >= max) break;
       chosen.add(candidate);

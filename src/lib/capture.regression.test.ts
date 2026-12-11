@@ -860,14 +860,20 @@ test("index endpoint: invalid contract cases fail closed, duplicates alone pass 
   assert.deepEqual(duplicate.out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
 });
 
-test("identical User turns: server retains distinct references; existing storage text dedupe remains", async () => {
+test("identical User turns: server retains distinct references; storage keeps distinct occurrences", async () => {
   await withCaptureDebug(async () => {
     const { out } = await runCapture([user("嫉妬。"), ai("…"), user("嫉妬。")], [{ ...DEBUG_GOOD, evidenceUserMessageIndexes: [0, 1, 0] }]);
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     const server = entry.server as { attempts: Array<{ validation: Json[] }>; finalized: Json[] };
     assert.deepEqual(server.attempts[0].validation[0].validatedEvidenceUserMessageIndexes, [0, 1]);
     assert.deepEqual(server.finalized[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
-    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
+    // 根拠保存 再設計の最終ゲート（2026-12-11）：同一文字列でも出典発言が異なる出現は
+    // 独立した根拠として保存層にも並存する（旧・文字列dedupeは反復の独立性を消していた）。
+    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
+    assert.deepEqual(
+      (out.memoryObjects[0].evidencePositions as Array<{ index: number }>).map((p) => p.index),
+      [0, 1],
+    );
   });
 });
 
