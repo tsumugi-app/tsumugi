@@ -267,9 +267,12 @@ export interface MemoryCorrection {
 
 /**
  * 根拠保存 第1段階（選択レコード、オーナー承認 2026-12-09）：Evidence Boundary の検証を通過して
- * 採用された証拠選択の全件を記録する軽量レコード。逐語の複製（`evidenceQuotes`、最大12件）は
- * このレコードに対する「素材化されたキャッシュ」と位置づけ、複製の量の制限と「どの発言が
- * 証拠として選択されたか」という情報の保持を分離する。棄却された候補の index は一切記録しない。
+ * 採用された証拠選択の全件を記録する軽量レコード。
+ * 根拠保存 再設計（2026-12-11、保持契約の再確定）：逐語の複製（`evidenceQuotes`）は
+ * 保存上限なしで全文字列を保持し、再導出可能性を削除理由にしない。12件は用途に応じた
+ * 採用上限の暫定値として採用層（evidenceAdoption.ts）が担う。旧設計（保存12件・
+ * 再導出可能な複製の退去）との差は、保持対象を再導出可能性で限定しないこと。
+ * 棄却された候補の index は一切記録しない。
  * フィンガープリントは出典発言の照合手段にすぎず、本人の意思や根拠の現在の有効性を保証しない。
  */
 export interface EvidenceSelectionRecord {
@@ -519,7 +522,8 @@ export interface MemoryObject extends Identifiable, Timestamped {
   corrections?: MemoryCorrection[];
   /**
    * 根拠保存 第1段階（オーナー承認 2026-12-09）：検証を通過した証拠選択の全件記録（追加のみ。
-   * Capture UPDATEでは和集合でマージする）。複製 quote の枠（12件）を超えた選択もここには残る。
+   * Capture UPDATEでは和集合でマージする）。採用上限（暫定12件）を超えた選択もここには残り、
+   * 対応する quote 文字列も保存層に全件残る（2026-12-11 保持契約の再確定）。
    * `corrections`と同じ、追加のみのoptionalフィールド（IndexedDBバージョンアップ・Vault migration不要）。
    * 古い Vault の Memory には無い（＝従来どおり扱う）。通常のRetrieval・生成・訂正検出には使わない。
    */

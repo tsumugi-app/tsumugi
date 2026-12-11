@@ -818,11 +818,13 @@ test("canonical users: whitespace stays exact, fake indexes are text, Assistant 
   assert.equal(onlyAssistant.out.memoryObjects.length, 0);
 });
 
-test("storage limits: API/Debug retains original full messages; Memory retains existing 12 x 200 limits", async () => {
+test("storage limits: API/Debug retains original full messages; Memory keeps every quote string (200-char excerpt cap only)", async () => {
+  // 根拠保存 再設計（2026-12-11）：保存件数上限は撤廃。14件すべてが保持され、
+  // 1件200字の切り出し上限だけが残る。採用上限は消費側の採用層が担う。
   const messages = Array.from({ length: 14 }, (_, i) => `${i}:` + "あ".repeat(220));
   await withCaptureDebug(async () => {
     const { out } = await runCapture(messages.map(user), [{ ...DEBUG_GOOD, evidenceUserMessageIndexes: messages.map((_, i) => i) }]);
-    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, messages.slice(0, 12).map(q => q.slice(0, 200)));
+    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, messages.map(q => q.slice(0, 200)));
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     const server = entry.server as { finalized: Json[] };
     assert.deepEqual(server.finalized[0].evidenceQuotes, messages);
@@ -858,14 +860,20 @@ test("index endpoint: invalid contract cases fail closed, duplicates alone pass 
   assert.deepEqual(duplicate.out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
 });
 
-test("identical User turns: server retains distinct references; existing storage text dedupe remains", async () => {
+test("identical User turns: server retains distinct references; storage keeps distinct occurrences", async () => {
   await withCaptureDebug(async () => {
     const { out } = await runCapture([user("嫉妬。"), ai("…"), user("嫉妬。")], [{ ...DEBUG_GOOD, evidenceUserMessageIndexes: [0, 1, 0] }]);
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     const server = entry.server as { attempts: Array<{ validation: Json[] }>; finalized: Json[] };
     assert.deepEqual(server.attempts[0].validation[0].validatedEvidenceUserMessageIndexes, [0, 1]);
     assert.deepEqual(server.finalized[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
-    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。"]);
+    // 根拠保存 再設計の最終ゲート（2026-12-11）：同一文字列でも出典発言が異なる出現は
+    // 独立した根拠として保存層にも並存する（旧・文字列dedupeは反復の独立性を消していた）。
+    assert.deepEqual(out.memoryObjects[0].evidenceQuotes, ["嫉妬。", "嫉妬。"]);
+    assert.deepEqual(
+      (out.memoryObjects[0].evidencePositions as Array<{ index: number }>).map((p) => p.index),
+      [0, 1],
+    );
   });
 });
 
@@ -1495,12 +1503,12 @@ const SEL_MEMORY: Json = {
   evidenceUserMessageIndexes: SEL_USER.map((_, i) => i), // 13件すべて
 };
 
-test("選択レコード: 13件の検証済み選択は、複製quoteが12件に制限されても選択レコードに全件残る", async () => {
+test("選択レコード: 13件の検証済み選択は、quote文字列も選択レコードも全件残る（保存上限撤廃）", async () => {
   const { out } = await runCapture(SEL_TURNS, [SEL_MEMORY]);
   assert.equal(out.memoryObjects.length, 1);
   const m = out.memoryObjects[0];
-  // 複製 quote の上限は従来どおり（12件・先頭200字）。挙動は変えない。
-  assert.equal((m.evidenceQuotes as string[]).length, 12);
+  // 根拠保存 再設計（2026-12-11）：保存件数上限は撤廃され、13件目も文字列として保持される。
+  assert.equal((m.evidenceQuotes as string[]).length, 13);
   const selection = m.evidenceSelection as { index: number; sourceChars: number; fingerprint: string; timestamp?: string }[];
   assert.equal(selection.length, 13, "選択情報は枠を超えても全件保全される");
   for (let i = 0; i < 13; i++) {
