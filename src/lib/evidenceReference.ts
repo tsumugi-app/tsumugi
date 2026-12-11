@@ -130,6 +130,11 @@ export function verifyEvidenceReference(
   source: EvidenceReferenceSource,
   record: EvidenceSelectionRecord,
   position?: EvidenceQuotePosition,
+  // ステップ B の性能条件：発言フィンガープリントの事前計算を呼び出し側で一度だけ行い、
+  // レコードごとに発言列を走査して再計算しないための共有入力。意味は変えない
+  // （渡された値は発言文字列の SHA-256 先頭 16 桁であることが前提で、欠けた発言は
+  // その場で計算する）。
+  precomputed?: { turnFingerprints?: readonly (string | undefined)[] },
 ): EvidenceReferenceResult {
   if (!isValidRecord(record)) return { status: "unresolvable", reason: "invalid-record" };
   if (source.status === "deleted") return { status: "original-deleted" };
@@ -149,7 +154,8 @@ export function verifyEvidenceReference(
     const turn = turns[index];
     if (turn.status !== "available" || typeof turn.content !== "string") continue;
     if (Array.from(turn.content).length !== record.sourceChars) continue;
-    if (sha256FingerprintSync(turn.content) !== record.fingerprint) continue;
+    const turnFingerprint = precomputed?.turnFingerprints?.[index] ?? sha256FingerprintSync(turn.content);
+    if (turnFingerprint !== record.fingerprint) continue;
     candidates.push({ index, content: turn.content, ...(isValidIso(turn.timestamp) ? { timestamp: turn.timestamp } : {}) });
   }
 
