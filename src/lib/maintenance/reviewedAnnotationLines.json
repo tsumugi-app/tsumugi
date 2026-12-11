@@ -36,6 +36,7 @@
   "+const citations = searchCitationsForDisplay(turn.webSearchActivity);",
   "+const displayText = envelopeIdx === -1 ? full : full.slice(0, envelopeIdx);",
   "+const envelopeIdx = streamEnvelopeStart(full, generationId ? DEBUG_ENVELOPE_DELIMITER : \"\");",
+  "+const envelopeIdx = streamEnvelopeStart(full, generationId ? DEBUG_ENVELOPE_DELIMITER : \"\", [RECORD_PAYLOAD_DELIMITER]);",
   "+const split = interrupted",
   "+const visibleText = split.text;",
   "+const webSearchActivity = split.activity;",
