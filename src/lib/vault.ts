@@ -6756,6 +6756,8 @@ function mergeConversationForApply(f: Conversation, l: Conversation): Conversati
       timestamp: lTurn.timestamp,
       webSearchRequested: lTurn.webSearchRequested,
       isRecordTurn: lTurn.isRecordTurn,
+      // 記録汚染対策 段階1：構造化記録ペイロードもMarkdown非往復fieldとして端末側を保持する
+      ...(lTurn.recordDraft ? { recordDraft: lTurn.recordDraft } : {}),
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };
   });
