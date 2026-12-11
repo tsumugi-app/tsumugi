@@ -227,9 +227,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const correctionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedCorrectionLines.json"), "utf8")).lines);
   const correction = (l: string) => correctionLines.has(l[0] + l.slice(1).trim());
   const chatRouteDiff = git("diff", "-U0", ...range, "--", "src/app/api/chat/route.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  // Reviewed (search S-1/S-2, owner approval 2026-12-11): searchable-state preparation and topic continuity
+  // (decideSearchState; strong instruction and Memory-filter lift on detector turns only). Exact added / removed
+  // lines of ChatScreen.tsx and the chat route only (never a pattern)
+  const searchStateLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSearchStateLines.json"), "utf8")).lines);
+  const searchState = (l: string) => searchStateLines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(recordStage1(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -295,6 +300,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const profilePanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePanelLines.json"), "utf8")).lines);
   const profilePanel = (l: string) => profilePanelLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePanel(chatDiff[i])) chatDiff.splice(i, 1); // profilePanel-reviewed lines are pre-approved
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (searchState(chatDiff[i])) chatDiff.splice(i, 1); // searchState-reviewed lines are pre-approved (prior AI turn for the debug mirror)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));

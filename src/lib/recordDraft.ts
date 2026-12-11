@@ -250,6 +250,48 @@ function resolveQuoteTurn(quote: string, turns: readonly RecordTurnLike[], role:
  * - 否定・訂正・条件の項目が落ちたら、同じ根拠引用を共有する項目も落とす
  *   （切り離した結果、残った記録が誤りになる形を防ぐ）
  */
+const SEVERING_STATES: ReadonlySet<string> = new Set(["negated", "corrected", "conditional"]);
+
+/**
+ * group 除外と切り離し（否定・訂正・条件の項目が落ちたら同じ根拠引用を共有する
+ * 項目も落とす）を閉包まで反復適用する。単一パスでは、group 経由で落ちた条件
+ * 項目と同じ引用を共有する group 外項目が、条件から切り離されたまま生き残る
+ * （独立差分確認 2026-12-11 で再現）。同じ引用を共有する否定・訂正・条件の
+ * 項目自体が生き残っている場合は切り離しにならない。
+ */
+function propagateDropsToClosure(
+  entries: Array<{ item: RecordItem; dropped: boolean }>,
+  initialSeveredQuotes: ReadonlySet<string>,
+  onPropagatedDrop: () => void
+): void {
+  const severedQuotes = new Set(initialSeveredQuotes);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const droppedGroups = new Set(
+      entries.filter((e) => e.dropped && e.item.group).map((e) => e.item.group as string)
+    );
+    for (const entry of entries) {
+      if (entry.dropped) continue;
+      const quote = normalizeForMatch(entry.item.evidenceQuote);
+      const severingSurvives = entries.some(
+        (other) =>
+          !other.dropped &&
+          SEVERING_STATES.has(other.item.state) &&
+          normalizeForMatch(other.item.evidenceQuote) === quote
+      );
+      const dropByGroup = entry.item.group !== undefined && droppedGroups.has(entry.item.group);
+      const dropBySevering = severedQuotes.has(quote) && !severingSurvives;
+      if (dropByGroup || dropBySevering) {
+        entry.dropped = true;
+        changed = true;
+        onPropagatedDrop();
+        if (SEVERING_STATES.has(entry.item.state)) severedQuotes.add(quote);
+      }
+    }
+  }
+}
+
 export function validateRecordItems(
   rawItems: readonly RawRecordItem[],
   turns: readonly RecordTurnLike[]
@@ -326,20 +368,12 @@ export function validateRecordItems(
     });
   });
 
-  // group の一部が落ちたら群全体を落とす。
-  const droppedGroups = new Set(
-    candidates.filter((c) => c.dropped && c.item.group).map((c) => c.item.group as string)
-  );
-  for (const c of candidates) {
-    if (!c.dropped && c.item.group && droppedGroups.has(c.item.group)) {
-      c.dropped = true;
-      addReason("group_excluded");
-    }
-  }
-  // 否定・訂正・条件の項目が落ちたら、同じ根拠引用を共有する項目も落とす。
+  // group の一部が落ちたら群全体を落とし、否定・訂正・条件の項目が落ちたら
+  // 同じ根拠引用を共有する項目も落とす。伝播は閉包まで反復する
+  // （group 経由で落ちた条件項目と同一引用の項目が切り離されて残らないように）。
   const severedQuotes = new Set(
     candidates
-      .filter((c) => c.dropped && ["negated", "corrected", "conditional"].includes(c.item.state) && c.item.evidenceQuote)
+      .filter((c) => c.dropped && SEVERING_STATES.has(c.item.state) && c.item.evidenceQuote)
       .map((c) => normalizeForMatch(c.item.evidenceQuote))
   );
   // 落ちた項目の state は検証前でも読める範囲で保持する（上の drop は state を既定値にするため、
@@ -347,25 +381,11 @@ export function validateRecordItems(
   rawItems.forEach((raw) => {
     const state = typeof raw?.state === "string" ? raw.state : "";
     const quote = typeof raw?.evidenceQuote === "string" ? raw.evidenceQuote.trim() : "";
-    if (["negated", "corrected", "conditional"].includes(state) && quote) {
+    if (SEVERING_STATES.has(state) && quote) {
       severedQuotes.add(normalizeForMatch(quote));
     }
   });
-  for (const c of candidates) {
-    if (!c.dropped && severedQuotes.has(normalizeForMatch(c.item.evidenceQuote))) {
-      // 同じ引用を共有する否定・訂正・条件の項目自体が生き残っている場合は切り離しにならない。
-      const severingSurvives = candidates.some(
-        (other) =>
-          !other.dropped &&
-          ["negated", "corrected", "conditional"].includes(other.item.state) &&
-          normalizeForMatch(other.item.evidenceQuote) === normalizeForMatch(c.item.evidenceQuote)
-      );
-      if (!severingSurvives) {
-        c.dropped = true;
-        addReason("group_excluded");
-      }
-    }
-  }
+  propagateDropsToClosure(candidates, severedQuotes, () => addReason("group_excluded"));
 
   const items = candidates.filter((c) => !c.dropped).map((c) => c.item);
   return { items, droppedItemCount: candidates.length - items.length, reasons };
@@ -458,9 +478,8 @@ export function applyRecordWillFinalCheck(
     return blocked.some((s) => normalized.includes(s));
   };
   let dropped = 0;
-  const droppedIds = new Set<string>();
-  const keptItems = draft.items.filter((item) => {
-    if (!containsBlocked(item.text)) return true;
+  const entries = draft.items.map((item) => {
+    if (!containsBlocked(item.text)) return { item, dropped: false };
     const evidenceTurn =
       item.evidenceTurnIndex !== undefined ? turns[item.evidenceTurnIndex] : undefined;
     // 項目に含まれる遮断言明のすべてが、根拠となった現在の本人発言に含まれている
@@ -469,35 +488,22 @@ export function applyRecordWillFinalCheck(
     const statedNow =
       evidenceTurn?.role === "user" &&
       blockedInItem.every((s) => normalizeForMatch(evidenceTurn.content).includes(s));
-    if (statedNow && item.provenance !== "ai_proposal") return true;
+    if (statedNow && item.provenance !== "ai_proposal") return { item, dropped: false };
     dropped++;
-    droppedIds.add(item.id);
-    return false;
+    return { item, dropped: true };
   });
-  // 最終検査で落ちた項目への依存を伝播させる（検証時の group 除外と同じ規則。
-  // 条件・否定・訂正の項目だけが落ちて、残りが無条件の記録になる形を防ぐ）。
-  const droppedGroups = new Set(
-    draft.items.filter((i) => droppedIds.has(i.id) && i.group).map((i) => i.group as string)
-  );
+  // 最終検査で落ちた項目への依存を閉包まで伝播させる（検証時の group 除外と
+  // 同じ規則。条件・否定・訂正の項目だけが落ちて、残りが無条件の記録になる形、
+  // および group 経由で落ちた条件項目と同一引用の項目が切り離されて残る形を防ぐ）。
   const severedQuotes = new Set(
-    draft.items
-      .filter((i) => droppedIds.has(i.id) && ["negated", "corrected", "conditional"].includes(i.state))
-      .map((i) => normalizeForMatch(i.evidenceQuote))
+    entries
+      .filter((e) => e.dropped && SEVERING_STATES.has(e.item.state))
+      .map((e) => normalizeForMatch(e.item.evidenceQuote))
   );
-  const propagatedItems = keptItems.filter((item) => {
-    const severingSurvives = keptItems.some(
-      (other) =>
-        ["negated", "corrected", "conditional"].includes(other.state) &&
-        normalizeForMatch(other.evidenceQuote) === normalizeForMatch(item.evidenceQuote)
-    );
-    const dropByGroup = item.group !== undefined && droppedGroups.has(item.group);
-    const dropBySevering = severedQuotes.has(normalizeForMatch(item.evidenceQuote)) && !severingSurvives;
-    if (dropByGroup || dropBySevering) {
-      dropped++;
-      return false;
-    }
-    return true;
+  propagateDropsToClosure(entries, severedQuotes, () => {
+    dropped++;
   });
+  const propagatedItems = entries.filter((e) => !e.dropped).map((e) => e.item);
   const keptOpinion = draft.opinionItems.filter((o) => {
     if (!containsBlocked(o.text)) return true;
     dropped++;

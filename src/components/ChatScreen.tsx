@@ -5385,8 +5385,11 @@ export default function ChatScreen() {
       let contextBuilderReport: ContextBuilderReport | null = null;
       if (generationId) {
         try {
+          // S-2：routeの検索可能状態決定（decideSearchState）を診断でも鏡映するため、直前AIターンを渡す
+          const sentTurns = turnsForAi(retryTurns ?? updated.turns);
+          const priorAiTurn = [...sentTurns.slice(0, Math.max(sentTurns.map((t) => t.role).lastIndexOf("user"), 0))].reverse().find((t) => t.role === "ai");
           contextBuilderReport = buildContextBuilderReport(
-            { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: turnsForAi(retryTurns ?? updated.turns).length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn },
+            { question: text, earlierUserTurns: recentUserTurnsTexts.slice(0, -1), turnCount: sentTurns.length, retrievedMemories, recentConversation, topicContext, profile: profileContext, personView: personViewContext, topicTimeline: topicTimelineContext, explicitSearch: explicitSearchContext, memoryAnalytics: memoryAnalyticsContext, memoryTimeline: memoryTimelineContext, personContext: personGraphContext, persona: activePersona, contextDedupe: contextDedupeOn, priorAiTurn: priorAiTurn ? { content: priorAiTurn.content, webSearchRequested: priorAiTurn.webSearchRequested } : null },
             memoriesForProvenance
           );
         } catch (error) {

@@ -224,6 +224,45 @@ test("意思最終検査：条件項目が落ちたら group の残りも落ち�
   assert.deepEqual(checked.items.map((i) => i.text), ["今日は図書館で調べ物をした。"]);
 });
 
+test("意思最終検査：group経由で落ちた条件項目と同一引用の項目も切り離されて残らない（伝播の閉包）", () => {
+  const holeTurns: RecordTurnLike[] = [
+    { role: "user", content: "晴れたら週末に植物園へ行く予定だ。" },
+    { role: "user", content: "今日は図書館で調べ物をした。" },
+    { role: "user", content: "記録して。" },
+  ];
+  const draft = buildRecordDraft(
+    envelope([
+      { text: "晴れたら週末に植物園へ行く。", provenance: "undecided_plan_wish", state: "conditional", evidenceQuote: "週末に植物園へ行く予定", group: "g1" },
+      { text: "配偶者と二人暮らしの都合で決める。", provenance: "person_fact", state: "conditional", evidenceQuote: "図書館で調べ物をした", group: "g1" },
+      { text: "週末に植物園へ行く予定である。", provenance: "undecided_plan_wish", state: "stated", evidenceQuote: "週末に植物園へ行く予定" },
+      { text: "今日は図書館で調べ物をした。", provenance: "person_fact", state: "experienced", evidenceQuote: "今日は図書館" },
+    ]),
+    holeTurns
+  );
+  assert.equal(draft.items.length, 4);
+  const checked = applyRecordWillFinalCheck(draft, ["配偶者と二人暮らし"], holeTurns);
+  assert.deepEqual(checked.items.map((i) => i.text), ["今日は図書館で調べ物をした。"]);
+  assert.ok(!renderRecordDraft(checked).includes("植物園"));
+});
+
+test("検証：切り離しで落ちた項目の group の残りも落ちる（伝播の閉包）", () => {
+  const cascadeTurns: RecordTurnLike[] = [
+    { role: "user", content: "晴れたら週末に植物園へ行く予定だ。入場料は千円だった。" },
+    { role: "user", content: "今日は図書館で調べ物をした。" },
+    { role: "user", content: "記録して。" },
+  ];
+  const draft = buildRecordDraft(
+    envelope([
+      { text: "晴れたら週末に植物園へ行く。", provenance: "ai_inference", state: "conditional", evidenceQuote: "週末に植物園へ行く予定" },
+      { text: "週末に植物園へ行く予定である。", provenance: "undecided_plan_wish", state: "stated", evidenceQuote: "週末に植物園へ行く予定", group: "g2" },
+      { text: "入場料は千円だった。", provenance: "person_fact", state: "experienced", evidenceQuote: "入場料は千円だった", group: "g2" },
+      { text: "今日は図書館で調べ物をした。", provenance: "person_fact", state: "experienced", evidenceQuote: "今日は図書館" },
+    ]),
+    cascadeTurns
+  );
+  assert.deepEqual(draft.items.map((i) => i.text), ["今日は図書館で調べ物をした。"]);
+});
+
 test("Capture接続：構造化記録は派生物として明示され、見立ては渡らない", () => {
   const draft = buildRecordDraft(
     envelope(
@@ -263,6 +302,24 @@ test("先頭判定：マーカーで始まる応答だけが封筒になり、�
   assert.equal(recordEnvelopeHeadDecision("記録機能は、会話を残すためのものです。"), "normal");
   assert.equal(recordEnvelopeHeadDecision("いいね、その店は"), "normal");
   assert.equal(recordEnvelopeHeadDecision(""), "wait");
+});
+
+test("ストリーミング中断：ペイロード途中で切れても未検査文は表示・保存対象にならない", () => {
+  // サーバーは封筒応答では検証済みペイロードだけを送り、描画文は送らない。
+  // ペイロード送信途中で切れた場合、可視本文は空のまま（ChatScreen は
+  // isBlankAiReply(shownText) で送信失敗として throw し、AIターンを保存しない）。
+  const truncated = splitRecordPayload(`${RECORD_PAYLOAD_DELIMITER}{"version":1,"sta`);
+  assert.equal(truncated.visibleText, "");
+  assert.equal(truncated.draft, null);
+  // 区切り自体が届く前に切れた場合も、封筒マーカーだけでは記録にならない。
+  assert.equal(recordEnvelopeHeadDecision("[[TSUMUGI_RECORD_V1]]"), "envelope");
+  const noBody = buildRecordDraft("", turns);
+  assert.equal(noBody.status, "failed");
+  assert.equal(renderRecordDraft(noBody).includes("喫茶店"), false);
+  // 可視本文がある通常応答の途中切断では、届いた本文だけが残り記録は作られない。
+  const partial = splitRecordPayload(`通常の応答の途中${RECORD_PAYLOAD_DELIMITER}{"version":1`);
+  assert.equal(partial.visibleText, "通常の応答の途中");
+  assert.equal(partial.draft, null);
 });
 
 test("重複項目は1件に寄せる（証拠数として数えない）", () => {

@@ -7,7 +7,7 @@ import { jstDateOf } from "@/lib/dateModel";
 import type { TopicContinuityMemoryRef } from "@/lib/topicContinuity";
 import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from "@/lib/types";
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
-import { needsWebSearch } from "@/lib/needsWebSearch";
+import { decideSearchState } from "@/lib/needsWebSearch";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -1011,20 +1011,26 @@ export async function POST(request: Request) {
 
   const latestUserMessage = [...turns].reverse().find((turn) => turn.role === "user")?.content ?? "";
 
-  // needsWebSearch()は基本的にConversationの状態を参照せず、このターンの発言だけを見て
-  // 毎リクエスト再計算する（前のターンで検索したかどうかに依存しない）。唯一の例外が
-  // 「この人のこと教えて」のように指示語で対象を受ける発言で、これはlatestUserMessage単体
-  // では対象を解決できない。そこで「今のConversationに、今回のuser発言より前のturnsが
-  // 存在するか」という1個のbooleanだけを渡す（Recent Conversation・Retrieved Memoriesは
-  // 一切渡さない。turns自体の中身もneedsWebSearch側では読まない）。この結果を
-  // 「そのターン専用の指示文を足すかどうか」「Retrieved Memoryのフィルタ」「provider共通
-  // requestのenableWebSearch」の3箇所に使う（一度だけ評価し、二重に判定しない）。
-  const hasPriorConversationContext = turns.length > 1;
+  // 検索可能状態の決定（S-1/S-2、needsWebSearch.ts の decideSearchState）。
+  // 目的は「検索するかどうかを細かく決める」ことではなく、モデルが必要なときに
+  // 検索できる状態を適切に用意すること。detector（この発言自体が現在情報を
+  // 求めている）に加え、リンク失敗報告と、直前ターンが検索可能状態だった場合の
+  // 同じ話題の追撃（continuity）でも検索可能状態を維持する。状態は保存せず、
+  // turns から毎リクエスト決定的に再計算する（直前AIターンの webSearchRequested
+  // が前ターンの検索可能状態を表す）。この結果を「検索節の文面切替」
+  // 「provider共通requestのenableWebSearch」「webSearchRequestedヘッダー」に使う。
+  // 強い検索指示（webSearchInstruction）とMemoryフィルタの解除は detector の
+  // ときだけ——検索可能状態の維持と毎ターン実際に検索させることは区別し、
+  // 状態を広げてもMemory配送は広げない。
+  const latestUserTurnIndex = turns.map((turn) => turn.role).lastIndexOf("user");
+  const priorTurnsForSearch = latestUserTurnIndex > 0 ? turns.slice(0, latestUserTurnIndex) : [];
   // Memory Analytics Phase 1：保存済みMemory全体の集計結果（code側で確定済み）が付いたターンは、ユーザー自身の保存済みMemoryについての
   // 質問であり、外部の現在情報は不要。「今までよく出てきたキーワードTOP10は？」のようにneedsWebSearchが反応する語（TOP10等）を含んでも、
   // Web検索を有効にしない（有効だと、集計結果ではなくWeb検索結果を根拠に答えてしまう）。Analyticsが無いターンは従来どおり。
   const sanitizedMemoryAnalytics = sanitizeMemoryAnalyticsContext(memoryAnalytics);
-  const searchNeeded = needsWebSearch(latestUserMessage, hasPriorConversationContext) && sanitizedMemoryAnalytics === null;
+  const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);
+  const searchNeeded = searchState.searchable && sanitizedMemoryAnalytics === null;
+  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null;
 
   // Test 31：今回生成するAIターンが、明示的な記録依頼への応答かどうかを、
   // ユーザー発言の時点で確定させる。この結果はisRecordTurnとしてレスポンス
@@ -1036,12 +1042,14 @@ export async function POST(request: Request) {
   // Provider contextから構造的に除外する（プロンプトで「使うな」と指示するだけでは
   // 抑制できなかったことが実機テストで確認済みのため）。isOriginMemoryは「過去からの
   // 問いかけ」機能の前提となる特別なMemoryなので、内容に関わらず除外しない。
-  // Web検索が有効なターンでは、検索の妨げにならないようフィルタしない（全件そのまま渡す）。
+  // フィルタを外すのは detector（この発言自体が現在情報を求めている）のときだけ。
+  // continuity／link-failure は検索可能状態の維持であり、Memory配送まで広げない
+  // （個人的なMemoryが検索クエリへ入る経路を増やさないための境界）。
   // Explicit Memory Searchの結果にあるMemoryは、通常のRetrieved Memoriesから外す（同じMemoryを要約だけで二重に渡さない）。
   const sanitizedExplicitSearch = sanitizeExplicitSearchContext(explicitSearch);
   const explicitSearchIds = new Set((sanitizedExplicitSearch?.results ?? []).map((memory) => memory.id));
   const retrievedForContext = sanitizeMemoryContext(Array.isArray(retrievedMemories) ? retrievedMemories : [], latestUserMessage).filter((memory) => memory.isOriginMemory === true || !explicitSearchIds.has(memory.id));
-  const memoriesForContext = searchNeeded
+  const memoriesForContext = searchDetectorFired
     ? retrievedForContext
     : retrievedForContext.filter(
         (memory) => memory.isOriginMemory === true || !isTimeDependentMemory(memory)
@@ -1071,7 +1079,9 @@ export async function POST(request: Request) {
 ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、明示的な検索結果やMemory Analytics Resultsがある場合は、その結果を使って回答する。" : sanitizedExplicitSearch ? "このセクションに関連するMemoryが無くても、明示的な検索結果がある場合は、その結果を使って回答する。" : sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、Memory Analytics Resultsがある場合は、その結果を使って回答する。" : "関連するMemoryがここに無ければ、Memoryを使わず現在の相談内容だけで回答する。"}${voice.analystMemoryNote}`
       : retrievedMemoriesSection;
 
-  const webSearchInstruction = searchNeeded
+  // 強い検索指示は detector のときだけ。continuity／link-failure は検索可能状態の
+  // 維持であり、毎ターン実際に検索させる指示は付けない（使うかどうかはモデル判断）。
+  const webSearchInstruction = searchDetectorFired
     ? `
 === 今回のWeb検索指示（このターンのみ） ===
 今回の質問には現在の情報が必要と判定された。回答前に利用可能なWeb検索機能を使い、
