@@ -168,6 +168,14 @@ export interface Conversation extends Identifiable, Timestamped {
    * 終了日時（endedAt）が無い間は「書きかけ」で、会話の区切り・起動時の自動処理でMemoryを作らない（realtimeDiary.ts）。
    */
   realtimeDiary?: RealtimeDiary;
+  /**
+   * 出所メタデータ方式Bの先行導入（recordDraftsCompat.ts）：Vault Markdown
+   * frontmatter の `recordDrafts` キーの生文字列。互換性保護のためだけに保持し、
+   * 保存時に素通しで書き戻す。新しいペイロードの書き出しはまだ行わず
+   * （方式Bの書き込み開始は別途判断）、表示・Capture・形成にも使わない。
+   * ファイルにキーが無い会話では undefined（キー自体を書かない）。
+   */
+  preservedRecordDrafts?: string;
   metadata: Metadata;
 }
 
