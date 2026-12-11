@@ -16,6 +16,7 @@ import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes
 import { recordDraftBodyMatches, renderRecordDraft, splitRecordPayload, withRecordBodyHash, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { RecordDraftDetails, RecordProvenanceMissingDetails } from "@/components/RecordDraftDetails";
 import { missingProvenanceNoteForTurn } from "@/lib/recordAltProtection";
+import { observeRecordDetectorShadow } from "@/lib/recordDetectorShadow";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -5214,6 +5215,8 @@ export default function ChatScreen() {
     const text = (overrideText ?? "").trim();
     // Vault境界の安全性：切替処理中・stale判定中は新規の送信を開始させない。
     if (!text || busy || sendInFlightRef.current || isVaultSwitchingRef.current || crossTabStale) return;
+    // 三値記録検出器の影観測（件数のみ・挙動不変。結果は使わない）
+    observeRecordDetectorShadow(text, { prior: latestConversationRef.current.turns.length > 0, prevRecord: latestConversationRef.current.turns[latestConversationRef.current.turns.length - 1]?.isRecordTurn === true });
     sendInFlightRef.current = true;
     const activePersona = overridePersona ?? persona;
     // Entry Type / Persona分離（2026-10-01）：overridePersonaと同じ理由
