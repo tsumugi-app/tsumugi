@@ -7,6 +7,7 @@
  * ここでは型としての参照（ID配列）のみを持つ。Phase 1 では常に空配列になる。
  */
 
+import type { WebSearchActivity } from "./webSearchActivity";
 import type { RecordDraft } from "./recordDraft";
 
 /** ULID。ソート可能かつ衝突しにくく、Obsidianのファイル名にも使える文字種。 */
@@ -103,6 +104,15 @@ export interface ConversationTurn {
    * 既存Conversationとの後方互換性のためoptional（未設定＝不明として扱う）。
    */
   webSearchRequested?: boolean;
+  /**
+   * このAIターンでのWeb検索の実使用観測と、プロバイダーが検索結果として返した出典
+   * （webSearchActivity.ts、OpenAI先行）。webSearchRequested（検索可能だった）とは別に、
+   * 実際に検索したか・どの出典が提示されたかを保持する。出典URLの実在・内容・正確性の
+   * 保証ではない。会話データへのadditive保持のみでMarkdownには書かない
+   * （端末変更・Vault復元では失われ、その場合は観測情報なし＝unknownとして扱う。
+   * 検索未実行とは扱わない）。role: "user"のturnには設定しない。optional（後方互換）。
+   */
+  webSearchActivity?: WebSearchActivity;
   /** このAIターンは生成の途中で止まった（届いた分だけの本文）。Markdownにはfrontmatterの`interruptedTurns`で保存する。未設定＝完了した応答。 */
   interrupted?: boolean;
   /**
