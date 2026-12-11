@@ -37,6 +37,8 @@ import {
 import { withVaultWorldRead } from "./vaultWorldLock";
 import { conversationEntryTypeOf, type ConversationEntryKind } from "./conversationEntryKind";
 import type { MemoryObject, Persona } from "./types";
+import { loadProfileWillState } from "./profileWillDevice";
+import { prepareDeliveryWillPlan, textContainsBlockedClaim, willReadStateIsFailClosed, type DeliveryWillPlan } from "./willDelivery";
 
 export interface TopPrompt {
   memory: MemoryObject;
@@ -75,8 +77,17 @@ function pickRandom<T>(items: T[]): T | undefined {
  * たびに条件を緩め、最後まで候補が無いときだけ諦める。
  */
 async function selectCandidateMemory() {
-  const [all, lastPromptedIds] = await Promise.all([getAllMemoryObjects(), loadLastPromptedMemoryIds()]);
-  return selectRevisitCandidate(all, lastPromptedIds, isToday, pickRandom);
+  const [all, lastPromptedIds, willState] = await Promise.all([getAllMemoryObjects(), loadLastPromptedMemoryIds(), loadProfileWillState()]);
+  // 意思適用（ラインC段階1）：意思が読めない間は過去からの問いかけを出さない。
+  // 前提範囲では、遮断 claim の言明を含む要約・問いかけ文の記録を候補から外す。
+  if (willReadStateIsFailClosed(willState)) return undefined;
+  const willRecords = willState.status === "readable" ? willState.records : [];
+  let candidates = all;
+  if (willRecords.some((r) => r.status === "active")) {
+    const willPlan: DeliveryWillPlan = prepareDeliveryWillPlan(willRecords, all);
+    candidates = all.filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan) && !textContainsBlockedClaim(memory.revisitPrompt, willPlan));
+  }
+  return selectRevisitCandidate(candidates, lastPromptedIds, isToday, pickRandom);
 }
 
 /**
@@ -115,6 +126,14 @@ async function resolveOriginalEntryType(memory: MemoryObject): Promise<Conversat
  * 再生成（API再呼び出し）はしない。
  */
 export async function generateRevisitPrompt(memory: MemoryObject, options?: AiRequestOptions): Promise<string | undefined> {
+  // 意思適用（ラインC段階1）：意思が読めない間・遮断 claim の言明を含む記録からは生成しない。
+  const willState = await loadProfileWillState();
+  if (willReadStateIsFailClosed(willState)) return undefined;
+  const willRecords = willState.status === "readable" ? willState.records : [];
+  if (willRecords.some((r) => r.status === "active")) {
+    const willPlan = prepareDeliveryWillPlan(willRecords, [memory]);
+    if (textContainsBlockedClaim(memory.summary, willPlan) || textContainsBlockedClaim(memory.content, willPlan)) return undefined;
+  }
   // 自動の処理でキーがない・選んだAIが変わったときは送らない。問いかけのないMemoryは、後でホーム画面の既存の処理で作られる。
   let keyHeaders: Record<string, string>;
   try {

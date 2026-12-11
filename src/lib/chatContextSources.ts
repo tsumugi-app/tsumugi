@@ -3,7 +3,7 @@
  * 切り出す前の ChatScreen が直接呼んでいた関数を、そのまま並べただけ（処理は変えていない）。
  */
 import { getAllConversations, getAllMemoryObjects } from "./db";
-import { loadProfileWillRecordsStrict } from "./profileWillDevice";
+import { loadProfileWillState } from "./profileWillDevice";
 import { retrieveRelevantMemories } from "./retrieval";
 import { loadConfirmedAliasLists } from "./personAliasDevice";
 import { recordSynthesisShown, synthesisContextForTurn } from "./synthesisChat";
@@ -19,7 +19,7 @@ export const deviceChatContextSources: ChatContextSources = {
   loadConfirmedAliasLists: () => loadConfirmedAliasLists(),
   loadConversations: () => withVaultWorldRead(() => getAllConversations()),
   loadMemories: () => withVaultWorldRead(() => getAllMemoryObjects()),
-  loadProfileWill: () => loadProfileWillRecordsStrict(),
+  loadProfileWill: () => loadProfileWillState(),
   synthesisContextForTurn: (memories, turn) => synthesisContextForTurn(memories, turn),
   recordSynthesisShown: (ids, conversationId) => recordSynthesisShown(ids, conversationId),
 };

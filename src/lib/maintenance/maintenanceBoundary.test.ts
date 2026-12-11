@@ -117,7 +117,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const diffLines = (f: string) => git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
   // Reviewed exception (automatic runs never use the server key): connect.ts may gain exactly this and nothing else
   const connectKeyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedConnectKeyLines.json"), "utf8")).lines);
-  for (const l of git("diff", "-U0", ...range, "--", "src/lib/connect.ts").split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(connectKeyLines.has(l[0] + l.slice(1).trim()) || aiSelection(l), `src/lib/connect.ts must not be modified (unreviewed line): ${l}`);
+  // Reviewed (will application stage 1, owner approval 2026-12-11): premise-scope will application — ChatScreen status banner,
+  // Capture related-memory will view, Connect will check. Exact added / removed lines only (never a pattern)
+  const willStage1Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedWillStage1Lines.json"), "utf8")).lines);
+  const willStage1 = (l: string) => willStage1Lines.has(l[0] + l.slice(1).trim());
+  for (const l of git("diff", "-U0", ...range, "--", "src/lib/connect.ts").split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(connectKeyLines.has(l[0] + l.slice(1).trim()) || aiSelection(l) || willStage1(l), `src/lib/connect.ts must not be modified (unreviewed line): ${l}`);
   // Reviewed (startup I/O): the check of every saved record runs once per build and day. These two files may gain exactly that and nothing else
   const doneIntegrityLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedDoneIntegrityLines.json"), "utf8")).lines);
   // Reviewed (Memory Graph P1-B): the startup sync of the confirmed names (People/) after the save-foundation bootstrap; and the chat screen passes the confirmed names (trial flag ON only). Exact lines only
@@ -223,7 +227,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profileObservability(captureDiff[i])) captureDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (debug-only aggregation in Capture)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceSelection(captureDiff[i])) captureDiff.splice(i, 1); // evidenceSelection-reviewed lines are pre-approved (Step 1 selection records in Capture)
-  for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceExcerpt(captureDiff[i])) captureDiff.splice(i, 1); // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceExcerpt(captureDiff[i])) captureDiff.splice(i, 1);
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
@@ -246,7 +251,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (navigation UI): the bottom bar, the history icon, the home button and the kept draft — the exact added / removed lines only (never a pattern)
   const navigationUiLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNavigationUiLines.json"), "utf8")).lines);
   const navigationUi = (l: string) => navigationUiLines.has(l[0] + l.slice(1).trim());
-  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePremise(chatDiff[i])) chatDiff.splice(i, 1);
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (willStage1(chatDiff[i])) chatDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (will-unreadable status banner) // profilePremise-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profileObservability(chatDiff[i])) chatDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (the debug-only selection explanation plumbing)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
   // Reviewed (settings copy plain language, owner request 2026-12-06): copy-only wording changes in ChatScreen — the

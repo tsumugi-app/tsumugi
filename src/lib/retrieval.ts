@@ -1145,13 +1145,15 @@ async function retrieveCreativeMemories(
     recall?: RecallTopic | null;
     /** 質問の目的に応じた関連性（会話の画面だけ） */
     purposeRelevance?: boolean;
+    /** 意思適用の配送ビュー（RetrieveRelevantMemoriesOptions.preloadedMemoryPool と同じ） */
+    preloadedMemoryPool?: MemoryObject[];
   },
   context?: string[],
   /** P1-F：会話のRetrievalだけ。Reflectionを本人の記録の後に回し、その扱いを知らせる */
   deferReflectionsAndReport?: (trace: ReflectionTrace) => void
 ): Promise<RetrievedMemory[]> {
   const directLimit = options.limit ?? DEFAULT_LIMIT;
-  const all = await getAllMemoryObjects();
+  const all = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
   const pool = all.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
   const keywordFrequency = computeKeywordFrequency(all);
   const purpose = options.purposeRelevance === true ? purposeContextOf(trimmed, pool) : null;
@@ -1515,6 +1517,9 @@ export function finalizeCorrectionInvariants(
 
 export interface RetrieveRelevantMemoriesOptions {
   excludeConversationId?: string;
+  /** 意思適用の配送ビュー（ラインC段階1）：渡された場合は保存済み Memory 全体の代わりにこのプールから選ぶ。
+   * 遮断 claim・関係表示を除いたビューであり、選定枠が遮断対象で消費されない。未指定は従来どおり全件読む。 */
+  preloadedMemoryPool?: MemoryObject[];
   limit?: number;
   maxLinkedAdditions?: number;
   persona?: Persona;
@@ -1642,7 +1647,7 @@ export async function retrieveRelevantMemoriesImpl(
     // N6 訂正優先（案B・最終確定）: analyst も会話経路と同じ最終確定関数を通す（ペアリング・
     // 注記・記録経路フォールバックを最終結果に対して一括で適用。選定そのものは変えない）。
     // 索引の土台は従来の注記パスと同じ（今の会話を除いたプール）。
-    const analystAll = await getAllMemoryObjects();
+    const analystAll = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
     const analystPool = analystAll.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
     // analystTrace はコールバックで代入されるため、型検査のフロー解析では null に狭まって見える。実型で読み直す
     const traceSnapshot = analystTrace as ReflectionTrace | null;
@@ -1665,7 +1670,7 @@ export async function retrieveRelevantMemoriesImpl(
 
   const limit = options.limit ?? DEFAULT_LIMIT;
   const maxLinkedAdditions = options.maxLinkedAdditions ?? MAX_LINKED_ADDITIONS;
-  const all = await getAllMemoryObjects();
+  const all = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
 
   const searchable = all.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
   const purpose = options.purposeRelevance === true ? purposeContextOf(trimmed, searchable) : null;

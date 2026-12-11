@@ -1103,6 +1103,7 @@ export default function ChatScreen() {
    * `vaultStatus === "checking"`の間だけ（下のバナー参照）なので、初期化が終われば自動的に消える。
    */
   const [vaultPreparingNotice, setVaultPreparingNotice] = useState(false);
+  const [willContextStopped, setWillContextStopped] = useState(false);
   // 非同期に遅れて呼ばれるhandleStaleVaultTabErrorが、古いrenderのvaultStatusを見ないよう、最新値をrefへ持つ。
   const vaultStatusRef = useRef<VaultStatus>("checking");
   useEffect(() => {
@@ -5319,6 +5320,7 @@ export default function ChatScreen() {
         reflectionTrace,
         memoriesForProvenance,
       } = assembled;
+      setWillContextStopped(assembled.willStatus !== undefined);
 
       // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用。`?debugLog=1`が
       // 無い場合は即returnするため（conversationDebugLog.ts参照）、通常のユーザーには
@@ -5954,6 +5956,11 @@ export default function ChatScreen() {
       {vaultPreparingNotice && vaultStatus === "checking" && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
           保存先を準備中です。少し待ってからもう一度お試しください。
+        </div>
+      )}
+      {willContextStopped && (
+        <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。設定の「前提と記憶の意思」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (

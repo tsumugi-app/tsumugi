@@ -48,25 +48,34 @@ const KINDS: readonly string[] = ["refuse-profile", "refuse-use", "retract"];
 
 /** 保存された状態を読む（fail-soft：壊れた記録は捨て、全体は落とさない）。 */
 export function parseProfileWillState(raw: unknown): ProfileWillState {
+  return parseProfileWillStateDetailed(raw).state;
+}
+
+/**
+ * 壊れた個別記録の件数も返す読み取り。意思の適用側は、捨てられた記録が有効な拒否だった
+ * 可能性を「記録なし」と取り違えてはならないため、件数を状態判定に使う（ラインC段階1）。
+ */
+export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWillState; droppedCount: number } {
   let value: unknown = raw;
   if (typeof raw === "string") {
     try {
       value = JSON.parse(raw);
     } catch {
-      return emptyProfileWillState();
+      return { state: emptyProfileWillState(), droppedCount: 0 };
     }
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return emptyProfileWillState();
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { state: emptyProfileWillState(), droppedCount: 0 };
   const list = (value as { records?: unknown }).records;
-  if (!Array.isArray(list)) return emptyProfileWillState();
+  if (!Array.isArray(list)) return { state: emptyProfileWillState(), droppedCount: 0 };
   const records: ProfileWillRecord[] = [];
+  let droppedCount = 0;
   for (const item of list) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    if (typeof item !== "object" || item === null || Array.isArray(item)) { droppedCount++; continue; }
     const r = item as Record<string, unknown>;
-    if (typeof r.id !== "string" || !r.id) continue;
-    if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) continue;
-    if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") continue;
-    if (r.status !== "active" && r.status !== "released" && r.status !== "removed") continue;
+    if (typeof r.id !== "string" || !r.id) { droppedCount++; continue; }
+    if (typeof r.kind !== "string" || !KINDS.includes(r.kind)) { droppedCount++; continue; }
+    if (typeof r.createdAt !== "string" || typeof r.updatedAt !== "string") { droppedCount++; continue; }
+    if (r.status !== "active" && r.status !== "released" && r.status !== "removed") { droppedCount++; continue; }
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
@@ -80,14 +89,15 @@ export function parseProfileWillState(raw: unknown): ProfileWillState {
       ...(typeof r.releasedAt === "string" && r.releasedAt ? { releasedAt: r.releasedAt } : {}),
     });
   }
-  return { version: 1, records };
+  return { state: { version: 1, records }, droppedCount };
 }
 
 /**
  * 厳密な読み取り（fail-closed）：保存された値が「存在するのに読めない」場合は null を返す。
  * 意思の適用側（前提の配送・Capture の保存判定）は、読めないことを「記録なし」と取り違えて
  * 拒否されていた前提を復活させてはならないため、こちらを使う。値が無い（未保存）場合は空の状態。
- * 個別の記録の欠けは parseProfileWillState と同じく捨てる（全体の形が壊れた場合だけ null）。
+ * 個別記録が1件でも検証で落ちれば null（捨てられた記録が有効な拒否だった可能性を、
+ * 「記録なし」と取り違えない。ラインC段階1）。
  */
 /**
  * Vault 側の意思ファイル読み取りで、「ファイルが無い」エラーかどうかを判定する。
@@ -110,7 +120,8 @@ export function parseProfileWillStateStrict(raw: unknown): ProfileWillState | nu
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   if (!Array.isArray((value as { records?: unknown }).records)) return null;
-  return parseProfileWillState(value);
+  const detailed = parseProfileWillStateDetailed(value);
+  return detailed.droppedCount > 0 ? null : detailed.state;
 }
 
 export function serializeProfileWillState(state: ProfileWillState): string {

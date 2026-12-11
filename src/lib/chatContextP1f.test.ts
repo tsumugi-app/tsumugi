@@ -347,7 +347,8 @@ test("14 the client keeps the provenance in the tab's memory only, and the chat 
   assert.ok(!/localStorage|indexedDB|fetch\(/.test(store.replace(/\/\*[\s\S]*?\*\//g, "")), "no storage, no sending");
   // the chat screen's context assembly (E1: lib/chatContextAssembly.ts, called by ChatScreen only)
   const screen = fs.readFileSync(path.join(ROOT, "../src/lib/chatContextAssembly.ts"), "utf8");
-  assert.equal(screen.match(/deferReflections: true/g)?.length, 1);
+  // 意思適用（ラインC段階1）で組み立てが従来経路と意思適用経路の2つになり、どちらも会話 Retrieval にだけ渡す
+  assert.equal(screen.match(/deferReflections: true/g)?.length, 2);
   assert.ok(/flags\.diagnostics\(\) \? \{ onReflectionTrace/.test(screen), "the trace only with the debug");
   assert.ok(fs.readFileSync(path.join(ROOT, "../src/lib/chatContextSources.ts"), "utf8").includes("diagnostics: () => debugLogEnabled()"), "the debug is ?debugLog=1");
   assert.ok(!fs.readFileSync(path.join(ROOT, "../src/components/ChatScreen.tsx"), "utf8").includes("deferReflections"), "the chat screen passes it through the assembly only");

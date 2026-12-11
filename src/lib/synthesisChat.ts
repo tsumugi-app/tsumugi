@@ -15,6 +15,8 @@ import { attachCorrections, usableItemsForChat } from "./synthesisModel";
 import { runSynthesisOnce } from "./synthesisRunner";
 import { synthesisStore } from "./synthesisStore";
 import type { MemoryObject } from "./types";
+import { loadProfileWillState } from "./profileWillDevice";
+import { memoryPoolDeliveryView, prepareDeliveryWillPlan, willReadStateIsFailClosed } from "./willDelivery";
 
 export async function synthesisContextForTurn(
   memories: MemoryObject[],
@@ -43,9 +45,19 @@ let running: Promise<unknown> | null = null;
 /** fire and forget: never throws, never blocks the UI, one run at a time in this tab (the 24h attempt record covers other tabs) */
 export function runSynthesisAfterSession(): void {
   if (running || !memorySynthesisEnabled()) return;
-  running = runSynthesisOnce({
+  running = (async () => {
+    // 意思適用（ラインC段階1）：意思が読めない間は過去の記録を形成の材料にしない。
+    // 読める場合は前提範囲のビューだけを形成材料にする。
+    const willState = await loadProfileWillState();
+    if (willReadStateIsFailClosed(willState)) return null;
+    const willRecords = willState.status === "readable" ? willState.records : [];
+    return runSynthesisOnce({
     store: synthesisStore,
-    readMemories: () => withVaultWorldRead(() => getAllMemoryObjects()),
+    readMemories: async () => {
+      const memories = await withVaultWorldRead(() => getAllMemoryObjects());
+      if (!willRecords.some((r) => r.status === "active")) return memories;
+      return memoryPoolDeliveryView(memories, prepareDeliveryWillPlan(willRecords, memories));
+    },
     readConversations: () => withVaultWorldRead(() => getAllConversations()),
     callApi: async (payload) => {
       const res = await fetch("/api/synthesize", {
@@ -58,7 +70,8 @@ export function runSynthesisAfterSession(): void {
     },
     now: () => Date.now(),
     newId: () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
-  })
+    });
+  })()
     .catch((error) => console.error("[Tsumugi] memory synthesis run skipped", error))
     .finally(() => {
       running = null;

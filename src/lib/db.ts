@@ -1986,6 +1986,14 @@ export async function readProfileWillUnavailableRaw(vaultId: string): Promise<un
   const db = await getDB();
   return db.get("settings", profileWillUnavailableKey(vaultId));
 }
+/** 端末側に意思記録（または読み取り不能の目印）が、どの Vault のものか分からない形で残っているか。
+ * Vault 未選択を「記録なし」と取り違えないための確認（ラインC段階1）。 */
+export async function hasAnyProfileWillDeviceState(): Promise<boolean> {
+  const db = await getDB();
+  const keys = await db.transaction("settings").objectStore("settings").getAllKeys();
+  return keys.some((k) => typeof k === "string" && (k.startsWith("profileWill:v1:") || k.startsWith("profileWillUnavailable:v1:")));
+}
+
 export async function writeProfileWillUnavailableRaw(vaultId: string, unavailable: boolean): Promise<void> {
   const db = await getDB();
   if (unavailable) await db.put("settings", "1", profileWillUnavailableKey(vaultId));

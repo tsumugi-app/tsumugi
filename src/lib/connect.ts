@@ -24,6 +24,8 @@ import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } fro
 import { markMemoryConnected, releaseMemoryConnectClaim, tryClaimMemoryForConnect } from "./connectState";
 import type { Link, LinkAxis, MemoryObject } from "./types";
 import { selectedAiHeaders, type AiRequestOptions } from "./selectedAi";
+import { loadProfileWillState } from "./profileWillDevice";
+import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim, willReadStateIsFailClosed, type DeliveryWillPlan } from "./willDelivery";
 
 const CANDIDATE_LIMIT = 5;
 const MAX_LINKS_PER_MEMORY = 2;
@@ -100,6 +102,18 @@ async function connectMemoryImpl(
   // Projection now uses the serialized durable outbox path; keep the public
   // priority parameter compatible with existing callers.
   void _priority;
+  // 意思適用（ラインC段階1）：意思が読めない間は過去の記録を形成の材料にしない
+  // （claim も取らないので、読めるようになれば再試行できる）。
+  const willState = await loadProfileWillState();
+  if (willReadStateIsFailClosed(willState)) return;
+  const willRecords = willState.status === "readable" ? willState.records : [];
+  let willPlan: DeliveryWillPlan | null = null;
+  let willPool: MemoryObject[] | undefined;
+  if (willRecords.some((r) => r.status === "active")) {
+    const universe = await getAllMemoryObjects();
+    willPlan = prepareDeliveryWillPlan(willRecords, universe);
+    willPool = memoryPoolDeliveryView(universe, willPlan);
+  }
   const claimed = await tryClaimMemoryForConnect(newMemory.id);
   if (!claimed) return;
 
@@ -112,10 +126,11 @@ async function connectMemoryImpl(
 
     // ネスト回避のため、公開版retrieveRelevantMemories（ロック付き）ではなく
     // retrieveRelevantMemoriesImpl（ロック無し）を直接呼ぶ（vaultWorldLock.ts参照）。
-    const candidates = await retrieveRelevantMemoriesImpl(queryText, {
+    const candidates = (await retrieveRelevantMemoriesImpl(queryText, {
       excludeConversationId: newMemory.conversationId,
       limit: CANDIDATE_LIMIT,
-    });
+      ...(willPool ? { preloadedMemoryPool: willPool } : {}),
+    })).filter((candidate) => !willPlan || !textContainsBlockedClaim(candidate.summary, willPlan));
 
     if (candidates.length === 0) {
       await markMemoryConnected(newMemory.id);
@@ -125,7 +140,7 @@ async function connectMemoryImpl(
     const judgments = await judgeCandidates(newMemory, candidates, options);
 
     const accepted = judgments
-      .filter((judgment) => judgment.strength >= STRENGTH_THRESHOLD && judgment.reason?.trim())
+      .filter((judgment) => judgment.strength >= STRENGTH_THRESHOLD && judgment.reason?.trim() && (!willPlan || !textContainsBlockedClaim(judgment.reason, willPlan)))
       .sort((a, b) => b.strength - a.strength)
       .slice(0, MAX_LINKS_PER_MEMORY);
 

@@ -246,10 +246,15 @@ export interface ExplicitSearchHit {
 export function searchMemories(
   all: readonly MemoryObject[],
   intent: ExplicitSearchIntent,
-  options: { limit?: number; excludeConversationId?: string } = {}
+  options: { limit?: number; excludeConversationId?: string; excludeMemory?: (memory: MemoryObject) => boolean } = {}
 ): { hits: ExplicitSearchHit[]; total: number } {
   const limit = options.limit ?? EXPLICIT_SEARCH_LIMIT;
-  const pool = all.filter((memory) => options.excludeConversationId === undefined || memory.conversationId !== options.excludeConversationId);
+  // excludeMemory（意思適用など呼び出し側の除外）は、スコア・相対閾値・上限・件数の
+  // すべてより前に適用する。後段で差し引くと、除外対象が結果枠を消費し、件数にも残る。
+  const pool = all.filter((memory) =>
+    (options.excludeConversationId === undefined || memory.conversationId !== options.excludeConversationId) &&
+    !(options.excludeMemory?.(memory) ?? false)
+  );
 
   // 「お／御」を外した形の曖昧さ（プール全体で判定する）: 外した形が別の人物のキー形と一致する、または2人以上のキー形から
   // 作られる場合、その形では照合しない（父／義父のような近接ペアを誤って同一人物にしないため）
@@ -370,7 +375,7 @@ function pickQuotes(memory: MemoryObject, terms: readonly string[]): string[] {
 export function buildExplicitSearchContext(
   all: readonly MemoryObject[],
   userText: string,
-  options: { excludeConversationId?: string } = {}
+  options: { excludeConversationId?: string; excludeMemory?: (memory: MemoryObject) => boolean } = {}
 ): ExplicitSearchContext | null {
   const intent = detectExplicitMemorySearch(userText);
   if (!intent) return null;
