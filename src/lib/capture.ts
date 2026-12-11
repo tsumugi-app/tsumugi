@@ -170,12 +170,16 @@ export interface CaptureOutcome {
 }
 
 /**
- * 根拠quoteの保存上限（保存サイズの抑制のみ。検証は件数によらず全件行う）。
+ * 根拠quote 1件の文字数上限（切り出し単位の上限であり、保持契約とは別概念）。
  * 文字数の数え方はコードポイント単位で、訂正側（correction.ts）と共有定数
  * （VERBATIM_COPY_MAX_CHARS）に統一する（根拠保存ステップC。従来はCapture側だけ
- * UTF-16のsliceで数えていた）。これは複製の上限であり、情報の上限ではない。
+ * UTF-16のsliceで数えていた）。
+ *
+ * 根拠保存 再設計（2026-12-11、保持契約の再確定）：保存件数の上限は撤廃した。
+ * 保存済み quote 文字列は採用枠の都合で削除・書き換えせず、12件は用途に応じた
+ * 採用上限の暫定値として採用層（evidenceAdoption.ts）が担う。旧設計（保存12件・
+ * 再導出可能な複製の退去）との差は、保持対象を再導出可能性で限定しないこと。
  */
-const EVIDENCE_QUOTES_STORE_MAX = 12;
 const EVIDENCE_QUOTE_STORE_MAX_CHARS = VERBATIM_COPY_MAX_CHARS;
 
 /**
@@ -698,9 +702,9 @@ async function captureConversationImpl(
     return draftsToTopicEvents(validated.drafts, { topicId: resolvedTopicId, conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
   }
 
-  // Server resolves whole original User messages. Exact equality preserves whitespace;
-  // storage still caps at 12 distinct quotes / 200 chars, after provenance verification.
-  // This existing storage limit is not an Evidence adoption rule.
+  // Server resolves whole original User messages. Exact equality preserves whitespace.
+  // 根拠保存 再設計（2026-12-11）：保存件数の上限は無い（全 quote 文字列を保持する）。
+  // 1件200字の切り出し上限だけが残り、用途別の採用上限は採用層が担う。
   const userTurnsEvidence = conversation.turns.filter(turn => turn.role === "user");
   const originalUserMessages = new Set(userTurnsEvidence.map(turn => turn.content));
 
@@ -732,12 +736,15 @@ async function captureConversationImpl(
       // する（意味の核を含む逐語）。無ければ先頭窓（コードポイント単位。ステップC）。
       const excerpt = paired !== undefined ? excerpts.get(paired) : undefined;
       const stored = excerpt ? excerpt.text : headWindowText(raw, EVIDENCE_QUOTE_STORE_MAX_CHARS);
-      if (out.includes(stored)) continue;
+      // 同一文字列でも出典発言が異なる出現は独立した根拠として保持する（反復の
+      // 独立性を dedupe で消さない）。出典を割り当てられない場合だけ文字列で畳む。
+      const duplicate = out.some((q, i) => q === stored && (paired === undefined || quoteIndexes[i] === undefined || quoteIndexes[i] === paired));
+      if (duplicate) continue;
       if (paired !== undefined) usedIndexes.add(paired);
       out.push(stored);
       quoteIndexes.push(paired);
       quoteSpans.push(excerpt ? { start: excerpt.start, end: excerpt.end } : undefined);
-      if (out.length >= EVIDENCE_QUOTES_STORE_MAX) break;
+      // 保存件数の上限は設けない（保持契約の再確定）。
     }
     return { quotes: out, quoteIndexes, quoteSpans };
   }
@@ -820,29 +827,39 @@ async function captureConversationImpl(
     const newEvidencePositions = buildPositionsFor(newEvidenceQuotes, newQuoteIndexes, newQuoteSpans);
 
     if (existing) {
-      // 根拠quote：追加のみ。既存のquoteは残したまま、新しいquoteを重複排除して足す（上限内）。
-      const mergedEvidenceQuotes = [...(existing.evidenceQuotes ?? []), ...newEvidenceQuotes.filter((q) => !(existing.evidenceQuotes ?? []).includes(q))].slice(0, EVIDENCE_QUOTES_STORE_MAX);
+      // 根拠quote：追加のみ。既存のquoteは残したまま、新しいquoteを足す。
+      // 保存上限で切り捨てない（保持契約の再確定。採用上限は消費側の採用層が担う）。
+      // 再素材化で異なる切り出しが得られた場合は、既存の上書きではなく別根拠として並存する。
+      // 同一文字列でも出典発言が異なる出現は独立した根拠として並存させる（反復の
+      // 独立性を dedupe で消さない）。どちらかの出典が確認できない場合だけ文字列で畳む。
+      // 位置情報：統合後の quote 全件に出典が割り当てられる場合だけ付け直す。割り当てられない
+      // 場合は、古い対応付けを残さず落とす（対応のずれた併記情報を有効に見せない）。
+      const existingPositions = sanitizeStoredEvidencePositions(existing.evidencePositions);
+      const existingPaired = existing.evidenceQuotes && existingPositions.length === existing.evidenceQuotes.length
+        ? existingPositions
+        : undefined;
+      type QuoteEntry = { quote: string; position?: EvidenceQuotePosition };
+      const quoteEntries: QuoteEntry[] = (existing.evidenceQuotes ?? []).map((quote, i) => {
+        const position = existingPaired?.[i];
+        // 位置情報は、その quote 自身のフィンガープリントと一致する場合だけ対応付ける。
+        // Vault編集等で quote が差し替わっていれば、長さが同じでも古い対応付けは残さない。
+        return { quote, ...(position && position.fingerprint === evidenceFingerprints.get(quote) ? { position } : {}) };
+      });
+      newEvidenceQuotes.forEach((quote, i) => {
+        const position = newEvidencePositions?.[i];
+        const duplicate = quoteEntries.some((entry) =>
+          entry.quote === quote &&
+          (entry.position === undefined || position === undefined || entry.position.index === position.index));
+        if (!duplicate) quoteEntries.push({ quote, ...(position ? { position } : {}) });
+      });
+      const mergedEvidenceQuotes = quoteEntries.map((entry) => entry.quote);
+      const mergedEvidencePositions = quoteEntries.length > 0 && quoteEntries.every((entry) => entry.position !== undefined)
+        ? quoteEntries.map((entry) => entry.position as EvidenceQuotePosition)
+        : undefined;
       // 根拠保存 第1段階：選択レコードは和集合でマージする。入力は「現在の保存済みレコード」と
       // 「今回新たに検証された選択」だけであり、取り除かれたレコードは新たな検証済み選択が
       // 無い限り戻らない（mergeEvidenceSelection のコメント参照）。
       const mergedEvidenceSelection = mergeEvidenceSelection(existing.evidenceSelection, newEvidenceSelection);
-      // 位置情報：統合後の quote 全件に出典が割り当てられる場合だけ付け直す。割り当てられない
-      // 場合は、古い対応付けを残さず落とす（対応のずれた併記情報を有効に見せない）。
-      const positionByQuote = new Map<string, EvidenceQuotePosition>();
-      const pairInto = (quotes: string[] | undefined, positions: EvidenceQuotePosition[] | undefined) => {
-        if (!quotes || !positions || quotes.length !== positions.length) return;
-        quotes.forEach((q, i) => {
-          // 位置情報は、その quote 自身のフィンガープリントと一致する場合だけ対応付ける。
-          // Vault編集等で quote が差し替わっていれば、長さが同じでも古い対応付けは残さない。
-          if (positions[i].fingerprint !== evidenceFingerprints.get(q)) return;
-          if (!positionByQuote.has(q)) positionByQuote.set(q, positions[i]);
-        });
-      };
-      pairInto(existing.evidenceQuotes, sanitizeStoredEvidencePositions(existing.evidencePositions));
-      pairInto(newEvidenceQuotes, newEvidencePositions);
-      const mergedEvidencePositions = mergedEvidenceQuotes.length > 0 && mergedEvidenceQuotes.every((q) => positionByQuote.has(q))
-        ? mergedEvidenceQuotes.map((q) => positionByQuote.get(q) as EvidenceQuotePosition)
-        : undefined;
       // Personal Profile v1：追加のみ。既存のclaimは削除せず、新しいclaimだけを重複排除して足す。
       const mergedProfileClaims = mergeProfileClaims(existing.profileClaims ? sanitizeStoredProfileClaims(existing.profileClaims) : undefined, newProfileClaims);
       // Person Memory v1：同じく追加のみ。既存のmention（Correction含む）は削除・編集しない。

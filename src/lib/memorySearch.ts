@@ -18,6 +18,7 @@
  *   異なる呼称を推測で同一人物にしない（person.tsのgroupingKeyの方針と同じ）。
  */
 import { normalizeKey, normalizeText } from "./profile";
+import { representativeEvidenceQuotes } from "./evidenceAdoption";
 import type { MemoryObject } from "./types";
 import { stripPolitePrefix } from "./personKey";
 
@@ -362,8 +363,13 @@ function detailSnippet(content: string, terms: readonly string[]): string {
 function pickQuotes(memory: MemoryObject, terms: readonly string[]): string[] {
   const quotes = (memory.evidenceQuotes ?? []).filter((q) => typeof q === "string" && q.trim());
   const keys = terms.map((term) => normalizeKey(term)).filter(Boolean);
+  // 一致判定は保存全件（採用枠外の一致も拾う）。配送は上限付きで、補充分は
+  // 発言単位の代表を優先し、同一発言の複数 quote が枠を占有しないようにする。
   const matching = quotes.filter((q) => keys.some((k) => normalizeKey(q).includes(k)));
-  const rest = quotes.filter((q) => !matching.includes(q));
+  const representatives = new Set(representativeEvidenceQuotes(memory).map((q) => q.text));
+  const rest = quotes
+    .filter((q) => !matching.includes(q))
+    .sort((a, b) => Number(representatives.has(b)) - Number(representatives.has(a)));
   return [...matching, ...rest].slice(0, EXPLICIT_SEARCH_QUOTES_PER_MEMORY).map((q) => clip(q, EXPLICIT_SEARCH_QUOTE_MAX));
 }
 

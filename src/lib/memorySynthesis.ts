@@ -23,6 +23,7 @@
  */
 import type { EventTimePrecision, MemoryObject } from "./types";
 import { normalizeAnalyticsKeyword } from "./memoryAnalytics";
+import { adoptEvidenceQuotes, adoptedEvidenceQuoteTexts } from "./evidenceAdoption";
 import { isQuestionFormTerm } from "./recallQuestion";
 import { correctionIndexOf } from "./correction";
 
@@ -168,7 +169,9 @@ const hasTheme = (m: MemoryObject, theme: string) => {
 
 function toEvidence(m: MemoryObject): SynthesisEvidence {
   const stated = statedAtOf(m);
-  const quote = (m.evidenceQuotes ?? []).find((q) => typeof q === "string" && q.trim().length > 0);
+  // 根拠保存 再設計：先頭 quote への順序依存をやめ、採用選定の優先順位1位
+  // （保護形先行・出典確認済み優先）を形成入力の代表 quote とする。
+  const quote = adoptEvidenceQuotes(m, { max: 1 })[0]?.text;
   return {
     id: m.id,
     conversationId: m.conversationId as string,
@@ -465,7 +468,9 @@ const STOP_TERMS = new Set(["今日", "最近", "以前", "前回", "今", "話"
  * Lets "走ろう" find the theme "ランニング" through "走" (川沿いを5km走り / 走りたくなる / 走れず ...) without an AI call and without a synonym list.
  */
 export function themeTerms(theme: string, memories: MemoryObject[]): string[] {
-  const docs = memories.filter((m) => isSynthesisSource(m) && hasTheme(m, theme)).map((m) => `${m.summary} ${(m.evidenceQuotes ?? []).join(" ")} ${(m.keywords ?? []).join(" ")}`);
+  // 根拠保存 再設計：全 quote 連結は保存上限が暗黙の形成入力上限だった。採用選定
+  // （暫定12件・発言単位代表化）で形成入力を制限し、件数比例の偏りを防ぐ。
+  const docs = memories.filter((m) => isSynthesisSource(m) && hasTheme(m, theme)).map((m) => `${m.summary} ${adoptedEvidenceQuoteTexts(m).join(" ")} ${(m.keywords ?? []).join(" ")}`);
   if (docs.length === 0) return [];
   const runs = new Set<string>();
   for (const d of docs) for (const r of d.match(/[一-鿿々]+|[ァ-ヺー]{2,}/g) ?? []) runs.add(r);
