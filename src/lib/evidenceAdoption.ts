@@ -171,6 +171,7 @@ export function adoptEvidenceQuotes(
     protectiveGroups.set(candidate.groupKey, list);
   }
   const protectiveGroupList = [...protectiveGroups.values()].sort((a, b) => byPriority(a[0], b[0]));
+  const skippedProtectiveGroups = new Set<string>();
   for (const group of protectiveGroupList) {
     if (chosen.size >= max) break;
     // 同一発言の保護形の組（否定・理由・両極・訂正）は分断しない。組ごと枠に
@@ -178,18 +179,24 @@ export function adoptEvidenceQuotes(
     // 残る）。片側だけの配送は反証・理由を欠いた誤解を招くため、見送りの方が安全。
     // 例外は、まだ何も選ばれておらず組自体が上限を超える場合のみ（その場合は
     // 保護形を全て落とすより上限まで入れる）。
-    if (chosen.size + group.length > max && chosen.size > 0) continue;
+    if (chosen.size + group.length > max && chosen.size > 0) {
+      skippedProtectiveGroups.add(group[0].groupKey);
+      continue;
+    }
     for (const candidate of [...group].sort(byPriority)) {
       if (chosen.size >= max) break;
       chosen.add(candidate);
     }
   }
+  // 見送った保護形の組は、後段の代表選定・補充でも片側だけ拾わない（枠が余っても
+  // 分断しない。組全体の見送りを後段で崩さない）。
+  const notSkipped = (c: QuoteCandidate) => !skippedProtectiveGroups.has(c.groupKey);
   // 2. 残りは発言単位の代表を均等に選ぶ。既に選ばれた発言の代表は重ねない。
   if (chosen.size < max) {
     const chosenGroups = new Set([...chosen].map((c) => c.groupKey));
     const representatives = representativeEvidenceQuotes(source)
       .map((r) => candidates.find((c) => c.order === r.order) as QuoteCandidate)
-      .filter((c) => !chosen.has(c) && !chosenGroups.has(c.groupKey))
+      .filter((c) => !chosen.has(c) && !chosenGroups.has(c.groupKey) && notSkipped(c))
       .sort(byPriority);
     for (const candidate of evenSpreadOrder(representatives)) {
       if (chosen.size >= max) break;
@@ -198,7 +205,7 @@ export function adoptEvidenceQuotes(
   }
   // 3. それでも枠が余る場合（発言数が少なく quote が多い場合）は、残りを優先順位で足す。
   if (chosen.size < max) {
-    for (const candidate of candidates.filter((c) => !chosen.has(c)).sort(byPriority)) {
+    for (const candidate of candidates.filter((c) => !chosen.has(c) && notSkipped(c)).sort(byPriority)) {
       if (chosen.size >= max) break;
       chosen.add(candidate);
     }

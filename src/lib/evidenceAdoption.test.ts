@@ -228,3 +228,16 @@ test("dedupe：同一文字列でも出典発言が異なる出現は独立に�
   const unknown = adoptEvidenceQuotes({ evidenceQuotes: ["疲れていた。", "疲れていた。"] }, { max: 99 });
   assert.equal(unknown.length, 1);
 });
+
+test("採用：見送った保護形の組は後段の代表選定・補充でも片側だけ入らない", () => {
+  // Codex [P2] 再現形状：保護形単独11組＋両極ペアのみ（平文なし）で上限12。
+  // ペアは組ごと見送られ、枠が1つ余っても片側は入らない。
+  const singles = Array.from({ length: 11 }, (_, i) => `行きたくなかった${i}。理由は事情${i}があったからだ。`);
+  const pair = ["嬉しいだけじゃない。不安もあった。", "不安だけじゃない。嬉しさもあった。"];
+  const quotes = [...singles, ...pair];
+  const indexes = [...Array.from({ length: 11 }, (_, i) => i), 11, 11];
+  const adopted = adoptEvidenceQuotes({ evidenceQuotes: quotes, evidencePositions: positionsFor(quotes, indexes) });
+  const texts = adopted.map((q) => q.text);
+  assert.equal(adopted.length, 11);
+  assert.ok(!texts.includes(pair[0]) && !texts.includes(pair[1]));
+});
