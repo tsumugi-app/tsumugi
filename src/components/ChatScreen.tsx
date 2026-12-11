@@ -13,6 +13,8 @@ import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
 import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
+import { renderRecordDraft, splitRecordPayload, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
+import { RecordDraftDetails } from "@/components/RecordDraftDetails";
 import { buildContextProvenance, type ContextProvenance } from "@/lib/chatContextProvenance";
 import { rememberContextProvenance } from "@/lib/contextProvenanceStore";
 import { buildContextBuilderReport, type ContextBuilderReport } from "@/lib/contextBuilder";
@@ -5441,12 +5443,17 @@ export default function ChatScreen() {
           const { done, value } = await reader.read();
           if (done) break;
           full += decoder.decode(value, { stream: true });
-          // 応答末尾のenvelope（検索実使用の観測／debug）は表示に混ぜない。
-          // 検索activity envelopeは検索経路の応答にだけ付き、debug envelopeは
-          // generationIdを送った場合だけ付く。どちらも無い通常応答では区切りが
-          // 見つかることが無く、表示は従来通りfullをそのまま使う。
+          // 応答末尾のenvelope（検索実使用の観測／debug）と記録ペイロードは表示に
+          // 混ぜない。検索activity envelopeは検索経路の応答にだけ付き、debug
+          // envelopeはgenerationIdを送った場合だけ付く。区切りの部分一致（チャンク
+          // 境界で割れた断片）も表示から保留する（streamEnvelopeStart）。
+          // 記録汚染対策 段階1：構造化記録ペイロードの区切り以降も表示には使わない。
+          // どれも無い通常応答では区切りが見つかることが無く、表示は従来通りfullを
+          // そのまま使う。
           const envelopeIdx = streamEnvelopeStart(full, generationId ? DEBUG_ENVELOPE_DELIMITER : "");
-          const displayText = envelopeIdx === -1 ? full : full.slice(0, envelopeIdx);
+          const recordDelimiterIdx = full.indexOf(RECORD_PAYLOAD_DELIMITER);
+          const displayEnd = [envelopeIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;
+          const displayText = displayEnd === -1 ? full : full.slice(0, displayEnd);
           // サーバーが先頭の日時ラベル（入力専用）を取り除くが、念のためクライアントでも表示前に防御する。
           shownText = stripLeadingTimeLabelsForDisplay(displayText);
           setStreamingText(shownText);
@@ -5479,8 +5486,16 @@ export default function ChatScreen() {
         }
       }
 
+      // 記録汚染対策 段階1：構造化記録ペイロードがあれば分離し、保存前に意思の
+      // 決定的最終検査を通してから描画し直す（遮断言明を含む項目は保存しない。
+      // 本人が現在の会話で明示的に述べた内容は現在の記録として保持する）。
+      // isRecordTurn は検出器ではなく、封筒が実際に生成された場合にだけ付ける。
+      const recordSplit = interrupted ? { visibleText, draft: null } : splitRecordPayload(visibleText);
+      const recordDraft = recordSplit.draft
+        ? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(retryTurns ?? updated.turns)) ?? recordSplit.draft)
+        : null;
       // 保存（IndexedDB・Vault Markdown・以降のCapture）へ日時ラベルが混入しないよう、保存直前にも正規化する。
-      const replyText = normalizeAiResponseText(visibleText);
+      const replyText = normalizeAiResponseText(recordDraft ? renderRecordDraft(recordDraft) : recordSplit.visibleText);
       const aiTurn: ConversationTurn = {
         role: "ai",
         content: replyText,
@@ -5488,6 +5503,7 @@ export default function ChatScreen() {
         ...(webSearchRequested !== undefined ? { webSearchRequested } : {}),
         ...(webSearchActivity !== undefined ? { webSearchActivity } : {}),
         ...(interrupted ? { interrupted: true } : {}),
+        ...(recordDraft ? { isRecordTurn: true, recordDraft } : {}),
       };
       // 新保存基盤 Phase 3-2：User turn送信からGemini応答までの間にcanonicalが
       // （このタブの別処理等で）先へ進んでいる可能性を考慮し、React state（`updated`、
@@ -7378,6 +7394,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
           </ul>
         </div>
       )}
+      {turn.recordDraft ? <RecordDraftDetails draft={turn.recordDraft} /> : null}
     </div>
   );
 }

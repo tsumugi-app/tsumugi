@@ -6746,7 +6746,7 @@ async function getExistingSingleRecordUpdatedAt(
  * 信頼するより、ローカルIDBが持つ値を保持する方が安全側の選択として妥当なため
  * （webSearchRequested/isRecordTurnと同じ扱いに揃える）。
  */
-function mergeConversationForApply(f: Conversation, l: Conversation): Conversation | null {
+export function mergeConversationForApply(f: Conversation, l: Conversation): Conversation | null {
   if (f.startedAt.slice(0, 10) !== l.startedAt.slice(0, 10)) return null;
   if (f.turns.length !== l.turns.length) return null;
   const turns = f.turns.map((fTurn, i) => {
@@ -6760,6 +6760,30 @@ function mergeConversationForApply(f: Conversation, l: Conversation): Conversati
       // 変わっている場合は出典との対応が崩れているため失効させる。
       webSearchActivity: carryWebSearchActivityOnMerge(lTurn.webSearchActivity, fTurn.content === lTurn.content),
       isRecordTurn: lTurn.isRecordTurn,
+      // 記録汚染対策 段階1：構造化記録ペイロードもMarkdown非往復fieldとして端末側を保持する。
+      // ただしMarkdown側で記録ターン自体の本文・役割、または根拠となった本人ターンが
+      // 編集されていた場合は、古いペイロードを失効させる
+      // （編集・削除が下流の抽出や根拠表示で静かに巻き戻らないようにする。
+      // 根拠ターンの位置が確認できない項目がある場合も安全側で失効させる）。
+      ...(lTurn.recordDraft &&
+      fTurn.role === lTurn.role &&
+      fTurn.content === lTurn.content &&
+      lTurn.recordDraft.items.every((item) => {
+        if (item.evidenceTurnIndex === undefined) return false;
+        const fGrounds = f.turns[item.evidenceTurnIndex];
+        const lGrounds = l.turns[item.evidenceTurnIndex];
+        if (!fGrounds || !lGrounds) return false;
+        if (fGrounds.role !== lGrounds.role || fGrounds.content !== lGrounds.content) return false;
+        if (
+          item.proposalQuote &&
+          !f.turns.some((t) => t.role === "ai" && t.content.includes(item.proposalQuote as string))
+        ) {
+          return false;
+        }
+        return true;
+      })
+        ? { recordDraft: lTurn.recordDraft }
+        : {}),
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };
   });

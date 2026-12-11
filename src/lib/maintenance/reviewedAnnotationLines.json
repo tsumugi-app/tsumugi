@@ -76,6 +76,20 @@
   "-try {",
   "-visibleText = full.slice(0, delimiterIdx);",
   "-}",
-  "-} catch (error) {"
+  "-} catch (error) {",
+  "+// Web検索の実使用観測：可視本文（記録ペイロード含む）が全て流れ終わった後に",
+  "+// だけ、区切り＋JSONを追記する（debug envelopeと同型。併用時は検索activityを",
+  "+// 先に付ける）。クライアントは区切り以降を表示・保存本文に混ぜず、観測結果",
+  "+// としてだけ使う。記録ペイロードより前に付けるとクライアントの分離順序",
+  "+// （splitStreamEnvelopes→splitRecordPayload）でペイロードが失われるため、",
+  "+// 順序は記録ペイロード→検索activity→debugに固定する。",
+  "+// 応答末尾のenvelope（検索実使用の観測／debug）と記録ペイロードは表示に",
+  "+// 混ぜない。検索activity envelopeは検索経路の応答にだけ付き、debug",
+  "+// envelopeはgenerationIdを送った場合だけ付く。区切りの部分一致（チャンク",
+  "+// 境界で割れた断片）も表示から保留する（streamEnvelopeStart）。",
+  "+// どれも無い通常応答では区切りが見つかることが無く、表示は従来通りfullを",
+  "+// そのまま使う。",
+  "-const displayEnd = [delimiterIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;",
+  "+const displayEnd = [envelopeIdx, recordDelimiterIdx].filter((i) => i !== -1).sort((a, b) => a - b)[0] ?? -1;"
  ]
 }

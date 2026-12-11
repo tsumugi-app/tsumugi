@@ -6,6 +6,7 @@ import type { AISchema } from "@/lib/ai/schema";
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
 import type { AIProviderName } from "@/lib/ai/types";
 import { stripLeadingTimeLabels } from "@/lib/timeLabel";
+import { captureContextLineForRecordTurn } from "@/lib/recordDraft";
 import { finalizeEventTimeForMemory } from "@/lib/captureEventTime";
 import { PROFILE_LIMITS, draftsToCandidates, validateProfileCandidates, type ProfileDropReason } from "@/lib/profile";
 import {
@@ -327,7 +328,9 @@ function buildTranscript(turns: ConversationTurn[], userMessages: readonly strin
   // （保存済みのデータ自体は書き換えない。ユーザー発言は変更しない）。
   const aiLines = turns
     .filter((turn) => turn.role !== "user")
-    .map((turn) => stripLeadingTimeLabels(turn.content))
+    // 記録汚染対策 段階1：構造化記録ターンは派生物として明示し、検証済み項目だけを
+    // 文脈に渡す（見立て・注記は渡さない。新しい本人発言・独立した証拠として数えない）。
+    .map((turn) => captureContextLineForRecordTurn(turn) ?? stripLeadingTimeLabels(turn.content))
     .join("\n");
 
   return `=== USER'S ACTUAL STATEMENTS ===
