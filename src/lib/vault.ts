@@ -65,6 +65,7 @@ import {
   sourceToMarkdown,
   validStatedAt,
 } from "./markdown";
+import { resolvePreservedRecordDrafts } from "./recordDraftsCompat";
 import { runVaultWorldExclusive } from "./vaultWorldLock";
 import { requestBoundedVaultLock, withVaultSaveLock } from "./vaultSaveLock";
 import { isWipePending, WipeInProgressError } from "./wipeState";
@@ -4848,6 +4849,11 @@ export function conversationsSemanticEqual(a: Conversation, b: Conversation): bo
   if (normalizedSourceType(a.metadata.source, a.metadata.sourceType) !== normalizedSourceType(b.metadata.source, b.metadata.sourceType)) return false;
   if (JSON.stringify(a.metadata.sourceDetail ?? null) !== JSON.stringify(b.metadata.sourceDetail ?? null)) return false;
   if (a.metadata.schemaVersion !== b.metadata.schemaVersion) return false;
+  // 出所メタデータ方式Bの先行導入：`recordDrafts` は比較対象に含めるが、欠落は
+  // 削除として扱わない（§9.2）。差分になるのは、両方確認済みで食い違い
+  // 欠落・マーカー・確認済みの順序でも解決できない場合だけであり、混在期間の
+  // 片側欠落や失効マーカーとの差で偽競合を作らない。
+  if (resolvePreservedRecordDrafts(a.preservedRecordDrafts, b.preservedRecordDrafts) === null) return false;
   return true;
 }
 
@@ -6750,6 +6756,11 @@ async function getExistingSingleRecordUpdatedAt(
 export function mergeConversationForApply(f: Conversation, l: Conversation): Conversation | null {
   if (f.startedAt.slice(0, 10) !== l.startedAt.slice(0, 10)) return null;
   if (f.turns.length !== l.turns.length) return null;
+  // 出所メタデータ方式Bの先行導入：`recordDrafts` の保持値は欠落・マーカー・
+  // 確認済みの順序で解決する（欠落は上書きせず、失効マーカーは復活させない）。
+  // 両方確認済みで食い違う場合は寄せず、conflict として表面化させる。
+  const preservedRecordDrafts = resolvePreservedRecordDrafts(f.preservedRecordDrafts, l.preservedRecordDrafts);
+  if (preservedRecordDrafts === null) return null;
   const turns = f.turns.map((fTurn, i) => {
     const lTurn = l.turns[i];
     // 記録汚染対策 段階1＋出所メタデータ方式A：構造化記録ペイロードもMarkdown
@@ -6804,6 +6815,7 @@ export function mergeConversationForApply(f: Conversation, l: Conversation): Con
     ...f,
     turns,
     chatProviders: chatProvidersAfterAdopting(l, f.turns),
+    ...(preservedRecordDrafts !== undefined ? { preservedRecordDrafts } : { preservedRecordDrafts: undefined }),
     realtimeDiary: f.realtimeDiary?.text ? { ...l.realtimeDiary, ...f.realtimeDiary } : (l.realtimeDiary ?? f.realtimeDiary),
     promptedMemoryId: l.promptedMemoryId,
     metadata: {
