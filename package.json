@@ -69,7 +69,8 @@
     "test:web-search-activity": "tsc -p tsconfig.web-search-activity.json && node --test .test-out/lib/webSearchActivity.test.js",
     "test:evidence-adoption": "tsc -p tsconfig.evidence-adoption.json && node --test .test-out/lib/evidenceAdoption.test.js",
     "test:link-failure": "tsc -p tsconfig.link-failure.json && node --test .test-out/lib/linkFailureScene.test.js",
-    "test:record-alt-protection": "tsc -p tsconfig.record-alt-protection.json && node --test .test-out/lib/recordAltProtection.test.js"
+    "test:record-alt-protection": "tsc -p tsconfig.record-alt-protection.json && node --test .test-out/lib/recordAltProtection.test.js",
+    "test:record-detector-shadow": "tsc -p tsconfig.record-detector-shadow.json && node --test .test-out/lib/recordDetectorShadow.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",
