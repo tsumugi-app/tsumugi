@@ -16,6 +16,7 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
+import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
 import { dedupeExactContext, serverDedupeReport } from "@/lib/contextDedupe";
 import { serverReasonReport } from "@/lib/explicitReason";
@@ -440,6 +441,10 @@ function looksLikeRecordFormat(text: string): boolean {
  * とどめる。この判定結果は、生成されるAIターンにisRecordTurnとして付与され、
  * 後続ターンでの記録形式保護（hasPreviousRecordTurn等）にlooksLikeRecordFormat()
  * と並行して使われる。厳密な分類器ではないため誤判定はあり得る。
+ * 記録汚染対策 段階1：この判定は、構造化記録の出力形式指示を条件付きで追加する
+ * 信号としても使う。指示自体が「明示的な記録依頼の場合のみ封筒で返す」と
+ * 条件付けされているため、誤検出でも通常応答は素通りし、検出漏れは従来の
+ * 自由文記録に落ちる残余になる（検出器を保護の単独信号にはしない）。
  */
 function looksLikeRecordRequest(text: string): boolean {
   return /記録/.test(text) || /整理して.*(残し|おき|欲し)/.test(text);
@@ -1152,7 +1157,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}`;
+  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}${currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : ""}`;
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /
@@ -1318,19 +1323,57 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // モデルが返答の先頭に日時ラベル（入力コンテキスト専用）を出力した場合は、ユーザーへ流す前に取り除く
       // （複数チャンクに分割されていても対応する。先頭以外は変更しない）。
       const labelStripper = new LeadingTimeLabelStripper();
+      // 記録汚染対策 段階1：封筒マーカーで始まる応答だけを最後までバッファし、
+      // 検証・描画してから流す（JSON自体はユーザーに見せない）。マーカーで
+      // 始まらない応答は、先頭判定に必要な分だけ待って従来どおりストリームする。
+      // 検出器の誤検出ターンでも、モデルが通常応答を返せば素通りする。
+      let headBuffer = "";
+      let headDecided: "envelope" | "normal" | null = null;
+      let envelopeBody = "";
+      const emit = (text: string) => {
+        if (text) controller.enqueue(encoder.encode(text));
+      };
+      const feed = (text: string) => {
+        if (!text) return;
+        if (headDecided === "normal") return emit(text);
+        if (headDecided === "envelope") {
+          envelopeBody += text;
+          return;
+        }
+        headBuffer += text;
+        const decision = recordEnvelopeHeadDecision(headBuffer);
+        if (decision === "wait") return;
+        headDecided = decision;
+        if (decision === "normal") {
+          emit(headBuffer);
+        } else {
+          envelopeBody = headBuffer.replace(/^\s+/, "").slice(RECORD_ENVELOPE_MARKER.length);
+        }
+        headBuffer = "";
+      };
       try {
         for await (const chunk of stream) {
           if (chunk.text) {
-            const text = labelStripper.push(chunk.text);
-            if (text) controller.enqueue(encoder.encode(text));
+            feed(labelStripper.push(chunk.text));
           }
 
           if (chunk.finishReason && chunk.finishReason !== "stop") {
             console.warn(`[Tsumugi Chat] stream finished with reason: ${chunk.rawFinishReason ?? chunk.finishReason}`);
           }
         }
-        const tail = labelStripper.flush();
-        if (tail) controller.enqueue(encoder.encode(tail));
+        feed(labelStripper.flush());
+        if (headDecided === null) {
+          // 判定に足りる長さに届かない短い応答は通常応答としてそのまま流す。
+          emit(headBuffer);
+          headBuffer = "";
+        }
+        if (headDecided === "envelope") {
+          // 検証済みペイロードだけを送り、描画はクライアントが意思最終検査の後に行う。
+          // 未検査の描画文を表示・保存する経路を作らない（Codex PR #99 [P1]）。
+          // パース失敗・有効項目ゼロは失敗ペイロードになり、自由文の記録としては保存しない。
+          const draft = buildRecordDraft(envelopeBody, turns);
+          emit(RECORD_PAYLOAD_DELIMITER + JSON.stringify(draft));
+        }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質
         // 出現し得ないため、通常の可視本文と混同されない。クライアントは自分が
