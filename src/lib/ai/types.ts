@@ -5,6 +5,7 @@
  * AIを足すときは、providers/に実装を足してresolve.tsとapiKeyHeader.tsに登録するだけで、機能ごとの変更は要らない。
  */
 import type { AISchema } from "./schema";
+import type { WebSearchActivity } from "../webSearchActivity";
 
 export type AIProviderName = "gemini" | "openai" | "claude";
 
@@ -78,6 +79,12 @@ export interface StreamChunk {
   finishReason?: "stop" | "length" | "other";
   /** ログ用に元の文字列も保持する（Geminiなら"STOP"、OpenAIなら"stop"等）。 */
   rawFinishReason?: string;
+  /**
+   * Web検索の実使用観測とプロバイダー返却の出典（webSearchActivity.ts）。
+   * 検索経路を持つproviderが終了チャンクにだけ付ける。付かないprovider・経路では
+   * undefinedのまま＝観測できなかった（unknown）であり、検索未実行の証明ではない。
+   */
+  searchActivity?: WebSearchActivity;
 }
 
 export interface AIProvider {
