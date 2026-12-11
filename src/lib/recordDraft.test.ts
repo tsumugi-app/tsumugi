@@ -11,6 +11,10 @@ import {
   applyRecordWillFinalCheck,
   buildRecordDraft,
   captureContextLineForRecordTurn,
+  migrateRecordDraftBodyHash,
+  recordBodyHash,
+  recordDraftBodyMatches,
+  withRecordBodyHash,
   recordEnvelopeHeadDecision,
   renderRecordDraft,
   sanitizeRecordDraft,
@@ -327,4 +331,36 @@ test("重複項目は1件に寄せる（証拠数として数えない）", () =
   const draft = buildRecordDraft(envelope([item, item]), turns);
   assert.equal(draft.items.length, 1);
   assert.ok(draft.validation.reasons.includes("duplicate"));
+});
+
+test("方式A本文ハッシュ：一致で維持、不一致で失効（Captureへ渡らない）", () => {
+  const draft = buildRecordDraft(
+    envelope([{ text: "駅の近くで少し休める場所を探している。", provenance: "person_fact", state: "stated", evidenceQuote: "少し休める場所を探している" }]),
+    turns
+  );
+  const body = renderRecordDraft(draft);
+  const hashed = withRecordBodyHash(draft, body);
+  assert.equal(hashed.bodyHash, recordBodyHash(body));
+  assert.equal(recordDraftBodyMatches(hashed, body), true);
+  assert.equal(recordDraftBodyMatches(hashed, "編集された本文。"), false);
+  assert.ok(captureContextLineForRecordTurn({ content: body, recordDraft: hashed })?.includes("派生物"));
+  // 本文が編集されたら検証済み項目として渡さない（出所不明。本文自体は保持される）
+  assert.equal(captureContextLineForRecordTurn({ content: "編集された本文。", recordDraft: hashed }), null);
+  // sanitize は正しい形式の bodyHash を保持し、壊れた形式は全体を信用しない
+  assert.equal(sanitizeRecordDraft(hashed)?.bodyHash, hashed.bodyHash);
+  assert.equal(sanitizeRecordDraft({ ...hashed, bodyHash: "not-a-hash" }), null);
+});
+
+test("方式A旧ペイロード移行：対応確認できる場合のみ、不能なら出所不明", () => {
+  const draft = buildRecordDraft(
+    envelope([{ text: "駅の近くで少し休める場所を探している。", provenance: "person_fact", state: "stated", evidenceQuote: "少し休める場所を探している" }]),
+    turns
+  );
+  const body = renderRecordDraft(draft);
+  // ハッシュ無しでも描画結果＝本文なら対応確認済みとして移行できる
+  const migrated = migrateRecordDraftBodyHash(draft, body);
+  assert.equal(migrated?.bodyHash, recordBodyHash(body));
+  // 本文と対応が確認できない旧ペイロードは移行せず出所不明（推測で補わない）
+  assert.equal(migrateRecordDraftBodyHash(draft, "別の本文。"), null);
+  assert.equal(captureContextLineForRecordTurn({ content: "別の本文。", recordDraft: draft }), null);
 });

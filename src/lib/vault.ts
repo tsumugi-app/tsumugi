@@ -43,6 +43,7 @@ import {
   setVaultSyncState,
 } from "./db";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
+import { migrateRecordDraftBodyHash, recordDraftBodyMatches, sanitizeRecordDraft } from "./recordDraft";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import { logTimingEvent } from "./debugTimingLog";
 import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
@@ -6750,21 +6751,21 @@ export function mergeConversationForApply(f: Conversation, l: Conversation): Con
   if (f.turns.length !== l.turns.length) return null;
   const turns = f.turns.map((fTurn, i) => {
     const lTurn = l.turns[i];
-    return {
-      role: fTurn.role,
-      content: fTurn.content,
-      timestamp: lTurn.timestamp,
-      webSearchRequested: lTurn.webSearchRequested,
-      isRecordTurn: lTurn.isRecordTurn,
-      // 記録汚染対策 段階1：構造化記録ペイロードもMarkdown非往復fieldとして端末側を保持する。
-      // ただしMarkdown側で記録ターン自体の本文・役割、または根拠となった本人ターンが
-      // 編集されていた場合は、古いペイロードを失効させる
-      // （編集・削除が下流の抽出や根拠表示で静かに巻き戻らないようにする。
-      // 根拠ターンの位置が確認できない項目がある場合も安全側で失効させる）。
-      ...(lTurn.recordDraft &&
+    // 記録汚染対策 段階1＋出所メタデータ方式A：構造化記録ペイロードもMarkdown
+    // 非往復fieldとして端末側を保持する。ただしMarkdown側で記録ターン自体の
+    // 本文・役割、または根拠となった本人ターンが編集されていた場合、および
+    // 本文ハッシュ照合（旧ペイロードは描画結果との一致確認）が通らない場合は、
+    // 古いペイロードを失効させる（編集・削除が下流の抽出や根拠表示で静かに
+    // 巻き戻らないようにする。根拠ターンの位置が確認できない項目がある場合も
+    // 安全側で失効させる）。失効を同一端末で検出した場合は欠落マーカーを残し、
+    // 欠落表示に使う（記録本文自体は削除・書き換えしない）。
+    const localDraft = lTurn.recordDraft ? sanitizeRecordDraft(lTurn.recordDraft) : null;
+    const draftKept =
+      localDraft !== null &&
       fTurn.role === lTurn.role &&
       fTurn.content === lTurn.content &&
-      lTurn.recordDraft.items.every((item) => {
+      recordDraftBodyMatches(localDraft, fTurn.content) &&
+      localDraft.items.every((item) => {
         if (item.evidenceTurnIndex === undefined) return false;
         const fGrounds = f.turns[item.evidenceTurnIndex];
         const lGrounds = l.turns[item.evidenceTurnIndex];
@@ -6777,9 +6778,21 @@ export function mergeConversationForApply(f: Conversation, l: Conversation): Con
           return false;
         }
         return true;
-      })
-        ? { recordDraft: lTurn.recordDraft }
-        : {}),
+      });
+    // 旧ペイロード（bodyHash 無し）は対応確認が取れた場合に限って移行する。
+    const keptDraft = draftKept && localDraft ? migrateRecordDraftBodyHash(localDraft, fTurn.content) : null;
+    const provenanceMissing =
+      keptDraft === null &&
+      fTurn.role === lTurn.role &&
+      (lTurn.recordDraft !== undefined || lTurn.recordProvenanceMissing === true);
+    return {
+      role: fTurn.role,
+      content: fTurn.content,
+      timestamp: lTurn.timestamp,
+      webSearchRequested: lTurn.webSearchRequested,
+      isRecordTurn: lTurn.isRecordTurn,
+      ...(keptDraft ? { recordDraft: keptDraft } : {}),
+      ...(provenanceMissing ? { recordProvenanceMissing: true } : {}),
       ...(lTurn.interrupted || fTurn.interrupted ? { interrupted: true } : {}),
     };
   });

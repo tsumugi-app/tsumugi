@@ -29,6 +29,8 @@
  * AI発言の文言を本人の根拠として引用する形は照合で落ちる。
  */
 
+import { sha256FingerprintSync } from "./evidenceSelection";
+
 /** 記録封筒の開始マーカー。応答の先頭行がこれと一致する場合だけ封筒として扱う。 */
 export const RECORD_ENVELOPE_MARKER = "[[TSUMUGI_RECORD_V1]]";
 
@@ -97,6 +99,15 @@ export interface RecordDraft {
   };
   /** 派生物であることの明示。Capture・理解形成で新しい本人発言として扱わないための印。 */
   derivative: true;
+  /**
+   * 方式A（出所メタデータ、2026-12-11）：描画済み記録本文（保存される content）の
+   * SHA-256 フィンガープリント（hex 先頭16桁）。表示・Capture文脈利用・再統合の
+   * 各時点で本文と照合し、不一致ならペイロードを失効させ出所不明として扱う
+   * （本文自体は削除・書き換えしない）。照合専用で本文復元には使わない。
+   * ハッシュの無い旧ペイロードは、描画結果と本文が一致する場合に限って
+   * 対応確認済みとして移行し、それ以外は出所不明として扱う。
+   */
+  bodyHash?: string;
 }
 
 export interface RecordTurnLike {
@@ -595,6 +606,11 @@ export function sanitizeRecordDraft(input: unknown): RecordDraft | null {
   if (obj.status !== "failed" && items.filter((i) => i.provenance !== "ai_proposal").length === 0) {
     return null;
   }
+  // bodyHash は任意（旧ペイロードには無い）だが、ある場合は形式が正しくなければ
+  // ペイロード全体を信用しない（壊れた出所情報を部分的に使わない）。
+  if (obj.bodyHash !== undefined && (typeof obj.bodyHash !== "string" || !/^[0-9a-f]{16}$/.test(obj.bodyHash))) {
+    return null;
+  }
   return {
     version: 1,
     status: obj.status,
@@ -605,7 +621,40 @@ export function sanitizeRecordDraft(input: unknown): RecordDraft | null {
       reasons: validation.reasons.filter((r): r is RecordDropReason => typeof r === "string"),
     },
     derivative: true,
+    ...(obj.bodyHash !== undefined ? { bodyHash: obj.bodyHash } : {}),
   };
+}
+
+/** 描画済み記録本文の照合用ハッシュ（SHA-256 hex 先頭16桁）。 */
+export function recordBodyHash(body: string): string {
+  return sha256FingerprintSync(body);
+}
+
+/** 保存される本文に対してハッシュを付けたペイロードを返す（生成時・移行時）。 */
+export function withRecordBodyHash(draft: RecordDraft, body: string): RecordDraft {
+  return { ...draft, bodyHash: recordBodyHash(body) };
+}
+
+/**
+ * ペイロードと現在の本文の対応が確認できるか。
+ * - bodyHash がある：ハッシュ一致のみ。
+ * - bodyHash が無い旧ペイロード：描画結果が本文と完全一致する場合のみ対応確認済み
+ *   （正規化等で一致しないものは確認不能＝出所不明として扱い、本文は保持する）。
+ */
+export function recordDraftBodyMatches(draft: RecordDraft, body: string): boolean {
+  if (draft.bodyHash !== undefined) return draft.bodyHash === recordBodyHash(body);
+  return renderRecordDraft(draft) === body;
+}
+
+/**
+ * 旧ペイロード（bodyHash 無し）の移行。現在の本文と根拠の対応が確認できる
+ * （描画結果＝本文）場合に限ってハッシュを付けて返し、確認不能なら null
+ * （呼び出し側は出所不明として扱い、記録本文は保持する。推測で補わない）。
+ * 既にハッシュがある場合は照合が通る場合のみそのまま返す。
+ */
+export function migrateRecordDraftBodyHash(draft: RecordDraft, body: string): RecordDraft | null {
+  if (!recordDraftBodyMatches(draft, body)) return null;
+  return draft.bodyHash !== undefined ? draft : withRecordBodyHash(draft, body);
 }
 
 /**
@@ -618,6 +667,9 @@ export function sanitizeRecordDraft(input: unknown): RecordDraft | null {
 export function captureContextLineForRecordTurn(turn: { content: string; recordDraft?: unknown }): string | null {
   const draft = sanitizeRecordDraft(turn.recordDraft);
   if (!draft || draft.status === "failed") return null;
+  // 本文ハッシュ照合（方式A）：本文が編集され対応が確認できないペイロードは
+  // 出所不明として扱い、検証済み項目として文脈へ渡さない（本文自体は保持される）。
+  if (!recordDraftBodyMatches(draft, turn.content)) return null;
   const lines = draft.items
     .filter((item) => item.provenance !== "ai_proposal")
     .map((item) => `- ${item.text}`);
