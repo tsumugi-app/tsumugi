@@ -33,6 +33,7 @@ import type {
 } from "openai/resources/chat/completions/completions";
 import type { EasyInputMessage, ResponseStreamEvent } from "openai/resources/responses/responses";
 import { AIProviderError, type AIErrorType } from "../errors";
+import { createWebSearchActivityTracker } from "../../webSearchActivity";
 import type { AISchema } from "../schema";
 import type {
   AIProvider,
@@ -224,23 +225,27 @@ async function generateStreamViaChatCompletions(req: GenerateStreamRequest): Pro
 
 /**
  * Responses APIのstreamingイベントを、Chat Completions版と同じStreamChunk形へ変換する。
- * `response.output_text.delta`だけを本文として扱い、`web_search_call`の進捗イベント・
- * reasoning等、StreamChunkに関係の無いイベント種別は無視する（route側には一切漏らさない）。
- * 検索結果のURL・タイトル等（citation/annotation）も今回は一切読み取らない
- * （Source保存は今回のスコープ外のため）。
+ * 本文は`response.output_text.delta`だけを扱う。あわせて、検索の実使用
+ * （`web_search_call`）とプロバイダー返却の出典（`url_citation` annotation）を
+ * webSearchActivity.tsの集計器で観測し、終了チャンクに付けてroute側へ渡す
+ * （検索可能だったことと実際に検索したことの区別、モデル生成URLと
+ * プロバイダー返却URLの区別を保持するため。出典URLの正しさの保証ではない）。
+ * 検索クエリ本文は読み取らない・保持しない。sources全件は取得しない。
  */
 async function* mapResponsesStream(stream: AsyncIterable<ResponseStreamEvent>): AsyncIterable<StreamChunk> {
+  const tracker = createWebSearchActivityTracker();
   for await (const event of stream) {
+    tracker.observe(event);
     if (event.type === "response.output_text.delta") {
       yield { text: event.delta };
       continue;
     }
     if (event.type === "response.completed") {
-      yield { text: "", finishReason: "stop", rawFinishReason: event.type };
+      yield { text: "", finishReason: "stop", rawFinishReason: event.type, searchActivity: tracker.summary(true) };
       continue;
     }
     if (event.type === "response.failed" || event.type === "response.incomplete") {
-      yield { text: "", finishReason: "other", rawFinishReason: event.type };
+      yield { text: "", finishReason: "other", rawFinishReason: event.type, searchActivity: tracker.summary(false) };
       continue;
     }
   }
