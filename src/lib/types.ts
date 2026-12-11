@@ -131,6 +131,14 @@ export interface ConversationTurn {
    * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
    */
   recordDraft?: RecordDraft;
+  /**
+   * 出所メタデータ 方式A：同一端末で記録ペイロードの失効（外部編集・本文編集・
+   * 根拠ターン編集等）を検出した痕跡。欠落表示にだけ使う additive フィールドで、
+   * Markdown へは書かない。端末変更・Vault復元では痕跡自体が無く表示できない
+   * （本文の見た目から記録ターンと推定することはしない）。
+   * role: "user"のturnには設定しない。既存Conversationとの後方互換性のためoptional。
+   */
+  recordProvenanceMissing?: boolean;
 }
 
 export interface Conversation extends Identifiable, Timestamped {
