@@ -16,7 +16,10 @@ import { computeProfileFacts, explainProfileSelection, selectProfileContext, typ
 import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
 import {
   explicitSearchMemoryBlocked,
+  filterHistoryTurnsForDelivery,
   finalCheckExplicitSearch,
+  finalCheckMemoryAnalytics,
+  finalCheckRecentConversation,
   finalCheckPersonContexts,
   finalCheckPersonViews,
   finalCheckRetrievedMemories,
@@ -115,6 +118,12 @@ export interface AssembledChatContext {
    * 検査は行わず、過去文脈停止のもと現在の会話だけから記録が作られる。
    */
   recordWillCheck?: { apply: (draft: RecordDraft, turns: readonly ConversationTurn[]) => RecordDraft };
+  /**
+   * 話題範囲（段階2a）：進行中会話の履歴の配送ビュー。保存済み履歴は変えず、
+   * 対象の過去ターンを交換単位で外したもの。話題範囲が有効なときと fail-closed のときだけ存在する。
+   * fail-closed では現在の発言のみ（過去文脈を止め、現在の会話は続ける）。
+   */
+  deliveryTurns?: ConversationTurn[];
 }
 
 function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
@@ -191,6 +200,7 @@ async function assembleChatContextWithWill(
     reflectionTrace: null,
     memoriesForProvenance: [],
     ...(willStatus ? { willStatus } : {}),
+    ...(failClosed ? { deliveryTurns: input.turns.slice(-1) } : {}),
   };
   if (failClosed) {
     console.error("Profile will records could not be read; past context is withheld for this turn");
@@ -233,7 +243,10 @@ async function assembleChatContextWithWill(
   let recentConversation: RecentConversationPayload | null = null;
   try {
     const allConversations = await sources.loadConversations();
-    recentConversation = buildRecentConversationPayload(allConversations, input.conversationId, input.now());
+    recentConversation = finalCheckRecentConversation(
+      buildRecentConversationPayload(allConversations, input.conversationId, input.now()),
+      plan
+    );
   } catch (recentError) {
     if (recentError instanceof StaleVaultTabError) throw recentError;
     console.error("Failed to load recent conversation context", recentError);
@@ -241,7 +254,10 @@ async function assembleChatContextWithWill(
 
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
   try {
-    memoryAnalyticsContext = buildMemoryAnalyticsContext(pool, text, { excludeConversationId: input.conversationId });
+    memoryAnalyticsContext = finalCheckMemoryAnalytics(
+      buildMemoryAnalyticsContext(pool, text, { excludeConversationId: input.conversationId }),
+      plan
+    );
   } catch (analyticsError) {
     console.error("Failed to run memory analytics", analyticsError);
   }
@@ -331,7 +347,13 @@ async function assembleChatContextWithWill(
   }
 
   return {
-    recentUserTurnsTexts,
+    // 話題範囲有効時は、過去の本人発言テキスト（検索アンカー）からも対象ターンを外す。現在の発言は残す。
+    recentUserTurnsTexts: plan.topic.hasTopicWill
+      ? filterHistoryTurnsForDelivery(input.turns, plan)
+          .filter((turn) => turn.role === "user")
+          .map((turn) => turn.content.trim())
+          .filter(Boolean)
+      : recentUserTurnsTexts,
     retrievedMemories,
     recentConversation,
     topicContext,
@@ -345,6 +367,7 @@ async function assembleChatContextWithWill(
     personGraphContext,
     reflectionTrace,
     memoriesForProvenance: diagnosticsOn ? pool : [],
+    ...(plan.topic.hasTopicWill ? { deliveryTurns: filterHistoryTurnsForDelivery(input.turns, plan) } : {}),
     // 記録の意思最終検査用（端末内のみ。遮断言明はクロージャ内に閉じ、リクエスト本文には含めない）
     recordWillCheck: {
       apply: (draft: RecordDraft, turns: readonly ConversationTurn[]) =>

@@ -24,6 +24,7 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-profile": "個人の前提として保存しない",
   "refuse-use": "個人の前提として使わない",
   retract: "撤回",
+  "refuse-delivery": "過去の記録の配送を止める",
 };
 
 export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
@@ -118,7 +119,7 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
               {active.map((record) => (
                 <div key={record.id} className="flex items-center justify-between gap-2">
                   <span className="text-xs text-stone-600 dark:text-stone-300">
-                    {KIND_LABEL[record.kind]}：{record.anchorTerms[0] ?? record.slot ?? ""}
+                    {KIND_LABEL[record.kind]}{record.kind === "refuse-delivery" ? "" : `：${record.anchorTerms[0] ?? record.slot ?? ""}`}
                   </span>
                   <span className="flex shrink-0 gap-2">
                     <button

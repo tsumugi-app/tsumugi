@@ -1,0 +1,18 @@
+{
+  "note": "Reviewed (will application stage 2a, owner approval 2026-12-11): topic-scope delivery view in ChatScreen send path, including retry turns using the delivery view so refused past context is not re-delivered. Exact added / removed lines of ChatScreen.tsx only (never a pattern).",
+  "lines": [
+    "+// fail-closed の履歴除外）が再送経路で迂回され、拒否対象の過去文脈が",
+    "+// 再送（retry）でも組み立て入力は再送用turnsに揃える。配送ビュー（話題範囲・",
+    "+// 再配送されることがないようにする（段階2a）。",
+    "+// 話題範囲（段階2a）・fail-closed では、保存済み履歴ではなく配送ビューを送る",
+    "+? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(assembled.deliveryTurns ?? assemblyTurns)) ?? recordSplit.draft)",
+    "+const assemblyTurns = retryTurns ?? updated.turns;",
+    "+const sentTurns = turnsForAi(assembled.deliveryTurns ?? assemblyTurns);",
+    "+turns: turnsForAi(assembled.deliveryTurns ?? assemblyTurns),",
+    "+{ text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },",
+    "-? (assembled.recordWillCheck?.apply(recordSplit.draft, turnsForAi(retryTurns ?? updated.turns)) ?? recordSplit.draft)",
+    "-const sentTurns = turnsForAi(retryTurns ?? updated.turns);",
+    "-turns: turnsForAi(retryTurns ?? updated.turns),",
+    "-{ text, turns: updated.turns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },"
+  ]
+}
