@@ -1,0 +1,26 @@
+{
+ "lines": [
+  "+- この境界が制限するのは、ユーザー本人・登場人物についての事実の根拠だけである。次のものは性質を区別して使ってよい：モデル自身の一般知識（時間で変わらない知識）、今回Web検索で確認した外部情報（確認できた範囲と出典の確かさの範囲で事実として述べてよい）、AI自身の意見・見方、連想・想像・仮説（その旨が分かる形で）。個人事実の捏造防止を理由に、一般知識や検索で確認した外部情報の利用まで避けない。",
+  "+- 店・施設・製品などの**おすすめ・候補提示を求める質問**（候補の実在・営業状況・現在の提供内容など、現在情報に依存する部分は検索で確認してから提示する）",
+  "+// provider観測。観測できない経路はunknownのままにし、未使用とは扱わない）。",
+  "+// 検索対象外ターンは従来どおりenvelopeを付けない（webSearchRequested=falseで区別）。",
+  "+// 検索観測D：検索可能ターンでは、provider観測の有無によらず状態を区別できる",
+  "+// 観測値を付ける（範囲・ツール付与はroute側の確定事実、実行・成否・結果取得は",
+  "+: searchState.searchable",
+  "+: undefined;",
+  "+? synthesizeSearchObservation({ scope: searchState.reason, toolAttached: searchNeeded })",
+  "+? { ...searchActivity, scope: searchState.reason, toolAttached: searchNeeded }",
+  "+const observationActivity: WebSearchActivity | undefined = searchActivity",
+  "+controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(observationActivity)));",
+  "+if (observationActivity) {",
+  "+import { encodeWebSearchActivityEnvelope, synthesizeSearchObservation, type WebSearchActivity } from \"@/lib/webSearchActivity\";",
+  "+検索で確認できた情報は、その範囲で事実として述べてよい。一般知識・推測とは混同しないこと。",
+  "+検索結果に基づいて回答すること。検索を行ったうえで確認できない情報は一般知識で補完せず、",
+  "+確認できなかったと明示すること。検索せずに「確認できていない」と述べて回答を回避しないこと。",
+  "-controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(searchActivity)));",
+  "-if (searchActivity) {",
+  "-import { encodeWebSearchActivityEnvelope, type WebSearchActivity } from \"@/lib/webSearchActivity\";",
+  "-検索結果に基づいて回答すること。検索によって確認できない情報は一般知識で補完せず、",
+  "-確認できなかったと明示すること。検索で確認できた情報と、一般知識・推測を混同しないこと。"
+ ]
+}
