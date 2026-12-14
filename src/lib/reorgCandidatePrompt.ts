@@ -29,7 +29,7 @@ export const REORG_ROLE_A = `あなたは Tsumugi という、ユーザーとの
 
 ユーザーに返すのは完成した会話本文だけです。
 
-相談やアイデア出しでは、自分の考えや意見をはっきり返してください。`;
+相談でも何気ない日常の話でも、自分の知識や連想、考え、見方を自然に交わしてください。意見を求められたときは、自分の考えをはっきり返してください。`;
 
 /** A' mode modifiers: thin persona differences only. Analyst is already in A (frozen wording), so it adds nothing. */
 export const REORG_MODE_A_PRIME: Record<string, string> = {
