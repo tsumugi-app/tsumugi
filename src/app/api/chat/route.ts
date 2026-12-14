@@ -18,7 +18,7 @@ import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
-import { encodeWebSearchActivityEnvelope, type WebSearchActivity } from "@/lib/webSearchActivity";
+import { encodeWebSearchActivityEnvelope, synthesizeSearchObservation, type WebSearchActivity } from "@/lib/webSearchActivity";
 import { buildRecordEnvelopeInstruction, buildRecordDraft, recordEnvelopeHeadDecision, RECORD_ENVELOPE_MARKER, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { shouldNeutraliseInProviderHistory } from "@/lib/recordAltProtection";
 import { buildContextProvenance } from "@/lib/chatContextProvenance";
@@ -187,6 +187,7 @@ function buildWebSearchSection(searchAvailable: boolean): string {
 - **実在の人物・会社・製品について具体的な外部事実を尋ねる質問**（「◯◯ってなんの人？」「今どこの
   会社？」「◯◯の社長は誰？」「このモデル発売されてる？」）。名称・肩書きから人物像や存在しない
   モデル名を推測せず、検索で確認する
+- 店・施設・製品などの**おすすめ・候補提示を求める質問**（候補の実在・営業状況・現在の提供内容など、現在情報に依存する部分は検索で確認してから提示する）
 - **「調べて」「ちゃんと調べて」「検索して」「確認して」等の明示的な検索要求**。この場合は必ず検索し、
   内部知識だけで再度断定しない
 - **ユーザーがAI自身の述べた事実を訂正した場合**（「もう発表されたよ」「16Tなんて出てないけど」
@@ -413,6 +414,7 @@ const EVIDENCE_BOUNDARY_SECTION = `
 - 過去の記憶・話題候補はAI要約を含みうる。解釈的な表現を、確認済みの事実として断定しない。
 - 今回・「直前の会話」の「Tsumugi：」は流れを理解する文脈。その発言だけを根拠に、ユーザーの事実・感情・意図・好み・性格・関係を確定しない（ユーザー自身の発言に根拠があれば使ってよい）。
 - 今の回答での仮説や見方は妨げない。過去のTsumugiの解釈を、確認済みのユーザー事実にしない。
+- この境界が制限するのは、ユーザー本人・登場人物についての事実の根拠だけである。次のものは性質を区別して使ってよい：モデル自身の一般知識（時間で変わらない知識）、今回Web検索で確認した外部情報（確認できた範囲と出典の確かさの範囲で事実として述べてよい）、AI自身の意見・見方、連想・想像・仮説（その旨が分かる形で）。個人事実の捏造防止を理由に、一般知識や検索で確認した外部情報の利用まで避けない。
 
 根拠なく確定事実として作ってはいけないもの：ユーザーの心理状態、ユーザー以外の登場人物の心理状態、
 根拠のない因果関係、存在しない出来事。ユーザー自身の推測（「まだ許してもらえていない気がする」等）
@@ -1006,8 +1008,9 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
     ? `
 === 今回のWeb検索指示（このターンのみ） ===
 今回の質問には現在の情報が必要と判定された。回答前に利用可能なWeb検索機能を使い、
-検索結果に基づいて回答すること。検索によって確認できない情報は一般知識で補完せず、
-確認できなかったと明示すること。検索で確認できた情報と、一般知識・推測を混同しないこと。
+検索結果に基づいて回答すること。検索を行ったうえで確認できない情報は一般知識で補完せず、
+確認できなかったと明示すること。検索せずに「確認できていない」と述べて回答を回避しないこと。
+検索で確認できた情報は、その範囲で事実として述べてよい。一般知識・推測とは混同しないこと。
 ===`
     : "";
 
@@ -1332,8 +1335,17 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
         // としてだけ使う。記録ペイロードより前に付けるとクライアントの分離順序
         // （splitStreamEnvelopes→splitRecordPayload）でペイロードが失われるため、
         // 順序は記録ペイロード→検索activity→debugに固定する。
-        if (searchActivity) {
-          controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(searchActivity)));
+        // 検索観測D：検索可能ターンでは、provider観測の有無によらず状態を区別できる
+        // 観測値を付ける（範囲・ツール付与はroute側の確定事実、実行・成否・結果取得は
+        // provider観測。観測できない経路はunknownのままにし、未使用とは扱わない）。
+        // 検索対象外ターンは従来どおりenvelopeを付けない（webSearchRequested=falseで区別）。
+        const observationActivity: WebSearchActivity | undefined = searchActivity
+          ? { ...searchActivity, scope: searchState.reason, toolAttached: searchNeeded }
+          : searchState.searchable
+            ? synthesizeSearchObservation({ scope: searchState.reason, toolAttached: searchNeeded })
+            : undefined;
+        if (observationActivity) {
+          controller.enqueue(encoder.encode(encodeWebSearchActivityEnvelope(observationActivity)));
         }
         // Conversation Debugger v1：可視本文が全て流れ終わった後にだけ、区切り文字列＋
         // debug envelopeを追記する。区切り文字列はNUL文字を含み、Gemini出力に実質

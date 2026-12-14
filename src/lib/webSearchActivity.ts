@@ -27,6 +27,22 @@ export interface WebSearchCitation {
 
 export type WebSearchExecution = "executed" | "not-executed" | "unknown";
 
+/**
+ * 検索観測D（2026-12-14承認）：検索が正常に機能していない場合に、どこで止まったかを
+ * 後から区別するための状態列挙。保持するのは列挙値・真偽・件数だけであり、会話本文・
+ * 個人情報・検索クエリは新たに永続化しない。外部送信経路は無い（端末内の会話データへの
+ * additive保持のみ、Markdownには書かず、会話削除と一緒に消える）。
+ * - scope: 検索可能状態の理由（detector/link-failure/continuity）か対象外（none）か。
+ * - toolAttached: providerリクエストへ検索ツールが実際に付与されたか。
+ * - outcome: 実行された検索の成功・失敗（観測できない場合はunknown）。
+ * - resultsObtained: 検索結果が取得できたか。出典（annotation）かsources件数が観測
+ *   できた場合だけtrue、sourcesが明示的に0件の場合だけfalse、それ以外はunknown
+ *   （sources全件は取得していないため、出典が無いことは結果が無かった証明にならない）。
+ */
+export type WebSearchScope = "detector" | "link-failure" | "continuity" | "none" | "unknown";
+export type WebSearchOutcome = "succeeded" | "failed" | "unknown";
+export type WebSearchResultsObtained = boolean | "unknown";
+
 export interface WebSearchActivity {
   /** 実際に検索が実行されたかの観測結果。"unknown"は観測できなかった（未実行の証明ではない）。 */
   execution: WebSearchExecution;
@@ -34,6 +50,16 @@ export interface WebSearchActivity {
   executionCount: number;
   /** プロバイダーが検索結果として返した出典（url_citation annotation）。モデル生成URLは含まない。 */
   citations: WebSearchCitation[];
+  /** 検索可能状態の理由。旧データ・未観測はundefined（unknownとして扱う）。 */
+  scope?: WebSearchScope;
+  /** 検索ツールがproviderリクエストへ付与されたか。未観測はundefined。 */
+  toolAttached?: boolean;
+  /** 実行された検索の成功・失敗。未観測はundefined（unknownとして扱う）。 */
+  outcome?: WebSearchOutcome;
+  /** 検索結果の取得有無。観測できた範囲だけを述べる（上記コメント参照）。 */
+  resultsObtained?: WebSearchResultsObtained;
+  /** providerが返したsourcesの件数（URL自体は保持しない）。観測できた場合のみ。 */
+  sourceCount?: number;
 }
 
 const MAX_CITATIONS = 20;
@@ -89,7 +115,22 @@ export function sanitizeWebSearchActivity(value: unknown): WebSearchActivity | u
       if (citations.length >= MAX_CITATIONS) break;
     }
   }
-  return { execution, executionCount, citations };
+  const activity: WebSearchActivity = { execution, executionCount, citations };
+  const scope = value.scope;
+  if (scope === "detector" || scope === "link-failure" || scope === "continuity" || scope === "none" || scope === "unknown") {
+    activity.scope = scope;
+  }
+  if (typeof value.toolAttached === "boolean") activity.toolAttached = value.toolAttached;
+  const outcome = value.outcome;
+  if (outcome === "succeeded" || outcome === "failed" || outcome === "unknown") activity.outcome = outcome;
+  const resultsObtained = value.resultsObtained;
+  if (typeof resultsObtained === "boolean" || resultsObtained === "unknown") {
+    activity.resultsObtained = resultsObtained;
+  }
+  if (typeof value.sourceCount === "number" && Number.isInteger(value.sourceCount) && value.sourceCount >= 0) {
+    activity.sourceCount = value.sourceCount;
+  }
+  return activity;
 }
 
 /**
@@ -111,6 +152,10 @@ export function createWebSearchActivityTracker(): WebSearchActivityTracker {
   const searchCallIds = new Set<string>();
   let anonymousSearchCalls = 0;
   let sawSearchProgressEvent = false;
+  let sawSearchCompleted = false;
+  let sawSearchFailed = false;
+  let sawResponseFailed = false;
+  let observedSourceCount: number | undefined;
   const citations: WebSearchCitation[] = [];
   const citationKeys = new Set<string>();
 
@@ -134,6 +179,13 @@ export function createWebSearchActivityTracker(): WebSearchActivityTracker {
     if (item.type === "web_search_call") {
       if (typeof item.id === "string" && item.id) searchCallIds.add(item.id);
       else anonymousSearchCalls += 1;
+      if (item.status === "completed") sawSearchCompleted = true;
+      if (item.status === "failed") sawSearchFailed = true;
+      // sourcesは件数だけ数える（URL・クエリ本文は読み取らない・保持しない）。
+      const action = isRecord(item.action) ? item.action : null;
+      if (action && Array.isArray(action.sources)) {
+        observedSourceCount = Math.max(observedSourceCount ?? 0, action.sources.length);
+      }
       return;
     }
     if (item.type === "message" && Array.isArray(item.content)) {
@@ -158,10 +210,18 @@ export function createWebSearchActivityTracker(): WebSearchActivityTracker {
           break;
         case "response.web_search_call.in_progress":
         case "response.web_search_call.searching":
+          // 進捗イベントは実行の証拠だけであり、完了の証拠ではない
+          // （進捗後に失敗した検索を成功と記録しない）。
+          sawSearchProgressEvent = true;
+          break;
         case "response.web_search_call.completed":
           // 進捗イベントだけでは回数を数えない（output_item側で数える）。
           // output_itemが来ない形でも「実行された」ことだけは観測できるようにする。
           sawSearchProgressEvent = true;
+          sawSearchCompleted = true;
+          break;
+        case "response.failed":
+          sawResponseFailed = true;
           break;
         case "response.completed": {
           // 完了応答のoutputを背後確認として読む（annotationイベントを取りこぼしても拾える）。
@@ -178,10 +238,26 @@ export function createWebSearchActivityTracker(): WebSearchActivityTracker {
     summary(completed: boolean): WebSearchActivity {
       const executionCount = searchCallIds.size + anonymousSearchCalls;
       const executed = executionCount > 0 || sawSearchProgressEvent || citations.length > 0;
+      const outcome: WebSearchOutcome = !executed
+        ? "unknown"
+        : sawSearchFailed || (sawResponseFailed && !sawSearchCompleted)
+          ? "failed"
+          : sawSearchCompleted || citations.length > 0
+            ? "succeeded"
+            : "unknown";
+      const resultsObtained: WebSearchResultsObtained =
+        citations.length > 0 || (observedSourceCount !== undefined && observedSourceCount > 0)
+          ? true
+          : observedSourceCount === 0
+            ? false
+            : "unknown";
       return {
         execution: executed ? "executed" : completed ? "not-executed" : "unknown",
         executionCount: executed && executionCount === 0 ? 1 : executionCount,
         citations: [...citations],
+        outcome,
+        resultsObtained,
+        ...(observedSourceCount !== undefined ? { sourceCount: observedSourceCount } : {}),
       };
     },
   };
@@ -297,3 +373,92 @@ export function carryWebSearchActivityOnMerge(
 
 /** 出典表示の見出し。保証（確認済み・正しいリンク等）を主張しない文言に固定する。 */
 export const SEARCH_CITATIONS_LABEL = "検索で参照した出典";
+
+/**
+ * 検索観測Dの状態分類（決定的）。入力は保存済みの観測値だけであり、会話本文や
+ * クエリは読まない。表示には使わず、診断・回帰確認のための分類に限定する
+ * （通常UIに出すと「検索していない」等の誤読を招くため。出典表示は従来どおり）。
+ *
+ * 「結果を取得したが応答に利用しなかった」については、決定的に言えるのは
+ * 「結果が取得でき、出典が応答へ付与された／付与されなかった」までである。
+ * モデルが結果の内容を本文で実際に使ったかどうかは意味判断であり、推測の
+ * 範囲にとどまるため、ここでは事実として分類しない（resultUse参照）。
+ */
+export type WebSearchObservationState =
+  | "out-of-scope"
+  | "tool-not-attached"
+  | "attached-unused"
+  | "executed-failed"
+  | "executed-results-obtained-sources-attached"
+  | "executed-results-obtained-no-sources"
+  | "executed-no-results"
+  | "executed-results-unknown"
+  | "unknown";
+
+export interface WebSearchObservation {
+  state: WebSearchObservationState;
+  /**
+   * 結果利用の判定水準。sources-attached / no-sources は決定的に観測できた
+   * 付与の有無であり、本文での意味的な利用有無は inference-only（推測範囲）。
+   */
+  resultUse: "sources-attached" | "no-sources" | "inference-only" | "not-applicable";
+}
+
+export function classifySearchObservation(input: {
+  /** このターンの生成で検索が有効化されていたか（保存済み判定結果）。未設定＝不明。 */
+  webSearchRequested?: boolean;
+  activity?: WebSearchActivity;
+}): WebSearchObservation {
+  const activity = sanitizeWebSearchActivity(input.activity);
+  const scope = activity?.scope;
+  if (scope === "none" || (input.webSearchRequested === false && scope === undefined)) {
+    return { state: "out-of-scope", resultUse: "not-applicable" };
+  }
+  if (!activity) {
+    // 検索可能だったのに観測が無い（旧データ・中断・往復喪失）。未使用とは扱わない。
+    return { state: "unknown", resultUse: "inference-only" };
+  }
+  if (activity.toolAttached === false) {
+    return { state: "tool-not-attached", resultUse: "not-applicable" };
+  }
+  if (activity.execution === "not-executed") {
+    return activity.toolAttached === true
+      ? { state: "attached-unused", resultUse: "not-applicable" }
+      : { state: "unknown", resultUse: "inference-only" };
+  }
+  if (activity.execution === "unknown") {
+    return { state: "unknown", resultUse: "inference-only" };
+  }
+  if (activity.outcome === "failed") {
+    return { state: "executed-failed", resultUse: "not-applicable" };
+  }
+  if (activity.citations.length > 0) {
+    return { state: "executed-results-obtained-sources-attached", resultUse: "sources-attached" };
+  }
+  if (activity.resultsObtained === true) {
+    return { state: "executed-results-obtained-no-sources", resultUse: "no-sources" };
+  }
+  if (activity.resultsObtained === false) {
+    return { state: "executed-no-results", resultUse: "no-sources" };
+  }
+  return { state: "executed-results-unknown", resultUse: "inference-only" };
+}
+
+/**
+ * provider側で観測が得られなかった検索可能ターン（Gemini経路・ツール未付与等）の
+ * 観測値をroute側で合成する。実行有無はunknownのままにし、未使用とは扱わない。
+ */
+export function synthesizeSearchObservation(input: {
+  scope: WebSearchScope;
+  toolAttached: boolean;
+}): WebSearchActivity {
+  return {
+    execution: "unknown",
+    executionCount: 0,
+    citations: [],
+    scope: input.scope,
+    toolAttached: input.toolAttached,
+    outcome: "unknown",
+    resultsObtained: "unknown",
+  };
+}

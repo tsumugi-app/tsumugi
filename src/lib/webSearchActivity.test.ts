@@ -7,6 +7,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   carryWebSearchActivityOnMerge,
+  classifySearchObservation,
+  synthesizeSearchObservation,
   createWebSearchActivityTracker,
   encodeWebSearchActivityEnvelope,
   sanitizeWebSearchActivity,
@@ -253,4 +255,149 @@ test("envelope: 記録ペイロード区切りの部分一致も表示から保�
     streamEnvelopeStart(full, DEBUG_DELIMITER, [recordDelimiter]),
     "記録しました。".length,
   );
+});
+
+// --- 検索観測D（2026-12-14）: 状態分類・成否・結果取得の決定的テスト ---
+
+test("tracker D: web_search_callのstatusとsources件数から成否・結果取得を観測する（URL/クエリは保持しない）", () => {
+  const tracker = createWebSearchActivityTracker();
+  tracker.observe({
+    type: "response.output_item.done",
+    item: {
+      type: "web_search_call",
+      id: "ws_1",
+      status: "completed",
+      action: { type: "search", query: "個人的な検索クエリ", sources: [{ url: "https://example.com/x" }, { url: "https://example.com/y" }] },
+    },
+  });
+  const summary = tracker.summary(true);
+  assert.equal(summary.outcome, "succeeded");
+  assert.equal(summary.resultsObtained, true);
+  assert.equal(summary.sourceCount, 2);
+  assert.ok(!JSON.stringify(summary).includes("個人的な検索クエリ"));
+  assert.ok(!JSON.stringify(summary).includes("example.com/x"), "source URLs are counted, not kept");
+});
+
+test("tracker D: 失敗statusとresponse.failedはfailed、出典なし・sources未観測は結果unknown", () => {
+  const failed = createWebSearchActivityTracker();
+  failed.observe({ type: "response.output_item.done", item: { type: "web_search_call", id: "ws_2", status: "failed" } });
+  assert.equal(failed.summary(false).outcome, "failed");
+
+  const noSources = createWebSearchActivityTracker();
+  noSources.observe({ type: "response.web_search_call.completed" });
+  const summary = noSources.summary(true);
+  assert.equal(summary.outcome, "succeeded");
+  assert.equal(summary.resultsObtained, "unknown", "no citations does not prove no results");
+});
+
+test("classify D: 対象外／未付与／付与済み未使用／失敗／結果と出典の各状態を区別する", () => {
+  assert.equal(classifySearchObservation({ webSearchRequested: false }).state, "out-of-scope");
+  assert.equal(
+    classifySearchObservation({ webSearchRequested: false, activity: synthesizeSearchObservation({ scope: "detector", toolAttached: false }) }).state,
+    "tool-not-attached"
+  );
+  assert.equal(
+    classifySearchObservation({
+      webSearchRequested: true,
+      activity: { execution: "not-executed", executionCount: 0, citations: [], scope: "detector", toolAttached: true },
+    }).state,
+    "attached-unused"
+  );
+  assert.equal(
+    classifySearchObservation({
+      webSearchRequested: true,
+      activity: { execution: "executed", executionCount: 1, citations: [], scope: "continuity", toolAttached: true, outcome: "failed" },
+    }).state,
+    "executed-failed"
+  );
+  const attached = classifySearchObservation({
+    webSearchRequested: true,
+    activity: {
+      execution: "executed",
+      executionCount: 1,
+      citations: [{ url: "https://example.com/a", origin: "provider" }],
+      scope: "detector",
+      toolAttached: true,
+      outcome: "succeeded",
+      resultsObtained: true,
+    },
+  });
+  assert.equal(attached.state, "executed-results-obtained-sources-attached");
+  assert.equal(attached.resultUse, "sources-attached");
+  const obtainedNoSources = classifySearchObservation({
+    webSearchRequested: true,
+    activity: { execution: "executed", executionCount: 1, citations: [], scope: "detector", toolAttached: true, outcome: "succeeded", resultsObtained: true, sourceCount: 3 },
+  });
+  assert.equal(obtainedNoSources.state, "executed-results-obtained-no-sources");
+  // 観測が無い検索可能ターンは未使用と断定しない
+  assert.equal(classifySearchObservation({ webSearchRequested: true }).state, "unknown");
+  assert.equal(
+    classifySearchObservation({ webSearchRequested: true, activity: synthesizeSearchObservation({ scope: "detector", toolAttached: true }) }).state,
+    "unknown"
+  );
+});
+
+test("sanitize D: 列挙・真偽・件数だけを通し、本文・クエリ等の未知キーは落とす", () => {
+  const sanitized = sanitizeWebSearchActivity({
+    execution: "executed",
+    executionCount: 1,
+    citations: [],
+    scope: "detector",
+    toolAttached: true,
+    outcome: "succeeded",
+    resultsObtained: true,
+    sourceCount: 2,
+    query: "個人的な検索クエリ",
+    content: "会話本文",
+    scope2: "detector",
+  });
+  assert.deepEqual(sanitized, {
+    execution: "executed",
+    executionCount: 1,
+    citations: [],
+    scope: "detector",
+    toolAttached: true,
+    outcome: "succeeded",
+    resultsObtained: true,
+    sourceCount: 2,
+  });
+  const invalid = sanitizeWebSearchActivity({
+    execution: "executed",
+    executionCount: 1,
+    citations: [],
+    scope: "bogus",
+    outcome: "maybe",
+    resultsObtained: "yes",
+    sourceCount: -1,
+  });
+  assert.deepEqual(invalid, { execution: "executed", executionCount: 1, citations: [] });
+});
+
+test("文面A: 信頼核の適用範囲（5分類）とおすすめ検索・強い指示の出口限定がrouteに固定されている", async () => {
+  const { readFileSync } = await import("node:fs");
+  const route = readFileSync("src/app/api/chat/route.ts", "utf8");
+  // 個人事実の根拠規則が一般知識・検索確認済み外部情報を抑制しないこと
+  assert.ok(route.includes("この境界が制限するのは、ユーザー本人・登場人物についての事実の根拠だけである"));
+  assert.ok(route.includes("今回Web検索で確認した外部情報（確認できた範囲と出典の確かさの範囲で事実として述べてよい）"));
+  assert.ok(route.includes("個人事実の捏造防止を理由に、一般知識や検索で確認した外部情報の利用まで避けない"));
+  // おすすめ・候補提示が必ず使う列挙に入っていること
+  assert.ok(route.includes("おすすめ・候補提示を求める質問"));
+  // 「確認できなかった」は検索実行後の出口であり、未検索の回避に使えないこと
+  assert.ok(route.includes("検索を行ったうえで確認できない情報は一般知識で補完せず"));
+  assert.ok(route.includes("検索せずに「確認できていない」と述べて回答を回避しないこと"));
+  // tool_choice強制は入れていないこと
+  assert.ok(!route.includes("tool_choice"));
+});
+
+test("tracker D: 進捗イベント後にresponse.failedが来たら成功ではなくfailed（Codex P2回帰）", () => {
+  const tracker = createWebSearchActivityTracker();
+  tracker.observe({ type: "response.web_search_call.in_progress" });
+  tracker.observe({ type: "response.web_search_call.searching" });
+  tracker.observe({ type: "response.failed" });
+  const summary = tracker.summary(false);
+  assert.equal(summary.execution, "executed");
+  assert.equal(summary.outcome, "failed");
+  const progressOnly = createWebSearchActivityTracker();
+  progressOnly.observe({ type: "response.web_search_call.searching" });
+  assert.equal(progressOnly.summary(false).outcome, "unknown", "progress alone is not completion");
 });
