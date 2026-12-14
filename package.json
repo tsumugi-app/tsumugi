@@ -64,6 +64,7 @@
     "test:profile-premise": "tsc -p tsconfig.profile-premise.json && node --test .test-out/lib/profilePremise.test.js",
     "test:will-delivery": "tsc -p tsconfig.will-delivery.json && node --test .test-out/lib/willDelivery.test.js",
     "test:will-foundation": "tsc -p tsconfig.will-foundation.json && node --test .test-out/lib/willFoundation.test.js",
+    "test:will-understanding-gate": "tsc -p tsconfig.will-understanding-gate.json && node --test .test-out/lib/willUnderstandingGate.test.js",
     "test:record-draft": "tsc -p tsconfig.record-draft.json && node --test .test-out/lib/recordDraft.test.js",
     "test:record-stage1-vault": "tsc -p tsconfig.record-stage1-vault.json && node --test .test-out/lib/recordStage1VaultMerge.test.js",
     "test:search-state": "tsc -p tsconfig.search-state.json && node --test .test-out/lib/needsWebSearch.test.js",
