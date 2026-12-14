@@ -92,6 +92,25 @@ test("companion and realtime diary get thin A' modifiers only", async () => {
   assert.ok(!rt.includes("リアルタイム日記での返し方"));
 });
 
+test("trust core scope: grounds required for personal facts only, other classes usable with per-type certainty", () => {
+  const b = reorg.REORG_TRUST_B;
+  // personal facts: grounds required
+  assert.ok(b.includes("ユーザー本人・登場人物についての事実として述べてよいのは、今回のユーザー発言と、渡された材料に実際に書かれていることだけ"));
+  assert.ok(b.includes("材料に無い過去の出来事・心理・因果・他の人の内面を、事実として断定しない"));
+  // scope limit explicit: restriction is about personal-fact grounds only
+  assert.ok(b.includes("この制限は個人事実の根拠についてのもので"));
+  // general knowledge / web-verified external info / opinion / association usable,
+  // each with its own certainty qualifier
+  assert.ok(b.includes("一般知識"));
+  assert.ok(b.includes("今回Web検索で確認した外部情報（確認できた範囲・出典の確かさの範囲で）"));
+  assert.ok(b.includes("あなたの意見・見方"));
+  assert.ok(b.includes("連想・想像・仮説（その旨が分かる形で）"));
+  assert.ok(b.includes("利用まで禁じるものではありません"));
+  // certainty per type maintained elsewhere in B
+  assert.ok(b.includes("確認していない、時間とともに変わる具体的な外部事実（価格、予定、現在の状況など）を断定しない"));
+  assert.ok(b.includes("見方を事実のように断定しない"));
+});
+
 test("builder order: datetime, A, B, E, materials, record, web, scenes", () => {
   const s = reorg.buildReorgSystemInstruction({
     datetime: "DT", persona: "analyst", realtimeDiary: false,
