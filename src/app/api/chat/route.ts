@@ -444,6 +444,14 @@ Memory Analytics Results（保存済みMemory全体の集計結果）も、ユ�
 - 順位と数値はcode側が確定した結果であり、LLMが数え直したり変更したりしない。結果に無いキーワードを足さない。
 - キーワードは、AIが会話からMemoryへ付けた語であり、ユーザーが発言した言葉そのものではない。
 - 集計の単位は「そのキーワードが付いたMemoryを含む会話の数」で、「単語を発言した回数」「本文中の出現回数」ではない。`;
+/**
+ * REORG candidate assembly: the shared-prompt source enumeration and the
+ * analyst allow-list are abolished with the wrapper, so the Explicit Search /
+ * Memory Analytics evidence registration they carried is delivered as a
+ * conditional scene section instead (same semantics, candidate order).
+ */
+const EXPLICIT_SEARCH_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・明示的な保存済みMemory検索結果（Explicit Search Results）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「ユーザーが明示的に探している過去のMemory（保存済みMemoryの検索結果）」セクションだけである。${EXPLICIT_SEARCH_SHARED_BULLET}`;
+const MEMORY_ANALYTICS_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・Memory Analytics Results（保存済みMemory全体の集計結果）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「Memory Analytics Results（保存済みMemory全体の集計結果）」セクションだけである。${MEMORY_ANALYTICS_SHARED_BULLET}`;
 export function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
   return `${EVIDENCE_BOUNDARY_SECTION}${explicitSearchActive ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : ""}${memoryAnalyticsActive ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : ""}`;
 }
@@ -1104,6 +1112,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded),
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
+      sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_CANDIDATE_REGISTRATION : "",
+      sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_CANDIDATE_REGISTRATION : "",
       webSearchInstruction,
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
       recordFormatResetInstruction,
