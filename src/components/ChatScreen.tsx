@@ -12,7 +12,7 @@ import { getJstTodayDateString } from "@/lib/jstDate";
 import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib/timeLabel";
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
-import { SEARCH_CITATIONS_LABEL, searchCitationsForDisplay, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
+import { SEARCH_CITATIONS_LABEL, shouldShowSearchCitationList, splitStreamEnvelopes, streamEnvelopeStart } from "@/lib/webSearchActivity";
 import { recordDraftBodyMatches, renderRecordDraft, splitRecordPayload, withRecordBodyHash, RECORD_PAYLOAD_DELIMITER } from "@/lib/recordDraft";
 import { RecordDraftDetails, RecordProvenanceMissingDetails } from "@/components/RecordDraftDetails";
 import { missingProvenanceNoteForTurn } from "@/lib/recordAltProtection";
@@ -7383,7 +7383,10 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
       </div>
     );
   }
-  const citations = searchCitationsForDisplay(turn.webSearchActivity);
+  // Inline citation links in the reply body already carry the sources, so
+  // the end-of-turn source list is shown only when the body has no citation
+  // link but search citations exist (owner decision 2026-12-15).
+  const citations = shouldShowSearchCitationList(turn.content, turn.webSearchActivity);
   return (
     <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
       <ReplyText content={turn.content} />
