@@ -210,6 +210,10 @@ export function createWebSearchActivityTracker(): WebSearchActivityTracker {
           break;
         case "response.web_search_call.in_progress":
         case "response.web_search_call.searching":
+          // 進捗イベントは実行の証拠だけであり、完了の証拠ではない
+          // （進捗後に失敗した検索を成功と記録しない）。
+          sawSearchProgressEvent = true;
+          break;
         case "response.web_search_call.completed":
           // 進捗イベントだけでは回数を数えない（output_item側で数える）。
           // output_itemが来ない形でも「実行された」ことだけは観測できるようにする。

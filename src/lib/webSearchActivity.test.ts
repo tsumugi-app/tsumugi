@@ -388,3 +388,16 @@ test("文面A: 信頼核の適用範囲（5分類）とおすすめ検索・強�
   // tool_choice強制は入れていないこと
   assert.ok(!route.includes("tool_choice"));
 });
+
+test("tracker D: 進捗イベント後にresponse.failedが来たら成功ではなくfailed（Codex P2回帰）", () => {
+  const tracker = createWebSearchActivityTracker();
+  tracker.observe({ type: "response.web_search_call.in_progress" });
+  tracker.observe({ type: "response.web_search_call.searching" });
+  tracker.observe({ type: "response.failed" });
+  const summary = tracker.summary(false);
+  assert.equal(summary.execution, "executed");
+  assert.equal(summary.outcome, "failed");
+  const progressOnly = createWebSearchActivityTracker();
+  progressOnly.observe({ type: "response.web_search_call.searching" });
+  assert.equal(progressOnly.summary(false).outcome, "unknown", "progress alone is not completion");
+});
