@@ -203,6 +203,36 @@ const namedFakeDatabases = new Map<string, FakeIDBDatabase>();
 export function __resetFakeIdbDatabases(): void {
   namedFakeDatabases.clear();
 }
+
+/**
+ * テスト専用：1端末分のIDB状態（全storeのcommitted内容）を深く複写して捕捉し、
+ * 後で同じDBオブジェクトへ戻す。共有Vault＋IDB 2系統の2端末fixture用
+ * （db.tsの接続キャッシュを壊さず、端末を切り替えて同じコードを走らせる）。
+ * `handles`（FileSystemハンドル）はJSON化できないため対象外（現状維持）。
+ */
+export type FakeIdbDeviceState = Map<string, Map<string, unknown>>;
+export function __captureFakeIdbDeviceState(dbName: string): FakeIdbDeviceState {
+  const fakeDb = getOrCreateNamedFakeDb(dbName);
+  const state: FakeIdbDeviceState = new Map();
+  for (const [name, store] of fakeDb.stores) {
+    if (name === "handles") continue;
+    state.set(name, new Map([...store.committed].map(([k, v]) => [k, JSON.parse(JSON.stringify(v)) as unknown])));
+  }
+  return state;
+}
+export function __applyFakeIdbDeviceState(dbName: string, state: FakeIdbDeviceState): void {
+  const fakeDb = getOrCreateNamedFakeDb(dbName);
+  for (const [name, store] of fakeDb.stores) {
+    if (name === "handles") continue;
+    store.committed.clear();
+    for (const [k, v] of state.get(name) ?? []) {
+      store.committed.set(k, JSON.parse(JSON.stringify(v)) as unknown);
+    }
+  }
+  fakeDb.failOnPutForNextTransaction.clear();
+  fakeDb.failOnPlainPutOnce.clear();
+  fakeDb.failOnNthPlainPut.clear();
+}
 /**
  * テスト専用：`openDB(name, ...)`で開いた（開かれる）データベースへ、次の1回のtransaction
  * だけ、指定store名への`put`を失敗させる予約をする。db.ts側の`getDB()`が返す実際の

@@ -6,7 +6,8 @@
  *   - runSynthesisAfterSession: after a session / conversation ended, a background generation run (at most once a day; never awaited by the UI)
  * Memories and Conversations are only READ here (getAllMemoryObjects / getAllConversations under the Vault read lock).
  */
-import { getAllConversations, getAllMemoryObjects } from "./db";
+import { getAllConversations } from "./db";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import { selectedAiHeaders } from "./selectedAi";
 import { memorySynthesisEnabled } from "./memorySynthesisFlag";
@@ -54,7 +55,8 @@ export function runSynthesisAfterSession(): void {
     return runSynthesisOnce({
     store: synthesisStore,
     readMemories: async () => {
-      const memories = await withVaultWorldRead(() => getAllMemoryObjects());
+      // 利用停止中のメモ由来Memoryは形成材料に入れない（noteMemory.ts）
+      const memories = await withVaultWorldRead(() => loadUsableMemoryPool());
       if (!willRecords.some((r) => r.status === "active")) return memories;
       return memoryPoolDeliveryView(memories, prepareDeliveryWillPlan(willRecords, memories));
     },

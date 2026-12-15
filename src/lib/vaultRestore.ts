@@ -30,6 +30,7 @@ import {
   getAllConversations,
   getAllMemoryObjects,
   getAllSources,
+  sweepRestoredNoteInvalidations,
 } from "./db";
 import { markMemoryConnected } from "./connectState";
 import { scanVaultForRestore, vaultSyncKeyFor } from "./vault";
@@ -140,6 +141,8 @@ export interface VaultRestoreResult {
   connectMarked: number;
   /** Vault切替等で途中中断した場合true（それまでに追加した分は有効）。 */
   interrupted: boolean;
+  /** 復元完了後のinvalidation走査で整理したメモ由来Memory数（単位4-4）。中断時は0。 */
+  sweptNoteMemories: number;
 }
 
 /**
@@ -162,6 +165,7 @@ export async function restoreMissingRecordsFromVault(
     skippedExisting: 0,
     connectMarked: 0,
     interrupted: false,
+    sweptNoteMemories: 0,
   };
 
   for (const conversation of plan.conversationsToAdd) {
@@ -190,6 +194,13 @@ export async function restoreMissingRecordsFromVault(
     if (inserted) result.insertedSources += 1;
     else result.skippedExisting += 1;
   }
+
+  // Unit 4-4: after a complete restore, sweep note-derived Memories that the
+  // restored Source state invalidates (marker-derived / outside the current
+  // set) locally with tombstones. The marker and the new generation restore
+  // as ordinary Sources above; only the invalidated Memories are organized.
+  // An interrupted restore is not swept as if it were complete.
+  if (!isStale?.()) result.sweptNoteMemories = await sweepRestoredNoteInvalidations();
 
   return { plan, result };
 }

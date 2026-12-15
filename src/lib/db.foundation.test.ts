@@ -791,11 +791,13 @@ test("'keep both as they are' is durable: the divergence marker is stored for th
   assert.equal(await dbMod.retryOutboxEntry("memory:dv-1"), "not-found", "an accepted (done) entry is not retried; a new canonical version re-queues it normally");
   await dbMod.deleteMemoryByUser("dv-1", NOW1);
   assert.equal("memory:dv-1" in (await dbMod.getAcceptedDivergences()), false, "the marker is dropped with the record");
-  // a Source orphan can not get a deletion tombstone (no guard exists for Sources): nothing changes
+  // a Source orphan gets a cascade deletion tombstone (unit 4-1): the entry is
+  // tidied and the Source can not come back from the Vault
   await dbMod.putVaultOutboxEntry({ id: "source:ghost", recordType: "source", recordId: "ghost", recordUpdatedAt: T, steps: { markdown: "pending", registry: "pending", history: "pending", index: "pending", ledger: "pending" }, attempt: { count: 0, lastError: null, lastAttemptAt: null }, status: "held", heldReason: "canonical-record-missing", createdAt: T, updatedAt: T } as never);
-  await assert.rejects(() => dbMod.removeOrphanOutboxEntry("source:ghost", { tombstone: true }, NOW1), /tombstone-unsupported/);
-  assert.ok(await dbMod.getVaultOutboxEntry("source:ghost"), "the entry is still there");
-  assert.equal(await dbMod.removeOrphanOutboxEntry("source:ghost", {}, NOW1), "removed", "plain tidy-up without a promise is allowed");
+  assert.equal(await dbMod.removeOrphanOutboxEntry("source:ghost", { tombstone: true }, NOW1), "removed");
+  assert.equal(await dbMod.getVaultOutboxEntry("source:ghost"), undefined);
+  const ghost = await dbMod.getTombstone("source", "ghost");
+  assert.equal(ghost?.cascade, true);
 });
 
 test("every lifecycle mutation re-checks the durable maintenance gate INSIDE its transaction: while a recovery / maintenance is in progress nothing is deleted, retried, accepted or tidied", async () => {
@@ -865,4 +867,821 @@ test("retry that loses a race with 'keep both' does not erase the accepted-diver
   assert.equal(await dbMod.retryOutboxEntry("memory:rr-1", NOW1), "not-found");                // this tab's stale click
   assert.equal((await dbMod.getAcceptedDivergences())["memory:rr-1"], T, "the marker survived");
   assert.equal((await dbMod.getVaultOutboxEntry("memory:rr-1"))!.status, "done");
+});
+
+// ===========================================================================
+// 入り口再編・単位2：Source tombstone（書き込み側の復活防止）と復元保持
+// ===========================================================================
+
+test("source tombstone: every Source writer refuses a deleted Source (no resurrection, no pending projection); lifting it re-enables writes; a corrupt store fails closed", async () => {
+  const setTombstoneStore = async (target: string) => {
+    const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+    await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target }] });
+    return cur;
+  };
+  const noteSource = (id: string, updatedAt: string = T): Source => ({
+    id, sourceType: "note", title: "メモ", content: "メモ本文",
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt,
+  } as Source);
+
+  await dbMod.putSourceWithOutbox(noteSource("tb-src-1"));
+  // 削除本体（単位4）が書く形のtombstoneを直接置く
+  const before = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = before ? JSON.parse(before) : {};
+  map["source:tb-src-1"] = { v: 1, kind: "source", id: "tb-src-1", deletedAt: NOW1, vault: "unverified" };
+  map["source:tb-src-gone"] = { v: 1, kind: "source", id: "tb-src-gone", deletedAt: NOW1, vault: "unverified" };
+  await setTombstoneStore(JSON.stringify(map));
+  assert.equal(await dbMod.isTombstoned("source", "tb-src-1"), true);
+  assert.equal((await dbMod.getTombstone("source", "tb-src-1"))?.kind, "source");
+
+  const newer = "2026-12-01T00:00:00.000Z";
+  await assert.rejects(() => dbMod.putSourceWithOutbox({ ...noteSource("tb-src-1", newer), content: "遅延自動保存" }), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal((await dbMod.getSource("tb-src-1"))?.content, "メモ本文", "canonicalは書き換わらない");
+  await assert.rejects(() => dbMod.saveSource(noteSource("tb-src-1", newer)), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSourceAndMarkSynced(noteSource("tb-src-1", newer), "source:tb-src-1"), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-1", newer)), "tombstoned");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-gone", newer)), "tombstoned");
+  const imp = await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [noteSource("tb-src-gone")] });
+  assert.equal(imp.insertedSources, 0); assert.equal(imp.skippedSources, 1);
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(noteSource("tb-src-gone"), "source:tb-src-gone"), false);
+  assert.equal(await dbMod.getSource("tb-src-gone"), undefined, "Vaultから復活しない");
+  assert.equal(await dbMod.getVaultSyncState("source:tb-src-gone"), undefined, "台帳も書かない");
+  await dbMod.setVaultSyncState("source:tb-src-gone", newer);
+  assert.equal(await dbMod.getVaultSyncState("source:tb-src-gone"), undefined);
+  // outboxへの再投入・再キュー・競合解決の採用も止まる
+  await dbMod.putVaultOutboxEntry({ id: "source:tb-src-gone", recordType: "source", recordId: "tb-src-gone", recordUpdatedAt: T, steps: { markdown: "pending", registry: "pending", history: "pending", index: "pending", ledger: "pending" }, attempt: { count: 0, lastError: null, lastAttemptAt: null }, status: "pending", heldReason: null, createdAt: T, updatedAt: T } as never);
+  assert.equal(await dbMod.getVaultOutboxEntry("source:tb-src-gone"), undefined, "pending projectionを作らない");
+  assert.equal(await dbMod.requeueRecordForVault("source", "tb-src-1", T, NOW1), "tombstoned");
+  await assert.rejects(() => dbMod.adoptVaultVersionWithOutbox("source", noteSource("tb-src-1", newer), T, NOW1), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal((await dbMod.findUnchangedRegistrations("source", [noteSource("tb-src-1")])).has("tb-src-1"), false);
+
+  // tombstoneを外せば通常どおり書ける
+  await dbMod.clearTombstone("source", "tb-src-1");
+  await dbMod.clearTombstone("source", "tb-src-gone");
+  await dbMod.putSourceWithOutbox({ ...noteSource("tb-src-1", newer), content: "再開後の編集" });
+  assert.equal((await dbMod.getSource("tb-src-1"))?.content, "再開後の編集");
+
+  // tombstone store破損時はfail-closed（Source保存も止まる）
+  const savedStore = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  await setTombstoneStore("{not json");
+  assert.equal(await dbMod.isTombstoned("source", "anything"), true);
+  await assert.rejects(() => dbMod.putSourceWithOutbox(noteSource("tb-src-fresh")), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSource(noteSource("tb-src-fresh")), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-fresh")), "tombstoned");
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(noteSource("tb-src-fresh"), "source:tb-src-fresh"), false);
+  assert.equal(await dbMod.getSource("tb-src-fresh"), undefined);
+  await setTombstoneStore(savedStore ?? "{}");
+});
+
+test("restore/import keeps a note Source (Capture state included) and a sourceId Memory as-is", async () => {
+  const noteSource: Source = {
+    id: "restore-note-1", sourceType: "note", title: "見出し", content: "  原文のまま  \n\n",
+    sourceDetail: { format: "note/1", capturedHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", currentMemoryIds: '["restore-mem-1"]' },
+    createdAt: T, updatedAt: T,
+  } as Source;
+  const imp = await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [noteSource] });
+  assert.equal(imp.insertedSources, 1);
+  assert.deepEqual(await dbMod.getSource("restore-note-1"), noteSource);
+
+  const mem = { ...memory("restore-mem-1"), conversationId: undefined, sourceId: "restore-note-1",
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId: "restore-note-1" } } } as unknown as MemoryObject;
+  assert.equal(await dbMod.restoreMemoryObjectIfNotNewer(mem), "written");
+  const stored = await dbMod.getMemoryObject("restore-mem-1");
+  assert.equal(stored?.sourceId, "restore-note-1");
+  assert.equal(stored?.metadata.sourceDetail?.sourceId, "restore-note-1");
+
+  // resync add経路（add*IfAbsentAndMarkSynced）でも同じく保持される
+  const note2 = { ...noteSource, id: "restore-note-2" } as Source;
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(note2, "source:restore-note-2"), true);
+  assert.deepEqual(await dbMod.getSource("restore-note-2"), note2);
+  const mem2 = { ...mem, id: "restore-mem-2", sourceId: "restore-note-2" } as MemoryObject;
+  assert.equal(await dbMod.addMemoryObjectIfAbsentAndMarkSynced(mem2, "memory:restore-mem-2"), true);
+  assert.equal((await dbMod.getMemoryObject("restore-mem-2"))?.sourceId, "restore-note-2");
+});
+
+test("putSourceWithOutboxIfCurrent: a stale editor cannot overwrite a newer save (version checked in the write transaction)", async () => {
+  const note = (content: string, updatedAt: string): Source => ({
+    id: "cas-note-1", sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" }, createdAt: T, updatedAt,
+  } as Source);
+  const v1 = note("最初の本文", T);
+  // 新規（expected=null＝未存在）は書ける
+  await dbMod.putSourceWithOutboxIfCurrent(v1, null);
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "最初の本文");
+  // 同じidの「新規」は既存を上書きしない
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("横取り", NOW1), null), (e: Error) => e.name === "SourceVersionConflictError");
+  // 編集開始時の版と一致していれば書ける
+  const v2 = note("別タブで保存した本文", NOW1);
+  await dbMod.putSourceWithOutboxIfCurrent(v2, v1);
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "別タブで保存した本文");
+  const outboxBefore = await dbMod.getVaultOutboxEntry("source:cas-note-1");
+  // 古い版（v1）から生成した保存は止まり、先行保存もoutboxも書き換わらない
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("古い画面の本文", "2026-12-02T00:00:00.000Z"), v1), (e: Error) => e.name === "SourceVersionConflictError");
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "別タブで保存した本文", "先行保存が残る");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:cas-note-1"))?.recordUpdatedAt, outboxBefore?.recordUpdatedAt, "outboxも進まない");
+  // updatedAtが同じでも本文（Capture状態等）が違えば競合として止まる
+  const sameTimeDifferentDetail = { ...v2, sourceDetail: { format: "note/1", currentMemoryIds: '["m1"]' } } as Source;
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("上書き", "2026-12-03T00:00:00.000Z"), sameTimeDifferentDetail), (e: Error) => e.name === "SourceVersionConflictError");
+  // 削除済み（tombstone）は版一致でも復活しない
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:cas-note-1"] = { v: 1, kind: "source", id: "cas-note-1", deletedAt: NOW1, vault: "unverified" };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("復活", "2026-12-04T00:00:00.000Z"), v2), (e: Error) => e.name === "TombstonedRecordError");
+  await dbMod.clearTombstone("source", "cas-note-1");
+});
+
+// ===========================================================================
+// 入り口再編・単位3：メモCapture結果の着地（commitNoteCaptureResult）
+// ===========================================================================
+
+const noteSourceMod = require(path.join(OUT, "lib/noteSource.js")) as typeof import("./noteSource");
+
+test("commitNoteCaptureResult: Memories + Capture state (positive set) + outbox land in one transaction; double landing and stale body are refused", async () => {
+  const note = (id: string, content: string, updatedAt: string = T): Source => ({
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt,
+  } as Source);
+  const noteMem = (id: string, sourceId: string): MemoryObject => ({
+    ...memory(id), conversationId: undefined, sourceId,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+  } as unknown as MemoryObject);
+
+  const snapshot = note("cap-note-1", "今日は転職を考えた");
+  await dbMod.putSourceWithOutbox(snapshot);
+  const result = await dbMod.commitNoteCaptureResult(snapshot, [noteMem("cap-mem-1", "cap-note-1")], NOW1);
+  assert.equal(result.outcome, "committed");
+  if (result.outcome !== "committed") return;
+  assert.deepEqual(result.memories.map((m) => m.id), ["cap-mem-1"]);
+  const storedSource = await dbMod.getSource("cap-note-1");
+  const state = noteSourceMod.readNoteCaptureState(storedSource!);
+  assert.equal(state?.capturedHash, noteSourceMod.noteContentHash("今日は転職を考えた"));
+  assert.deepEqual(state?.currentMemoryIds, ["cap-mem-1"]);
+  assert.ok(storedSource!.updatedAt > snapshot.updatedAt, "Capture状態はSourceの新しい版");
+  assert.equal((await dbMod.getMemoryObject("cap-mem-1"))?.sourceId, "cap-note-1");
+  assert.ok(await dbMod.getVaultOutboxEntry("memory:cap-mem-1"), "Memoryもprojection対象");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:cap-note-1"))?.recordUpdatedAt, storedSource!.updatedAt);
+
+  // 同一本文への二重着地（別タブ・再試行）は何も書かない
+  const again = await dbMod.commitNoteCaptureResult(storedSource!, [noteMem("cap-mem-dup", "cap-note-1")], NOW1);
+  assert.equal(again.outcome, "already-captured");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-dup"), undefined, "重複Memoryを作らない");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, ["cap-mem-1"]);
+
+  // Capture中に本文が変わっていたら着地させない（旧世代は正の集合の外＝利用停止のまま）
+  const edited = { ...storedSource!, content: "転職するつもりはない", updatedAt: "2026-12-02T00:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(edited);
+  const stale = await dbMod.commitNoteCaptureResult(snapshot, [noteMem("cap-mem-stale", "cap-note-1")], NOW1);
+  assert.equal(stale.outcome, "source-changed");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-stale"), undefined);
+  assert.equal((await dbMod.getSource("cap-note-1"))?.content, "転職するつもりはない");
+
+  // 編集後本文の再Captureは新世代を正の集合にし、旧世代は消さずに集合の外へ（物理削除は単位4）
+  const recaptured = await dbMod.commitNoteCaptureResult(edited, [noteMem("cap-mem-2", "cap-note-1")], "2026-12-03T00:00:00.000Z");
+  assert.equal(recaptured.outcome, "committed");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, ["cap-mem-2"]);
+  assert.ok(await dbMod.getMemoryObject("cap-mem-1"), "旧世代は保持される（利用停止のみ）");
+
+  // 正常0件のCaptureも着地し、現行集合は空になる
+  const edited2 = { ...(await dbMod.getSource("cap-note-1"))!, content: "特に何もない日", updatedAt: "2026-12-04T00:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(edited2);
+  const empty = await dbMod.commitNoteCaptureResult(edited2, [], "2026-12-05T00:00:00.000Z");
+  assert.equal(empty.outcome, "committed");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, []);
+});
+
+test("commitNoteCaptureResult: missing / non-note Source is skipped; lineage violations and tombstones refuse the whole landing", async () => {
+  const note = (id: string, content: string): Source => ({
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt: T,
+  } as Source);
+  const noteMem = (id: string, sourceId: string): MemoryObject => ({
+    ...memory(id), conversationId: undefined, sourceId,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+  } as unknown as MemoryObject);
+
+  // 存在しないSource
+  assert.equal((await dbMod.commitNoteCaptureResult(note("cap-gone", "本文"), [noteMem("cap-mem-gone", "cap-gone")], NOW1)).outcome, "source-missing");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-gone"), undefined);
+
+  // インポートSource（メモ識別の両一致なし）は対象外
+  const imported = { id: "cap-imported", sourceType: "document", title: "資料", content: "資料本文", createdAt: T, updatedAt: T } as Source;
+  await dbMod.putSourceWithOutbox(imported);
+  assert.equal((await dbMod.commitNoteCaptureResult(imported, [noteMem("cap-mem-imp", "cap-imported")], NOW1)).outcome, "source-missing");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-imp"), undefined);
+  const halfNote = { ...note("cap-half", "本文"), sourceDetail: { currentMemoryIds: "[]" } } as Source;
+  await dbMod.putSourceWithOutbox(halfNote);
+  assert.equal((await dbMod.commitNoteCaptureResult(halfNote, [noteMem("cap-mem-half", "cap-half")], NOW1)).outcome, "source-missing");
+
+  // lineage違反（別Source由来・会話由来・明示識別なし）は全体を拒否し、状態も進めない
+  const target = note("cap-note-2", "対象の本文");
+  await dbMod.putSourceWithOutbox(target);
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [noteMem("cap-mem-x", "other-note")], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [{ ...noteMem("cap-mem-y", "cap-note-2"), conversationId: "c1" } as MemoryObject], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [{ ...noteMem("cap-mem-z", "cap-note-2"), metadata: { ...meta } } as unknown as MemoryObject], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  assert.equal(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-2"))!)?.capturedHash, undefined, "拒否時はCapture状態が進まない");
+
+  // 削除済み（tombstone）メモへの着地は復活させない
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:cap-note-2"] = { v: 1, kind: "source", id: "cap-note-2", deletedAt: NOW1, vault: "unverified" };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [noteMem("cap-mem-tb", "cap-note-2")], NOW1), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-tb"), undefined);
+  await dbMod.clearTombstone("source", "cap-note-2");
+});
+
+// ===========================================================================
+// 入り口再編・単位4-1：削除マーカー例外・書き戻し遮断・保留ゲート・overlay
+// ===========================================================================
+
+const u4Note = (id: string, content: string, updatedAt: string = T): Source => ({
+  id, sourceType: "note", title: "メモ", content,
+  sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+  createdAt: T, updatedAt,
+} as Source);
+const u4Mem = (id: string, sourceId: string, updatedAt: string = T): MemoryObject => ({
+  ...memory(id, updatedAt), conversationId: undefined, sourceId,
+  metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+} as unknown as MemoryObject);
+async function u4SetTombstones(mutate: (map: Record<string, unknown>) => void): Promise<void> {
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  mutate(map);
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+}
+const U4_T2 = "2026-12-16T01:00:00.000Z";
+const U4_T3 = "2026-12-16T02:00:00.000Z";
+
+test("unit4-1 marker exception: body writes refuse under tombstone on every Source path; the strict marker writes; a body never overwrites a marker canonical", async () => {
+  const body = u4Note("u4-note-1", "消える本文");
+  await dbMod.putSourceWithOutbox(body);
+  await u4SetTombstones((map) => {
+    map["source:u4-note-1"] = { v: 1, kind: "source", id: "u4-note-1", deletedAt: U4_T2, vault: "unverified", cascade: true, sourceType: "note" };
+    map["source:u4-note-gone"] = { v: 1, kind: "source", id: "u4-note-gone", deletedAt: U4_T2, vault: "unverified", cascade: true, sourceType: "note" };
+  });
+  const newerBody = { ...body, content: "遅延保存", updatedAt: U4_T2 } as Source;
+  // 非マーカー版は全経路で拒否
+  await assert.rejects(() => dbMod.putSourceWithOutbox(newerBody), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(newerBody, body), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSource(newerBody), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSourceAndMarkSynced(newerBody, "source:u4-note-1"), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(newerBody), "tombstoned");
+  assert.equal((await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [u4Note("u4-note-gone", "復活")] })).insertedSources, 0);
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(u4Note("u4-note-gone", "復活"), "source:u4-note-gone"), false);
+  await assert.rejects(() => dbMod.adoptVaultVersionWithOutbox("source", newerBody, T, U4_T2), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.requeueRecordForVault("source", "u4-note-1", T, U4_T2), "tombstoned");
+  await dbMod.putVaultOutboxEntry({ id: "source:u4-note-gone", recordType: "source", recordId: "u4-note-gone", recordUpdatedAt: T, steps: { markdown: "pending", registry: "pending", history: "pending", index: "pending", ledger: "pending" }, attempt: { count: 0, lastError: null, lastAttemptAt: null }, status: "pending", heldReason: null, createdAt: T, updatedAt: T } as never);
+  assert.equal(await dbMod.getVaultOutboxEntry("source:u4-note-gone"), undefined, "pending projectionを作らない");
+  assert.equal((await dbMod.findUnchangedRegistrations("source", [body])).has("u4-note-1"), false);
+  assert.equal((await dbMod.getSource("u4-note-1"))?.content, "消える本文", "canonicalは書き換わらない");
+
+  // 厳密マーカーは tombstone の下でも書ける（投影・取り込み・台帳・再キュー）
+  const marker = noteSourceMod.makeNoteDeletionMarker(body, U4_T2);
+  const entry = await dbMod.putSourceWithOutbox(marker, U4_T2);
+  assert.equal(entry.status, "pending", "マーカーはheldにせず投影対象");
+  assert.equal(noteSourceMod.isNoteDeletionMarker((await dbMod.getSource("u4-note-1"))!), true);
+  await dbMod.setVaultSyncState("source:u4-note-1", marker.updatedAt);
+  assert.equal(await dbMod.getVaultSyncState("source:u4-note-1"), marker.updatedAt, "マーカーの台帳は書ける");
+  assert.equal(await dbMod.requeueRecordForVault("source", "u4-note-1", marker.updatedAt, U4_T3), "already-pending");
+  const goneMarker = noteSourceMod.makeNoteDeletionMarker(u4Note("u4-note-gone", "本文"), U4_T2);
+  assert.equal((await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [goneMarker] })).insertedSources, 1, "マーカー取り込みは伝播");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSourceMod.makeNoteDeletionMarker(u4Note("u4-note-gone", "本文"), U4_T3)), "written");
+
+  // マーカーcanonicalを非マーカー版で上書きできない（編集・Capture着地含む）
+  const resurrect = { ...body, content: "復活させたい", updatedAt: U4_T3 } as Source;
+  await assert.rejects(() => dbMod.putSourceWithOutbox(resurrect), (e: Error) => e.name === "SourceMarkerOverwriteError");
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(resurrect, marker), (e: Error) => e.name === "SourceMarkerOverwriteError");
+  await assert.rejects(() => dbMod.saveSource(resurrect), (e: Error) => e.name === "SourceMarkerOverwriteError");
+  await assert.rejects(() => dbMod.saveSourceAndMarkSynced(resurrect, "source:u4-note-1"), (e: Error) => e.name === "SourceMarkerOverwriteError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(resurrect), "tombstoned");
+  await assert.rejects(() => dbMod.adoptVaultVersionWithOutbox("source", resurrect, marker.updatedAt, U4_T3), (e: Error) => e.name === "SourceMarkerOverwriteError");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(marker, [u4Mem("u4-mem-marker", "u4-note-1")], U4_T3), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(noteSourceMod.isNoteDeletionMarker((await dbMod.getSource("u4-note-1"))!), true, "マーカーのまま");
+
+  // tombstone store破損時はマーカー例外も開かない（fail-closed）
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: "{broken" }] });
+  assert.equal(await dbMod.getSourceTombstoneState("u4-note-1"), "corrupt");
+  await assert.rejects(() => dbMod.putSourceWithOutbox(noteSourceMod.makeNoteDeletionMarker(body, U4_T3)), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSource(marker), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(marker), "tombstoned");
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: "{broken", target: cur ?? "{}" }] });
+  await u4SetTombstones((map) => { delete map["source:u4-note-1"]; delete map["source:u4-note-gone"]; });
+});
+
+test("unit4-1 write-back gate: unconfirmed held, confirm resumes, invalidate re-holds, suspended never resumes by confirmation", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u4-gate-1", "本文"), {
+    capturedHash: noteSourceMod.noteContentHash("本文"), currentMemoryIds: ["u4-gm-1"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  const entry = await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-gm-1", "u4-gate-1"), "memory", U4_T2);
+  assert.equal(entry.status, "held");
+  assert.equal(entry.heldReason, "note-source-unconfirmed", "確認前は保留（canonical保存は止めない）");
+  assert.ok(await dbMod.getMemoryObject("u4-gm-1"));
+  assert.equal((await dbMod.listOutboxNeedingAttention()).some((e) => e.recordId === "u4-gm-1"), false, "注意喚起に出さない");
+  assert.equal(await dbMod.retryOutboxEntry("memory:u4-gm-1", U4_T2), "held");
+  assert.equal(await dbMod.requeueRecordForVault("memory", "u4-gm-1", T, U4_T2), "held");
+  assert.equal(await dbMod.acceptOutboxDivergence("memory:u4-gm-1", await ev("memory:u4-gm-1"), U4_T2), "changed", "accepted divergenceで閉じない");
+  // 別epochの確認は無視される
+  const gate = await dbMod.readNoteInvalidationSnapshot();
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-1"], { vaultId: gate.vaultId, epoch: gate.epoch + 99 }, U4_T2);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-gm-1"))?.status, "held");
+  // 確認で自動再開
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-1"], { vaultId: gate.vaultId, epoch: gate.epoch }, U4_T2);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-gm-1"))?.status, "pending");
+  // セッション途中の無効化で保留へ戻る
+  await dbMod.invalidateNoteSourcesConfirmed(["u4-gate-1"], U4_T3);
+  const reheld = await dbMod.getVaultOutboxEntry("memory:u4-gm-1");
+  assert.equal(reheld?.status, "held");
+  assert.equal(reheld?.heldReason, "note-source-unconfirmed");
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-1"], undefined, U4_T3);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-gm-1"))?.status, "pending");
+  // 編集で利用停止になったら、確認済みでも書き戻せない
+  await dbMod.putSourceWithOutbox({ ...captured, content: "編集後", updatedAt: U4_T3 } as Source, U4_T3);
+  const suspended = await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-gm-1", "u4-gate-1", U4_T3), "memory", U4_T3);
+  assert.equal(suspended.status, "held");
+  assert.equal(suspended.heldReason, "note-memory-suspended");
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-1"], undefined, U4_T3);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-gm-1"))?.status, "held", "利用停止は確認で解除しない");
+  // 通常Memory（会話由来）は止めない
+  const normal = await dbMod.putMemoryObjectWithOutbox(memory("u4-normal-1"), "memory", U4_T3);
+  assert.equal(normal.status, "pending");
+  await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T03:00:00.000Z" } as Source, U4_T3);
+});
+
+test("unit4-1 overlay: record subtracts and holds, release conditions, persistence, bootstrap re-registration", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u4-ov-1", "本文"), {
+    capturedHash: noteSourceMod.noteContentHash("本文"), currentMemoryIds: ["u4-om-1"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.markNoteSourcesConfirmed(["u4-ov-1"], undefined, U4_T2);
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-om-1", "u4-ov-1"), "memory", U4_T2)).status, "pending");
+  // 世代交代overlay（新世代は別集合）：旧世代は減算され保留
+  assert.equal(await dbMod.recordNoteOverlay("u4-ov-1", {
+    kind: "superseded", vaultUpdatedAt: U4_T2, currentMemoryIds: ["u4-om-new"],
+    capturedHash: noteSourceMod.noteContentHash("新しい本文"),
+  }, U4_T2), true);
+  const e = await dbMod.getVaultOutboxEntry("memory:u4-om-1");
+  assert.equal(e?.status, "held");
+  assert.equal(e?.heldReason, "note-memory-suspended");
+  // 再起動維持（settingsから読み直せる）＋同一Vault再接続では保持
+  const snap = await dbMod.readNoteInvalidationSnapshot();
+  assert.equal(snap.overlay?.entries["u4-ov-1"]?.kind, "superseded");
+  // Capture着地だけ（集合不一致）では解除しない
+  assert.equal(await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "body-reflected", localCurrentMemoryIds: ["u4-om-1"] }, U4_T3), false);
+  // 本文反映で集合一致なら解除し、保留が再開する
+  assert.equal(await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "body-reflected", localCurrentMemoryIds: ["u4-om-new"] }, U4_T3), true);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-om-1"))?.status, "pending", "解除後は現行集合で有効");
+  // 削除overlay：再編集・Capture着地相当では解除せず、マーカー適用でのみ解除
+  assert.equal(await dbMod.recordNoteOverlay("u4-ov-1", { kind: "deleted", deletedAt: U4_T3, vaultUpdatedAt: U4_T3 }, U4_T3), true);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-om-1"))?.heldReason, "note-memory-suspended");
+  assert.equal(await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "body-reflected", localCurrentMemoryIds: ["u4-om-1"] }, U4_T3), false);
+  assert.equal(await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "reedit-capture-projected", localCapturedHash: noteSourceMod.noteContentHash("再編集"), projectionProof: true }, U4_T3), false);
+  assert.equal(await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "marker-applied" }, U4_T3), true);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-om-1"))?.status, "pending");
+  // bootstrap再登録：done同一版はheld化しない。held（note理由）で有効に戻ったものは再登録でpendingへ
+  const doneEntry = { ...(await dbMod.getVaultOutboxEntry("memory:u4-om-1"))!, status: "done" as const, heldReason: null };
+  await dbMod.putVaultOutboxEntry(doneEntry as never);
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-om-1", "u4-ov-1"), "memory", U4_T3, true)).status, "done", "done同一版はそのまま");
+  await dbMod.recordNoteOverlay("u4-ov-1", { kind: "deleted", deletedAt: U4_T3, vaultUpdatedAt: U4_T3 }, U4_T3);
+  const heldEntry = { ...(await dbMod.getVaultOutboxEntry("memory:u4-om-1"))!, status: "held" as const, heldReason: "note-memory-suspended" };
+  await dbMod.putVaultOutboxEntry(heldEntry as never);
+  assert.equal((await dbMod.findUnchangedRegistrations("memory", [u4Mem("u4-om-1", "u4-ov-1")])).has("u4-om-1"), false, "note-heldは再登録対象");
+  await dbMod.releaseNoteOverlay("u4-ov-1", { kind: "conflict-accept-delete" }, U4_T3);
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-om-1", "u4-ov-1"), "memory", U4_T3, true)).status, "pending");
+  await dbMod.clearNoteInvalidationState();
+});
+
+test("unit4-1 tombstone fields and parent guard: Memory tombstone carries sourceId/sourceType; Source cascade is never lifted", async () => {
+  await dbMod.putMemoryObject(u4Mem("u4-tm-1", "u4-ov-1"));
+  await dbMod.deleteMemoryByUser("u4-tm-1", U4_T2);
+  const t = await dbMod.getTombstone("memory", "u4-tm-1");
+  assert.equal(t?.sourceId, "u4-ov-1");
+  assert.equal(t?.sourceType, "note");
+  await u4SetTombstones((map) => {
+    map["source:u4-ov-1"] = { v: 1, kind: "source", id: "u4-ov-1", deletedAt: U4_T2, vault: "absent", cascade: true, sourceType: "note" };
+  });
+  const child = (await dbMod.getTombstone("memory", "u4-tm-1"))!;
+  const parent = (await dbMod.getTombstone("source", "u4-ov-1"))!;
+  assert.equal(await dbMod.clearTombstoneForRestoreIfUnchanged(child), "parent-guard", "子は単独で戻せない");
+  assert.equal(await dbMod.clearTombstoneForRestoreIfUnchanged(parent), "parent-guard", "Source cascade自体も戻せない");
+  assert.equal(await dbMod.clearTombstoneIfUnchanged(parent), false, "purge経路でも消えない");
+  assert.equal(await dbMod.clearTombstoneIfUnchanged(child), false);
+  await dbMod.clearTombstone("source", "u4-ov-1");
+  assert.ok(await dbMod.getTombstone("source", "u4-ov-1"), "plain clearでも消えない");
+  // cascade判定は metadata 複写だけの形でも効く
+  assert.equal(await dbMod.isMemoryBlockedByTombstone({
+    id: "u4-tm-2", metadata: { sourceDetail: { sourceId: "u4-ov-1" } },
+  } as never), true);
+  await u4SetTombstones((map) => { delete map["source:u4-ov-1"]; delete map["memory:u4-tm-1"]; });
+});
+
+test("unit4-1 epoch binding and switch clearing: epoch advance invalidates confirmation but keeps overlay; clearMemoryData clears both", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u4-ep-1", "本文"), {
+    capturedHash: noteSourceMod.noteContentHash("本文"), currentMemoryIds: ["u4-em-1"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.markNoteSourcesConfirmed(["u4-ep-1"], undefined, U4_T2);
+  await dbMod.recordNoteOverlay("u4-ep-1", {
+    kind: "superseded", vaultUpdatedAt: U4_T2, currentMemoryIds: ["u4-em-1"],
+    capturedHash: noteSourceMod.noteContentHash("本文"),
+  }, U4_T2);
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-em-1", "u4-ep-1"), "memory", U4_T2)).status, "pending");
+  const epoch = await dbMod.getActiveVaultEpoch();
+  await dbMod.bumpActiveVaultEpoch(epoch);
+  const snap = await dbMod.readNoteInvalidationSnapshot();
+  assert.equal(snap.overlay?.entries["u4-ep-1"]?.kind, "superseded", "同一Vaultではoverlay保持");
+  const held = await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-em-1", "u4-ep-1", U4_T3), "memory", U4_T3);
+  assert.equal(held.heldReason, "note-source-unconfirmed", "epoch進行で確認済みは無効");
+  // 保存先切替commit（clearMemoryData）で overlay・確認済みとも消える
+  await dbMod.clearMemoryData();
+  const after = await dbMod.readNoteInvalidationSnapshot();
+  assert.deepEqual(after.overlay?.entries, {});
+  assert.deepEqual(after.confirmed?.sourceIds, []);
+});
+
+// ===========================================================================
+// 入り口再編・単位4-2：メモ削除のローカル確定（deleteNoteByUser）
+// ===========================================================================
+
+test("unit4-2 deleteNoteByUser: all generations deleted, marker + tombstones in one tx, other records and will untouched", async () => {
+  const note = noteSourceMod.withNoteCaptureState(u4Note("u42-note-1", "秘密の本文タイトル"), {
+    capturedHash: noteSourceMod.noteContentHash("秘密の本文タイトル"), currentMemoryIds: ["u42-cur"],
+  });
+  await dbMod.putSourceWithOutbox(note);
+  const other = u4Note("u42-note-2", "残るメモ");
+  await dbMod.putSourceWithOutbox(other);
+  // 現行世代・旧世代・未知世代・metadata複写のみの形
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u42-cur", "u42-note-1"));
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u42-old", "u42-note-1"));
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u42-unknown", "u42-note-1"));
+  const copyOnly = {
+    ...memory("u42-copy"), conversationId: undefined, sourceId: undefined,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId: "u42-note-1" } },
+  } as unknown as MemoryObject;
+  await dbMod.putMemoryObjectWithOutbox(copyOnly);
+  // 他記録由来（会話・他メモ）とLink他端
+  const convMem = { ...memory("u42-conv"), links: [{ sourceId: "u42-conv", targetId: "u42-cur", type: "related", strength: 0.5, reason: "r", createdAt: T }] } as unknown as MemoryObject;
+  await dbMod.putMemoryObjectWithOutbox(convMem);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u42-other-mem", "u42-note-2"));
+  // Capture試行記録・worklist・意思記録（settings）
+  await dbMod.saveNoteCaptureAttemptsRaw(JSON.stringify({ "u42-note-1": { hash: "h", at: T }, "u42-note-2": { hash: "h2", at: T } }));
+  const willKey = "profileWill:v1:test";
+  const setSetting = async (key: string, value: string) => {
+    const cur = (await dbMod.readMemoryRepairSettings([key]))[key] ?? null;
+    await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key, expectCurrent: cur, target: value }] });
+  };
+  await setSetting(dbMod.NOTE_CLEANUP_WORKLIST_KEY, JSON.stringify([
+    { sourceId: "u42-note-1", capturedHash: "h", supersededIds: ["u42-old"], landedAt: T },
+    { sourceId: "u42-note-2", capturedHash: "h2", supersededIds: [], landedAt: T },
+  ]));
+  await setSetting(willKey, JSON.stringify([{ id: "will-1", text: "意思" }]));
+
+  const result = await dbMod.deleteNoteByUser(
+    { id: "u42-note-1", updatedAt: note.updatedAt, contentHash: noteSourceMod.noteContentHash(note.content) }, U4_T2);
+  assert.equal(result.status, "deleted");
+  assert.equal(result.status === "deleted" && result.memoriesDeleted, 4);
+  for (const id of ["u42-cur", "u42-old", "u42-unknown", "u42-copy"]) {
+    assert.equal(await dbMod.getMemoryObject(id), undefined, `${id} deleted`);
+    const tomb = await dbMod.getTombstone("memory", id);
+    assert.equal(tomb?.sourceId, "u42-note-1", `${id} tombstone sourceId`);
+    assert.equal(tomb?.sourceType, "note", `${id} tombstone sourceType`);
+  }
+  const marker = await dbMod.getSource("u42-note-1");
+  assert.ok(marker && noteSourceMod.isNoteDeletionMarker(marker), "canonical is the marker");
+  assert.equal(marker!.content, "");
+  assert.equal(marker!.title, "削除済み");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:u42-note-1"))?.recordUpdatedAt, marker!.updatedAt, "marker queued for projection");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:u42-note-1"))?.status, "pending");
+  const sourceTomb = await dbMod.getTombstone("source", "u42-note-1");
+  assert.equal(sourceTomb?.cascade, true);
+  assert.equal(sourceTomb?.sourceType, "note");
+  assert.equal(sourceTomb?.markerCreatedAt, marker!.createdAt);
+  assert.equal(sourceTomb?.markerUpdatedAt, marker!.updatedAt);
+  assert.equal(sourceTomb?.deletedSourceUpdatedAt, note.updatedAt);
+  // 他記録・他メモ・意思は無傷、Link他端は掃除される
+  assert.equal((await dbMod.getSource("u42-note-2"))?.content, "残るメモ");
+  assert.ok(await dbMod.getMemoryObject("u42-other-mem"));
+  const convAfter = await dbMod.getMemoryObject("u42-conv");
+  assert.ok(convAfter, "conversation memory kept");
+  assert.deepEqual(convAfter!.links, [], "link to deleted memory removed");
+  assert.equal((await dbMod.readMemoryRepairSettings([willKey]))[willKey], JSON.stringify([{ id: "will-1", text: "意思" }]), "will untouched");
+  const attempts = JSON.parse((await dbMod.loadNoteCaptureAttemptsRaw())!);
+  assert.deepEqual(Object.keys(attempts), ["u42-note-2"], "capture attempt of the deleted note removed only");
+  const worklist = JSON.parse((await dbMod.readMemoryRepairSettings([dbMod.NOTE_CLEANUP_WORKLIST_KEY]))[dbMod.NOTE_CLEANUP_WORKLIST_KEY]!);
+  assert.deepEqual(worklist.map((e: { sourceId: string }) => e.sourceId), ["u42-note-2"], "worklist entry of the deleted note removed only");
+  // Capture実行中の着地はtombstoneで止まる（単位3の着地tx）
+  await assert.rejects(
+    () => dbMod.commitNoteCaptureResult(note, [u4Mem("u42-late", "u42-note-1")], U4_T3),
+    (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.getMemoryObject("u42-late"), undefined);
+  // 再削除は not-found（マーカーは対象でない）
+  assert.equal((await dbMod.deleteNoteByUser(
+    { id: "u42-note-1", updatedAt: marker!.updatedAt, contentHash: noteSourceMod.noteContentHash("") }, U4_T3)).status, "not-found");
+});
+
+test("unit4-2 deleteNoteByUser: version mismatch writes nothing; tx failure rolls back everything", async () => {
+  const note = u4Note("u42-note-3", "版の本文");
+  await dbMod.putSourceWithOutbox(note);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u42-m3", "u42-note-3"));
+  // 別タブ編集（updatedAt進行）・本文だけ変化の両方で中止
+  assert.equal((await dbMod.deleteNoteByUser(
+    { id: "u42-note-3", updatedAt: U4_T2, contentHash: noteSourceMod.noteContentHash("版の本文") }, U4_T3)).status, "version-changed");
+  assert.equal((await dbMod.deleteNoteByUser(
+    { id: "u42-note-3", updatedAt: note.updatedAt, contentHash: noteSourceMod.noteContentHash("別の本文") }, U4_T3)).status, "version-changed");
+  assert.equal((await dbMod.getSource("u42-note-3"))?.content, "版の本文", "nothing written");
+  assert.ok(await dbMod.getMemoryObject("u42-m3"));
+  assert.equal(await dbMod.getTombstone("source", "u42-note-3"), undefined);
+  // tx途中の書き込み失敗では全て巻き戻る（原子性）
+  fakeIdbMod.__failNextPutOn("tsumugi", "sources");
+  await assert.rejects(dbMod.deleteNoteByUser(
+    { id: "u42-note-3", updatedAt: note.updatedAt, contentHash: noteSourceMod.noteContentHash("版の本文") }, U4_T3));
+  assert.equal((await dbMod.getSource("u42-note-3"))?.content, "版の本文", "marker not left behind");
+  assert.ok(await dbMod.getMemoryObject("u42-m3"), "memory not left deleted");
+  assert.equal(await dbMod.getTombstone("source", "u42-note-3"), undefined, "tombstone not left behind");
+  assert.equal(await dbMod.getTombstone("memory", "u42-m3"), undefined);
+});
+
+// ===========================================================================
+// 入り口再編・単位4-3：旧世代掃除 worklist 記録とローカル確定
+// ===========================================================================
+
+async function u43SetWorklistRaw(value: string): Promise<void> {
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.NOTE_CLEANUP_WORKLIST_KEY]))[dbMod.NOTE_CLEANUP_WORKLIST_KEY] ?? null;
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.NOTE_CLEANUP_WORKLIST_KEY, expectCurrent: cur, target: value }] });
+}
+
+test("unit4-3 worklist: Capture landing records the superseded generation (normal and zero-Memory); non-landing adds nothing", async () => {
+  await u43SetWorklistRaw("[]");
+  const v1 = u4Note("u43-note-1", "最初の本文");
+  await dbMod.putSourceWithOutbox(v1);
+  await dbMod.commitNoteCaptureResult(v1, [u4Mem("u43-m1", "u43-note-1"), u4Mem("u43-m2", "u43-note-1")], U4_T2);
+  assert.deepEqual(await dbMod.loadNoteCleanupWorklist(), [], "first Capture supersedes nothing");
+
+  // 編集→再Capture：旧世代が worklist へ（新世代 ID は含まない）
+  const edited = { ...(await dbMod.getSource("u43-note-1"))!, content: "書き換えた本文", updatedAt: U4_T3 } as Source;
+  await dbMod.putSourceWithOutbox(edited);
+  // 着地しない Capture（本文変化・二重着地・lineage違反）では増えない
+  assert.equal((await dbMod.commitNoteCaptureResult(v1, [u4Mem("u43-stale", "u43-note-1")], U4_T3)).outcome, "source-changed");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(edited, [u4Mem("u43-x", "other-note")], U4_T3),
+    (e: Error) => e.name === "MemoryLineageViolationError");
+  assert.deepEqual(await dbMod.loadNoteCleanupWorklist(), [], "failed / non-landing Capture records nothing");
+
+  await dbMod.commitNoteCaptureResult(edited, [u4Mem("u43-m3", "u43-note-1")], "2026-12-16T03:00:00.000Z");
+  const worklist = await dbMod.loadNoteCleanupWorklist();
+  assert.equal(worklist?.length, 1);
+  assert.equal(worklist![0].sourceId, "u43-note-1");
+  assert.equal(worklist![0].capturedHash, noteSourceMod.noteContentHash("書き換えた本文"));
+  assert.deepEqual(worklist![0].supersededIds, ["u43-m1", "u43-m2"]);
+  assert.ok(await dbMod.getMemoryObject("u43-m1"), "landing itself does not physically delete the old generation");
+
+  // 正常0件 Capture でも旧世代は記録される
+  const edited2 = { ...(await dbMod.getSource("u43-note-1"))!, content: "特に何もない", updatedAt: "2026-12-16T04:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(edited2);
+  await dbMod.commitNoteCaptureResult(edited2, [], "2026-12-16T05:00:00.000Z");
+  const after = await dbMod.loadNoteCleanupWorklist();
+  assert.equal(after?.length, 2);
+  assert.deepEqual(after![1].supersededIds, ["u43-m3"], "zero-Memory landing supersedes the previous generation");
+  // 二重着地では増えない
+  assert.equal((await dbMod.commitNoteCaptureResult(await dbMod.getSource("u43-note-1") as Source, [], "2026-12-16T06:00:00.000Z")).outcome, "already-captured");
+  assert.equal((await dbMod.loadNoteCleanupWorklist())?.length, 2);
+});
+
+test("unit4-3 local cleanup tx: rechecks the current set, deletes only the superseded generation, stamps cleanup tombstones", async () => {
+  await u43SetWorklistRaw("[]");
+  const note = noteSourceMod.withNoteCaptureState(u4Note("u43-note-2", "現在の本文"), {
+    capturedHash: noteSourceMod.noteContentHash("現在の本文"), currentMemoryIds: ["u43-cur"],
+  });
+  await dbMod.putSourceWithOutbox(note);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u43-cur", "u43-note-2"));
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u43-old1", "u43-note-2"));
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u43-old2", "u43-note-2"));
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u43-unknown", "u43-note-2"));
+  const entry = {
+    sourceId: "u43-note-2", capturedHash: noteSourceMod.noteContentHash("現在の本文"),
+    supersededIds: ["u43-old1", "u43-old2", "u43-cur"], landedAt: U4_T2,
+  };
+  await u43SetWorklistRaw(JSON.stringify([entry]));
+  const result = await dbMod.deleteSupersededNoteMemories(entry, U4_T3);
+  assert.equal(result.status, "deleted");
+  if (result.status !== "deleted") return;
+  assert.equal(result.ownerId, "u43-old1");
+  assert.deepEqual(result.droppedIds, ["u43-cur"], "an id back in the current set is never deleted");
+  assert.equal(await dbMod.getMemoryObject("u43-old1"), undefined);
+  assert.equal(await dbMod.getMemoryObject("u43-old2"), undefined);
+  assert.ok(await dbMod.getMemoryObject("u43-cur"), "current generation kept");
+  assert.ok(await dbMod.getMemoryObject("u43-unknown"), "unknown generation is not a cleanup target");
+  const owner = await dbMod.getTombstone("memory", "u43-old1");
+  assert.equal(owner?.noteCleanup, true);
+  assert.equal(owner?.cleanupSourceId, "u43-note-2");
+  assert.deepEqual(owner?.cleanupIds, ["u43-old1", "u43-old2"], "one generation = one plan");
+  const child = await dbMod.getTombstone("memory", "u43-old2");
+  assert.equal(child?.noteCleanup, true);
+  assert.equal(child?.physicalDeletionParent, "u43-old1");
+  assert.equal(child?.cleanupIds, undefined);
+  // worklist は Vault 計画完了まで残り、対象集合へ揃えられる
+  assert.deepEqual((await dbMod.loadNoteCleanupWorklist())![0].supersededIds, ["u43-old1", "u43-old2"]);
+  // 掃除 tombstone は戻せない
+  assert.equal(await dbMod.clearTombstoneForRestoreIfUnchanged(owner!), "parent-guard");
+  await dbMod.clearTombstone("memory", "u43-old1");
+  assert.ok(await dbMod.getTombstone("memory", "u43-old1"), "cleanup tombstone is never lifted");
+});
+
+test("unit4-3 local cleanup tx: held while uncaptured / marker; conflict resolution back to the old body revalidates the old Memory", async () => {
+  await u43SetWorklistRaw("[]");
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u43-note-3", "旧本文"), {
+    capturedHash: noteSourceMod.noteContentHash("旧本文"), currentMemoryIds: ["u43-restore-mem"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u43-restore-mem", "u43-note-3"));
+  // 編集して再Capture（新世代）→ worklist に旧世代
+  const edited = { ...(await dbMod.getSource("u43-note-3"))!, content: "新本文", updatedAt: U4_T2 } as Source;
+  await dbMod.putSourceWithOutbox(edited);
+  await dbMod.commitNoteCaptureResult(edited, [u4Mem("u43-new-mem", "u43-note-3")], U4_T3);
+  const entry = (await dbMod.loadNoteCleanupWorklist())![0];
+  assert.deepEqual(entry.supersededIds, ["u43-restore-mem"]);
+  // 競合解決で旧本文へ戻る（投影 held 中の掃除はゲートで保持され、ここでは
+  // ローカル tx の再確認が最後の砦）：旧 Memory は消えず、再び現行になる
+  const restored = { ...captured, updatedAt: "2026-12-16T04:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(restored);
+  const result = await dbMod.deleteSupersededNoteMemories(entry, "2026-12-16T05:00:00.000Z");
+  assert.equal(result.status, "dropped", "id back in the current set drops out of the worklist");
+  assert.ok(await dbMod.getMemoryObject("u43-restore-mem"), "old Memory survives conflict resolution back to the old body");
+  assert.deepEqual(await dbMod.loadNoteCleanupWorklist(), []);
+  // 未捕捉（編集直後）では保持
+  const editedAgain = { ...(await dbMod.getSource("u43-note-3"))!, content: "さらに編集", updatedAt: "2026-12-16T06:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(editedAgain);
+  const held = await dbMod.deleteSupersededNoteMemories(
+    { sourceId: "u43-note-3", capturedHash: noteSourceMod.noteContentHash("旧本文"), supersededIds: ["u43-restore-mem"], landedAt: U4_T3 },
+    "2026-12-16T07:00:00.000Z");
+  assert.deepEqual(held, { status: "held", reason: "source-not-captured" });
+  assert.ok(await dbMod.getMemoryObject("u43-restore-mem"));
+});
+
+test("unit4-3 body restored and recaptured: the intermediate generation is cleaned, the restored body gets a fresh generation", async () => {
+  await u43SetWorklistRaw("[]");
+  const v1 = u4Note("u43-note-4", "元の本文");
+  await dbMod.putSourceWithOutbox(v1);
+  await dbMod.commitNoteCaptureResult(v1, [u4Mem("u43-g1", "u43-note-4")], U4_T2);
+  const edited = { ...(await dbMod.getSource("u43-note-4"))!, content: "別の本文", updatedAt: U4_T3 } as Source;
+  await dbMod.putSourceWithOutbox(edited);
+  await dbMod.commitNoteCaptureResult(edited, [u4Mem("u43-g2", "u43-note-4")], "2026-12-16T03:00:00.000Z");
+  // 本文を元へ戻して再Capture：新ID世代ができ、直前世代が掃除対象になる
+  const back = { ...(await dbMod.getSource("u43-note-4"))!, content: "元の本文", updatedAt: "2026-12-16T04:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(back);
+  await dbMod.commitNoteCaptureResult(back, [u4Mem("u43-g3", "u43-note-4")], "2026-12-16T05:00:00.000Z");
+  const worklist = await dbMod.loadNoteCleanupWorklist();
+  assert.deepEqual(worklist?.map((e) => e.supersededIds), [["u43-g1"], ["u43-g2"]]);
+  for (const e of worklist!) {
+    const r = await dbMod.deleteSupersededNoteMemories(e, "2026-12-16T06:00:00.000Z");
+    assert.equal(r.status, "deleted");
+  }
+  assert.equal(await dbMod.getMemoryObject("u43-g1"), undefined);
+  assert.equal(await dbMod.getMemoryObject("u43-g2"), undefined);
+  assert.ok(await dbMod.getMemoryObject("u43-g3"), "restored body's fresh generation is current and kept");
+});
+
+// ===========================================================================
+// 入り口再編・単位4-5：着地前確認（処理開始後にメモを編集・削除した場合）
+// ===========================================================================
+
+test("unit4-5 conversation save: reply from invalidated note material is refused in the save transaction; user turn alone still saves", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u45-note-1", "転職したい"), {
+    capturedHash: noteSourceMod.noteContentHash("転職したい"), currentMemoryIds: ["u45-m1"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-m1", "u45-note-1"));
+  const userOnly = { ...conversation("u45-conv-1", U4_T2), status: "active" as const, endedAt: undefined };
+  await dbMod.putConversationWithOutbox(userOnly);
+  // 生成中にメモを編集（旧Memoryは利用停止になる）
+  await dbMod.putSourceWithOutbox({ ...captured, content: "転職するつもりはない", updatedAt: U4_T3 } as Source);
+  const withReply = {
+    ...userOnly, updatedAt: "2026-12-16T03:00:00.000Z",
+    turns: [...userOnly.turns, { role: "ai" as const, content: "転職の話ですね", timestamp: U4_T3 }],
+  };
+  await assert.rejects(
+    () => dbMod.putConversationWithOutbox(withReply, undefined, false, { noteMaterialIds: ["u45-m1"] }),
+    (e: Error) => e.name === "NoteMaterialInvalidatedError",
+  );
+  const stored = await dbMod.getConversation("u45-conv-1");
+  assert.equal(stored?.turns.length, 1, "AI応答は正式記録に残らず、ユーザーターンは保持される");
+  assert.equal((await dbMod.getVaultOutboxEntry("conversation:u45-conv-1"))?.recordUpdatedAt, U4_T2, "outboxも進まない");
+  // 材料が有効なままなら従来どおり保存できる（再試行で新しい材料から生成した応答）
+  await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T04:00:00.000Z" } as Source);
+  await dbMod.putConversationWithOutbox(withReply, undefined, false, { noteMaterialIds: ["u45-m1"] });
+  assert.equal((await dbMod.getConversation("u45-conv-1"))?.turns.length, 2);
+  // 材料なしの保存は従来どおり（通常会話の回帰なし）
+  await dbMod.putConversationWithOutbox(conversation("u45-conv-2", U4_T2));
+  assert.ok(await dbMod.getConversation("u45-conv-2"));
+});
+
+test("unit4-5 conversation Capture: related note candidate invalidated during generation lands nothing (whole result is a retry target)", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u45-note-2", "関連候補の本文"), {
+    capturedHash: noteSourceMod.noteContentHash("関連候補の本文"), currentMemoryIds: ["u45-rel-1"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-rel-1", "u45-note-2"));
+  const conv = { ...conversation("u45-conv-3", U4_T2), status: "active" as const, endedAt: undefined, memoryObjectIds: ["u45-new-1"] };
+  const newMem = { ...memory("u45-new-1", U4_T3), conversationId: "u45-conv-3" };
+  // Capture生成中に関連候補メモを編集
+  await dbMod.putSourceWithOutbox({ ...captured, content: "書き換えた本文", updatedAt: U4_T3 } as Source);
+  const refused = await dbMod.commitCaptureResult(
+    { ...conv, status: "captured", updatedAt: U4_T3 },
+    [{ memory: newMem, recordType: "memory" }],
+    U4_T2, U4_T3, { relatedNoteCandidateIds: ["u45-rel-1"] },
+  );
+  assert.equal(refused.outcome, "related-invalidated");
+  assert.equal(await dbMod.getMemoryObject("u45-new-1"), undefined, "新規Memoryは着地しない（部分除去もしない）");
+  assert.equal(await dbMod.getConversation("u45-conv-3"), undefined, "会話もcapturedにならず再試行対象のまま");
+  // 候補が有効なままなら従来どおり着地する
+  await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T04:00:00.000Z" } as Source);
+  const committed = await dbMod.commitCaptureResult(
+    { ...conv, status: "captured", updatedAt: U4_T3 },
+    [{ memory: newMem, recordType: "memory" }],
+    U4_T2, U4_T3, { relatedNoteCandidateIds: ["u45-rel-1"] },
+  );
+  assert.equal(committed.outcome, "committed");
+  assert.ok(await dbMod.getMemoryObject("u45-new-1"));
+});
+
+test("unit4-5 note Capture: other-note related candidate invalidated during generation lands nothing; note stays uncaptured for manual retry", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const related = noteSourceMod.withNoteCaptureState(u4Note("u45-note-3", "他メモの本文"), {
+    capturedHash: noteSourceMod.noteContentHash("他メモの本文"), currentMemoryIds: ["u45-rel-2"],
+  });
+  await dbMod.putSourceWithOutbox(related);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-rel-2", "u45-note-3"));
+  const target = u4Note("u45-note-4", "対象メモの本文");
+  await dbMod.putSourceWithOutbox(target);
+  // 生成中に関連候補メモを削除（マーカー化）
+  await dbMod.putSourceWithOutbox(noteSourceMod.makeNoteDeletionMarker(related, U4_T3));
+  const refused = await dbMod.commitNoteCaptureResult(target, [u4Mem("u45-new-2", "u45-note-4")], U4_T3, { relatedNoteCandidateIds: ["u45-rel-2"] });
+  assert.equal(refused.outcome, "related-invalidated");
+  assert.equal(await dbMod.getMemoryObject("u45-new-2"), undefined);
+  assert.equal(noteSourceMod.readNoteCaptureState((await dbMod.getSource("u45-note-4"))!)?.capturedHash, undefined, "対象メモは未捕捉のまま（手動再試行対象）");
+  // 関連候補なしの通常着地は従来どおり
+  const committed = await dbMod.commitNoteCaptureResult(target, [u4Mem("u45-new-2", "u45-note-4")], "2026-12-16T04:00:00.000Z");
+  assert.equal(committed.outcome, "committed");
+});
+
+test("unit4-5 Connect: link with a suspended note endpoint does not land in the Link transaction; usable endpoints link as before", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u45-note-5", "起点メモの本文"), {
+    capturedHash: noteSourceMod.noteContentHash("起点メモの本文"), currentMemoryIds: ["u45-origin"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-origin", "u45-note-5"));
+  await dbMod.putMemoryObjectWithOutbox({ ...memory("u45-target"), conversationId: "c-other" });
+  const link = {
+    id: "u45-link-1", sourceId: "u45-origin", targetId: "u45-target", axis: "theme" as const,
+    reason: "つながり", contrast: false, strength: 0.9, createdBy: "ai-inference" as const, createdAt: U4_T2,
+  };
+  // 判定中に起点メモを編集
+  await dbMod.putSourceWithOutbox({ ...captured, content: "編集後の本文", updatedAt: U4_T3 } as Source);
+  assert.deepEqual(await dbMod.addMemoryLinkDurably(link as never), [], "起点無効化ではLinkを書かない");
+  assert.equal((await dbMod.getMemoryObject("u45-origin"))?.links.length, 0);
+  assert.equal((await dbMod.getMemoryObject("u45-target"))?.links.length, 0);
+  // 候補側が無効化された場合も同じ
+  await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T04:00:00.000Z" } as Source);
+  const candidateNote = noteSourceMod.withNoteCaptureState(u4Note("u45-note-6", "候補メモの本文"), {
+    capturedHash: noteSourceMod.noteContentHash("候補メモの本文"), currentMemoryIds: ["u45-candidate"],
+  });
+  await dbMod.putSourceWithOutbox(candidateNote);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-candidate", "u45-note-6"));
+  await dbMod.putSourceWithOutbox({ ...candidateNote, content: "候補を編集", updatedAt: U4_T3 } as Source);
+  const link2 = { ...link, id: "u45-link-2", targetId: "u45-candidate" };
+  assert.deepEqual(await dbMod.addMemoryLinkDurably(link2 as never), [], "候補無効化でもLinkを書かない");
+  // 両端点が有効なら従来どおり着地する
+  const landed = await dbMod.addMemoryLinkDurably(link as never);
+  assert.equal(landed.length, 2);
+  assert.equal((await dbMod.getMemoryObject("u45-origin"))?.links.length, 1);
+});
+
+test("unit4-5 Revisit write-back: prompt for a note Memory invalidated during generation is not written (still ungenerated)", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u45-note-7", "問いかけの材料"), {
+    capturedHash: noteSourceMod.noteContentHash("問いかけの材料"), currentMemoryIds: ["u45-revisit"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.putMemoryObjectWithOutbox(u4Mem("u45-revisit", "u45-note-7"));
+  // 生成中にメモを編集
+  await dbMod.putSourceWithOutbox({ ...captured, content: "材料を書き換えた", updatedAt: U4_T3 } as Source);
+  assert.equal(await dbMod.updateMemoryRevisitPrompt("u45-revisit", "あの話はどうなりましたか？"), undefined);
+  assert.equal((await dbMod.getMemoryObject("u45-revisit"))?.revisitPrompt, undefined, "利用停止Memoryへ問いかけを保存しない");
+  // 有効なままなら従来どおり保存できる
+  await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T04:00:00.000Z" } as Source);
+  const saved = await dbMod.updateMemoryRevisitPrompt("u45-revisit", "あの話はどうなりましたか？");
+  assert.equal(saved?.revisitPrompt, "あの話はどうなりましたか？");
+  // 通常Memoryの書き戻しは従来どおり
+  await dbMod.putMemoryObjectWithOutbox({ ...memory("u45-revisit-normal"), conversationId: "c-x" });
+  assert.equal((await dbMod.updateMemoryRevisitPrompt("u45-revisit-normal", "問いかけ"))?.revisitPrompt, "問いかけ");
 });

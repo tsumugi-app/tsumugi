@@ -13,6 +13,10 @@
  *   別タブの保存もこの前後比較で検出できる。
  */
 
+/** Note write-back hold reasons (noteInvalidation.ts; duplicated here to keep this classifier import-free and pure). */
+const isNoteWriteBackHeldReason = (reason: string | null | undefined): boolean =>
+  reason === "note-memory-suspended" || reason === "note-source-unconfirmed" || reason === "source-deleted-overlay";
+
 /** 保存の進行状況（Outboxとsync ledger）。読み取りのみ（db.ts `readVaultSaveProgress`）。 */
 export interface SaveProgressEntry {
   id: string;
@@ -173,7 +177,7 @@ function saveStateOf(
   const pending = a.filter((e) => e.status === "pending");
   if (pending.some((e) => !(e.attempts >= STALLED_SAVE_ATTEMPTS && e.lastError))) return "saving";
   if (pending.length) return "retrying";
-  if (a.some((e) => e.status === "held")) return "held";
+  if (a.some((e) => e.status === "held" && !isNoteWriteBackHeldReason(e.heldReason))) return "held";
   // Outbox以前の保存経路（sync ledgerだけ）：一度保存できた記録の、まだ反映されていない新しい版
   if (!a.length && record && record.syncState.savedUpdatedAt !== null && record.syncState.matchesLocal === false) return "saving";
   return "settled";
@@ -219,6 +223,10 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     findings.push(f);
   };
   const stateOf = (type: string, id: string) => saveStateOf(recordOf(type, id), type, id, ob, oa, before.ledger, after.ledger);
+  // Note write-back holds are normal waiting: the record is not a finding and
+  // never a repair target while suspended / unconfirmed.
+  const noteHeldIds = new Set(after.outbox.filter((e) => e.status === "held" && isNoteWriteBackHeldReason(e.heldReason))
+    .map((e) => e.id.slice(e.id.indexOf(":") + 1)));
   /**
    * 他の記録の保存が進行中（止まっていない保存待ちのOutbox entryがある）間に、共有のファイルを通して見える差分。
    * 保存（projection）は本体のMarkdownを書いてから管理情報を更新し、Outboxの進行は最後にだけ記録する。そのため保存中の記録Bの
@@ -270,6 +278,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   for (const op of plan.ops) {
     if (ledgerOnlyProvenByOutbox(op, oa)) continue;
     for (const m of op.members) {
+      if (noteHeldIds.has(m.id)) continue;
       const r = recordById.get(m.id);
       const type = asRecordType(r?.recordType ?? "memory");
       const historyStepNeeded = op.kind === "repair" && !!op.steps && op.steps.history !== undefined && op.steps.history !== "not-needed";
@@ -278,6 +287,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   }
 
   for (const h of plan.held) {
+    if (noteHeldIds.has(h.recordId)) continue;
     // 走査全体の問題（読めないファイル等）で保留になっただけの記録は、ファイルの問題として下で数える
     if (h.reason === "scan-incomplete" || h.reason === "not-confirmed") continue;
     const type = asRecordType(h.recordType);
@@ -311,7 +321,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
 
   // 保存処理が保留（held）にしたままの記録も、走査で差分として見えなかったかどうかに関わらず隠さない（保留が残る間は「最新」にしない）
   for (const e of after.outbox) {
-    if (e.status !== "held") continue;
+    if (e.status !== "held" || isNoteWriteBackHeldReason(e.heldReason)) continue;
     const sep = e.id.indexOf(":");
     if (sep <= 0) continue;
     add(heldFinding(asRecordType(e.id.slice(0, sep)), e.id.slice(sep + 1)));

@@ -1984,3 +1984,131 @@ test("round6 (vaultDeletion CRLF): deleting the first member of a CRLF day-file 
   assert.equal(m2Record?.memoryDay?.memberExists, true, "the survivor is still present as a member of the day-file");
   assert.equal(m2Record?.memoryDay?.memberSemanticEqual, true, "the survivor's content is intact");
 });
+
+// ---------------------------------------------------------------------------
+// 入り口再編・単位4-1：legacy writer / flush / resync / light-check確認
+// ---------------------------------------------------------------------------
+
+const noteSrc = require("./noteSource") as typeof import("./noteSource");
+const U4_BASELINE = { ".tsumugi/registry-meta.json": JSON.stringify({ schemaVersion: 1, baselineEstablishedAt: "2026-01-01T00:00:00.000Z" }) };
+const u4Note = (id: string, content: string, currentMemoryIds: string[] = []): Source =>
+  noteSrc.withNoteCaptureState(
+    { id, sourceType: "note", title: "メモ", content, sourceDetail: { format: "note/1", currentMemoryIds: "[]" }, createdAt: T, updatedAt: T } as Source,
+    { capturedHash: noteSrc.noteContentHash(content), currentMemoryIds },
+  );
+const u4NoteMem = (id: string, sourceId: string): MemoryObject => ({
+  ...memory(id), conversationId: undefined, sourceId,
+  metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+} as unknown as MemoryObject);
+async function u4Tombstone(id: string): Promise<void> {
+  const cur = (await db.readMemoryRepairSettings([db.TOMBSTONES_KEY]))[db.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map[`source:${id}`] = { v: 1, kind: "source", id, deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note" };
+  await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+}
+
+test("unit4-1 legacy writer: marker canonical writes under tombstone; body snapshot over marker and suspended Memory are refused", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const body = u4Note("u4-lg-1", "消える本文");
+  await db.putSourceWithOutbox(body);
+  await vault.writeSourceMarkdown(v.dir(), body);
+  await u4Tombstone("u4-lg-1");
+  const marker = noteSrc.makeNoteDeletionMarker(body, T2);
+  await db.putSourceWithOutbox(marker);
+  await vault.writeSourceMarkdown(v.dir(), marker);
+  const path = `Sources/${vault.fileNameFor(body.id, body.createdAt)}`;
+  assert.ok(!v.text(path).includes("消える本文"), "マーカーが本文を置き換える");
+  assert.ok(v.text(path).includes("削除済み"));
+  // 本文スナップショットはマーカーcanonicalを上書きできない
+  await assert.rejects(() => vault.writeSourceMarkdown(v.dir(), { ...body, updatedAt: T2 } as Source), /deleted-record-write-refused/);
+  assert.ok(v.text(path).includes("削除済み"));
+  // 利用停止メモ由来Memoryは held 例外（失敗ではない）
+  await db.putMemoryObject(u4NoteMem("u4-lg-mem", "u4-lg-missing"));
+  await assert.rejects(
+    () => vault.writeMemoryObjectMarkdown(v.dir(), u4NoteMem("u4-lg-mem", "u4-lg-missing")),
+    (e: unknown) => e instanceof vault.VaultNoteWriteBackHeldError && (e as InstanceType<typeof vault.VaultNoteWriteBackHeldError>).holdReason === "note-memory-suspended",
+  );
+});
+
+test("unit4-1 flush: suspended/unconfirmed note Memories and deleted-overlay Source count held, never failed; marker and normal records write", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  // 確認済み・有効なメモ + そのMemory（書ける）
+  const okNote = u4Note("u4-fl-ok", "本文", ["u4-fl-mem-ok"]);
+  await db.putSourceWithOutbox(okNote);
+  await db.markNoteSourcesConfirmed(["u4-fl-ok"], undefined, T);
+  await db.putMemoryObject(u4NoteMem("u4-fl-mem-ok", "u4-fl-ok"));
+  // 未確認メモのMemory（保留）
+  const unconfNote = u4Note("u4-fl-unconf", "本文", ["u4-fl-mem-unconf"]);
+  await db.putSourceWithOutbox(unconfNote);
+  await db.putMemoryObject(u4NoteMem("u4-fl-mem-unconf", "u4-fl-unconf"));
+  // 利用停止Memory（Source不在）
+  await db.putMemoryObject(u4NoteMem("u4-fl-mem-susp", "u4-fl-missing"));
+  // 通常Memory（書ける）
+  await db.putMemoryObject(memory("u4-fl-normal"));
+  // 削除overlay下の本文Source（保留）とマーカーSource（書ける）
+  const overlayNote = u4Note("u4-fl-overlay", "本文");
+  await db.putSourceWithOutbox(overlayNote);
+  await db.recordNoteOverlay("u4-fl-overlay", { kind: "deleted", deletedAt: T, vaultUpdatedAt: T }, T);
+  const markerBody = u4Note("u4-fl-marker", "消える本文");
+  await db.putSourceWithOutbox(markerBody);
+  await u4Tombstone("u4-fl-marker");
+  await db.putSourceWithOutbox(noteSrc.makeNoteDeletionMarker(markerBody, T2));
+
+  const result = await vault.flushPendingToVault(v.dir());
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+  assert.equal(result.heldByReason["note-source-unconfirmed"], 1);
+  assert.equal(result.heldByReason["note-memory-suspended"], 1);
+  assert.equal(result.heldByReason["source-deleted-overlay"], 1);
+  assert.equal(vault.visibleHoldCount(result.heldByReason), 0, "状態集計には出さない");
+  assert.ok(result.writtenCount >= 3, `有効なメモ・Memory・通常Memory・マーカーは書ける: ${JSON.stringify(result)}`);
+  const markerPath = `Sources/${vault.fileNameFor(markerBody.id, markerBody.createdAt)}`;
+  assert.ok(v.text(markerPath).includes("削除済み"));
+  assert.ok(!v.text(markerPath).includes("消える本文"));
+  await db.clearNoteInvalidationState();
+});
+
+test("unit4-1 resync: added marker imports under tombstone; added body under tombstone does not resurrect", async () => {
+  await prepareResyncWorld();
+  const marker = noteSrc.makeNoteDeletionMarker(u4Note("u4-rs-marker", "本文"), T2);
+  const body = u4Note("u4-rs-body", "復活してはいけない本文");
+  const v = new MemVault({
+    [`Sources/${vault.fileNameFor(marker.id, marker.createdAt)}`]: markdown.sourceToMarkdown(marker),
+    [`Sources/${vault.fileNameFor(body.id, body.createdAt)}`]: markdown.sourceToMarkdown(body),
+  });
+  await u4Tombstone("u4-rs-marker");
+  await u4Tombstone("u4-rs-body");
+  const result = await vault.resyncVaultRegistry(v.dir());
+  assert.equal(result.scanCompleted, true);
+  const imported = await db.getSource("u4-rs-marker");
+  assert.ok(imported && noteSrc.isNoteDeletionMarker(imported), "マーカーは伝播として取り込まれる");
+  assert.equal(await db.getSource("u4-rs-body"), undefined, "本文は復活しない");
+});
+
+test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a candidate invalidates confirmation mid-session", async () => {
+  await prepareResyncWorld();
+  const note = u4Note("u4-lc-1", "本文", ["u4-lc-mem"]);
+  await db.putSourceWithOutbox(note);
+  await db.putMemoryObject(u4NoteMem("u4-lc-mem", "u4-lc-1"));
+  const path = `Sources/${vault.fileNameFor(note.id, note.createdAt)}`;
+  const text = markdown.sourceToMarkdown(note);
+  const v = new MemVault({ [path]: text });
+  seedRegistryEntry(v, note.id, path, {
+    recordType: "source", mtime: 0, size: bytes(text).length,
+    contentHash: vault.hashVaultText(text), memberIds: [note.id],
+  });
+  // 未確認の間は保留。light-check分類（候補なし＋Registry ok＋ローカル一致）で確認済みになり再開
+  const heldEntry = await db.putMemoryObjectWithOutbox(u4NoteMem("u4-lc-mem", "u4-lc-1"));
+  assert.equal(heldEntry.heldReason, "note-source-unconfirmed");
+  await runLightCheck(v);
+  assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.status, "pending", "分類完了で自動再開");
+  // 他端末更新が判明（ファイル変更）したら、確認済みは取り消され保留へ戻る
+  const edited = { ...note, content: "他端末で編集", updatedAt: T2 } as Source;
+  v.put(path, bytes(markdown.sourceToMarkdown(edited)));
+  const discovery = await vault.performVaultLightCheckDiscovery(v.dir());
+  assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.status, "held", "候補判明時点で確認済みを取り消す");
+  assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.heldReason, "note-source-unconfirmed");
+  await vault.classifyVaultLightCheckCandidates(v.dir(), discovery);
+  assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.status, "held", "候補がある間は確認済みにしない");
+});

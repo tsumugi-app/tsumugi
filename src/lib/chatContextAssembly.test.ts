@@ -45,7 +45,7 @@ const fakeProvider = {
 };
 const stubs: Record<string, unknown> = {
   "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
-  "./db": { getAllMemoryObjects: async () => pool, getAllConversations: async () => [], getMemoryObject: async (id: string) => pool.find((m) => m.id === id) },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => pool, getAllConversations: async () => [], getMemoryObject: async (id: string) => pool.find((m) => m.id === id) , readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn(), StaleVaultTabError },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown; _resolveFilename: (request: string, ...rest: unknown[]) => string };
@@ -495,7 +495,10 @@ test("profile will: an unreadable will withholds premises; an empty will changes
 
 test("the chat screen uses the assembly with the device's reads and flags; nothing else calls it; no new setting or button", () => {
   const screen = fs.readFileSync(path.join(ROOT, "../src/components/ChatScreen.tsx"), "utf8");
-  assert.equal(screen.split("await assembleChatContext(").length - 1, 1);
+  // 単位4-5：組み立て自体は1か所（assembleOnce）。fetch直前に材料集合の変化を
+  // 検知した場合だけ、同じ組み立てをもう1回呼ぶ（上限1回の再組み立て）。
+  assert.equal(screen.split("assembleChatContext(").length - 1, 1);
+  assert.equal(screen.split("await assembleOnce()").length - 1, 2);
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
   assert.ok(screen.includes("now: Date.now }"), "the screen passes the real clock");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
@@ -503,7 +506,7 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);
   }
   const device = fs.readFileSync(path.join(ROOT, "../src/lib/chatContextSources.ts"), "utf8");
-  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => getAllMemoryObjects())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()"]) {
+  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()"]) {
     assert.ok(device.includes(wire), wire);
   }
   const code = (f: string) => fs.readFileSync(path.join(ROOT, "../src/lib", f), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");

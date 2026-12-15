@@ -20,7 +20,10 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome } from "./db";
+import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot } from "./db";
+import { noteWriteBackBlockNow } from "./noteMemoryPool";
+import { applicableOverlayEntry, isNoteWriteBackHeldReason, SOURCE_DELETED_OVERLAY_REASON } from "./noteInvalidation";
+import { isNoteDeletionMarker, isNoteSource, noteContentHash, readNoteCaptureState } from "./noteSource";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import type { VaultOutboxEntry, ProjectionStepName, ProjectionStepState } from "./vaultOutbox";
 import type { VaultIdentityRecord } from "./vaultIdentity";
@@ -35,6 +38,7 @@ import {
   parseSourceMarkdown,
 } from "./markdown";
 import { validStatedAt } from "./markdown";
+import { isSourceLegitimateSuccessor } from "./noteSource";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
 import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, runProjectionWriteWithTimeout, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
@@ -434,6 +438,8 @@ async function persistOutcome(entry: VaultOutboxEntry, steps: Record<ProjectionS
   }
   // the same hold again at the start-up re-evaluation: nothing changed, so nothing is written
   if (quietHolds.has(entry) && status === "held" && entry.heldReason === reason) return;
+  // a note write-back hold repeated: normal waiting, not a new failure (no attempt increment)
+  if (status === "held" && entry.status === "held" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;
   const attempt = status === "done" ? entry.attempt : { count: entry.attempt.count + 1, lastError: reason, lastAttemptAt: now };
   const persist = entry.recordType === "memory" || entry.recordType === "reflection" ? putMemoryProjectionOutcome : putVaultOutboxEntry;
   await persist({ ...entry, steps, status, heldReason: status === "held" ? reason : null, attempt, updatedAt: now });
@@ -995,6 +1001,13 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
+  // 単位4-1 §2.5/§6.3：利用停止中・Source状態未確認のメモ由来Memoryは書き戻さない。
+  // 有効化・確認が済めば db 側が自動で再キューする（注意喚起・状態集計には数えない）。
+  const noteBlock = await noteWriteBackBlockNow(canonical);
+  if (noteBlock) {
+    await persistOutcome(entry, steps, "held", noteBlock, now);
+    return { status: "held", reason: noteBlock };
+  }
   // Issue #69対応（遅延着地）：同じday-fileへのlegacy書き込みの残り処理がある
   // 間は、そのdayを書かない（Conversation版と同じ理由。対象はday-file単位）。
   if (await hasDetachedVaultWriteInFlightAnyTab(`memory-day:${canonical.date.slice(0, 10)}`) || await hasRecoveryWriteInFlight()) {
@@ -1079,9 +1092,9 @@ export interface SingleFileRecordConfig<T extends { id: string; createdAt: strin
   parseMarkdown: (text: string) => T | null;
   /**
    * `null`は「legitimate successor概念自体が存在しない」ことを意味する
-   * （Source：既存実装に「安全に進化してよいフィールド」の前例が無いため、
-   * 内容が一致しない全てのケースを無条件でconflictとして扱う。req 2で
-   * 明示された「実データ構造に合う判定をする、無理に流用しない」の適用）。
+   * （内容が一致しない全てのケースを無条件でconflictとして扱う）。
+   * successor判定がtrueでも上書き可否は決まらず、`singleFileRewriteIsSafe`の
+   * Registry hash証明（実ファイル＝Tsumugiが最後に書いた版）を別途要求する。
    */
   isLegitimateSuccessor: ((onDisk: T, canonical: T) => boolean) | null;
   /** Historyへ計上するrecord type（Reflectionのみ）。Sourceは存在しないため省略する。 */
@@ -1346,6 +1359,15 @@ const reflectionConfig: SingleFileRecordConfig<MemoryObject> = {
 };
 
 export async function reconcileReflectionOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
+  const canonical = await getMemoryObject(entry.recordId);
+  if (canonical) {
+    const noteBlock = await noteWriteBackBlockNow(canonical);
+    if (noteBlock) {
+      const now = (env.now ?? (() => new Date().toISOString()))();
+      await persistOutcome(entry, emptySteps(), "held", noteBlock, now);
+      return { status: "held", reason: noteBlock };
+    }
+  }
   return reconcileSingleFileOutboxEntry(env, entry, reflectionConfig);
 }
 
@@ -1363,10 +1385,12 @@ export async function reconcilePendingReflections(env: ProjectionEnv): Promise<R
 // ---------------------------------------------------------------------------
 // Source：1record1file、`Sources/`配下。`Metadata`を持たない最小構成のため
 // Historyを持たない（`writeSourceMarkdownImpl`にHistory呼び出しが無いのと同じ）。
-// 「legitimate successor」の前例が既存実装に無い（`createSource`はcreatedAt===
-// updatedAtで生成し、以後の更新経路が存在しない）ため、無理に条件を作らず
-// `isLegitimateSuccessor: null`（＝内容不一致は無条件でconflict）とする
-// （req 2「実データ構造に合う判定をする」の適用）。
+// 入り口再編・単位2（「書き留める」メモの編集）で successor 判定を新設した：
+// 同一id/createdAt/sourceType/attachmentIdでcanonicalのupdatedAtが厳密に新しい
+// 版だけを正当な後継とし、それでも上書きは`decideSingleFileMarkdown`の
+// `singleFileRewriteIsSafe`（Registry hashと実ファイルの一致証明）を通った
+// 場合だけに限る。外部編集・未登録の差異は従来どおりheld（conflict）で、
+// 既存インポートSourceのedited/conflictでもデータを失わない。
 // ---------------------------------------------------------------------------
 
 const sourceConfig: SingleFileRecordConfig<Source> = {
@@ -1381,12 +1405,49 @@ const sourceConfig: SingleFileRecordConfig<Source> = {
       return null;
     }
   },
-  isLegitimateSuccessor: null,
+  isLegitimateSuccessor: isSourceLegitimateSuccessor,
   getCanonical: getSource,
 };
 
 export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
-  return reconcileSingleFileOutboxEntry(env, entry, sourceConfig);
+  // 削除済み（tombstone）のSourceはVaultへ書き戻さない。ただし厳密な削除
+  // マーカーは tombstone の Vault 表現そのものなので、通常の successor＋
+  // Registry 証明で投影する（単位4-1 §2.1）。tombstone store 破損時は
+  // fail-closed でマーカー例外も開かない。非マーカー canonical が削除
+  // overlay の下にある間も本文を書き戻さない。
+  const canonical = await getSource(entry.recordId);
+  if (canonical) {
+    const block = await sourceWriteBlockReason(canonical);
+    if (block) {
+      const reason = block === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "source-tombstoned";
+      const now = (env.now ?? (() => new Date().toISOString()))();
+      await persistOutcome(entry, emptySteps(), "held", reason, now);
+      return { status: "held", reason };
+    }
+  }
+  const outcome = await reconcileSingleFileOutboxEntry(env, entry, sourceConfig);
+  if (outcome.status === "done" && canonical && isNoteSource(canonical) && !dryRunSinks.has(entry)) {
+    // §6.3 (iii)：自セッションで投影し Registry 証明を得た Source は確認済み。
+    // 世代交代 overlay は、投影証明つきで端末版が Vault の状態になった時点で
+    // 解除できる（本文反映で集合一致、または再編集＋Capture 着地後の投影）。
+    // 削除 overlay は投影では解除しない。
+    const now = (env.now ?? (() => new Date().toISOString()))();
+    const gate = await readNoteInvalidationSnapshot();
+    const overlayEntry = applicableOverlayEntry(gate.overlay, gate.vaultId, canonical.id);
+    if (overlayEntry?.kind === "superseded" && !isNoteDeletionMarker(canonical)) {
+      const state = readNoteCaptureState(canonical);
+      if (state?.capturedHash && state.capturedHash === noteContentHash(canonical.content)) {
+        const sameSet = state.currentMemoryIds.length === overlayEntry.currentMemoryIds.length
+          && state.currentMemoryIds.every((id) => overlayEntry.currentMemoryIds.includes(id));
+        if (sameSet) await releaseNoteOverlay(canonical.id, { kind: "body-reflected", localCurrentMemoryIds: state.currentMemoryIds }, now);
+        else {
+          await releaseNoteOverlay(canonical.id, { kind: "reedit-capture-projected", localCurrentMemoryIds: state.currentMemoryIds, localCapturedHash: state.capturedHash, projectionProof: true }, now);
+        }
+      }
+    }
+    await markNoteSourcesConfirmed([canonical.id], undefined, now);
+  }
+  return outcome;
 }
 
 export async function reconcilePendingSources(env: ProjectionEnv): Promise<ReconcileAllResult> {

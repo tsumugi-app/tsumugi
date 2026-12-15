@@ -48,6 +48,8 @@ import type { OrphanCleanupResult, OrphanPlan } from "./vaultOrphanCleanup";
 import { planVaultRestore, restoreMissingRecordsFromVault } from "./vaultRestore";
 import type { VaultRestorePlan, VaultRestoreResult } from "./vaultRestore";
 import { settleRequeuedSaves } from "./vaultAutoRepairRun";
+import { autoResumeNoteDeletions } from "./deleteFlow";
+import { runNoteCleanup } from "./noteCleanup";
 import { runVaultWorldExclusive, withVaultWorldRead } from "./vaultWorldLock";
 
 /** 起動時のLevel 3自動分類を行う候補数の上限。これを超える場合は自動分類せず「確認する」にする。 */
@@ -306,7 +308,8 @@ function recordLabel(record: VaultResyncRecordResult): string {
 }
 
 /**
- * 既存のdry-runを、次の順に実行する（全て読み取りのみ。呼び出し元が`withVaultWorldRead`を保持し、
+ * 既存のdry-runを、次の順に実行する（分類時のメモ削除マーカー自動適用・overlay記録
+ * だけはオーナー判断③による端末内反映で、Vaultへは書かない。呼び出し元が`withVaultWorldRead`を保持し、
  * 内部の書き込みが落ち着いた状態で呼ぶこと）：
  *   1. light-check（Level 1/2 → Level 3）  2. RegistryとIDBの差  3. 端末から保存先への追加の計画
  *   4. 本体が見つからない記録の整理の計画  5. 保存先から端末への追加の計画（差があるときだけ。保存先の全走査）
@@ -520,6 +523,14 @@ export async function applyVaultStatusUpdate(
     } catch (error) {
       out.steps.push({ name: "保存先の記録をこの端末へ取り込む", ok: false, detail: message(error) });
     }
+  }
+
+  // Unit 4-4: marker auto-apply / body reflection above may leave Vault-side
+  // derived Memories or cleanup generations; resume their plans (granted
+  // access only, stops safely when premises no longer hold).
+  if (!isStale?.()) {
+    await autoResumeNoteDeletions({ kind: "ready", root }).catch(() => {});
+    await runNoteCleanup({ kind: "ready", root }).catch(() => {});
   }
 
   if (findings.appendPlan.adoptable.length > 0 && !isStale?.()) {

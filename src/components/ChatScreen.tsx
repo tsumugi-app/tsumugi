@@ -38,6 +38,8 @@ import type { AIErrorType } from "@/lib/ai/errors";
 import { chatSendErrorStatus, parseChatErrorKind, CHAT_SEND_ERROR_TEXT, type ChatSendErrorStatus } from "@/lib/ai/errorResponse";
 import { runAutoCapture, type AutoCaptureDeps } from "@/lib/autoCaptureRun";
 import { NoUserKeyError, isUsableUserKey } from "@/lib/apiKeyHeader";
+import { autoResumeNoteDeletions } from "@/lib/deleteFlow";
+import { autoResumeNoteCleanupDeletions, runNoteCleanup } from "@/lib/noteCleanup";
 import { writeRealtimeDiaryText } from "@/lib/realtimeDiaryText";
 import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture } from "@/lib/conversationLocks";
 import { appendTurn, captureConversation, createConversation, persistCapture, persistCaptureAtomically, persistConversation } from "@/lib/capture";
@@ -51,6 +53,7 @@ import {
   ensureVaultBaseline,
   ensureVaultSkeleton,
   flushPendingToVault,
+  visibleHoldCount,
   getVaultBackend,
   isReflectionSummary,
   isVaultSupported,
@@ -141,7 +144,7 @@ import {
 import { runProductionBootstrapOnce, driveOutboxReconcileInSession } from "@/lib/productionBootstrap";
 import { recoveryDoneLooksLikeSuccess } from "@/lib/vaultRecoveryUiText";
 import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserView";
-import { conflictOutcomeText, resolveConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
+import { conflictOutcomeText, resolveConflict, resolveNoteDeletedConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
 import { APP_BUILD_ID, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
@@ -200,6 +203,9 @@ import GenerationDebugBadge from "./GenerationDebugBadge";
 import CopyButton from "./CopyButton";
 import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
+import NotePanel from "./NotePanel";
+import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds } from "@/lib/noteMemoryPool";
+import { isNoteDerivedMemory, noteIdSetChanged } from "@/lib/noteMemory";
 import {
   computeLeafColorProgress,
   computeLeafProgress,
@@ -308,7 +314,7 @@ export type VaultLightCheckStatus =
   | { kind: "partial"; message: string }
   | { kind: "error"; message: string };
 
-type SendStatus = "idle" | ChatSendErrorStatus | "emptyReply" | "interrupted";
+type SendStatus = "idle" | ChatSendErrorStatus | "emptyReply" | "interrupted" | "noteInvalidated";
 
 /**
  * 「保存先の記録を端末へ追加」（Vault→IndexedDBの追加専用復元）のUI状態。"dry-run"は
@@ -858,6 +864,8 @@ export default function ChatScreen() {
   const [profileWillOpen, setProfileWillOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
+  /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
+  const [noteOpen, setNoteOpen] = useState(false);
   /**
    * 「記憶しました」カードの「詳細を見る」から開いた場合だけ、そのMemoryの詳細へ
    * 直接ジャンプするために使う（HistoryPanelのinitialMemoryId propへ渡す）。
@@ -1354,7 +1362,7 @@ export default function ChatScreen() {
         const flushResult = await withVaultWorldRead(() => flushPendingToVault(handle, "background", controller.signal));
         setVaultHoldReasons(flushResult.heldCount > 0 ? flushResult.heldByReason : null);
         // 中断されたflushの集計は途中経過のため「測定済み」にしない（未測定と、保留0件の測定は別）。
-        setVaultHoldMeasure(controller.signal.aborted ? { measured: false, count: 0 } : { measured: true, count: flushResult.heldCount });
+        setVaultHoldMeasure(controller.signal.aborted ? { measured: false, count: 0 } : { measured: true, count: visibleHoldCount(flushResult.heldByReason) });
         // Issue #69：flushで台帳が同期済みになったentryを、このセッションのうちに
         // outbox reconcileでも結論する（従来は次回起動のBootstrapまでpendingのまま
         // 残った）。中断されたflushでは駆動しない。Vault切替の最終flushは対象外
@@ -1366,6 +1374,11 @@ export default function ChatScreen() {
         // 止めた分のentryはpendingのまま残り、次の駆動／起動で収束する。
         if (!controller.signal.aborted) {
           await withVaultWorldRead(() => driveOutboxReconcileInSession(handle, () => controller.signal.aborted));
+        }
+        // 入り口再編・単位4-3：flush完了が旧世代掃除の主トリガ（Capture着地後の
+        // 投影確定後にゲート判定して旧世代を物理削除する。worklistが空なら何もしない）。
+        if (!controller.signal.aborted) {
+          void runNoteCleanup({ kind: "ready", root: handle }).catch(() => {});
         }
       } catch (error) {
         if (!handleStaleVaultTabError(error)) {
@@ -1462,6 +1475,8 @@ export default function ChatScreen() {
             if (generation !== vaultGenerationRef.current) return;
             const result = await withVaultWorldRead(() => classifyVaultLightCheckCandidates(handle, discovery));
             if (generation !== vaultGenerationRef.current) return;
+            // 分類で自動適用した削除マーカーのVault側残りは計画再開で消す（単位4-4）。
+            void autoResumeNoteDeletions({ kind: "ready", root: handle }).catch(() => {});
             measure = lightCheckMeasureFrom(discovery, result.counts);
             autoClassified = true;
             if (unresolvedLightCheckCount(result.counts) > 0) {
@@ -1822,7 +1837,7 @@ export default function ChatScreen() {
       // 意思記録が読み取れない場合は、Profile claim を保存しない側に倒す（fail-closed）
       const willRecords = await loadProfileWillRecordsStrict();
       const willOption = willRecords === null ? { profileWillUnavailable: true as const } : { profileWill: willRecords };
-      const { conversation: capturedDelta, memoryObjects: touchedMemoryObjects, outcome: captureOutcome, profileWillRefusals } = await captureConversation(
+      const { conversation: capturedDelta, memoryObjects: touchedMemoryObjects, outcome: captureOutcome, profileWillRefusals, relatedNoteCandidateIds } = await captureConversation(
         target,
         [],
         auto
@@ -1837,7 +1852,7 @@ export default function ChatScreen() {
       // 会話の状態とMemoryは1つのtransactionで保存する。失敗すれば何も変わらず、会話は次の機会にもう一度処理できる。
       let saved: Awaited<ReturnType<typeof persistCaptureAtomically>>;
       try {
-        saved = await persistCaptureAtomically(vaultHandle, capturedDelta, touchedMemoryObjects, target.updatedAt, priority, awaitVaultSync, !!auto);
+        saved = await persistCaptureAtomically(vaultHandle, capturedDelta, touchedMemoryObjects, target.updatedAt, priority, awaitVaultSync, !!auto, relatedNoteCandidateIds);
       } catch (error) {
         if (auto || handleStaleVaultTabError(error)) throw error;
         console.error("Capture result could not be saved", error);
@@ -2309,13 +2324,18 @@ export default function ChatScreen() {
         try {
           const flushResult = await flushPendingToVault(result.handle);
           setVaultHoldReasons(flushResult.heldCount > 0 ? flushResult.heldByReason : null);
-          setVaultHoldMeasure({ measured: true, count: flushResult.heldCount });
+          setVaultHoldMeasure({ measured: true, count: visibleHoldCount(flushResult.heldByReason) });
         } catch (error) {
           console.error("Failed to flush pending vault writes on startup", error);
         }
         // Issue #69：接続時flushでも、台帳同期済みのentryをその場で結論する
         // （起動Bootstrapのreconcileと重なっても、実体照合ベースのため冪等）。
         await driveOutboxReconcileInSession(result.handle);
+        // 入り口再編・単位4-2：確認済みメモ削除の自動再開（権限granted時のみ。前提が
+        // 崩れていれば止まり、未完了削除の案内に委ねる。起動UIはブロックしない）。
+        void autoResumeNoteDeletions({ kind: "ready", root: result.handle }).catch(() => {});
+        // 入り口再編・単位4-3：確認済み旧世代掃除の自動再開（静穏条件付き）。
+        void autoResumeNoteCleanupDeletions({ kind: "ready", root: result.handle }).catch(() => {});
         // 軽量「外部の変更」検知フロー（Level 1/2）：flushとは独立にfire-and-forgetで
         // 開始する（awaitしない——起動UI・Tree表示・会話開始を一切ブロックしない）。
         // full resync（`resyncVaultRegistry`）は呼ばない。
@@ -2571,7 +2591,8 @@ export default function ChatScreen() {
           // 利用者のAPIキーがない端末では、自動の処理で運営側のキーを使わない。
           const provider = await loadChatProvider();
           if (!(await userKeySaved(provider))) return;
-          const allMemories = await withVaultWorldRead(() => getAllMemoryObjects());
+          // 利用停止中のメモ由来MemoryはConnect対象にしない（入り口再編・単位3）
+          const allMemories = await withVaultWorldRead(() => loadUsableMemoryPool());
           const unconnected = await filterUnconnected(allMemories);
           const pending = [...unconnected]
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -3599,6 +3620,8 @@ export default function ChatScreen() {
       // 多重起動防止・generation capture・世代不一致チェック・共有ロックをそのまま
       // 再利用、新しい安全機構は追加しない）。
       runVaultLightCheckInBackground(vaultHandle);
+      // 再許可で権限が戻った場合も、確認済みメモ削除の自動再開を試みる（単位4-2）。
+      void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle }).catch(() => {});
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
       console.error("Failed to reauthorize vault", error);
@@ -4132,7 +4155,7 @@ export default function ChatScreen() {
    * 結果はここで保持し、通常の設定画面（再チェック完了までの一時表示）と
    * 詳細な管理パネル（セッション中）の両方へ渡す。
    */
-  const resolveConflictAndShow = async (snapshot: ConflictSnapshot, choice: ConflictChoice): Promise<ConflictOutcome> => {
+  const resolveConflictAndShow = async (snapshot: ConflictSnapshot, choice: ConflictChoice | NoteDeletedChoice): Promise<ConflictOutcome> => {
     const outcome = await handleResolveConflict(snapshot, choice);
     setConflictResult({ text: conflictOutcomeText(outcome), at: Date.now() });
     return outcome;
@@ -4141,7 +4164,7 @@ export default function ChatScreen() {
   /**
    * 端末と保存先で内容が異なる記録の、ユーザーの選択の実行（vaultConflictResolution.ts）。表示はもう一度確認した結果だけに基づく。
    */
-  async function handleResolveConflict(snapshot: ConflictSnapshot, choice: ConflictChoice): Promise<ConflictOutcome> {
+  async function handleResolveConflict(snapshot: ConflictSnapshot, choice: ConflictChoice | NoteDeletedChoice): Promise<ConflictOutcome> {
     if (!vaultHandle || isVaultSwitchingRef.current || crossTabStale) return { kind: "not-started", reason: "busy" };
     const handle = vaultHandle;
     const generation = vaultGenerationRef.current;
@@ -4155,20 +4178,27 @@ export default function ChatScreen() {
     // 前の解決の後に始めた保存（別の経路で管理情報を更新する）を、この解決の確認に重ねない
     await abortBackgroundFlushAndWait(VAULT_SWITCH_SETTLE_TIMEOUT_MS);
     try {
-      const outcome = await resolveConflict(createProductionConflictEnv({
+      const conflictEnv = createProductionConflictEnv({
         root: handle,
         backend: getVaultBackend() ?? "unknown",
         build: APP_BUILD_ID,
         isCancelled: () => generation !== vaultGenerationRef.current,
         activeConversationId: conversation.id,
-      }), snapshot, choice);
+      });
+      const outcome = choice === "accept-delete" || choice === "save-as-new-then-accept" || choice === "hold"
+        ? await resolveNoteDeletedConflict(conflictEnv, snapshot, choice)
+        : await resolveConflict(conflictEnv, snapshot, choice);
+      // 削除を受け入れた場合、Vault側に残る由来Memoryは削除計画再開で消す（単位4-4）。
+      if (outcome.kind === "note-deleted-done" && outcome.choice !== "hold") {
+        void autoResumeNoteDeletions({ kind: "ready", root: handle }).catch(() => {});
+      }
       if (generation !== vaultGenerationRef.current || outcome.kind === "not-started") return outcome;
       if (outcome.after) {
         setConsistencyReport(outcome.after);
         setRecoveryStatus(outcome.after.state === "clean" ? { kind: "clean" } : { kind: "idle" });
       }
-      if (outcome.kind === "done") {
-        const adopted = outcome.adopted;
+      if (outcome.kind === "done" || outcome.kind === "note-deleted-done") {
+        const adopted = outcome.kind === "done" ? outcome.adopted : null;
         if (adopted) setMemoryObjects((prev) => prev.map((m) => (m.id === adopted.id ? (adopted as MemoryObject) : m)));
         flushPendingToVaultInBackground(handle); // 起動時に測った「未反映」の件数を測り直す（解決した記録を未反映と言い続けない）
         vaultLightCheckDiscoveryRef.current = null;
@@ -4176,7 +4206,7 @@ export default function ChatScreen() {
         runVaultLightCheckInBackground(handle);
         bumpHistoryRefreshToken();
         // 解決の直後の確認は、続く保存と重なることがある。問題が残っていれば、保存が終わってからもう一度確かめる（古い警告を残さない）
-        if (outcome.after.state !== "clean") {
+        if (outcome.after && outcome.after.state !== "clean") {
           void waitForBackgroundFlushToSettle(VAULT_SWITCH_SETTLE_TIMEOUT_MS).then(() => {
             if (generation !== vaultGenerationRef.current) return;
             recoveryDetectionRanRef.current = false;
@@ -4786,6 +4816,7 @@ export default function ChatScreen() {
         return;
       }
       const result = await withVaultWorldRead(() => classifyVaultLightCheckCandidates(vaultHandle, stored.discovery));
+      void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle }).catch(() => {});
       if (generation !== vaultGenerationRef.current) {
         // classify実行中にVaultが切り替わった：この結果は今のVaultのものではない。
         vaultLightCheckDiscoveryRef.current = null;
@@ -4865,6 +4896,8 @@ export default function ChatScreen() {
       // 使うため、ここではwithVaultWorldRead（共有ロック）で包まない——同名
       // ロックの共有→排他という二重要求による自己デッドロックを避けるため。
       const outcome = await keepOpenConversationCurrent(() => applyVaultLightCheckCandidates(vaultHandle, records, localSnapshots));
+      void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle }).catch(() => {});
+      void runNoteCleanup({ kind: "ready", root: vaultHandle }).catch(() => {});
 
       if (outcome.timedOut) {
         setVaultLightCheckStatus({ kind: "error", message: "外部の変更を確認できませんでした。" });
@@ -5311,11 +5344,28 @@ export default function ChatScreen() {
       // fail-closed の履歴除外）が再送経路で迂回され、拒否対象の過去文脈が
       // 再配送されることがないようにする（段階2a）。
       const assemblyTurns = retryTurns ?? updated.turns;
-      const assembled = await assembleChatContext(
+      // 着地前確認（単位4-5）：材料は全て有効プールから組み立てられる（前提・
+      // 人物・話題・検索・分析・Synthesis仮説の証拠も含む）ため、組み立て前後の
+      // 有効なメモ由来Memory ID集合を保持する。fetch直前（組み立て直後）に集合が
+      // 変わっていたら1回だけ再組み立てし、保存前・保存tx内では保持集合の
+      // 無効化を検査して、無効化材料に依存する応答を保存せず破棄する。
+      let noteMaterialIds = await loadUsableNoteMemoryIds();
+      const assembleOnce = () => assembleChatContext(
         { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
         deviceChatContextSources,
         deviceChatContextFlags
       );
+      let assembled = await assembleOnce();
+      {
+        let currentNoteIds = await loadUsableNoteMemoryIds();
+        if (noteIdSetChanged(noteMaterialIds, currentNoteIds)) {
+          noteMaterialIds = currentNoteIds;
+          assembled = await assembleOnce();
+          currentNoteIds = await loadUsableNoteMemoryIds();
+        }
+        // 組み立て中に有効化されて材料に入り得た分も保存前検査の対象に含める
+        noteMaterialIds = new Set([...noteMaterialIds, ...currentNoteIds]);
+      }
       const {
         recentUserTurnsTexts,
         retrievedMemories,
@@ -5541,22 +5591,42 @@ export default function ChatScreen() {
         saveConversationFile(updated);
         return;
       }
+      // 着地前確認（単位4-5、オーナー判断⑤）：材料送出後にメモが編集・削除され
+      // 材料が無効化されていたら、ストリーミング表示済みでも応答を正式記録に
+      // 残さず破棄する。ユーザーターンは保持し、無言で消さず再試行を促す
+      // （自動再送はしない）。保存tx内でも同じ検査を行い競合窓を残さない。
+      const discardForInvalidatedNoteMaterial = () => {
+        updated = assistantBase;
+        setConversation(updated);
+        latestConversationRef.current = updated;
+        setStreamingText("");
+        setSendStatus("noteInvalidated");
+        saveConversationFile(updated);
+      };
+      if ((await invalidatedNoteMaterialNow(noteMaterialIds)).length > 0) {
+        discardForInvalidatedNoteMaterial();
+        return;
+      }
       updated = appendTurn(assistantBase, aiTurn);
-      setConversation(updated);
-      latestConversationRef.current = updated;
-      setStreamingText("");
       // 新保存基盤 Phase 3-2：Assistant turn追加後もcanonical + outboxを更新する（同じ
       // Conversation IDのentryを新しいrecordUpdatedAtでupsertし、projection stepsを
       // pendingへ戻す——`buildOutboxEntryForUpdate`が自動で行う。User-only versionと
       // User+Assistant versionで別Conversationを作らない。失敗しても、既に確定済みの
       // User turn（上のGemini requestより前のdurable保存）は失われないため、ここは
       // 致命的エラー扱いにしない（実際のVault反映は既存の`persistConversation`が
-      // 別途担う。ログのみ）。
+      // 別途担う。ログのみ）。材料無効化だけは破棄として扱い、画面にも残さない。
       try {
-        await putConversationWithOutbox(updated);
+        await putConversationWithOutbox(updated, undefined, false, { noteMaterialIds: [...noteMaterialIds] });
       } catch (error) {
+        if ((error as Error)?.name === "NoteMaterialInvalidatedError") {
+          discardForInvalidatedNoteMaterial();
+          return;
+        }
         console.error("[Tsumugi] failed to durably persist assistant turn (existing user turn is not lost)", error);
       }
+      setConversation(updated);
+      latestConversationRef.current = updated;
+      setStreamingText("");
 
       // Conversation Debugger v1：localStorageのみへ保存（Vault/IndexedDB/Conversation/
       // Memoryには一切書き込まない）。generationIdはdebug entryの識別だけに使い、
@@ -5863,11 +5933,17 @@ export default function ChatScreen() {
    * （実際に「あまり進んでいない」→「何が進んでいないのでしょうか」という
    * 文脈を無視した返答が発生していた）。
    */
-  function handleTopPromptSend() {
+  async function handleTopPromptSend() {
     const text = topPromptInput.trim();
     // Vault境界の安全性：切替処理中は新規の送信を開始させない
     // （handleSend側でも同じガードを持つが、ここで早期returnして無駄なstate更新もしない）。
     if (!text || busy || !topPrompt || isVaultSwitchingRef.current || crossTabStale) return;
+    // 着地前確認（単位4-5）：送信直前に再確認し、表示中にメモが編集・削除されて
+    // いたら問いかけを取り下げ、会話ターンとして保存・送信しない。
+    if (isNoteDerivedMemory(topPrompt.memory) && !(await isUsableMemoryNow(topPrompt.memory))) {
+      setTopPrompt(null);
+      return;
+    }
 
     // Time Safety：画面に表示している`topPrompt.question`と、Conversationへrole:"ai"として
     // 追加する文章は必ず同じ文字列（single source of truth）を使う。送信直前にも
@@ -6351,6 +6427,14 @@ export default function ChatScreen() {
                 className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
               >
                 会話
+              </button>
+              {/* 入り口再編・単位2「書き留める」。単位1（話す統合）との統合後は
+                  「書き留める／話す／リアルタイム日記」の3入口になる。ここでは既存入口に加える形。 */}
+              <button
+                onClick={() => setNoteOpen(true)}
+                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+              >
+                書き留める
               </button>
             </div>
           </div>
@@ -6858,7 +6942,7 @@ export default function ChatScreen() {
           {captureStatus === "partial" && "一部の記憶を保存できませんでした。会話は続けられます。"}
           {captureStatus === "error" && "記憶の保存に失敗しました。"}
         </p>
-        {sendStatus !== "idle" && sendStatus !== "emptyReply" && sendStatus !== "interrupted" && (
+        {sendStatus !== "idle" && sendStatus !== "emptyReply" && sendStatus !== "interrupted" && sendStatus !== "noteInvalidated" && (
           <p className="mt-1 text-xs text-red-600 dark:text-red-400">
             {CHAT_SEND_ERROR_TEXT[sendStatus]}
           </p>
@@ -6871,6 +6955,11 @@ export default function ChatScreen() {
         {sendStatus === "interrupted" && (
           <p className="mt-1 text-xs text-red-600 dark:text-red-400">
             応答が途中で止まりました。届いた部分は残しています。
+          </p>
+        )}
+        {sendStatus === "noteInvalidated" && (
+          <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+            応答の材料にしたメモが途中で変わったため、この応答は保存しませんでした。発言は残っています。もう一度試してください。
           </p>
         )}
         {sendStatus !== "idle" && !busy && !conversation.endedAt && retryableTurns(conversation.turns) && (
@@ -7090,6 +7179,32 @@ export default function ChatScreen() {
             onClose={() => {
               setHistoryOpen(false);
               setHistoryInitialMemoryId(undefined);
+            }}
+          />
+        </div>
+      )}
+
+      {noteOpen && (
+        <div className="fixed inset-0 z-40">
+          <NotePanel
+            onClose={() => setNoteOpen(false)}
+            saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
+            aiLabel={PROVIDER_LABEL[chatProvider]}
+            provider={chatProvider}
+            onNoteMemoriesCaptured={(memories) => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              } else if ((vaultStatus === "not-connected" || vaultStatus === "unsupported") && !isVaultSwitchingRef.current && !crossTabStale) {
+                // 保存先が無い場合はローカル掃除のみ（tombstone保持、後日接続で収束）
+                void runNoteCleanup({ kind: "none" }).catch(() => {});
+              }
+              enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
+              connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
+            }}
+            onRequestVaultFlush={() => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              }
             }}
           />
         </div>

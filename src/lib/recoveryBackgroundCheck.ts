@@ -9,6 +9,7 @@
  */
 import { getHeldVaultOutboxEntries, getRecoveryCheckMarker, getRecoveryCheckWorldKey, setRecoveryCheckMarker, type RecoveryCheckMarker } from "./db";
 import type { ConsistencyReport } from "./vaultConsistency";
+import { isNoteWriteBackHeldReason } from "./noteInvalidation";
 
 /** アプリのビルド識別子（Vercelのcommit SHAを`next.config.ts`で埋め込む。無ければ"dev"）。 */
 export const APP_BUILD_ID: string = process.env.NEXT_PUBLIC_APP_BUILD ?? "dev";
@@ -73,7 +74,7 @@ export const productionRecoveryBackgroundDeps = <P>(check: () => Promise<{ repor
   worldKey: getRecoveryCheckWorldKey,
   readMarker: getRecoveryCheckMarker,
   writeMarker: setRecoveryCheckMarker,
-  hasHeldSaves: async () => (await getHeldVaultOutboxEntries()).length > 0,
+  hasHeldSaves: async () => (await getHeldVaultOutboxEntries()).some((e) => !isNoteWriteBackHeldReason(e.heldReason)),
   check,
 });
 
