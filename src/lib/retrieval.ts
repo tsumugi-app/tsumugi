@@ -25,7 +25,9 @@
  */
 "use client";
 
-import { getAllMemoryObjects, getMemoryObject } from "./db";
+import { getAllSources, getMemoryObject } from "./db";
+import { isUsableMemory } from "./noteMemory";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { MemoryObject, Persona, RetrievedMemory } from "./types";
 import { limitMemoryQuotes, memoryContextOf } from "./memoryContext";
@@ -1153,7 +1155,7 @@ async function retrieveCreativeMemories(
   deferReflectionsAndReport?: (trace: ReflectionTrace) => void
 ): Promise<RetrievedMemory[]> {
   const directLimit = options.limit ?? DEFAULT_LIMIT;
-  const all = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
+  const all = options.preloadedMemoryPool ?? (await loadUsableMemoryPool());
   const pool = all.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
   const keywordFrequency = computeKeywordFrequency(all);
   const purpose = options.purposeRelevance === true ? purposeContextOf(trimmed, pool) : null;
@@ -1349,6 +1351,8 @@ async function ensureOriginMemoryIncluded(
 
   const originMemory = await getMemoryObject(promptedMemoryId);
   if (!originMemory) return results;
+  // 起点Memoryの直接読みが利用停止の裏口にならないようにする（noteMemory.ts）
+  if (!isUsableMemory(originMemory, await getAllSources())) return results;
 
   return [...results, { ...toRetrievedMemory(originMemory, undefined, undefined, context), isOriginMemory: true }];
 }
@@ -1647,7 +1651,7 @@ export async function retrieveRelevantMemoriesImpl(
     // N6 訂正優先（案B・最終確定）: analyst も会話経路と同じ最終確定関数を通す（ペアリング・
     // 注記・記録経路フォールバックを最終結果に対して一括で適用。選定そのものは変えない）。
     // 索引の土台は従来の注記パスと同じ（今の会話を除いたプール）。
-    const analystAll = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
+    const analystAll = options.preloadedMemoryPool ?? (await loadUsableMemoryPool());
     const analystPool = analystAll.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
     // analystTrace はコールバックで代入されるため、型検査のフロー解析では null に狭まって見える。実型で読み直す
     const traceSnapshot = analystTrace as ReflectionTrace | null;
@@ -1670,7 +1674,7 @@ export async function retrieveRelevantMemoriesImpl(
 
   const limit = options.limit ?? DEFAULT_LIMIT;
   const maxLinkedAdditions = options.maxLinkedAdditions ?? MAX_LINKED_ADDITIONS;
-  const all = options.preloadedMemoryPool ?? (await getAllMemoryObjects());
+  const all = options.preloadedMemoryPool ?? (await loadUsableMemoryPool());
 
   const searchable = all.filter((memory) => !isSameConversation(memory.conversationId, options.excludeConversationId));
   const purpose = options.purposeRelevance === true ? purposeContextOf(trimmed, searchable) : null;

@@ -20,7 +20,7 @@ import Module from "node:module";
 const ROOT = path.join(__dirname, "..");
 class StaleVaultTabError extends Error {}
 const stubs: Record<string, unknown> = {
-  "./db": { getAllMemoryObjects: async () => [], getAllConversations: async () => [], getMemoryObject: async () => undefined },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getAllConversations: async () => [], getMemoryObject: async () => undefined },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn(), StaleVaultTabError },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown };

@@ -8,7 +8,11 @@
 
 import { beginCaptureDebug, bindCaptureDebug, captureDebugId, observeCapture, observeCaptureSave, type CaptureDebugServer } from "./captureDebug";
 import { ulid } from "ulid";
-import { commitCaptureResult, getAllMemoryObjects, putConversation, putCapturedMemoryWithOutbox, type CaptureCommitResult } from "./db";
+import { commitCaptureResult, putConversation, putCapturedMemoryWithOutbox, type CaptureCommitResult } from "./db";
+import { isNoteDerivedMemory } from "./noteMemory";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
+import { NOTE_SOURCE_TYPE } from "./noteSource";
+import type { Source } from "./types";
 import { logTimingEvent } from "./debugTimingLog";
 import { flushPendingToVault, isReflectionSummary, writeConversationMarkdown, writeMemoryObjectMarkdown, type VaultWritePriority } from "./vault";
 import type { ConversationEntryKind } from "./conversationEntryKind";
@@ -226,6 +230,29 @@ const CROSS_CONVERSATION_MIN_SCORE = KEYWORD_WEIGHT;
  * /api/reflect）はこの関数の対象外であり、一切変更しない——ここで除外するのは
  * 「通常CaptureのUPDATE候補として提示するかどうか」という一点だけ。
  */
+async function findRelatedMemories(
+  queryTextRaw: string,
+  isOwnMemory: (memory: MemoryObject) => boolean,
+  existingMemoryObjects: MemoryObject[]
+): Promise<MemoryObject[]> {
+  const queryText = queryTextRaw.trim();
+  if (!queryText) return [];
+
+  // 利用停止中のメモ由来Memoryは関連候補にも入れない（意思と独立した基礎プール濾過。noteMemory.ts）
+  const all = await loadUsableMemoryPool();
+  const existingIds = new Set(existingMemoryObjects.map((memory) => memory.id));
+
+  return all
+    .filter((memory) => !isReflectionSummary(memory))
+    .filter((memory) => !isOwnMemory(memory))
+    .filter((memory) => !existingIds.has(memory.id))
+    .map((memory) => ({ memory, score: scoreMemory(memory, queryText) }))
+    .filter((entry) => entry.score >= CROSS_CONVERSATION_MIN_SCORE)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, CROSS_CONVERSATION_CANDIDATE_LIMIT)
+    .map((entry) => entry.memory);
+}
+
 async function findRelatedMemoriesFromOtherConversations(
   conversation: Conversation,
   existingMemoryObjects: MemoryObject[]
@@ -233,22 +260,8 @@ async function findRelatedMemoriesFromOtherConversations(
   const queryText = conversation.turns
     .filter((turn) => turn.role === "user")
     .map((turn) => turn.content)
-    .join(" ")
-    .trim();
-  if (!queryText) return [];
-
-  const all = await getAllMemoryObjects();
-  const existingIds = new Set(existingMemoryObjects.map((memory) => memory.id));
-
-  return all
-    .filter((memory) => !isReflectionSummary(memory))
-    .filter((memory) => !isSameConversation(memory.conversationId, conversation.id))
-    .filter((memory) => !existingIds.has(memory.id))
-    .map((memory) => ({ memory, score: scoreMemory(memory, queryText) }))
-    .filter((entry) => entry.score >= CROSS_CONVERSATION_MIN_SCORE)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, CROSS_CONVERSATION_CANDIDATE_LIMIT)
-    .map((entry) => entry.memory);
+    .join(" ");
+  return findRelatedMemories(queryText, (memory) => isSameConversation(memory.conversationId, conversation.id), existingMemoryObjects);
 }
 
 /**
@@ -398,7 +411,10 @@ async function extractMemories(
   debugId?: string,
   signal?: AbortSignal,
   onRequestSent?: () => void,
-  ai?: AiRequestOptions
+  ai?: AiRequestOptions,
+  // 由来の明示（入り口再編・単位3）。"note" のときサーバはメモ本文として扱い、
+  // 前提・人物・話題イベントの形成指示を付けない（v1はMemory形成のみ）。
+  origin?: "note"
 ): Promise<ExtractionResult> {
   // an automatic run: no usable key at this moment, no request. The mark makes the server refuse too, so its own key is never used.
   // the AI the user chose, with its own key only; nothing is sent if the choice changed since the run began (`ai.provider`)
@@ -422,6 +438,7 @@ async function extractMemories(
     },
     body: JSON.stringify({
       persona,
+      ...(origin ? { origin } : {}),
       turns,
       ...(debugId ? { captureDebug: true } : {}),
       existingMemories: existingMemoryObjects.map(toRef),
@@ -489,6 +506,78 @@ export interface CaptureResult {
  * だけ。別Conversation由来のMemoryは、内容を書き換えられることは決してない（M1）。
  */
 /**
+ * Capture中核の由来一般化（入り口再編・単位3）。会話由来とメモ由来で抽出・
+ * Evidence Boundary・意思適用・着地前の組み立てを共有し、由来によって
+ * 変えるのは次の点だけに限定する：
+ * - Memoryの血統（conversationId か、sourceId＋metadata.sourceType="note"＋
+ *   sourceDetail複写か）。メモ由来は conversationId を持たない
+ * - 既存MemoryのUPDATE可否。メモは世代交代（新規作成＋正の集合の入れ替え）
+ *   であり、旧世代を上書きしないため UPDATE 対象は常に空
+ * - 前提・人物・話題イベントの形成。メモ v1 は Memory 形成のみ（後続開発）
+ * - 本文中の保存拒否表現からの意思形成。メモ本文は引用等を含みうるため
+ *   v1 では行わない（既存の意思記録の適用は行う）
+ * - 訂正リンク検出。メモ由来Memoryは訂正の対象にも起点にもしない
+ */
+export type CaptureOrigin = { kind: "conversation" } | { kind: "note"; sourceId: string };
+interface CaptureCoreOptions {
+  origin: CaptureOrigin;
+  /** Memory.date（記録日時）。会話は startedAt、メモは作成日時。出来事の日時とは分ける */
+  memoryDate: string;
+  formProfilePersonTopic: boolean;
+  detectRefusals: boolean;
+  detectCorrections: boolean;
+}
+
+export interface NoteCaptureResult {
+  memoryObjects: MemoryObject[];
+  outcome: CaptureOutcome;
+}
+
+/**
+ * メモ（書き留める）本文のCapture。保存確定した本文（呼び出し元がIDB保存完了を
+ * 確認した Source）を対象とし、編集中の未確定本文は受け取らない。着地
+ * （commitNoteCaptureResult）は呼び出し元の責務で、ここでは保存しない。
+ * 関連候補・意思適用は会話Captureと同じ作法（利用停止中のメモ由来Memoryは
+ * 候補に入らず、意思が読めない間は過去の記録を材料にしない）。
+ */
+export async function captureNote(
+  source: Source,
+  options?: { signal?: AbortSignal; onRequestSent?: () => void; profileWill?: ProfileWillRecord[]; profileWillUnavailable?: boolean } & AiRequestOptions
+): Promise<NoteCaptureResult> {
+  // 中核へ渡す対象は「本人の発言1件」として表す。id・status・memoryObjectIds は
+  // 中核の会話用経路（前提形成・拒否検出・終了状態）でのみ使われ、メモ由来では
+  // いずれも無効化されるため、血統に混ざることはない（CaptureCoreOptions参照）。
+  // 発言時刻は最終編集時刻（本文が確定した時刻）。記録日時は作成日時を使う。
+  const subject: Conversation = {
+    ...createConversation("analyst"),
+    id: source.id,
+    startedAt: source.createdAt,
+    turns: [{ role: "user", content: source.content, timestamp: source.updatedAt }],
+  };
+  const relatedMemoryObjects = await withVaultWorldRead(() =>
+    findRelatedMemories(source.content, (memory) => memory.sourceId === source.id, [])
+  );
+  let relatedForExtraction = relatedMemoryObjects;
+  if (options?.profileWillUnavailable) {
+    relatedForExtraction = [];
+  } else if ((options?.profileWill ?? []).some((r) => r.status === "active")) {
+    const willPlan = prepareDeliveryWillPlan(options?.profileWill ?? [], relatedMemoryObjects);
+    relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
+  }
+  const extraction = await extractMemories("analyst", subject.turns, [], relatedForExtraction, undefined, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey }, "note");
+  const result = await withVaultWorldRead(() =>
+    captureConversationImpl(subject, [], relatedForExtraction, extraction, undefined, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), [], {
+      origin: { kind: "note", sourceId: source.id },
+      memoryDate: source.createdAt,
+      formProfilePersonTopic: false,
+      detectRefusals: false,
+      detectCorrections: false,
+    })
+  );
+  return { memoryObjects: result.memoryObjects, outcome: result.outcome };
+}
+
+/**
  * Vault境界の安全性（H4対応）：Memory World（他Conversation由来の類似Memory探索を含む）を
  * 読むため、共有ロック＋epoch確認で包んだ公開版。実処理は`captureConversationImpl`
  * （ロックを取得しない内部専用版）に committed。このImpl版は、既にロックを保持している
@@ -540,12 +629,22 @@ async function captureConversationImpl(
   profileWillRecords: ProfileWillRecord[] | null = [],
   // 保存時チェック用の未濾過 claim 文脈。relatedMemoryObjects は AI 提示用の濾過ビューであり、
   // ここから文脈を作ると遮断 claim が消えてグループ単位の拒否が保存時に届かない。
-  profileWillGroupContextArg?: ProfileClaim[]
+  profileWillGroupContextArg?: ProfileClaim[],
+  core: CaptureCoreOptions = {
+    origin: { kind: "conversation" },
+    memoryDate: conversation.startedAt,
+    formProfilePersonTopic: true,
+    detectRefusals: true,
+    detectCorrections: true,
+  }
 ): Promise<CaptureResult> {
   // 契約の強制（M1の三重目の防御）：existingMemoryObjectsは「このConversation自身から既に生成済みのMemory」だけ。
   // 現在の唯一の呼び出し元は空配列を渡す（会話境界のCaptureは1回だけ）ため通常は何も除外されないが、将来の呼び出し元が
   // 別Conversation由来のMemoryを誤って渡しても、UPDATE対象にもLLMへの「更新可能」提示にもならないよう、ここで必ず絞る。
-  const existingMemoryObjects = existingMemoryObjectsArg.filter((memory) => isSameConversation(memory.conversationId, conversation.id));
+  // メモ由来は世代交代であり旧世代をUPDATEしない（単位3）。UPDATE対象は常に空にする。
+  const existingMemoryObjects = core.origin.kind === "note"
+    ? []
+    : existingMemoryObjectsArg.filter((memory) => isSameConversation(memory.conversationId, conversation.id));
   const { memories: extracted, diagnostics } = extraction;
   const timestamp = nowISO();
   // Memory UPDATE破壊の停止（M1、2026-09-25）：UPDATE（content/summary/keywords/typesの置換）の
@@ -637,6 +736,7 @@ async function captureConversationImpl(
   const profileAcceptedClaimIds = new Set<string>();
   let profileRefusalRemoved = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
+    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（前提形成は後続開発）
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
     const validated = validateProfileCandidates(item.profileClaims, {
@@ -669,6 +769,7 @@ async function captureConversationImpl(
   let personProposed = 0;
   let personAccepted = 0;
   function buildPersonMentionsFor(item: ExtractedMemory) {
+    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（人物形成は後続開発）
     if (item.personMentions === undefined) return [];
     const validated = validatePersonMentionCandidates(item.personMentions, {
       turns: conversation.turns,
@@ -689,6 +790,7 @@ async function captureConversationImpl(
   let topicProposed = 0;
   let topicAccepted = 0;
   function buildTopicEventsFor(item: ExtractedMemory, resolvedTopicId: string | undefined) {
+    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（話題イベント形成は後続開発）
     if (item.topicEvents === undefined) return [];
     if (resolvedTopicId === undefined) return [];
     const validated = validateTopicEventQuotes(item.topicEvents, {
@@ -896,9 +998,10 @@ async function captureConversationImpl(
     const statedAt = trustedStatedAt(item.statedAt, conversation.turns);
     return {
       id,
-      date: conversation.startedAt,
+      date: core.memoryDate,
       types: item.types,
-      conversationId: conversation.id,
+      // 血統は由来で排他的に決める。メモ由来は sourceId のみで conversationId を持たない。
+      ...(core.origin.kind === "note" ? { sourceId: core.origin.sourceId } : { conversationId: conversation.id }),
       content: item.content,
       summary: item.summary,
       keywords: item.keywords,
@@ -925,6 +1028,11 @@ async function captureConversationImpl(
         id: ulid(),
         schemaVersion: SCHEMA_VERSION,
         source: "ai-capture",
+        // メモ由来の明示的識別（noteMemory.ts の判定材料）。sourceId の複写は
+        // 旧版書き戻しでも帰属が残るようにするため（markdown.ts も同じ複写を書く）。
+        ...(core.origin.kind === "note"
+          ? { sourceType: NOTE_SOURCE_TYPE, sourceDetail: { sourceId: core.origin.sourceId } }
+          : {}),
         aiProvider: extraction.aiProvider ?? AI_PROVIDER,
         confidence: item.confidence,
         createdAt: timestamp,
@@ -936,9 +1044,11 @@ async function captureConversationImpl(
   // N6 訂正優先（案B）: 新規Memoryの本人の発言が、過去の記録の理由・解釈を言い直していれば、訂正リンクを
   // 付けて保存する（対象の本文は書き換えない。検出はコードのみ＝lib/correction.ts、AIは呼ばない）。
   // 既存Memoryの読み込みに失敗したら、リンク無し（従来どおり）で Capture 本体を止めない。
-  if (newlyCreatedIds.length > 0) {
+  if (core.detectCorrections && newlyCreatedIds.length > 0) {
     try {
-      const correctionPool = await getAllMemoryObjects();
+      // 利用停止中のメモ由来Memoryは訂正の対象にしない。現行のメモ由来Memoryも
+      // 訂正対象にはしない（メモ由来は訂正の対象・起点のどちらにもならない）。
+      const correctionPool = (await loadUsableMemoryPool()).filter((memory) => !isNoteDerivedMemory(memory));
       for (let i = 0; i < memoryObjects.length; i += 1) {
         const created = memoryObjects[i];
         if (!newlyCreatedIds.includes(created.id)) continue;
@@ -989,7 +1099,7 @@ async function captureConversationImpl(
   const refusalTurnIndexes = conversation.turns
     .map((t, i) => ({ t, i }))
     .filter(({ t }) => t.role === "user" && REFUSAL_MARKER.test(t.content));
-  if (refusalTurnIndexes.length > 0) {
+  if (core.detectRefusals && refusalTurnIndexes.length > 0) { // メモ本文からの意思形成は v1 では行わない
     const refusalTurns = refusalTurnIndexes.map(({ t, i }) => {
       let precedingUserText: string | undefined;
       for (let j = i - 1; j >= 0; j -= 1) {

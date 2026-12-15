@@ -17,7 +17,9 @@ import { withVaultSaveLock } from "./vaultSaveLock";
 import { assertNoPendingRecovery } from "./vaultRecoveryJournal";
 import { reconcileMemoryOutboxEntry, reconcileReflectionOutboxEntry } from "./vaultProjection";
 import { ulid } from "ulid";
-import { getAllMemoryObjects, getMemoryObject, addMemoryLinkDurably, getVaultIdentityRecord, getVaultOutboxEntry, markMemoryProjectionSynced } from "./db";
+import { getAllSources, getMemoryObject, addMemoryLinkDurably, getVaultIdentityRecord, getVaultOutboxEntry, markMemoryProjectionSynced } from "./db";
+import { isNoteDerivedMemory, isUsableMemory } from "./noteMemory";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { type VaultWritePriority } from "./vault";
 import { retrieveRelevantMemoriesImpl } from "./retrieval";
 import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } from "./vaultWorldLock";
@@ -102,6 +104,9 @@ async function connectMemoryImpl(
   // Projection now uses the serialized durable outbox path; keep the public
   // priority parameter compatible with existing callers.
   void _priority;
+  // 起点が利用停止中のメモ由来Memoryなら接続しない（編集で世代が替わった後の
+  // 古い結果を着地させない。noteMemory.ts）。
+  if (isNoteDerivedMemory(newMemory) && !isUsableMemory(newMemory, await getAllSources())) return;
   // 意思適用（ラインC段階1）：意思が読めない間は過去の記録を形成の材料にしない
   // （claim も取らないので、読めるようになれば再試行できる）。
   const willState = await loadProfileWillState();
@@ -110,7 +115,7 @@ async function connectMemoryImpl(
   let willPlan: DeliveryWillPlan | null = null;
   let willPool: MemoryObject[] | undefined;
   if (willRecords.some((r) => r.status === "active")) {
-    const universe = await getAllMemoryObjects();
+    const universe = await loadUsableMemoryPool(); // 利用停止中のメモ由来Memoryは候補に入れない
     willPlan = prepareDeliveryWillPlan(willRecords, universe);
     willPool = memoryPoolDeliveryView(universe, willPlan);
   }
@@ -149,7 +154,7 @@ async function connectMemoryImpl(
       return;
     }
 
-    const allMemories = await getAllMemoryObjects();
+    const allMemories = await loadUsableMemoryPool(); // 着地時点で利用停止になっていた候補へはLinkを書かない
     const byId = new Map(allMemories.map((memory) => [memory.id, memory]));
     const now = new Date().toISOString();
     const changedIds = new Set<string>();

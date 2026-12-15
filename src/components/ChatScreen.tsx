@@ -200,6 +200,8 @@ import GenerationDebugBadge from "./GenerationDebugBadge";
 import CopyButton from "./CopyButton";
 import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
+import NotePanel from "./NotePanel";
+import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import {
   computeLeafColorProgress,
   computeLeafProgress,
@@ -858,6 +860,8 @@ export default function ChatScreen() {
   const [profileWillOpen, setProfileWillOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
+  /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
+  const [noteOpen, setNoteOpen] = useState(false);
   /**
    * 「記憶しました」カードの「詳細を見る」から開いた場合だけ、そのMemoryの詳細へ
    * 直接ジャンプするために使う（HistoryPanelのinitialMemoryId propへ渡す）。
@@ -2571,7 +2575,8 @@ export default function ChatScreen() {
           // 利用者のAPIキーがない端末では、自動の処理で運営側のキーを使わない。
           const provider = await loadChatProvider();
           if (!(await userKeySaved(provider))) return;
-          const allMemories = await withVaultWorldRead(() => getAllMemoryObjects());
+          // 利用停止中のメモ由来MemoryはConnect対象にしない（入り口再編・単位3）
+          const allMemories = await withVaultWorldRead(() => loadUsableMemoryPool());
           const unconnected = await filterUnconnected(allMemories);
           const pending = [...unconnected]
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -6352,6 +6357,14 @@ export default function ChatScreen() {
               >
                 会話
               </button>
+              {/* 入り口再編・単位2「書き留める」。単位1（話す統合）との統合後は
+                  「書き留める／話す／リアルタイム日記」の3入口になる。ここでは既存入口に加える形。 */}
+              <button
+                onClick={() => setNoteOpen(true)}
+                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+              >
+                書き留める
+              </button>
             </div>
           </div>
         ) : (
@@ -7090,6 +7103,29 @@ export default function ChatScreen() {
             onClose={() => {
               setHistoryOpen(false);
               setHistoryInitialMemoryId(undefined);
+            }}
+          />
+        </div>
+      )}
+
+      {noteOpen && (
+        <div className="fixed inset-0 z-40">
+          <NotePanel
+            onClose={() => setNoteOpen(false)}
+            saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
+            aiLabel={PROVIDER_LABEL[chatProvider]}
+            provider={chatProvider}
+            onNoteMemoriesCaptured={(memories) => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              }
+              enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
+              connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
+            }}
+            onRequestVaultFlush={() => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              }
             }}
           />
         </div>

@@ -20,7 +20,7 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome } from "./db";
+import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, isTombstoned, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome } from "./db";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import type { VaultOutboxEntry, ProjectionStepName, ProjectionStepState } from "./vaultOutbox";
 import type { VaultIdentityRecord } from "./vaultIdentity";
@@ -35,6 +35,7 @@ import {
   parseSourceMarkdown,
 } from "./markdown";
 import { validStatedAt } from "./markdown";
+import { isSourceLegitimateSuccessor } from "./noteSource";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
 import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, runProjectionWriteWithTimeout, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
@@ -1079,9 +1080,9 @@ export interface SingleFileRecordConfig<T extends { id: string; createdAt: strin
   parseMarkdown: (text: string) => T | null;
   /**
    * `null`は「legitimate successor概念自体が存在しない」ことを意味する
-   * （Source：既存実装に「安全に進化してよいフィールド」の前例が無いため、
-   * 内容が一致しない全てのケースを無条件でconflictとして扱う。req 2で
-   * 明示された「実データ構造に合う判定をする、無理に流用しない」の適用）。
+   * （内容が一致しない全てのケースを無条件でconflictとして扱う）。
+   * successor判定がtrueでも上書き可否は決まらず、`singleFileRewriteIsSafe`の
+   * Registry hash証明（実ファイル＝Tsumugiが最後に書いた版）を別途要求する。
    */
   isLegitimateSuccessor: ((onDisk: T, canonical: T) => boolean) | null;
   /** Historyへ計上するrecord type（Reflectionのみ）。Sourceは存在しないため省略する。 */
@@ -1363,10 +1364,12 @@ export async function reconcilePendingReflections(env: ProjectionEnv): Promise<R
 // ---------------------------------------------------------------------------
 // Source：1record1file、`Sources/`配下。`Metadata`を持たない最小構成のため
 // Historyを持たない（`writeSourceMarkdownImpl`にHistory呼び出しが無いのと同じ）。
-// 「legitimate successor」の前例が既存実装に無い（`createSource`はcreatedAt===
-// updatedAtで生成し、以後の更新経路が存在しない）ため、無理に条件を作らず
-// `isLegitimateSuccessor: null`（＝内容不一致は無条件でconflict）とする
-// （req 2「実データ構造に合う判定をする」の適用）。
+// 入り口再編・単位2（「書き留める」メモの編集）で successor 判定を新設した：
+// 同一id/createdAt/sourceType/attachmentIdでcanonicalのupdatedAtが厳密に新しい
+// 版だけを正当な後継とし、それでも上書きは`decideSingleFileMarkdown`の
+// `singleFileRewriteIsSafe`（Registry hashと実ファイルの一致証明）を通った
+// 場合だけに限る。外部編集・未登録の差異は従来どおりheld（conflict）で、
+// 既存インポートSourceのedited/conflictでもデータを失わない。
 // ---------------------------------------------------------------------------
 
 const sourceConfig: SingleFileRecordConfig<Source> = {
@@ -1381,11 +1384,19 @@ const sourceConfig: SingleFileRecordConfig<Source> = {
       return null;
     }
   },
-  isLegitimateSuccessor: null,
+  isLegitimateSuccessor: isSourceLegitimateSuccessor,
   getCanonical: getSource,
 };
 
 export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
+  // 削除済み（tombstone）のSourceはVaultへ書き戻さない。canonicalがまだ残って
+  // いても（削除処理の途中・遅延outbox）着地させずheldにする。tombstone storeが
+  // 読めない場合もfail-closed（isTombstonedがtrueを返す）。
+  if (await isTombstoned("source", entry.recordId)) {
+    const now = (env.now ?? (() => new Date().toISOString()))();
+    await persistOutcome(entry, emptySteps(), "held", "source-tombstoned", now);
+    return { status: "held", reason: "source-tombstoned" };
+  }
   return reconcileSingleFileOutboxEntry(env, entry, sourceConfig);
 }
 

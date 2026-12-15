@@ -19,13 +19,13 @@
 "use client";
 
 import {
-  getAllMemoryObjects,
   getConversation,
   loadLastPromptedMemoryIds,
   updateMemoryRevisitPrompt,
   saveLastPromptedMemoryIds,
 } from "./db";
 import { selectedAiHeaders, type AiRequestOptions } from "./selectedAi";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { getJstTodayDateString } from "./jstDate";
 import { jstDateOf } from "./dateModel";
 import {
@@ -77,7 +77,8 @@ function pickRandom<T>(items: T[]): T | undefined {
  * たびに条件を緩め、最後まで候補が無いときだけ諦める。
  */
 async function selectCandidateMemory() {
-  const [all, lastPromptedIds, willState] = await Promise.all([getAllMemoryObjects(), loadLastPromptedMemoryIds(), loadProfileWillState()]);
+  // 利用停止中のメモ由来Memoryは問いかけ候補に入れない（noteMemory.ts）
+  const [all, lastPromptedIds, willState] = await Promise.all([loadUsableMemoryPool(), loadLastPromptedMemoryIds(), loadProfileWillState()]);
   // 意思適用（ラインC段階1）：意思が読めない間は過去からの問いかけを出さない。
   // 前提範囲では、遮断 claim の言明を含む要約・問いかけ文の記録を候補から外す。
   if (willReadStateIsFailClosed(willState)) return undefined;

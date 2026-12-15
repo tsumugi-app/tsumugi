@@ -2,7 +2,8 @@
  * 自動評価基盤 E1：会話の画面が assembleChatContext（chatContextAssembly.ts）へ渡す、実際の読み込み先と試験設定の判定。
  * 切り出す前の ChatScreen が直接呼んでいた関数を、そのまま並べただけ（処理は変えていない）。
  */
-import { getAllConversations, getAllMemoryObjects } from "./db";
+import { getAllConversations } from "./db";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadProfileWillState } from "./profileWillDevice";
 import { retrieveRelevantMemories } from "./retrieval";
 import { loadConfirmedAliasLists } from "./personAliasDevice";
@@ -18,7 +19,8 @@ export const deviceChatContextSources: ChatContextSources = {
   retrieve: (text, options) => retrieveRelevantMemories(text, options),
   loadConfirmedAliasLists: () => loadConfirmedAliasLists(),
   loadConversations: () => withVaultWorldRead(() => getAllConversations()),
-  loadMemories: () => withVaultWorldRead(() => getAllMemoryObjects()),
+  // 利用停止中のメモ由来Memoryは会話配送・検索・分析の材料に入れない（noteMemory.ts）
+  loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool()),
   loadProfileWill: () => loadProfileWillState(),
   synthesisContextForTurn: (memories, turn) => synthesisContextForTurn(memories, turn),
   recordSynthesisShown: (ids, conversationId) => recordSynthesisShown(ids, conversationId),
