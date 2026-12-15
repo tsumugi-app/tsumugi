@@ -29,7 +29,7 @@ async function seed(page: Page) {
 
 /** fictional AI: Capture answers with the given Memory types; /api/reflect fails while `reflectFails` is set */
 async function fakeApi(page: Page, captureTypes: string[]) {
-  const calls = { capture: 0, reflect: 0, reflectFails: false, captureGate: null as null | Promise<void> };
+  const calls = { capture: 0, reflect: 0, reflectFails: false, captureGate: null as null | Promise<void>, reflectGate: null as null | Promise<void> };
   await page.route("**/api/**", async (route) => {
     const url = route.request().url();
     if (url.includes("/api/chat")) {
@@ -41,6 +41,7 @@ async function fakeApi(page: Page, captureTypes: string[]) {
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ memories: [memory] }) }).catch(() => undefined);
     } else if (url.includes("/api/reflect")) {
       calls.reflect++;
+      if (calls.reflectGate) await calls.reflectGate;
       if (calls.reflectFails) await route.fulfill({ status: 503, contentType: "application/json", body: "{}" }).catch(() => undefined);
       else await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ title: "架空の題", reflection: "架空の振り返りです。" }) }).catch(() => undefined);
     } else {
@@ -224,6 +225,38 @@ test.describe("entry redesign unit 1: 話す and the unified end", () => {
     const insight = (await rows(page, "memoryObjects")).find((m) => m.types?.includes("insight"));
     expect(insight?.conversationId).toBe(stored.id);
     expect(stored.memoryObjectIds).toContain(insight?.id);
+    expect(stored.reflectionPending).toBeFalsy();
+  });
+
+  // Codex P2: while the end action is generating the reflection, reflectionPending is
+  // still set, so the history detail offers 振り返りを作る. Pressing it must not generate
+  // a second reflection for the same conversation (nor write back a stale
+  // memoryObjectIds that drops the first reflection's association).
+  test("history retry during end generation: no duplicate reflection is generated", async ({ page }) => {
+    test.setTimeout(180_000);
+    await seed(page);
+    const calls = await fakeApi(page, ["diary"]);
+    let releaseReflect!: () => void;
+    calls.reflectGate = new Promise<void>((resolve) => { releaseReflect = resolve; });
+    await startApp(page);
+    await talkAndEnd(page, "架空の生成中再試行の話です");
+    await expect.poll(() => calls.reflect, { timeout: 60_000 }).toBe(1);
+
+    await page.getByRole("button", { name: "これまでの記憶を見る" }).click();
+    await page.getByRole("button", { name: /架空の生成中再試行の話です/ }).first().click({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "振り返りを作る" })).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "振り返りを作る" }).click();
+    await page.waitForTimeout(3_000);
+    expect(calls.reflect, "the retry waits for the in-flight generation instead of generating again").toBe(1);
+
+    releaseReflect();
+    await expect(page.getByText("架空の振り返りです。").last()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("button", { name: "振り返りを作る" })).toHaveCount(0);
+    expect(calls.reflect, "exactly one reflection generation in total").toBe(1);
+    const stored = await conversationWith(page, "架空の生成中再試行の話です");
+    const insights = (await rows(page, "memoryObjects")).filter((m) => m.types?.includes("insight") && m.conversationId === stored.id);
+    expect(insights, "exactly one reflection is saved").toHaveLength(1);
+    expect(stored.memoryObjectIds, "the reflection stays associated with the conversation").toContain(insights[0]?.id);
     expect(stored.reflectionPending).toBeFalsy();
   });
 });

@@ -40,7 +40,7 @@ import { chatSendErrorStatus, parseChatErrorKind, CHAT_SEND_ERROR_TEXT, type Cha
 import { runAutoCapture, type AutoCaptureDeps } from "@/lib/autoCaptureRun";
 import { NoUserKeyError, isUsableUserKey } from "@/lib/apiKeyHeader";
 import { writeRealtimeDiaryText } from "@/lib/realtimeDiaryText";
-import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture } from "@/lib/conversationLocks";
+import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture, withConversationReflection } from "@/lib/conversationLocks";
 import { appendTurn, captureConversation, createConversation, persistCapture, persistCaptureAtomically, persistConversation } from "@/lib/capture";
 import { addProfileWillRecords, loadProfileWillRecordsStrict } from "@/lib/profileWillDevice";
 import {
@@ -5034,8 +5034,28 @@ export default function ChatScreen() {
    * 終了後の振り返りの要否判定と生成。生成成功・生成不要・既存振り返り確認で
    * reflectionPending を下ろし、Capture未完了・生成失敗では立てたまま残す
    * （再試行可能）。戻り値は "done"（振り返りあり）/ "not-needed" / "pending"。
+   *
+   * 同じ会話に対する生成は会話ID単位で排他する（Codex P2）：生成中は
+   * reflectionPending が立ったまま履歴詳細に再試行導線が見えるため、排他が
+   * 無いと終了時の生成と再試行が二重生成・二重保存になり、古い
+   * memoryObjectIds の書き戻しで一方の振り返りIDが関連付けから落ちる。
+   * 後から来た側はロック取得後に保存済みConversationを読み直して判定する
+   * （先行処理が保存済みなら既存振り返りとして "done" になり、再生成しない。
+   * 古い target のまま clearReflectionPending 等で書き戻すこともない）。
    */
   async function settleReflectionAfterEnd(
+    target: Conversation,
+    normalMemories: MemoryObject[],
+    outcome: BoundaryCaptureOutcome,
+    showOnScreen: boolean
+  ): Promise<"done" | "not-needed" | "pending"> {
+    return withConversationReflection(target.id, async () => {
+      const fresh = await withVaultWorldRead(() => getConversation(target.id)).catch(() => undefined);
+      return settleReflectionAfterEndLocked(fresh ?? target, normalMemories, outcome, showOnScreen);
+    });
+  }
+
+  async function settleReflectionAfterEndLocked(
     target: Conversation,
     normalMemories: MemoryObject[],
     outcome: BoundaryCaptureOutcome,
@@ -5054,6 +5074,13 @@ export default function ChatScreen() {
         setReflectionStatus("done");
       }
       return "done";
+    }
+    // ロック待ちの間に先行処理（終了時の生成／別タブの再試行）が要否判定を
+    // 終えて reflectionPending を下ろしていたら、ここで改めて生成しない
+    // （過去会話への遡及生成をしない方針と同じく、未完了の印がある会話だけが対象）。
+    if (!target.reflectionPending) {
+      if (onScreen()) setReflectionStatus("idle");
+      return "not-needed";
     }
     // Captureが完了していない間は要否を判定できない。未完了として残し、
     // 再試行時にCaptureからやり直す（自動処理でCaptureだけ進んだ場合も、
