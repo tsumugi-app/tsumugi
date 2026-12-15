@@ -333,6 +333,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const profilePanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePanelLines.json"), "utf8")).lines);
   const profilePanel = (l: string) => profilePanelLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profilePanel(chatDiff[i])) chatDiff.splice(i, 1); // profilePanel-reviewed lines are pre-approved
+  // Reviewed (entry redesign unit 1, owner approval 2026-12-15): 日記/会話 merge into 話す, the end action
+  // unifies into 会話を終える (endedAt first, Capture, conditional automatic 振り返り, retryable on failure).
+  // Exact added / removed lines of ChatScreen.tsx only (never a pattern)
+  const entryMergeUnit1Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryMergeUnit1Lines.json"), "utf8")).lines);
+  const entryMergeUnit1 = (l: string) => entryMergeUnit1Lines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (entryMergeUnit1(chatDiff[i])) chatDiff.splice(i, 1); // entryMergeUnit1-reviewed lines are pre-approved
   for (let i = chatDiff.length - 1; i >= 0; i--) if (searchState(chatDiff[i])) chatDiff.splice(i, 1); // searchState-reviewed lines are pre-approved (prior AI turn for the debug mirror)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (annotation(chatDiff[i])) chatDiff.splice(i, 1); // annotation-reviewed lines are pre-approved (search actual-use observation)
   // Reviewed (will application stage 2a, owner approval 2026-12-11): topic-scope delivery view in the
