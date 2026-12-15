@@ -47,7 +47,8 @@ import { migrateRecordDraftBodyHash, recordDraftBodyMatches, sanitizeRecordDraft
 import { carryWebSearchActivityOnMerge } from "./webSearchActivity";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import { logTimingEvent } from "./debugTimingLog";
-import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
+import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
+import { isSourceLegitimateSuccessor } from "./noteSource";
 import type { Conversation, MemoryObject, MemorySource, MemoryType, Source } from "./types";
 import {
   asString,
@@ -2515,16 +2516,42 @@ async function writeSourceMarkdownImpl(
 
   const renderStart = Date.now();
   const content = sourceToMarkdown(source);
-  // Sourceにはsafe successorがない。Registryと一致する旧本文でも、
-  // canonicalと異なる内容を通常writer経由で上書きしてはいけない。
-  let existingHandle: FileSystemFileHandle | undefined;
+  // 入り口再編・単位2：メモ編集のためのsuccessor。既存ファイルと内容が異なる
+  // 書き込みは、(1) canonicalが同じ記録の新しい版（isSourceLegitimateSuccessor）
+  // であり、(2) 実ファイルがRegistryのcontentHashと一致する（＝外部編集されて
+  // おらず、Tsumugiが最後に書いた版そのものである）場合だけ許可する。
+  // 外部編集・未登録の差異は従来どおりconflictとして保留し、上書きしない。
+  let existingText: string | undefined;
   try {
-    existingHandle = await targetDir.getFileHandle(fileName, { create: false });
+    const existingHandle = await targetDir.getFileHandle(fileName, { create: false });
+    existingText = await (await existingHandle.getFile()).text();
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
   }
-  if (existingHandle && await (await existingHandle.getFile()).text() !== content) {
-    throw new VaultRecordNeedsResyncError("source", registryKey, "conflict", "conflict");
+  if (existingText !== undefined && existingText !== content) {
+    const registeredHash = lookup.entry?.status === "ok" ? lookup.entry.contentHash : undefined;
+    const registeredVersion =
+      typeof registeredHash === "string" && hashVaultText(existingText.replace(/\r\n/g, "\n")) === registeredHash;
+    let parsed: Source | null = null;
+    try {
+      parsed = parseSourceMarkdown(existingText);
+    } catch {
+      parsed = null;
+    }
+    const safeSuccessor =
+      registeredVersion &&
+      parsed !== null &&
+      isSourceLegitimateSuccessor(parsed, source) &&
+      singleFileRewriteIsSafe(existingText, content, {
+        hash: hashVaultText,
+        registeredHash,
+        evolvingKeys: new Set(["updatedAt"]),
+        body: "same",
+        reserialized: sourceToMarkdown(parsed),
+      });
+    if (!safeSuccessor) {
+      throw new VaultRecordNeedsResyncError("source", registryKey, "conflict", "conflict");
+    }
   }
   logSyncStep("source render", Date.now() - renderStart);
   await writeFileInDir(targetDir, fileName, content, "source");
@@ -2551,7 +2578,11 @@ export async function writeSourceMarkdown(
   options?: VaultWriteOptions
 ): Promise<void> {
   await enqueueVaultWrite(
-    () => writeSourceMarkdownImpl(root, source, dirHandleCache, options),
+    async () => {
+      // Deletion can finish while this snapshot waits in the save queue.
+      if (await isTombstoned("source", source.id)) throw new Error("deleted-record-write-refused");
+      await writeSourceMarkdownImpl(root, source, dirHandleCache, options);
+    },
     priority,
     vaultSyncKeyFor("source", source.id),
     vaultSyncKeyFor("source", source.id)
@@ -4860,9 +4891,14 @@ export function conversationsSemanticEqual(a: Conversation, b: Conversation): bo
 /**
  * `date`は日付部分のみ比較する（frontmatterには日付のみ保存され、読込時は時刻を
  * 一律`T00:00:00.000Z`で補完するため、時刻を含めて比較すると常に不一致になる）。
- * `themeIds`等6配列・`revisitPrompt`・`sourceId`・`metadata.obsidian`は
+ * `themeIds`等6配列・`revisitPrompt`・`metadata.obsidian`は
  * Markdownへ一切書き出されずparser側が復元しないため比較対象にしない
  * （比較すると往復で失われる情報のせいで常に偽の不一致になるため）。
+ * `sourceId`は入り口再編・単位2でMarkdown往復対象になったため比較する。
+ * ただし帰属はtop-levelと`metadata.sourceDetail.sourceId`複写の両方に現れ、
+ * 片側だけに複写がある形（canonicalはtop-levelのみ／旧版書き戻し後は複写のみ）
+ * は同じ帰属として扱う：実効sourceId（top-level優先、無ければ複写）で比べ、
+ * detail比較からは複写キーを除いて、複写差だけの偽不一致を作らない。
  */
 export function memoryObjectsSemanticEqual(a: MemoryObject, b: MemoryObject): boolean {
   if (a.id !== b.id) return false;
@@ -4872,6 +4908,8 @@ export function memoryObjectsSemanticEqual(a: MemoryObject, b: MemoryObject): bo
   if (a.summary !== b.summary) return false;
   if (a.keywords.length !== b.keywords.length || !a.keywords.every((k, i) => k === b.keywords[i])) return false;
   if ((a.conversationId ?? null) !== (b.conversationId ?? null)) return false;
+  const effectiveSourceId = (m: MemoryObject) => m.sourceId || m.metadata.sourceDetail?.sourceId || null;
+  if (effectiveSourceId(a) !== effectiveSourceId(b)) return false;
   // topicId（Topic Continuity機能）は意図的に比較対象へ含めない：Vault機能は
   // Topic Continuityに依存してはいけないため（Topic Continuity側が別途commitされた
   // 際に、必要であればそちら側の変更として比較を追加すべきもの）。
@@ -4886,7 +4924,13 @@ export function memoryObjectsSemanticEqual(a: MemoryObject, b: MemoryObject): bo
   if (a.updatedAt !== b.updatedAt) return false;
   if (a.metadata.source !== b.metadata.source) return false;
   if (normalizedSourceType(a.metadata.source, a.metadata.sourceType) !== normalizedSourceType(b.metadata.source, b.metadata.sourceType)) return false;
-  if (JSON.stringify(a.metadata.sourceDetail ?? null) !== JSON.stringify(b.metadata.sourceDetail ?? null)) return false;
+  const detailWithoutSourceIdCopy = (m: MemoryObject) => {
+    if (!m.metadata.sourceDetail) return null;
+    const rest = { ...m.metadata.sourceDetail };
+    delete rest.sourceId;
+    return Object.keys(rest).length > 0 ? rest : null;
+  };
+  if (JSON.stringify(detailWithoutSourceIdCopy(a)) !== JSON.stringify(detailWithoutSourceIdCopy(b))) return false;
   if ((a.metadata.aiProvider ?? null) !== (b.metadata.aiProvider ?? null)) return false;
   if ((a.metadata.confidence ?? null) !== (b.metadata.confidence ?? null)) return false;
   if (a.metadata.schemaVersion !== b.metadata.schemaVersion) return false;
@@ -6939,17 +6983,19 @@ async function applySingleRecordAdded(
     // （Beta仕様として許容）。
     // ユーザーが削除した記録（tombstone）は取り込まない（History行も作らない）。
     if (kind === "conversation" && (await isTombstoned("conversation", record.registryKey))) return;
+    if (kind === "source" && (await isTombstoned("source", record.registryKey))) return;
     if (kind === "reflection" && (await isMemoryBlockedByTombstone(record.parsed as MemoryObject))) return;
     let inserted = true;
     if (kind === "conversation") {
       inserted = await addConversationIfAbsentAndMarkSynced(record.parsed as Conversation, syncKey);
     } else if (kind === "source") {
-      await addSourceIfAbsentAndMarkSynced(record.parsed as Source, syncKey);
+      inserted = await addSourceIfAbsentAndMarkSynced(record.parsed as Source, syncKey);
     } else {
       inserted = await addMemoryObjectIfAbsentAndMarkSynced(record.parsed as MemoryObject, syncKey);
     }
     // ユーザーが削除した記録（tombstone）が直前に作られていた場合：履歴行もRegistryも更新しない
     if (!inserted && kind === "conversation" && (await isTombstoned("conversation", record.registryKey))) return;
+    if (!inserted && kind === "source" && (await isTombstoned("source", record.registryKey))) return;
     if (!inserted && kind === "reflection" && (await isMemoryBlockedByTombstone(record.parsed as MemoryObject))) return;
     if (kind !== "source") {
       await updateHistoryIndexForSingleRecord(root, kind, record.parsed);
@@ -6997,6 +7043,11 @@ async function applySingleRecordEdited(
   }
 
   if (kind === "source") {
+    // 削除済み（tombstone）のSourceへ外部編集を取り込んで復活させない。
+    // 自動適用できない正常な結果としてconflictへ倒し、Registryも確定しない。
+    if (await isTombstoned("source", record.registryKey)) {
+      return { outcome: "conflict", anchorCommit: null };
+    }
     // Sourceは全フィールドが素直に往復するためmerge不要（D節）。History Index対象外。
     const f = record.parsed as Source;
     const syncKey = vaultSyncKeyFor("source", record.registryKey);

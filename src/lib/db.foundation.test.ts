@@ -866,3 +866,94 @@ test("retry that loses a race with 'keep both' does not erase the accepted-diver
   assert.equal((await dbMod.getAcceptedDivergences())["memory:rr-1"], T, "the marker survived");
   assert.equal((await dbMod.getVaultOutboxEntry("memory:rr-1"))!.status, "done");
 });
+
+// ===========================================================================
+// 入り口再編・単位2：Source tombstone（書き込み側の復活防止）と復元保持
+// ===========================================================================
+
+test("source tombstone: every Source writer refuses a deleted Source (no resurrection, no pending projection); lifting it re-enables writes; a corrupt store fails closed", async () => {
+  const setTombstoneStore = async (target: string) => {
+    const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+    await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target }] });
+    return cur;
+  };
+  const noteSource = (id: string, updatedAt: string = T): Source => ({
+    id, sourceType: "note", title: "メモ", content: "メモ本文",
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt,
+  } as Source);
+
+  await dbMod.putSourceWithOutbox(noteSource("tb-src-1"));
+  // 削除本体（単位4）が書く形のtombstoneを直接置く
+  const before = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = before ? JSON.parse(before) : {};
+  map["source:tb-src-1"] = { v: 1, kind: "source", id: "tb-src-1", deletedAt: NOW1, vault: "unverified" };
+  map["source:tb-src-gone"] = { v: 1, kind: "source", id: "tb-src-gone", deletedAt: NOW1, vault: "unverified" };
+  await setTombstoneStore(JSON.stringify(map));
+  assert.equal(await dbMod.isTombstoned("source", "tb-src-1"), true);
+  assert.equal((await dbMod.getTombstone("source", "tb-src-1"))?.kind, "source");
+
+  const newer = "2026-12-01T00:00:00.000Z";
+  await assert.rejects(() => dbMod.putSourceWithOutbox({ ...noteSource("tb-src-1", newer), content: "遅延自動保存" }), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal((await dbMod.getSource("tb-src-1"))?.content, "メモ本文", "canonicalは書き換わらない");
+  await assert.rejects(() => dbMod.saveSource(noteSource("tb-src-1", newer)), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSourceAndMarkSynced(noteSource("tb-src-1", newer), "source:tb-src-1"), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-1", newer)), "tombstoned");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-gone", newer)), "tombstoned");
+  const imp = await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [noteSource("tb-src-gone")] });
+  assert.equal(imp.insertedSources, 0); assert.equal(imp.skippedSources, 1);
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(noteSource("tb-src-gone"), "source:tb-src-gone"), false);
+  assert.equal(await dbMod.getSource("tb-src-gone"), undefined, "Vaultから復活しない");
+  assert.equal(await dbMod.getVaultSyncState("source:tb-src-gone"), undefined, "台帳も書かない");
+  await dbMod.setVaultSyncState("source:tb-src-gone", newer);
+  assert.equal(await dbMod.getVaultSyncState("source:tb-src-gone"), undefined);
+  // outboxへの再投入・再キュー・競合解決の採用も止まる
+  await dbMod.putVaultOutboxEntry({ id: "source:tb-src-gone", recordType: "source", recordId: "tb-src-gone", recordUpdatedAt: T, steps: { markdown: "pending", registry: "pending", history: "pending", index: "pending", ledger: "pending" }, attempt: { count: 0, lastError: null, lastAttemptAt: null }, status: "pending", heldReason: null, createdAt: T, updatedAt: T } as never);
+  assert.equal(await dbMod.getVaultOutboxEntry("source:tb-src-gone"), undefined, "pending projectionを作らない");
+  assert.equal(await dbMod.requeueRecordForVault("source", "tb-src-1", T, NOW1), "tombstoned");
+  await assert.rejects(() => dbMod.adoptVaultVersionWithOutbox("source", noteSource("tb-src-1", newer), T, NOW1), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal((await dbMod.findUnchangedRegistrations("source", [noteSource("tb-src-1")])).has("tb-src-1"), false);
+
+  // tombstoneを外せば通常どおり書ける
+  await dbMod.clearTombstone("source", "tb-src-1");
+  await dbMod.clearTombstone("source", "tb-src-gone");
+  await dbMod.putSourceWithOutbox({ ...noteSource("tb-src-1", newer), content: "再開後の編集" });
+  assert.equal((await dbMod.getSource("tb-src-1"))?.content, "再開後の編集");
+
+  // tombstone store破損時はfail-closed（Source保存も止まる）
+  const savedStore = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  await setTombstoneStore("{not json");
+  assert.equal(await dbMod.isTombstoned("source", "anything"), true);
+  await assert.rejects(() => dbMod.putSourceWithOutbox(noteSource("tb-src-fresh")), (e: Error) => e.name === "TombstonedRecordError");
+  await assert.rejects(() => dbMod.saveSource(noteSource("tb-src-fresh")), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.restoreSourceIfNotNewer(noteSource("tb-src-fresh")), "tombstoned");
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(noteSource("tb-src-fresh"), "source:tb-src-fresh"), false);
+  assert.equal(await dbMod.getSource("tb-src-fresh"), undefined);
+  await setTombstoneStore(savedStore ?? "{}");
+});
+
+test("restore/import keeps a note Source (Capture state included) and a sourceId Memory as-is", async () => {
+  const noteSource: Source = {
+    id: "restore-note-1", sourceType: "note", title: "見出し", content: "  原文のまま  \n\n",
+    sourceDetail: { format: "note/1", capturedHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", currentMemoryIds: '["restore-mem-1"]' },
+    createdAt: T, updatedAt: T,
+  } as Source;
+  const imp = await dbMod.importMissingRecordsIfAbsent({ conversations: [], memoryObjects: [], sources: [noteSource] });
+  assert.equal(imp.insertedSources, 1);
+  assert.deepEqual(await dbMod.getSource("restore-note-1"), noteSource);
+
+  const mem = { ...memory("restore-mem-1"), conversationId: undefined, sourceId: "restore-note-1",
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId: "restore-note-1" } } } as unknown as MemoryObject;
+  assert.equal(await dbMod.restoreMemoryObjectIfNotNewer(mem), "written");
+  const stored = await dbMod.getMemoryObject("restore-mem-1");
+  assert.equal(stored?.sourceId, "restore-note-1");
+  assert.equal(stored?.metadata.sourceDetail?.sourceId, "restore-note-1");
+
+  // resync add経路（add*IfAbsentAndMarkSynced）でも同じく保持される
+  const note2 = { ...noteSource, id: "restore-note-2" } as Source;
+  assert.equal(await dbMod.addSourceIfAbsentAndMarkSynced(note2, "source:restore-note-2"), true);
+  assert.deepEqual(await dbMod.getSource("restore-note-2"), note2);
+  const mem2 = { ...mem, id: "restore-mem-2", sourceId: "restore-note-2" } as MemoryObject;
+  assert.equal(await dbMod.addMemoryObjectIfAbsentAndMarkSynced(mem2, "memory:restore-mem-2"), true);
+  assert.equal((await dbMod.getMemoryObject("restore-mem-2"))?.sourceId, "restore-note-2");
+});

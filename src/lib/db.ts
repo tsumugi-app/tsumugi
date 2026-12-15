@@ -217,7 +217,7 @@ function getDB() {
 
 /** Thrown when a write would (re)create a record the user deleted. Nothing is written. */
 export class TombstonedRecordError extends Error {
-  constructor(public readonly kind: "memory" | "conversation", public readonly recordId: string) { super("record-is-tombstoned"); this.name = "TombstonedRecordError"; }
+  constructor(public readonly kind: "memory" | "conversation" | "source", public readonly recordId: string) { super("record-is-tombstoned"); this.name = "TombstonedRecordError"; }
 }
 /** Plain conversation write (Capture's persistence). Refuses a conversation the user deleted (an in-flight Capture must not silently undo a deletion). */
 /** A write by the app itself (e.g. a chat tab holding an older snapshot) must not bring back a reference to a Memory the user deleted. The write is the new version, so no version bump is needed. */
@@ -335,9 +335,9 @@ async function restoreIfNotNewer<T extends { id: string; updatedAt: string }>(st
     const os = tx.objectStore(store) as unknown as { get(id: string): Promise<T | undefined>; put(v: T): Promise<unknown> };
     const stored = await os.get(record.id);
     check?.(stored);
-    const kind: TombstoneKind | null = store === "conversations" ? "conversation" : store === "memoryObjects" ? "memory" : null;
+    const kind: TombstoneKind = store === "conversations" ? "conversation" : store === "memoryObjects" ? "memory" : "source";
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (kind && (kind === "memory" ? memoryBlocked(tombs, record as unknown as { id: string; conversationId?: string }) : blockedByTombstone(tombs, kind, record.id))) result = "tombstoned";   // deleted by the user: not restored
+    if (kind === "memory" ? memoryBlocked(tombs, record as unknown as { id: string; conversationId?: string }) : blockedByTombstone(tombs, kind, record.id)) result = "tombstoned";   // deleted by the user: not restored
     else if (stored === undefined) await os.put(await sanitizeIncoming(tx, store, record, tombs));
     else if (sameJson(stored, record)) result = "written";             // identical: nothing to do
     else if (isStrictlyNewerVersion(stored, record)) await os.put(await sanitizeIncoming(tx, store, record, tombs));
@@ -366,7 +366,15 @@ export async function getMemoryObject(id: string) {
  */
 export async function saveSource(source: Source) {
   const db = await getDB();
-  await db.put("sources", source);
+  const tx = db.transaction(["sources", "settings"], "readwrite");
+  try {
+    // 削除済み（tombstone）のSourceは、古い画面・遅延書き込みで復活させない。
+    // tombstone storeが読めない場合もfail-closed（blockedByTombstoneがtrueを返す）。
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+    await tx.objectStore("sources").put(source);
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
 }
 
 export async function getSource(id: string) {
@@ -432,7 +440,8 @@ async function abortAndSettleTransaction(tx: { abort(): void; done: Promise<void
 // resync add, manual restore) may re-insert that record: a deleted record can not come back by itself. A corrupt tombstone store fails CLOSED
 // (every re-insertion is refused) instead of silently disabling the guard.
 // ===========================================================================================================
-export type TombstoneKind = "memory" | "conversation";
+// "source"は入り口再編・単位2で追加（書き込み側の復活防止のみ。削除UI・カスケード削除・削除マーカー本体は単位4）。
+export type TombstoneKind = "memory" | "conversation" | "source";
 export type TombstoneVaultState = "unverified" | "absent" | "kept";
 export interface Tombstone {
   v: 1;
@@ -855,7 +864,7 @@ export async function listOutboxNeedingAttention(minAttempts: number = 10): Prom
     const exists = memoryLike ? (await db.get("memoryObjects", e.recordId)) !== undefined
       : e.recordType === "conversation" ? (await db.get("conversations", e.recordId)) !== undefined
       : e.recordType === "source" ? (await db.get("sources", e.recordId)) !== undefined : false;
-    const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : null;
+    const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : e.recordType === "source" ? "source" : null;
     out.push({ id: e.id, recordType: e.recordType, recordId: e.recordId, status: e.status as "pending" | "held", heldReason: e.heldReason, attempts: e.attempt.count, lastError: e.attempt.lastError,
       recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt });
   }
@@ -1028,12 +1037,15 @@ export async function importMissingRecordsIfAbsent(
   let insertedSources = 0;
   let skippedSources = 0;
   if (candidates.sources.length > 0) {
-    const tx = db.transaction("sources", "readwrite");
+    const tx = db.transaction(["sources", "settings"], "readwrite");
     try {
+      const tombstones = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
       for (const source of candidates.sources) {
-        const existing = await tx.store.get(source.id);
-        if (existing === undefined) {
-          await tx.store.add(source);
+        const existing = await tx.objectStore("sources").get(source.id);
+        if (blockedByTombstone(tombstones, "source", source.id)) {
+          skippedSources += 1;                      // the user deleted it: it does not come back from the Vault
+        } else if (existing === undefined) {
+          await tx.objectStore("sources").add(source);
           insertedSources += 1;
         } else {
           skippedSources += 1;
@@ -1092,7 +1104,7 @@ export async function setVaultSyncState(key: string, updatedAt: string): Promise
   try {
     const colon = key.indexOf(":"); const kind = key.slice(0, colon); const id = key.slice(colon + 1);
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (!(kind === "memory" || kind === "conversation") || !blockedByTombstone(map, kind, id)) await tx.objectStore("vaultSyncState").put(updatedAt, key);
+    if (!(kind === "memory" || kind === "conversation" || kind === "source") || !blockedByTombstone(map, kind, id)) await tx.objectStore("vaultSyncState").put(updatedAt, key);
   } catch (e) { await abortAndSettleTransaction(tx, e); }
   await tx.done;
 }
@@ -1146,8 +1158,10 @@ export async function putMemoryObjectAndMarkSynced(memoryObject: MemoryObject, s
 
 export async function saveSourceAndMarkSynced(source: Source, syncKey: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["sources", "vaultSyncState"], "readwrite");
+  const tx = db.transaction(["sources", "vaultSyncState", "settings"], "readwrite");
   try {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
     await tx.objectStore("sources").put(source);
     await tx.objectStore("vaultSyncState").put(source.updatedAt, syncKey);
   } catch (error) {
@@ -1218,12 +1232,15 @@ export async function addMemoryObjectIfAbsentAndMarkSynced(
 
 export async function addSourceIfAbsentAndMarkSynced(source: Source, syncKey: string): Promise<boolean> {
   const db = await getDB();
-  const tx = db.transaction(["sources", "vaultSyncState"], "readwrite");
+  const tx = db.transaction(["sources", "vaultSyncState", "settings"], "readwrite");
   let inserted = false;
   try {
     const store = tx.objectStore("sources");
     const existing = await store.get(source.id);
-    if (existing === undefined) {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", source.id)) {
+      // deleted by the user: never re-inserted from the Vault
+    } else if (existing === undefined) {
       await store.add(source);
       await tx.objectStore("vaultSyncState").put(source.updatedAt, syncKey);
       inserted = true;
@@ -1252,7 +1269,7 @@ export async function putVaultOutboxEntry(entry: VaultOutboxEntry): Promise<void
   const db = await getDB();
   const tx = db.transaction(["vaultOutbox", "settings"], "readwrite");
   try {
-    const kind: TombstoneKind | null = entry.recordType === "reflection" || entry.recordType === "memory" ? "memory" : entry.recordType === "conversation" ? "conversation" : null;
+    const kind: TombstoneKind | null = entry.recordType === "reflection" || entry.recordType === "memory" ? "memory" : entry.recordType === "conversation" ? "conversation" : entry.recordType === "source" ? "source" : null;
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     if (!kind || !blockedByTombstone(map, kind, entry.recordId)) await tx.objectStore("vaultOutbox").put(entry);
   } catch (e) { await abortAndSettleTransaction(tx, e); }
@@ -1331,7 +1348,7 @@ export async function requeueRecordForVault(
     const rec = (await tx.objectStore(store).get(recordId)) as { id: string; updatedAt: string; conversationId?: string | null } | undefined;
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     if (!rec) result = "record-missing";
-    else if (recordType === "conversation" ? blockedByTombstone(tombs, "conversation", recordId) : recordType === "source" ? false : memoryBlocked(tombs, rec)) result = "tombstoned";
+    else if (recordType === "conversation" ? blockedByTombstone(tombs, "conversation", recordId) : recordType === "source" ? blockedByTombstone(tombs, "source", recordId) : memoryBlocked(tombs, rec)) result = "tombstoned";
     else if (rec.updatedAt !== expectedUpdatedAt) result = "changed";
     else {
       const outbox = tx.objectStore("vaultOutbox");
@@ -1592,7 +1609,9 @@ export async function adoptVaultVersionWithOutbox<T extends Conversation | Memor
     if (recordType === "conversation") {
       if (blockedByTombstone(tombs, "conversation", record.id)) throw new TombstonedRecordError("conversation", record.id);
       stored = ((withoutDeletedMemoryRefs(record as Conversation, tombs) as T | undefined) ?? record);
-    } else if (recordType !== "source") {
+    } else if (recordType === "source") {
+      if (blockedByTombstone(tombs, "source", record.id)) throw new TombstonedRecordError("source", record.id);
+    } else {
       if (memoryBlocked(tombs, record as MemoryObject)) throw new TombstonedRecordError("memory", record.id);
       stored = ((await withoutDeletedLinksInTx(tx, record as MemoryObject, tombs, now)) as T | undefined) ?? record;
     }
@@ -1749,6 +1768,8 @@ export async function findUnchangedRegistrations(kind: "conversation" | "memory"
       if (kind === "conversation") {
         if (blockedByTombstone(tombs, "conversation", record.id)) continue;
         if (withoutDeletedMemoryRefs(record as Conversation, tombs) !== record) continue;
+      } else if (kind === "source") {
+        if (blockedByTombstone(tombs, "source", record.id)) continue;
       } else if (kind === "memory" || kind === "reflection") {
         if (memoryBlocked(tombs, record as MemoryObject)) continue;
         // the link guard returns the record itself ("nothing to remove") only when none of its links points at a deleted Memory
@@ -1765,7 +1786,11 @@ export async function findUnchangedRegistrations(kind: "conversation" | "memory"
 }
 
 export async function putSourceWithOutbox(source: Source, now: string = new Date().toISOString(), skipIfUnchanged = false): Promise<VaultOutboxEntry> {
-  return putCanonicalRecordWithOutboxInternal("sources", "source", source, now, undefined, skipIfUnchanged);
+  // a Source the user deleted is never recreated by a stale screen / a delayed autosave (the check runs inside the same transaction)
+  return putCanonicalRecordWithOutboxInternal("sources", "source", source, now, async (tx) => {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+  }, skipIfUnchanged);
 }
 
 /**
