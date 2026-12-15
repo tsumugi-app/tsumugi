@@ -6891,6 +6891,21 @@ export function mergeMemoryObjectForApply(f: MemoryObject, l: MemoryObject): Mem
   const localStatedAt = validStatedAt(l.statedAt);
   if (vaultStatedAt !== undefined && localStatedAt !== undefined && vaultStatedAt !== localStatedAt) return null;
   const statedAt = vaultStatedAt ?? localStatedAt;
+  // 入り口再編・単位2：sourceId（由来Source）もstatedAtと同じ扱いにする。Markdown往復対象に
+  // なったため、Vault側にだけある帰属（top-level／sourceDetail複写のどちらでも）は取り込み、
+  // IDB側にだけある帰属は行が無いだけでは消さず、両側に異なる帰属があれば競合（null）にする。
+  // 旧実装は無条件にIDB側で上書きしていたため、Vault側で帰属を追加した版を再同期すると
+  // 帰属が未設定に戻り、再読み込み（parserは復元する）と判定が食い違っていた。
+  const effectiveSourceId = (m: MemoryObject): string | undefined => {
+    const top = typeof m.sourceId === "string" && m.sourceId ? m.sourceId : undefined;
+    const copy = m.metadata.sourceDetail?.sourceId;
+    const detail = typeof copy === "string" && copy ? copy : undefined;
+    return top ?? detail;
+  };
+  const vaultSourceId = effectiveSourceId(f);
+  const localSourceId = effectiveSourceId(l);
+  if (vaultSourceId !== undefined && localSourceId !== undefined && vaultSourceId !== localSourceId) return null;
+  const sourceId = vaultSourceId ?? localSourceId;
   return {
     ...f,
     ...(statedAt !== undefined ? { statedAt } : {}),
@@ -6901,13 +6916,14 @@ export function mergeMemoryObjectForApply(f: MemoryObject, l: MemoryObject): Mem
     goalIds: l.goalIds,
     ideaIds: l.ideaIds,
     eventIds: l.eventIds,
-    sourceId: l.sourceId,
+    sourceId,
     revisitPrompt: l.revisitPrompt,
     metadata: {
       ...l.metadata,
       source: f.metadata.source,
       sourceType: f.metadata.sourceType,
-      sourceDetail: f.metadata.sourceDetail,
+      // 複写もtop-levelへ揃える（帰属がある場合のみ。無い既存Memoryの形は変えない）
+      sourceDetail: sourceId !== undefined ? { ...f.metadata.sourceDetail, sourceId } : f.metadata.sourceDetail,
       aiProvider: f.metadata.aiProvider,
       confidence: f.metadata.confidence,
       schemaVersion: f.metadata.schemaVersion,

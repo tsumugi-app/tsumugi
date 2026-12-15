@@ -1,5 +1,5 @@
 {
-  "note": "Reviewed (entry redesign unit 2, owner approval 2026-12-15): the 書き留める note entry wiring in ChatScreen (home button, NotePanel overlay, vault-flush delegation), Source legitimate-successor landing in vault.ts/vaultProjection.ts (registry-hash proof required; external edits stay conflict/held), Memory sourceId semantic comparison, and Source tombstone write-side refusal. Exact added/removed lines of ChatScreen.tsx, vault.ts and vaultProjection.ts only (never a pattern). Note Memory formation is unit 3; this unit does not call any AI API from the note entry.",
+  "note": "Reviewed (entry redesign unit 2, owner approval 2026-12-15): the 書き留める note entry wiring in ChatScreen (home button, NotePanel overlay, vault-flush delegation), Source legitimate-successor landing in vault.ts/vaultProjection.ts (registry-hash proof required; external edits stay conflict/held), Memory sourceId semantic comparison, and Source tombstone write-side refusal, and (Codex review fix round) sourceId preservation in the external-edit merge (Vault-only attribution imported, local-only kept, differing attribution is a conflict). Exact added/removed lines of ChatScreen.tsx, vault.ts and vaultProjection.ts only (never a pattern). Note Memory formation is unit 3; this unit does not call any AI API from the note entry.",
   "lines": [
     "+",
     "+)}",
@@ -123,6 +123,25 @@
     "-import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, VaultFileNotUtf8Error, withMemoryDayFileLock } from \"./vaultRewriteSafety\";",
     "-isLegitimateSuccessor: null,",
     "-let existingHandle: FileSystemFileHandle | undefined;",
-    "-throw new VaultRecordNeedsResyncError(\"source\", registryKey, \"conflict\", \"conflict\");"
+    "-throw new VaultRecordNeedsResyncError(\"source\", registryKey, \"conflict\", \"conflict\");",
+    "+// 入り口再編・単位2：sourceId（由来Source）もstatedAtと同じ扱いにする。Markdown往復対象に",
+    "+// なったため、Vault側にだけある帰属（top-level／sourceDetail複写のどちらでも）は取り込み、",
+    "+// IDB側にだけある帰属は行が無いだけでは消さず、両側に異なる帰属があれば競合（null）にする。",
+    "+// 旧実装は無条件にIDB側で上書きしていたため、Vault側で帰属を追加した版を再同期すると",
+    "+// 帰属が未設定に戻り、再読み込み（parserは復元する）と判定が食い違っていた。",
+    "+const effectiveSourceId = (m: MemoryObject): string | undefined => {",
+    "+const top = typeof m.sourceId === \"string\" && m.sourceId ? m.sourceId : undefined;",
+    "+const copy = m.metadata.sourceDetail?.sourceId;",
+    "+const detail = typeof copy === \"string\" && copy ? copy : undefined;",
+    "+return top ?? detail;",
+    "+const vaultSourceId = effectiveSourceId(f);",
+    "+const localSourceId = effectiveSourceId(l);",
+    "+if (vaultSourceId !== undefined && localSourceId !== undefined && vaultSourceId !== localSourceId) return null;",
+    "+const sourceId = vaultSourceId ?? localSourceId;",
+    "-sourceId: l.sourceId,",
+    "+sourceId,",
+    "-sourceDetail: f.metadata.sourceDetail,",
+    "+// 複写もtop-levelへ揃える（帰属がある場合のみ。無い既存Memoryの形は変えない）",
+    "+sourceDetail: sourceId !== undefined ? { ...f.metadata.sourceDetail, sourceId } : f.metadata.sourceDetail,"
   ]
 }

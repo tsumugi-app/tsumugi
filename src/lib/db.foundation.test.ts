@@ -957,3 +957,35 @@ test("restore/import keeps a note Source (Capture state included) and a sourceId
   assert.equal(await dbMod.addMemoryObjectIfAbsentAndMarkSynced(mem2, "memory:restore-mem-2"), true);
   assert.equal((await dbMod.getMemoryObject("restore-mem-2"))?.sourceId, "restore-note-2");
 });
+
+test("putSourceWithOutboxIfCurrent: a stale editor cannot overwrite a newer save (version checked in the write transaction)", async () => {
+  const note = (content: string, updatedAt: string): Source => ({
+    id: "cas-note-1", sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" }, createdAt: T, updatedAt,
+  } as Source);
+  const v1 = note("最初の本文", T);
+  // 新規（expected=null＝未存在）は書ける
+  await dbMod.putSourceWithOutboxIfCurrent(v1, null);
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "最初の本文");
+  // 同じidの「新規」は既存を上書きしない
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("横取り", NOW1), null), (e: Error) => e.name === "SourceVersionConflictError");
+  // 編集開始時の版と一致していれば書ける
+  const v2 = note("別タブで保存した本文", NOW1);
+  await dbMod.putSourceWithOutboxIfCurrent(v2, v1);
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "別タブで保存した本文");
+  const outboxBefore = await dbMod.getVaultOutboxEntry("source:cas-note-1");
+  // 古い版（v1）から生成した保存は止まり、先行保存もoutboxも書き換わらない
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("古い画面の本文", "2026-12-02T00:00:00.000Z"), v1), (e: Error) => e.name === "SourceVersionConflictError");
+  assert.equal((await dbMod.getSource("cas-note-1"))?.content, "別タブで保存した本文", "先行保存が残る");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:cas-note-1"))?.recordUpdatedAt, outboxBefore?.recordUpdatedAt, "outboxも進まない");
+  // updatedAtが同じでも本文（Capture状態等）が違えば競合として止まる
+  const sameTimeDifferentDetail = { ...v2, sourceDetail: { format: "note/1", currentMemoryIds: '["m1"]' } } as Source;
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("上書き", "2026-12-03T00:00:00.000Z"), sameTimeDifferentDetail), (e: Error) => e.name === "SourceVersionConflictError");
+  // 削除済み（tombstone）は版一致でも復活しない
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:cas-note-1"] = { v: 1, kind: "source", id: "cas-note-1", deletedAt: NOW1, vault: "unverified" };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("復活", "2026-12-04T00:00:00.000Z"), v2), (e: Error) => e.name === "TombstonedRecordError");
+  await dbMod.clearTombstone("source", "cas-note-1");
+});

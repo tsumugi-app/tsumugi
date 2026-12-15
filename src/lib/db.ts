@@ -1793,6 +1793,31 @@ export async function putSourceWithOutbox(source: Source, now: string = new Date
   }, skipIfUnchanged);
 }
 
+/** The stored Source is no longer the version an editor started from (another tab/screen saved first). Nothing was written. */
+export class SourceVersionConflictError extends Error {
+  constructor(public readonly recordId: string) { super("source-version-conflict"); this.name = "SourceVersionConflictError"; }
+}
+
+/**
+ * Editor save with an optimistic-concurrency check, inside the same transaction as the
+ * canonical + outbox write: the stored record must still be exactly `expected`
+ * (`null` = a brand-new record that must not exist yet). If another tab saved the same
+ * Source meanwhile, this throws SourceVersionConflictError and writes nothing — the
+ * earlier save is never silently overwritten by a stale editor (which would otherwise
+ * also win Vault projection as a legitimate successor via its newer updatedAt).
+ * The whole record is compared, not just updatedAt: a same-timestamp external change,
+ * or a Capture-state update in sourceDetail, must not be clobbered either.
+ */
+export async function putSourceWithOutboxIfCurrent(source: Source, expected: Source | null, now: string = new Date().toISOString()): Promise<VaultOutboxEntry> {
+  return putCanonicalRecordWithOutboxInternal("sources", "source", source, now, async (tx) => {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+    const stored = (await tx.objectStore("sources").get(source.id)) as Source | undefined;
+    const unchanged = expected === null ? stored === undefined : stored !== undefined && JSON.stringify(stored) === JSON.stringify(expected);
+    if (!unchanged) throw new SourceVersionConflictError(source.id);
+  });
+}
+
 /**
  * 新しいVaultフォルダを選択した直後にのみ呼ぶこと（同じVaultへの再認可では呼ばない）。
  * 台帳はどのフォルダに対する同期状況かを区別しないため、フォルダが変わった場合に

@@ -311,6 +311,32 @@ test("Resync 4: different valid statedAt on both sides -> neither side is change
   const local = memory("m1", { statedAt: STATED });
   assert.equal(vaultMod.mergeMemoryObjectForApply(onDiskOf(memory("m1", { statedAt: STATED2, content: "編集" })), local), null);
 });
+test("Resync 6: sourceId only in the Vault is imported by the merge (top-level and sourceDetail copy), and the copy is aligned", () => {
+  const local = memory("m1");
+  const fromVault = onDiskOf({ ...local, conversationId: undefined, sourceId: "note-1", content: "編集" } as MemoryObject);
+  assert.equal(fromVault.sourceId, "note-1", "parser restores the attribution");
+  const merged = vaultMod.mergeMemoryObjectForApply(fromVault, local)!;
+  assert.equal(merged.sourceId, "note-1", "merge keeps the Vault-side attribution instead of overwriting with the local undefined");
+  assert.equal(merged.metadata.sourceDetail?.sourceId, "note-1", "the sourceDetail copy is aligned with the top level");
+  // 複写だけがVault側にある形（旧版書き戻し）でも帰属を取り込む
+  const copyOnly = { ...onDiskOf({ ...local, content: "編集" }), sourceId: undefined, metadata: { ...local.metadata, sourceDetail: { sourceId: "note-2" } } } as MemoryObject;
+  assert.equal(vaultMod.mergeMemoryObjectForApply(copyOnly, local)!.sourceId, "note-2");
+});
+test("Resync 7: sourceId only in IDB is kept, identical on both sides is kept, different on both sides is a conflict", () => {
+  const local = memory("m1", { sourceId: "note-1" } as Partial<MemoryObject>);
+  const noAttribution = onDiskOf({ ...local, sourceId: undefined, content: "編集" } as MemoryObject);
+  const kept = vaultMod.mergeMemoryObjectForApply(noAttribution, local)!;
+  assert.equal(kept.sourceId, "note-1", "a missing Vault line does not erase the local attribution");
+  assert.equal(kept.metadata.sourceDetail?.sourceId, "note-1");
+  const same = onDiskOf({ ...local, content: "編集" });
+  assert.equal(vaultMod.mergeMemoryObjectForApply(same, local)!.sourceId, "note-1");
+  const different = onDiskOf({ ...local, sourceId: "note-2", content: "編集" } as MemoryObject);
+  assert.equal(vaultMod.mergeMemoryObjectForApply(different, local), null, "neither side wins: conflict");
+  const plain = memory("m2");
+  const mergedPlain = vaultMod.mergeMemoryObjectForApply(onDiskOf({ ...plain, content: "編集" }), plain)!;
+  assert.equal(mergedPlain.sourceId, undefined, "records without sourceId merge exactly as before");
+  assert.equal(mergedPlain.metadata.sourceDetail?.sourceId, undefined);
+});
 test("Resync 5: the existing merge semantics are untouched (day gate, local-only fields, metadata)", () => {
   const local = memory("m1", { statedAt: STATED, themeIds: ["theme"], sourceId: "src" } as Partial<MemoryObject>);
   const fromVault = onDiskOf(memory("m1", { content: "編集" }));

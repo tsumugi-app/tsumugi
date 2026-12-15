@@ -7,7 +7,11 @@
  * 単位2の範囲：保存・閲覧・編集のみ。AI APIは一切呼ばない（返答・要約・振り返り表示なし、
  * Memory化もしない。Memory化は単位3）。APIキー未設定・API不可でも保存・閲覧・編集が成立する。
  *
- * 自動保存（design §2.4）：IDBのみ（putSourceWithOutbox）をデバウンス800ms＋最大待ち5秒で書く。
+ * 自動保存（design §2.4）：IDBのみをデバウンス800ms＋最大待ち5秒で書く。書き込みは
+ * withVaultWorldRead（共有ロック＋epoch確認）で包み、別タブのVault切替を跨いで旧Vaultの
+ * メモが新Vault側へ入らないようにする（saveBlocked propは非同期通知に過ぎず根拠にしない）。
+ * あわせて編集開始時の版との一致を保存トランザクション内で確認し（putSourceWithOutboxIfCurrent）、
+ * 別タブが先に保存していたら上書きせず、本文を画面に残して「別のメモとして保存」を出す。
  * 内容が保存済みと同一なら書かない（updatedAtも進めない）。保存中に追記された分は
  * 最新本文が保存済みになるまで繰り返して書き、閉じる操作はその完了を待つ。
  * Vault projectionは書くたびには駆動せず、
@@ -17,7 +21,8 @@
  * データを勝手に消さないため、空本文では上書きしない）。
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getAllSources, putSourceWithOutbox } from "@/lib/db";
+import { getAllSources, putSourceWithOutboxIfCurrent, SourceVersionConflictError } from "@/lib/db";
+import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } from "@/lib/vaultWorldLock";
 import {
   createNoteSource,
   isNoteCaptured,
@@ -52,7 +57,7 @@ export interface NotePanelProps {
   onRequestVaultFlush?: () => void;
 }
 
-type SaveState = "idle" | "dirty" | "saving" | "saved" | "error";
+type SaveState = "idle" | "dirty" | "saving" | "saved" | "error" | "conflict" | "stale";
 
 /** 記録日時の表示（JST）。今年なら「12月15日 16:31」、それ以外は年も付ける。 */
 function formatNoteDate(iso: string): string {
@@ -201,7 +206,9 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
         try {
           const next = current ? updateNoteSource(current, snapshot) : createNoteSource(snapshot);
           // 正規化後に同一本文なら updateNoteSource が同一オブジェクトを返す。その場合は書かない。
-          if (next !== current) await putSourceWithOutbox(next);
+          // 書く場合はVault境界（共有ロック＋epoch確認）の中で、編集開始時の版（current。
+          // 新規ならnull＝未存在）と保存済み版が一致する場合だけ書く。
+          if (next !== current) await withVaultWorldRead(() => putSourceWithOutboxIfCurrent(next, current));
           editorSourceRef.current = next;
           savedContentRef.current = next.content;
           vaultFlushPendingRef.current = true;
@@ -211,9 +218,15 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
             setNotes((prev) => sortNotes([next, ...prev.filter((note) => note.id !== next.id)]));
             setCloseBlocked(false);
           }
-        } catch {
+        } catch (error) {
           saveInFlightRef.current = false;
-          if (mountedRef.current) setSaveState("error");
+          if (mountedRef.current) {
+            // 競合・保存先切替は通常の保存失敗と分けて案内する。どちらも本文は画面に残り、
+            // 保存済みの記録は上書きされていない。
+            if (error instanceof SourceVersionConflictError) setSaveState("conflict");
+            else if (error instanceof StaleVaultTabError || error instanceof IncompleteVaultWorldError) setSaveState("stale");
+            else setSaveState("error");
+          }
           return false;
         }
         saveInFlightRef.current = false;
@@ -353,6 +366,16 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
     onClose();
   };
 
+  /** 競合時：先に保存された版には触れず、この画面の本文を別のメモとして保存する（どちらも失わない）。 */
+  const saveAsNewNote = () => {
+    if (normalizeNoteContent(contentRef.current).trim() === "") return;
+    editorSourceRef.current = null;
+    savedContentRef.current = "";
+    setEditor({ source: null });
+    setSaveState("dirty");
+    void flushSave();
+  };
+
   const stale = saveBlocked === "stale";
   const editingSource = editor?.source ?? null;
   const emptiedExisting = !!editor && !!editingSource && normalizeNoteContent(content).trim() === "" && editingSource.content.trim() !== "";
@@ -369,6 +392,10 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
         return "保存済み";
       case "error":
         return "保存できませんでした";
+      case "conflict":
+        return "保存できていません";
+      case "stale":
+        return "保存できていません";
       default:
         return "";
     }
@@ -423,6 +450,19 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
             {stale && (
               <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
                 保存先が別の画面で切り替わったため、この画面では編集できません。再読み込みしてください。
+              </p>
+            )}
+            {saveState === "conflict" && (
+              <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                このメモは別の画面で更新されたため、ここでの変更はまだ保存されていません。本文はこの画面に残っています。
+                <button type="button" data-testid="note-save-as-new" onClick={saveAsNewNote} className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100">
+                  別のメモとして保存
+                </button>
+              </p>
+            )}
+            {saveState === "stale" && !stale && (
+              <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+                保存先が切り替わったため、この画面の変更は保存されていません。本文はこの画面に残っています。再読み込みしてください。
               </p>
             )}
             {closeBlocked && (
