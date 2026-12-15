@@ -29,13 +29,14 @@ async function seed(page: Page) {
 
 /** fictional AI: Capture answers with the given Memory types; /api/reflect fails while `reflectFails` is set */
 async function fakeApi(page: Page, captureTypes: string[]) {
-  const calls = { capture: 0, reflect: 0, reflectFails: false };
+  const calls = { capture: 0, reflect: 0, reflectFails: false, captureGate: null as null | Promise<void> };
   await page.route("**/api/**", async (route) => {
     const url = route.request().url();
     if (url.includes("/api/chat")) {
       await route.fulfill({ status: 200, contentType: "text/plain; charset=utf-8", body: "架空の返答です。" }).catch(() => undefined);
     } else if (url.includes("/api/capture")) {
       calls.capture++;
+      if (calls.captureGate) await calls.captureGate;
       const memory = { topicDecision: "newTopic", summary: "架空の要約", content: "架空の記憶", keywords: ["架空"], types: captureTypes, confidence: 0.9 };
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ memories: [memory] }) }).catch(() => undefined);
     } else if (url.includes("/api/reflect")) {
@@ -134,5 +135,95 @@ test.describe("entry redesign unit 1: 話す and the unified end", () => {
     const after = await conversationWith(page, "架空の振り返り失敗の話です");
     expect(after.reflectionPending).toBeFalsy();
     expect(calls.capture, "the retry does not re-capture an already captured conversation").toBe(1);
+  });
+
+  // Codex P1: the reflection target is pinned to the ended conversation's ID. Going home
+  // during the Capture wait must not attach the reflection to whatever is on screen next.
+  test("going home during the end Capture: the reflection still belongs to the ended conversation", async ({ page }) => {
+    test.setTimeout(180_000);
+    await seed(page);
+    const calls = await fakeApi(page, ["diary"]);
+    let releaseCapture!: () => void;
+    calls.captureGate = new Promise<void>((resolve) => { releaseCapture = resolve; });
+    await startApp(page);
+    await talkAndEnd(page, "架空の終了待ちの話です");
+    await expect.poll(() => calls.capture, { timeout: 30_000 }).toBe(1);
+    await page.getByRole("button", { name: "ホームへ戻る" }).first().click();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 30_000 });
+    releaseCapture();
+    await expect.poll(() => calls.reflect, { timeout: 60_000 }).toBe(1);
+    const ended = await conversationWith(page, "架空の終了待ちの話です");
+    await expect.poll(async () => (await rows(page, "memoryObjects")).some((m) => m.types?.includes("insight")), { timeout: 30_000 }).toBe(true);
+    const insight = (await rows(page, "memoryObjects")).find((m) => m.types?.includes("insight"));
+    expect(insight?.conversationId, "the reflection is attached to the ended conversation").toBe(ended.id);
+    expect((await conversationWith(page, "架空の終了待ちの話です")).reflectionPending).toBeFalsy();
+
+    // a new conversation afterwards shows no reflection from the ended one
+    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.locator("footer textarea").fill("架空の次の話です");
+    await page.locator("footer").getByRole("button", { name: "送る" }).click();
+    await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 30_000 });
+    await expect(page.getByText("架空の振り返りです。")).toHaveCount(0);
+    const next = await conversationWith(page, "架空の次の話です");
+    expect((await rows(page, "memoryObjects")).filter((m) => m.types?.includes("insight") && m.conversationId === next.id)).toHaveLength(0);
+  });
+
+  // Codex P1: retrying only the reflection must apply the same other-AI send permission
+  // as Capture. Switching the chosen AI after a reflection failure must not send the
+  // Memory body to the other AI without allowOtherProviders.
+  test("reflection retry after switching AI: nothing is sent to the other AI without permission", async ({ page }) => {
+    test.setTimeout(180_000);
+    await seed(page);
+    const calls = await fakeApi(page, ["diary"]);
+    calls.reflectFails = true;
+    await startApp(page);
+    await talkAndEnd(page, "架空のAI切替の話です");
+    await expect(page.getByText(/振り返りの生成に失敗しました/)).toBeVisible({ timeout: 60_000 });
+    expect(calls.reflect).toBe(1);
+
+    await page.addScriptTag({ path: bundle });
+    await page.evaluate(async () => {
+      const { dbm } = (window as any).D;
+      await dbm.saveChatProvider("openai");
+      await dbm.saveAutoCaptureSettingsRaw(JSON.stringify({ enabled: true, allowOtherProviders: false }));
+    });
+    calls.reflectFails = false;
+    await page.getByRole("button", { name: "もう一度試す" }).click();
+    await expect(page.getByText(/いま選んでいるAI以外で話した部分があるため、振り返りのためにAIへは送っていません/)).toBeVisible({ timeout: 30_000 });
+    expect(calls.reflect, "the other AI received nothing").toBe(1);
+    expect((await conversationWith(page, "架空のAI切替の話です")).reflectionPending).toBe(true);
+
+    // back with the AI the conversation was held with, the retry goes through
+    await page.evaluate(async () => { await (window as any).D.dbm.saveChatProvider("gemini"); });
+    await page.getByRole("button", { name: "もう一度試す" }).click();
+    await expect(page.getByText("架空の振り返りです。")).toBeVisible({ timeout: 60_000 });
+    expect(calls.reflect).toBe(2);
+    expect((await conversationWith(page, "架空のAI切替の話です")).reflectionPending).toBeFalsy();
+  });
+
+  // Codex P2: a successful retry from the history detail reloads the conversation, so the
+  // newly generated reflection is shown instead of only the retry button disappearing.
+  test("history detail retry: the generated reflection is shown in the detail", async ({ page }) => {
+    test.setTimeout(180_000);
+    await seed(page);
+    const calls = await fakeApi(page, ["diary"]);
+    calls.reflectFails = true;
+    await startApp(page);
+    await talkAndEnd(page, "架空の履歴再試行の話です");
+    await expect(page.getByText(/振り返りの生成に失敗しました/)).toBeVisible({ timeout: 60_000 });
+
+    await page.getByRole("button", { name: "これまでの記憶を見る" }).click();
+    await page.getByRole("button", { name: /架空の履歴再試行の話です/ }).first().click({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "振り返りを作る" })).toBeVisible({ timeout: 30_000 });
+    calls.reflectFails = false;
+    await page.getByRole("button", { name: "振り返りを作る" }).click();
+    // the result card behind the history shows it too; the detail is the later one
+    await expect(page.getByText("架空の振り返りです。").last()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("button", { name: "振り返りを作る" })).toHaveCount(0);
+    const stored = await conversationWith(page, "架空の履歴再試行の話です");
+    const insight = (await rows(page, "memoryObjects")).find((m) => m.types?.includes("insight"));
+    expect(insight?.conversationId).toBe(stored.id);
+    expect(stored.memoryObjectIds).toContain(insight?.id);
+    expect(stored.reflectionPending).toBeFalsy();
   });
 });

@@ -264,7 +264,7 @@ type CaptureStatus = "idle" | "saving" | "saved" | "partial" | "error";
  * （会話中は毎ターンCaptureしていないため）。ボタン押下からここまで画面上に一切表示が
  * 無かったため追加した（UI改善のみ）。
  */
-type ReflectionStatus = "idle" | "capturing" | "generating" | "done" | "error" | "unavailable" | "pending";
+type ReflectionStatus = "idle" | "capturing" | "generating" | "done" | "error" | "unavailable" | "pending" | "other-ai";
 export type RestoreStatus = "idle" | "restoring" | "done";
 /**
  * 「Markdownをエクスポート」「この端末のデータを削除」（iPhone/iPad＝OPFSが対象）の
@@ -4965,20 +4965,36 @@ export default function ChatScreen() {
       if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
       // refだけ先に更新する（runConversationBoundaryがCapture対象・成功時の
       // マージ元として読むため。endedAtが書き戻しで消えないようにする）。
-      latestConversationRef.current = endedConversation;
+      // ただし保存待ちの間にホームへ戻る・次の会話を始める等で画面の会話が
+      // 切り替わっていたら、終了対象で上書きしない（Codex P1：振り返りの
+      // 対象は終了した会話のIDに固定する）。
+      if (latestConversationRef.current.id === endedConversation.id) {
+        latestConversationRef.current = endedConversation;
+      }
 
       const capturedMemories = await runConversationBoundary(endedConversation, "interactive", false);
       const outcome = boundaryOutcomeRef.current;
       const memories = await endMemoriesOf(endedConversation.id, capturedMemories);
 
-      // ボタンが消えるタイミング（conversation state反映）はCapture完了後まで
-      // 据え置く（処理中に空白区間を作らない既存のUI改善を維持）。
-      setConversation(latestConversationRef.current);
-      setEndedCaptureOutcome(outcome);
-      setEndedConversationMemories(memories);
-      // HistoryPanel「今日」即時マージ用（Vault反映を待たずに表示できるように）。
-      setSessionCapturedMemories(memories);
-      await settleReflectionAfterEnd(latestConversationRef.current, memories, outcome, true);
+      // 振り返りの対象は、画面上の会話（latestConversationRef）ではなく、
+      // 終了対象のIDで保存済みのConversationに固定する。Capture待機中に
+      // ホームへ戻ったり次の発言で新しい会話を始めたりしても、旧会話の
+      // Memoryを材料に別会話へ振り返りを関連付けない。画面への反映も
+      // 対象IDが一致する場合だけにする。
+      const target =
+        (await withVaultWorldRead(() => getConversation(endedConversation.id)).catch(() => undefined)) ??
+        endedConversation;
+      const onScreen = latestConversationRef.current.id === endedConversation.id;
+      if (onScreen) {
+        // ボタンが消えるタイミング（conversation state反映）はCapture完了後まで
+        // 据え置く（処理中に空白区間を作らない既存のUI改善を維持）。
+        setConversation(latestConversationRef.current);
+        setEndedCaptureOutcome(outcome);
+        setEndedConversationMemories(memories);
+        // HistoryPanel「今日」即時マージ用（Vault反映を待たずに表示できるように）。
+        setSessionCapturedMemories(memories);
+      }
+      await settleReflectionAfterEnd(target, memories, outcome, onScreen);
       // Memory Synthesis S1（試験・既定OFF）：必要なテーマだけ裏で生成（待たない）
       runSynthesisAfterSession();
     } catch (error) {
@@ -5025,12 +5041,15 @@ export default function ChatScreen() {
     outcome: BoundaryCaptureOutcome,
     showOnScreen: boolean
   ): Promise<"done" | "not-needed" | "pending"> {
+    // 画面への反映は、対象会話が今も画面上にある場合だけ（生成待ちの間に
+    // ホームへ戻る・次の会話を始めた場合に、別会話の画面へ振り返りを出さない）。
+    const onScreen = () => showOnScreen && latestConversationRef.current.id === target.id;
     const all = await withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]);
     const own = all.filter((memory) => memory.conversationId === target.id);
     const existing = existingReflectionOf(own);
     if (existing) {
       await clearReflectionPending(target);
-      if (showOnScreen) {
+      if (onScreen()) {
         setReflectionText(existing.content);
         setReflectionStatus("done");
       }
@@ -5040,16 +5059,27 @@ export default function ChatScreen() {
     // 再試行時にCaptureからやり直す（自動処理でCaptureだけ進んだ場合も、
     // 履歴詳細の再試行で判定・生成に到達できる）。
     if (outcome === "failed" || outcome === "all-dropped" || outcome === "persist-failed" || outcome === "vault-edited" || outcome === "other-ai") {
-      if (showOnScreen) setReflectionStatus("pending");
+      if (onScreen()) setReflectionStatus("pending");
       return "pending";
     }
     const material = normalMemories.length > 0 ? normalMemories : normalMemoriesOf(own);
     if (!shouldGenerateReflection(conversationEntryTypeOf(target), material)) {
       await clearReflectionPending(target);
-      if (showOnScreen) setReflectionStatus("idle");
+      if (onScreen()) setReflectionStatus("idle");
       return "not-needed";
     }
-    if (showOnScreen) setReflectionStatus("generating");
+    // 振り返りもMemory本文をAIへ送るため、Captureと同じ送信許可を呼び出し直前に
+    // 確認する（Codex P1：Capture成功後に振り返りだけ失敗した会話は、再試行時に
+    // runConversationBoundaryのmaySendConversationToを通らないため、AIを切り替えた
+    // 後だと別AIへ無許可で送信してしまう）。許可が無ければ生成せず、
+    // reflectionPendingを立てたまま残す（既存の終了操作の制約と同じ扱い。
+    // 許可するか、話したAIに戻せば再試行できる）。
+    const provider = await loadChatProvider();
+    if (!maySendConversationTo(target, provider, parseAutoCaptureSettings((await loadAutoCaptureRaw()).settings))) {
+      if (onScreen()) setReflectionStatus("other-ai");
+      return "pending";
+    }
+    if (onScreen()) setReflectionStatus("generating");
     try {
       const source = buildReflectionSource(material);
       // 文体は従来の日記相当（温かさ）を維持する。persona引数は /api/reflect の
@@ -5070,7 +5100,7 @@ export default function ChatScreen() {
       if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
       if (failedMemoryIds.length > 0) throw new Error("reflection insight memory failed to persist");
       await clearReflectionPending(withInsight);
-      if (showOnScreen) {
+      if (onScreen()) {
         setReflectionText(text);
         setReflectionStatus("done");
       }
@@ -5079,7 +5109,7 @@ export default function ChatScreen() {
       return "done";
     } catch (error) {
       if (!handleStaleVaultTabError(error)) console.error("Failed to generate session reflection", error);
-      if (showOnScreen) setReflectionStatus("error");
+      if (onScreen()) setReflectionStatus("error");
       return "pending";
     }
   }
@@ -5093,12 +5123,14 @@ export default function ChatScreen() {
   async function handleRetryReflection(targetId?: string): Promise<boolean> {
     if (openConversationUpdatingRef.current || isVaultSwitchingRef.current || crossTabStale) return false;
     const endTask = beginMemoryTask();
-    const showOnScreen = !targetId || targetId === latestConversationRef.current.id;
+    // 対象は開始時点で固定する（結果カード経由でも、待ち時間中に画面の会話が
+    // 切り替わったら別会話を対象にしない・画面へ反映しない）。
+    const pinnedId = targetId ?? latestConversationRef.current.id;
+    const showOnScreen = pinnedId === latestConversationRef.current.id;
+    const onScreen = () => showOnScreen && latestConversationRef.current.id === pinnedId;
     if (showOnScreen) setEndingConversation(true);
     try {
-      const stored = targetId
-        ? await withVaultWorldRead(() => getConversation(targetId))
-        : latestConversationRef.current;
+      const stored = await withVaultWorldRead(() => getConversation(pinnedId));
       if (!stored || !stored.reflectionPending) return false;
       let capturedMemories: MemoryObject[] = [];
       let outcome: BoundaryCaptureOutcome = "empty";
@@ -5107,7 +5139,7 @@ export default function ChatScreen() {
         outcome = boundaryOutcomeRef.current;
       }
       const memories = await endMemoriesOf(stored.id, capturedMemories);
-      if (showOnScreen) {
+      if (onScreen()) {
         setEndedCaptureOutcome(outcome);
         setEndedConversationMemories(memories);
         setSessionCapturedMemories(memories);
@@ -5117,7 +5149,7 @@ export default function ChatScreen() {
       return result !== "pending";
     } catch (error) {
       if (!handleStaleVaultTabError(error)) console.error("Failed to retry reflection", error);
-      if (showOnScreen) setReflectionStatus("error");
+      if (onScreen()) setReflectionStatus("error");
       return false;
     } finally {
       if (showOnScreen) setEndingConversation(false);
@@ -6500,12 +6532,14 @@ export default function ChatScreen() {
                       : "今回は新しく記憶したことはありませんでした。"}
               </p>
             )}
-            {(reflectionStatus === "error" || reflectionStatus === "pending") && (
+            {(reflectionStatus === "error" || reflectionStatus === "pending" || reflectionStatus === "other-ai") && (
               <div className="flex flex-col items-start gap-1.5 border-t border-stone-300/60 pt-2 dark:border-stone-700/60">
                 <p className="text-xs text-stone-500 dark:text-stone-400">
                   {reflectionStatus === "error"
                     ? "振り返りの生成に失敗しました。会話と記憶は保存されています。"
-                    : "記憶の反映が終わっていないため、振り返りもまだ確認できていません。"}
+                    : reflectionStatus === "other-ai"
+                      ? "この会話には、いま選んでいるAI以外で話した部分があるため、振り返りのためにAIへは送っていません。会話と記憶は保存されています。設定の「閉じた会話の記憶」で許可できます。"
+                      : "記憶の反映が終わっていないため、振り返りもまだ確認できていません。"}
                 </p>
                 <button
                   type="button"

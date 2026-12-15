@@ -27,6 +27,7 @@ import {
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { getConversation, getMemoryObject } from "@/lib/db";
 
 /** MemoryType（英語の列挙値）をUI表示用の日本語ラベルへ変換する。既存のtypes.tsの語彙のみを使う。 */
 const MEMORY_TYPE_LABEL: Record<MemoryType, string> = {
@@ -1395,15 +1396,31 @@ export default function HistoryPanel({
                             const targetId = selectedConversation.id;
                             setRetryingReflection(true);
                             void onRetryReflection(targetId)
-                              .then((settled) => {
+                              .then(async (settled) => {
                                 if (settled) {
                                   setReflectionRetryFailedFor(null);
+                                  // Codex P2：reflectionPendingだけを更新すると、生成された
+                                  // 振り返りのIDが選択中ConversationのmemoryObjectIdsに
+                                  // 無いため詳細に表示されない。保存後のConversation本体を
+                                  // 読み直して選択状態へ反映し、新しい振り返りも解決する
+                                  // （Vault反映前でも端末内保存から読める）。
+                                  const fresh = await getConversation(targetId).catch(() => undefined);
                                   setSelectedConversation((prev) =>
-                                    prev && prev.id === targetId ? { ...prev, reflectionPending: undefined } : prev
+                                    prev && prev.id === targetId
+                                      ? (fresh ?? { ...prev, reflectionPending: undefined })
+                                      : prev
                                   );
+                                  const reflection = fresh
+                                    ? (
+                                        await Promise.all(
+                                          fresh.memoryObjectIds.map((id) => getMemoryObject(id).catch(() => undefined))
+                                        )
+                                      ).find((memory) => memory?.metadata.source === "system-generated")
+                                    : undefined;
                                   setPrimaryReflectionByConversationId((prev) => {
                                     const next = new Map(prev);
-                                    next.delete(targetId);
+                                    if (reflection) next.set(targetId, reflection);
+                                    else next.delete(targetId);
                                     return next;
                                   });
                                   setMemoriesByConversationId((prev) => {
