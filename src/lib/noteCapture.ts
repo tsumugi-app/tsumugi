@@ -123,34 +123,81 @@ export interface NoteCaptureRequestOptions {
   onCaptured?: (memories: MemoryObject[]) => void;
 }
 
-const inFlight = new Map<string, Promise<NoteCaptureRunResult>>();
+interface InFlightCapture {
+  promise: Promise<NoteCaptureRunResult>;
+  /** 実行が読み取った対象本文のハッシュ（読み取り前は null）。 */
+  targetHash: string | null;
+  /**
+   * 実行中に来た明示的要求の繰り越し（最大1件に集約する）。実行開始後に
+   * 保存された別本文への要求を落とさないためのもので、自動再試行ではない：
+   * 先行処理の終了後に保存状態を再確認し、同じ本文で失敗しただけなら
+   * 再実行しない（費用制御）。
+   */
+  followUp: { options: NoteCaptureRequestOptions; promise: Promise<NoteCaptureRunResult> } | null;
+}
+
+const inFlight = new Map<string, InFlightCapture>();
+
+function startNoteCapture(sourceId: string, options: NoteCaptureRequestOptions): InFlightCapture {
+  const entry: InFlightCapture = { promise: Promise.resolve("skipped"), targetHash: null, followUp: null };
+  entry.promise = runNoteCapture(sourceId, options, entry).finally(() => {
+    if (inFlight.get(sourceId) === entry) inFlight.delete(sourceId);
+    reflectingIds.delete(sourceId);
+    notifyActivity();
+  });
+  inFlight.set(sourceId, entry);
+  reflectingIds.add(sourceId);
+  notifyActivity();
+  return entry;
+}
 
 /**
- * Capture を開始する（同じメモの実行中はそれを共有し、二重に AI を呼ばない）。
+ * Capture を開始する（同じメモの実行中は二重に AI を呼ばない）。
+ * 実行中に明示的要求が来た場合は1件だけ繰り越し、先行処理の終了後に
+ * 保存状態を再確認する：本文が変わっていれば新しい本文で実行し、
+ * 同じ本文で失敗しただけなら再実行しない。
  * 失敗は結果種別で返し、例外は投げない（Vault 切替等の境界エラーも失敗として扱い、
  * 本文と保存済み記録には触れない）。
  */
 export function requestNoteCapture(sourceId: string, options: NoteCaptureRequestOptions = {}): Promise<NoteCaptureRunResult> {
   const existing = inFlight.get(sourceId);
-  if (existing) return existing;
-  const run = runNoteCapture(sourceId, options).finally(() => {
-    inFlight.delete(sourceId);
-    reflectingIds.delete(sourceId);
-    notifyActivity();
-  });
-  inFlight.set(sourceId, run);
-  reflectingIds.add(sourceId);
-  notifyActivity();
-  return run;
+  if (!existing) return startNoteCapture(sourceId, options).promise;
+  if (existing.followUp) {
+    // 繰り越しは1件に集約する。実行時に保存状態を読み直すため、最新の本文が
+    // 対象になる。送り先 AI 等の条件は最新の明示的要求に合わせる。
+    existing.followUp.options = options;
+    return existing.followUp.promise;
+  }
+  const followUp: NonNullable<InFlightCapture["followUp"]> = {
+    options,
+    promise: Promise.resolve("skipped"),
+  };
+  followUp.promise = (async (): Promise<NoteCaptureRunResult> => {
+    const previous = await existing.promise;
+    const source = await getSource(sourceId).catch(() => undefined);
+    if (source && !isNoteSource(source)) return "skipped";
+    if (source && normalizeNoteContent(source.content).trim() === "") return "skipped";
+    if (source && isNoteCaptured(source)) return "already";
+    // 同じ本文への重複要求は、先行処理の失敗を自動で再試行しない。
+    // （"changed" は本文が変わったため着地しなかった場合で、現在の本文への
+    // 明示的要求はまだ実行されていないため、ここでは再実行する。）
+    if (source && previous === "failed" && existing.targetHash !== null && noteContentHash(source.content) === existing.targetHash) {
+      return previous;
+    }
+    return startNoteCapture(sourceId, followUp.options).promise;
+  })();
+  existing.followUp = followUp;
+  return followUp.promise;
 }
 
-async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptions): Promise<NoteCaptureRunResult> {
+async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptions, entry: InFlightCapture): Promise<NoteCaptureRunResult> {
   try {
     return await withNoteCapture(sourceId, async () => {
       // 保存確定した本文だけを対象にする。ロック取得後に読み直すことで、
       // 別タブの捕捉完了・編集を反映した状態で判定する。
       const source = await withVaultWorldRead(() => getSource(sourceId));
       if (!source || !isNoteSource(source)) return "skipped";
+      entry.targetHash = noteContentHash(source.content);
       if (normalizeNoteContent(source.content).trim() === "") return "skipped";
       if (isNoteCaptured(source)) {
         await clearAttempt(sourceId);

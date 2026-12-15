@@ -133,9 +133,11 @@ async function connectMemoryImpl(
     // retrieveRelevantMemoriesImpl（ロック無し）を直接呼ぶ（vaultWorldLock.ts参照）。
     const candidates = (await retrieveRelevantMemoriesImpl(queryText, {
       excludeConversationId: newMemory.conversationId,
-      limit: CANDIDATE_LIMIT,
+      // conversationId を持たないメモ由来 Memory は会話単位の除外が効かないため、
+      // 起点自身が候補枠を消費しないよう1件多く取り、直後に ID で明示的に除く。
+      limit: CANDIDATE_LIMIT + (newMemory.conversationId ? 0 : 1),
       ...(willPool ? { preloadedMemoryPool: willPool } : {}),
-    })).filter((candidate) => !willPlan || !textContainsBlockedClaim(candidate.summary, willPlan));
+    })).filter((candidate) => candidate.id !== newMemory.id && (!willPlan || !textContainsBlockedClaim(candidate.summary, willPlan)));
 
     if (candidates.length === 0) {
       await markMemoryConnected(newMemory.id);
@@ -158,6 +160,13 @@ async function connectMemoryImpl(
     const byId = new Map(allMemories.map((memory) => [memory.id, memory]));
     const now = new Date().toISOString();
     const changedIds = new Set<string>();
+
+    // 起点も着地時点で再確認する。判定中に元メモが編集されて利用停止になった
+    // 旧世代へは Link を書かない（候補側だけの確認では止まらない）。
+    if (!byId.has(newMemory.id)) {
+      await markMemoryConnected(newMemory.id);
+      return;
+    }
 
     for (const judgment of accepted) {
       const target = byId.get(judgment.candidateId);

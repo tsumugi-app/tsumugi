@@ -111,7 +111,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
   /** Memory化の試行記録（失敗表示・手動再試行の判定用。本文は含まない）。 */
   const [captureAttempts, setCaptureAttempts] = useState<NoteCaptureAttempts>({});
   // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
-  useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
+  const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
   const contentRef = useRef("");
   /** エディタを開いた時点の保存済み本文。閉じるときに変わっていればMemory化の対象にする。 */
@@ -188,6 +188,19 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
       cancelled = true;
     };
   }, []);
+
+  // Capture の開始・完了通知で保存済み Source と試行記録を再取得する。閉じた後に
+  // 開き直したパネルは Capture 前の版を持っているため、再描画だけでは反映済み表示に
+  // ならず、編集保存も Capture 状態の変更を競合と判定してしまう。reload() は
+  // 編集中の本文を上書きせず、本文が保存済み内容と一致するときだけ基準版を進める。
+  const firstActivityRef = useRef(true);
+  useEffect(() => {
+    if (firstActivityRef.current) {
+      firstActivityRef.current = false;
+      return;
+    }
+    void reload();
+  }, [captureActivityVersion, reload]);
 
   const requestVaultFlush = useCallback(() => {
     if (vaultIdleTimerRef.current) {

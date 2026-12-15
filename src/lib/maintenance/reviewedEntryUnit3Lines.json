@@ -1,5 +1,5 @@
 {
- "note": "Reviewed (entry redesign unit 3, owner approval 2026-12-15): note Memory formation — Capture core origin generalisation (note origin: sourceId lineage, no profile/person/topic formation, no refusal/correction detection), usable-pool suspension of non-current note-derived Memories in capture related candidates and Connect, ChatScreen note-capture wiring (provider + Connect/Revisit/flush on landing, startup Connect pool), and the capture route note-origin handling (note body transcript, formation sections off). Exact added / removed lines of capture.ts, ChatScreen.tsx, connect.ts and the capture route only (never a pattern).",
+ "note": "Reviewed (entry redesign unit 3, owner approval 2026-12-15): note Memory formation — Capture core origin generalisation (note origin: sourceId lineage, no profile/person/topic formation, no refusal/correction detection), usable-pool suspension of non-current note-derived Memories in capture related candidates and Connect, ChatScreen note-capture wiring (provider + Connect/Revisit/flush on landing, startup Connect pool), and the capture route note-origin handling (note body transcript, formation sections off). Exact added / removed lines of capture.ts, ChatScreen.tsx, connect.ts and the capture route only (never a pattern). Codex fix round on PR #125: Connect candidate self-exclusion for note-derived memories and origin re-check at landing (connect.ts lines).",
  "lines": [
   "+): Promise<MemoryObject[]> {",
   "+): Promise<NoteCaptureResult> {",
@@ -173,6 +173,18 @@
   "-if (refusalTurnIndexes.length > 0) {",
   "-import { commitCaptureResult, getAllMemoryObjects, putConversation, putCapturedMemoryWithOutbox, type CaptureCommitResult } from \"./db\";",
   "-import { getAllMemoryObjects, getMemoryObject, addMemoryLinkDurably, getVaultIdentityRecord, getVaultOutboxEntry, markMemoryProjectionSynced } from \"./db\";",
-  "-profileWillGroupContextArg?: ProfileClaim[]"
+  "-profileWillGroupContextArg?: ProfileClaim[]",
+  "-limit: CANDIDATE_LIMIT,",
+  "+// conversationId を持たないメモ由来 Memory は会話単位の除外が効かないため、",
+  "+// 起点自身が候補枠を消費しないよう1件多く取り、直後に ID で明示的に除く。",
+  "+limit: CANDIDATE_LIMIT + (newMemory.conversationId ? 0 : 1),",
+  "-})).filter((candidate) => !willPlan || !textContainsBlockedClaim(candidate.summary, willPlan));",
+  "+})).filter((candidate) => candidate.id !== newMemory.id && (!willPlan || !textContainsBlockedClaim(candidate.summary, willPlan)));",
+  "+// 起点も着地時点で再確認する。判定中に元メモが編集されて利用停止になった",
+  "+// 旧世代へは Link を書かない（候補側だけの確認では止まらない）。",
+  "+if (!byId.has(newMemory.id)) {",
+  "+await markMemoryConnected(newMemory.id);",
+  "+return;",
+  "+"
  ]
 }

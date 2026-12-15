@@ -286,3 +286,90 @@ test("note panel: failed capture can be retried manually and then lands", async 
   expect(bodies).toHaveLength(1);
   expect(apiRequests.filter((u) => u.includes("/api/capture")).length).toBeGreaterThan(0);
 });
+
+/** capture API whose first response is held until released (a slow in-flight Capture) */
+async function gatedCaptureApi(page: Page, bodies: any[]) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let captureCount = 0;
+  await page.route("**/api/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/api/capture")) {
+      bodies.push(JSON.parse(route.request().postData() ?? "{}"));
+      captureCount += 1;
+      if (captureCount === 1) await gate;
+      await route.fulfill({
+        status: 200, contentType: "application/json",
+        body: JSON.stringify({ memories: [{ types: ["event"], confidence: 0.9, eventTimeSource: "none", content: "メモに書いた", summary: "メモの内容", keywords: ["メモ"], evidenceUserMessageIndexes: [0] }] }),
+      });
+      return;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+  return { release: () => release() };
+}
+
+test("note panel: reopening while Capture is in flight refreshes the editor base on completion", async ({ page }) => {
+  await seed(page);
+  const bodies: any[] = [];
+  const gate = await gatedCaptureApi(page, bodies);
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("登山の計画を立てた（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect.poll(() => bodies.length).toBe(1); // Capture is in flight, response held
+
+  // reopen before completion: the panel holds the pre-Capture version of the Source
+  await openNotes(page);
+  await page.getByTestId("note-list-item").click();
+  await expect(page.getByTestId("note-editor")).toHaveValue("登山の計画を立てた（架空）");
+  await expect(page.getByTestId("note-memory-status")).toContainText("記憶に反映中");
+
+  gate.release();
+  // completion notification re-fetches the Source: reflected state shows without reopening
+  await expect(page.getByTestId("note-memory-status")).toContainText("記憶に反映済み");
+
+  // editing afterwards saves against the refreshed base (no spurious version conflict)
+  await page.getByTestId("note-editor").fill("登山の計画を立てた（架空）\n持ち物を追加");
+  await expect.poll(() => sourceContents(page)).toContain("登山の計画を立てた（架空）\n持ち物を追加");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await expect(page.getByText("別の画面で更新されたため")).toHaveCount(0);
+});
+
+test("note panel: editing to a new body and closing during Capture queues the new body", async ({ page }) => {
+  await seed(page);
+  const bodies: any[] = [];
+  const gate = await gatedCaptureApi(page, bodies);
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("最初の本文（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect.poll(() => bodies.length).toBe(1); // Capture of the first body is in flight
+
+  // reopen, edit to a different body, and close again while the first Capture runs
+  await openNotes(page);
+  await page.getByTestId("note-list-item").click();
+  await page.getByTestId("note-editor").fill("書き換えた本文（架空）");
+  await expect.poll(() => sourceContents(page)).toContain("書き換えた本文（架空）");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  gate.release();
+  // the first result is refused as source-changed; the queued explicit request
+  // then captures the latest body instead of leaving it uncaptured
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(JSON.stringify(bodies[1])).toContain("書き換えた本文（架空）");
+  await expect.poll(async () => (await noteMemoryState(page)).memories.length).toBe(1);
+  const state = await noteMemoryState(page);
+  expect(state.capturedHash).toMatch(/^sha256:[0-9a-f]{64}$/);
+  expect(JSON.parse(state.currentMemoryIds)).toEqual([state.memories[0].id]);
+
+  await openNotes(page);
+  await page.getByTestId("note-list-item").click();
+  await expect(page.getByTestId("note-editor")).toHaveValue("書き換えた本文（架空）");
+  await expect(page.getByTestId("note-memory-status")).toContainText("記憶に反映済み");
+});
