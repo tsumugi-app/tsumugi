@@ -93,9 +93,12 @@ test("note panel: write -> autosave -> 保存 captures and blanks; reopen via ca
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
   await expect.poll(() => sourceContents(page)).toContain("買い物のメモ（架空）\n牛乳と卵");
 
-  // 保存: confirms, attempts Memory capture (503 fake API fails), and blanks for the next note
+  // 保存: confirms, shows 保存しました。 briefly, attempts Memory capture
+  // (503 fake API fails), and blanks for the next note
   await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-saved-confirmation")).toHaveText("保存しました。");
   await expect(editor).toHaveValue("");
+  await expect(page.getByTestId("note-saved-confirmation")).toHaveCount(0);
   await expect.poll(() => apiRequests.filter((u) => u.includes("/api/capture")).length).toBe(1);
   await page.getByTestId("note-close").click();
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
@@ -133,13 +136,19 @@ test("note panel: an empty new note creates no record, and emptying an existing 
 
   await page.getByTestId("note-editor").fill("   \n  ");
   await page.getByTestId("note-save").click();
+  // empty save creates no record and shows no confirmation
+  await expect(page.getByTestId("note-saved-confirmation")).toHaveCount(0);
   await expect(page.getByTestId("note-editor")).toHaveValue("");
   expect((await sourceContents(page)).filter((c) => c.trim() === "")).toEqual([]);
 
   await page.getByTestId("note-editor").fill("消さないでほしいメモ（架空）");
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
   await page.getByTestId("note-save").click();
-  await expect(page.getByTestId("note-editor")).toHaveValue("");
+  await expect(page.getByTestId("note-saved-confirmation")).toBeVisible();
+  // typing during the confirmation starts the next note immediately
+  await page.keyboard.type("次");
+  await expect(page.getByTestId("note-editor")).toHaveValue("次");
+  await page.getByTestId("note-editor").fill("");
   await page.getByTestId("note-close").click();
   await openNoteFromHistory(page, "消さないでほしいメモ");
   await page.getByTestId("note-editor").fill("");

@@ -8,7 +8,8 @@
  *
  * 返答・要約・振り返りは表示しない。Memory化（単位3）は、「保存」ボタンか
  * パネルを閉じたときに、保存確定した本文だけを対象に裏側で行う（noteCapture.ts）。
- * 「保存」の後は空白の新しいメモになり、続けて書ける。変更のない開閉では
+ * 「保存」の後は「保存しました。」を短く表示してから空白の新しいメモになり、
+ * 続けて書ける（表示中に書き始めたら即座に新しいメモへ移る）。変更のない開閉では
  * AIを呼ばない。「記憶する」スイッチ（デフォルトでオン）がオフの間は
  * Memory化しない。APIキー未設定・API不可でも保存・編集が成立する。
  *
@@ -56,6 +57,8 @@ const AUTOSAVE_DEBOUNCE_MS = 800;
 const AUTOSAVE_MAX_WAIT_MS = 5_000;
 /** Vault projectionを依頼するまでのアイドル時間（design §2.4：10〜30秒）。 */
 const VAULT_FLUSH_IDLE_MS = 20_000;
+/** 「保存」確定後、空白の新しいメモへ切り替わる前に「保存しました。」を表示する時間。 */
+const SAVE_CONFIRMATION_MS = 1_000;
 
 export interface NotePanelProps {
   onClose: () => void;
@@ -113,6 +116,8 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const [memorize, setMemorize] = useState(true);
   const [content, setContent] = useState("");
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  /** 「保存」確定後、空白へ切り替わるまでの「保存しました。」表示中か。 */
+  const [savedConfirmation, setSavedConfirmation] = useState(false);
   /** 閉じようとして保存できなかったときの案内（保存せずに閉じる導線とセットで出す）。 */
   const [closeBlocked, setCloseBlocked] = useState(false);
   /** 別端末で削除され、本文の扱いが未決定のメモ（削除overlay。単位4-4）。 */
@@ -152,6 +157,11 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   /** 「保存せずに閉じる」を選んだ後、新しい書き込みを開始しないための印。 */
   const discardRef = useRef(false);
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveConfirmationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedConfirmationRef = useRef(false);
+  /** 「保存」処理の実行中か（連打で二重に走らせない）。 */
+  const saveAndStartNewInFlightRef = useRef(false);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const firstDirtyAtRef = useRef<number | null>(null);
   const vaultIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** IDBへ書いたが、まだVault projectionを依頼していない分があるか。 */
@@ -441,6 +451,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     () => () => {
       if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
       if (vaultIdleTimerRef.current) clearTimeout(vaultIdleTimerRef.current);
+      if (saveConfirmationTimerRef.current) clearTimeout(saveConfirmationTimerRef.current);
       void flushSave().then((ok) => {
         if (ok) requestVaultFlush();
       });
@@ -450,6 +461,12 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
 
   /** 空白の新しいメモへ切り替える（「保存」の後・削除確定後）。スイッチはデフォルトのオンへ戻す。 */
   const resetToNewNote = () => {
+    if (saveConfirmationTimerRef.current) {
+      clearTimeout(saveConfirmationTimerRef.current);
+      saveConfirmationTimerRef.current = null;
+    }
+    savedConfirmationRef.current = false;
+    setSavedConfirmation(false);
     discardRef.current = false;
     editorSourceRef.current = null;
     savedContentRef.current = "";
@@ -465,7 +482,28 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     setEditor({ source: null });
   };
 
+  /**
+   * 「保存しました。」表示中に書き始めた場合：表示を即座に終えて空白の
+   * 新しいメモへ移り、最初の入力をそのまま新しいメモの本文にする。
+   */
+  const startNewNoteWithInput = (initial: string) => {
+    resetToNewNote();
+    contentRef.current = initial;
+    setContent(initial);
+    setSaveState("dirty");
+    scheduleAutosave();
+    requestAnimationFrame(() => editorRef.current?.focus());
+  };
+
   const handleChange = (value: string) => {
+    if (savedConfirmationRef.current) {
+      // 「保存しました。」表示中に書き始めたら、表示を即座に終えて
+      // 入力分だけを新しいメモの本文にする（IMEの変換中入力も同じ経路）。
+      const saved = savedContentRef.current;
+      const initial = value.startsWith(saved) ? value.slice(saved.length) : saved.startsWith(value) ? "" : value;
+      startNewNoteWithInput(initial);
+      return;
+    }
     contentRef.current = value;
     setContent(value);
     setCloseBlocked(false);
@@ -570,26 +608,49 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
 
   /**
    * 「保存」ボタン：保存確定＋Memory形成（「記憶する」オンで本文が変わった
-   * 場合）＋空白の新しいメモ。空のまま押しても記録は作らない。保存できなければ
+   * 場合）＋「保存しました。」を短く表示してから空白の新しいメモ。
+   * 空のまま押しても記録は作らず、表示もしない。保存できなければ
    * 画面に留まり、理由と逃げ道を出す（入力中テキストは失わない）。
+   * 表示は保存確定の後に出すため、表示中に画面を離れても記録は失われない。
    */
   const saveAndStartNew = async () => {
+    if (saveAndStartNewInFlightRef.current || savedConfirmation) return; // 連打・表示中の再押下
     if (emptiedExistingNow()) {
       setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "new" });
       return;
     }
-    const ok = await flushSave();
-    if (!ok) {
-      setCloseBlocked(true);
-      return;
+    saveAndStartNewInFlightRef.current = true;
+    try {
+      const ok = await flushSave();
+      if (!ok) {
+        setCloseBlocked(true);
+        return;
+      }
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
+      captureIfChanged();
+      // 表示中に閉じても同じ本文でMemory形成を再要求しないよう、対象済みにする
+      if (editorSourceRef.current) openedContentRef.current = editorSourceRef.current.content;
+      requestVaultFlush();
+      if (normalizeNoteContent(contentRef.current).trim() === "") {
+        resetToNewNote(); // 空保存では記録を作っていないため表示しない
+        return;
+      }
+      savedConfirmationRef.current = true;
+      setSavedConfirmation(true);
+      // 表示中も入力を受け付けられるよう、フォーカスをエディタへ戻す
+      requestAnimationFrame(() => editorRef.current?.focus());
+      saveConfirmationTimerRef.current = setTimeout(() => {
+        saveConfirmationTimerRef.current = null;
+        if (!mountedRef.current) return;
+        resetToNewNote();
+        requestAnimationFrame(() => editorRef.current?.focus());
+      }, SAVE_CONFIRMATION_MS);
+    } finally {
+      saveAndStartNewInFlightRef.current = false;
     }
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-    captureIfChanged();
-    requestVaultFlush();
-    resetToNewNote();
   };
 
   /** パネル自体を閉じる。最新本文のIDB保存完了を待つ。 */
@@ -609,6 +670,12 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     }
     captureIfChanged();
     requestVaultFlush();
+    if (saveConfirmationTimerRef.current) {
+      clearTimeout(saveConfirmationTimerRef.current);
+      saveConfirmationTimerRef.current = null;
+    }
+    savedConfirmationRef.current = false;
+    setSavedConfirmation(false);
     onClose();
   };
 
@@ -671,6 +738,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const editingDeletedOverlay = !!editingSource && deletedOverlayIds.has(editingSource.id);
 
   const saveStatusText = (() => {
+    if (savedConfirmation) return "";
     if (saveBlocked === "switching" && saveState !== "saved") return "保存先の切り替え中のため、保存を待っています";
     if (emptiedExisting) return "本文が空です。閉じるときに、このメモを削除するか確認します";
     switch (saveState) {
@@ -715,16 +783,28 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           「記憶する」がオンなら利用するAI{aiLabel ? `（いまは${aiLabel}）` : ""}へ送って記憶を作成します。
           書いたものはカレンダーから見返せます。
         </p>
-        <textarea
-          data-testid="note-editor"
-          aria-label="メモ本文"
-          value={content}
-          onChange={(event) => handleChange(event.target.value)}
-          readOnly={stale}
-          autoFocus={!stale}
-          placeholder="自由に書いてください"
-          className="min-h-0 w-full flex-1 resize-none rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-base leading-relaxed text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
-        />
+        <div className="relative flex min-h-0 flex-1">
+          <textarea
+            ref={editorRef}
+            data-testid="note-editor"
+            aria-label="メモ本文"
+            value={content}
+            onChange={(event) => handleChange(event.target.value)}
+            readOnly={stale}
+            autoFocus={!stale}
+            placeholder={savedConfirmation ? "" : "自由に書いてください"}
+            className={`min-h-0 w-full flex-1 resize-none rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-base leading-relaxed outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:focus:border-stone-400 ${savedConfirmation ? "text-transparent caret-transparent" : "text-stone-800 dark:text-stone-100"}`}
+          />
+          {savedConfirmation && (
+            <div
+              data-testid="note-saved-confirmation"
+              aria-live="polite"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center"
+            >
+              <p className="text-base text-stone-600 dark:text-stone-300">保存しました。</p>
+            </div>
+          )}
+        </div>
         <div className="flex flex-col gap-2 pt-3">
           <div className="flex items-center justify-between gap-3">
             <label className="flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">
@@ -734,7 +814,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
                 aria-checked={memorize}
                 aria-label="記憶する"
                 data-testid="note-memorize-switch"
-                disabled={stale || editingDeletedOverlay}
+                disabled={stale || editingDeletedOverlay || savedConfirmation}
                 onClick={() => void toggleMemorize(!memorize)}
                 className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${memorize ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
               >
@@ -747,7 +827,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
             <button
               type="button"
               data-testid="note-save"
-              disabled={stale}
+              disabled={stale || savedConfirmation}
               onClick={() => void saveAndStartNew()}
               className="rounded-full bg-stone-800 px-6 py-2 text-sm text-stone-50 transition hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-200 dark:text-stone-900 dark:hover:bg-stone-100"
             >
@@ -788,7 +868,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
               別の端末で削除されたメモです。この端末の本文はまだ残っていますが、記憶への反映と保存先への保存は止まっています。設定の「端末と保存先で内容が異なる記録」で、削除を受け入れるか、別のメモとして保存するか選んでください。
             </p>
           )}
-          {editingSource && !stale && (
+          {editingSource && !stale && !savedConfirmation && (
             <button
               type="button"
               data-testid="note-editor-delete"
