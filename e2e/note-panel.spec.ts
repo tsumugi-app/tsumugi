@@ -713,3 +713,57 @@ test("history search: keyword and kind chips find notes and conversations across
   await results.first().click();
   await expect(page.getByTestId("history-note-detail")).toContainText("青岳の味噌汁メモ（架空）");
 });
+
+test("note panel: toggling 記憶する off during the first autosave persists to the Source (PR #128 P2)", async ({ page }) => {
+  await seed(page);
+  const bodies: any[] = [];
+  await fakeCaptureApi(page, bodies);
+  await openApp(page);
+  await openNotes(page);
+
+  // hold the vault-world exclusive lock so the first autosave (which builds the
+  // Source with 記憶する on) stays in flight while the switch is toggled off
+  await page.evaluate(() => {
+    (window as any).__holdRelease = null;
+    (window as any).__holdAcquired = false;
+    void navigator.locks.request("tsumugi-vault-world", { mode: "exclusive" }, () => new Promise<void>((resolve) => {
+      (window as any).__holdAcquired = true;
+      (window as any).__holdRelease = resolve;
+    }));
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__holdAcquired === true)).toBe(true);
+
+  await page.getByTestId("note-editor").fill("初回保存中に切るメモ（架空）");
+  // wait past the 800ms autosave debounce so the first save has started and
+  // built the Source (with 記憶する on), then confirm it is waiting on the lock
+  await page.waitForTimeout(1_600);
+  await expect.poll(() => page.evaluate(async () => {
+    const state = await navigator.locks.query();
+    return (state.pending ?? []).some((l) => l.name === "tsumugi-vault-world" && l.mode === "shared");
+  })).toBe(true);
+
+  await page.getByTestId("note-memorize-switch").click();
+  await expect(page.getByTestId("note-memorize-switch")).toHaveAttribute("aria-checked", "false");
+
+  await page.evaluate(() => (window as any).__holdRelease());
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+
+  // the displayed off state must be what was persisted, not just the screen state
+  const memorizeFlag = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.find((s) => s.content?.includes("初回保存中に切るメモ"))?.sourceDetail?.memorize ?? null;
+  });
+  expect(memorizeFlag).toBe("0");
+
+  // closing with the same body must not send it to the AI, and reopening stays off
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  await page.waitForTimeout(800);
+  expect(bodies).toHaveLength(0);
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await page.getByTestId("history-note-card").filter({ hasText: "初回保存中に切るメモ" }).first().click();
+  await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
+});
