@@ -11,7 +11,7 @@ export default defineConfig({
   testMatch: /.*\.spec\.ts/,
   timeout: 60_000,
   retries: 0,
-  workers: 1,
+  workers: 2,
   reporter: [["list"], ["github"]],
   use: { browserName: "chromium", trace: "off" },
   webServer: [
