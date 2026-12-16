@@ -368,3 +368,33 @@ test("isSourceLegitimateSuccessor: マーカーは後継になれるが、本文
   const resurrected = { ...note.createNoteSource("復活", T, "note-succ-del"), updatedAt: "2026-12-15T02:00:00.000Z" };
   assert.equal(note.isSourceLegitimateSuccessor(marker, resurrected), false);
 });
+
+test("記憶するスイッチ: デフォルトはオン、オフだけ memorize=0 を書き、往復で保たれる", () => {
+  const base = note.createNoteSource("本文", T, "note-mem-1");
+  assert.equal(note.isNoteMemorizeEnabled(base), true);
+  assert.equal(base.sourceDetail?.[note.NOTE_MEMORIZE_KEY], undefined);
+
+  const off = note.withNoteMemorize(base, false);
+  assert.equal(note.isNoteMemorizeEnabled(off), false);
+  assert.equal(off.sourceDetail?.[note.NOTE_MEMORIZE_KEY], "0");
+  // Capture状態は付け替えない（現行集合の空化はdb側の責務）
+  assert.deepEqual(note.readNoteCaptureState(off), { currentMemoryIds: [] });
+
+  const backOn = note.withNoteMemorize(off, true);
+  assert.equal(note.isNoteMemorizeEnabled(backOn), true);
+  assert.equal(backOn.sourceDetail?.[note.NOTE_MEMORIZE_KEY], undefined);
+  assert.deepEqual(backOn.sourceDetail, base.sourceDetail);
+
+  // Markdown往復でも設定が残る（Vault投影・復元・他端末伝播）
+  const restored = markdown.parseSourceMarkdown(markdown.sourceToMarkdown(off));
+  assert.equal(note.isNoteMemorizeEnabled(restored), false);
+
+  // 壊れた値はオンとして読む（オフは明示的な "0" でのみ成立）
+  const broken = { ...base, sourceDetail: { ...base.sourceDetail, [note.NOTE_MEMORIZE_KEY]: "yes" } };
+  assert.equal(note.isNoteMemorizeEnabled(broken), true);
+
+  // マーカー化では設定も落とす
+  const marker = note.makeNoteDeletionMarker(off, T2);
+  assert.equal(marker.sourceDetail?.[note.NOTE_MEMORIZE_KEY], undefined);
+  assert.equal(note.isNoteDeletionMarker(marker), true);
+});

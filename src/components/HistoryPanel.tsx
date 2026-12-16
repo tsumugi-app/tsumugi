@@ -28,7 +28,14 @@ import {
 } from "@/lib/conversationEntryKind";
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
-import { getAllSources, getConversation, getMemoryObject, readNoteInvalidationSnapshot } from "@/lib/db";
+import { getAllConversations, getAllSources, getConversation, getMemoryObject, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
+import DeleteNoteDialog from "@/components/DeleteNoteDialog";
+import { HISTORY_SEARCH_KINDS, HISTORY_SEARCH_KIND_LABEL, searchHistory, type HistorySearchKind, type HistorySearchResult } from "@/lib/historySearch";
+import { isNoteCaptured, isNoteMemorizeEnabled, noteContentHash } from "@/lib/noteSource";
+import { loadNoteCaptureAttempts, requestNoteCapture, type NoteCaptureAttempts } from "@/lib/noteCapture";
+import { autoResumeNoteCleanupDeletions } from "@/lib/noteCleanup";
+import { withVaultWorldRead } from "@/lib/vaultWorldLock";
+import type { AIProviderName } from "@/lib/ai/types";
 import { applicableOverlayEntry } from "@/lib/noteInvalidation";
 import { noteHistoryDays, noteHistoryRowsForDay, selectNoteHistoryRows, type NoteHistoryRow } from "@/lib/noteHistory";
 import type { Source } from "@/lib/types";
@@ -289,6 +296,9 @@ export default function HistoryPanel({
   onRetryReflection,
   onConversationDeleted,
   onOpenNote,
+  provider,
+  onNoteMemoriesCaptured,
+  onRequestVaultFlush,
 }: {
   onClose: () => void;
   /**
@@ -328,6 +338,12 @@ export default function HistoryPanel({
    * そのメモのエディタで開く。渡されなければ編集ボタンは出さない。
    */
   onOpenNote?: (noteId: string) => void;
+  /** メモ詳細の「記憶する」切替・Memory形成再試行の送り先AI（NotePanelと同じ条件）。 */
+  provider?: AIProviderName;
+  /** Memory化が着地したときの後処理（Vault flush・Connect・Revisit生成）。 */
+  onNoteMemoriesCaptured?: (memories: MemoryObject[]) => void;
+  /** Vault projectionの駆動依頼（メモ詳細の削除・スイッチ切替後）。 */
+  onRequestVaultFlush?: () => void;
 }) {
   const [viewYear, setViewYear] = useState(() => getJstYearMonth().year);
   const [viewMonth, setViewMonth] = useState(() => getJstYearMonth().month);
@@ -398,6 +414,15 @@ export default function HistoryPanel({
   const [noteRows, setNoteRows] = useState<NoteHistoryRow[]>([]);
   /** メモ詳細（原文全体の閲覧）。開いている間だけ保持する。 */
   const [selectedNote, setSelectedNote] = useState<Source | null>(null);
+  /** メモ詳細の削除確認ダイアログ（件数つき、DeleteNoteDialog共用）。 */
+  const [noteDeleteOpen, setNoteDeleteOpen] = useState(false);
+  /** Memory化の試行記録（メモ詳細の失敗表示・手動再試行の判定用）。 */
+  const [noteCaptureAttempts, setNoteCaptureAttempts] = useState<NoteCaptureAttempts>({});
+  /** 検索（2026-12-16決定）：キーワードと種類チップ。どちらか有効なら検索結果一覧を表示する。 */
+  const [searchKeyword, setSearchKeyword] = useState("");
+  const [searchKinds, setSearchKinds] = useState<ReadonlySet<HistorySearchKind>>(new Set());
+  /** 検索用に読み込んだ全期間の会話（端末内）。検索が有効な間だけ保持する。 */
+  const [searchConversations, setSearchConversations] = useState<Conversation[] | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
   /** 一覧行タップ時のオンデマンド詳細読み込み中だけtrue（v2の日、または本体未読の行）。 */
   const [detailLoading, setDetailLoading] = useState(false);
@@ -438,28 +463,130 @@ export default function HistoryPanel({
   /**
    * メモ行の読み込み（単位5）。マウント時・refreshToken変化時・保存先切替時に
    * 端末内のSourceと削除overlayを読み直す。読み込み失敗時はメモ行を空にする
-   * （会話・日記の表示は止めない。記録自体はNotePanelから確認できる）。
+   * （会話・日記の表示は止めない）。
    */
+  const reloadNoteRows = async () => {
+    try {
+      const [sources, gate, attempts] = await Promise.all([
+        getAllSources(),
+        readNoteInvalidationSnapshot(),
+        loadNoteCaptureAttempts(),
+      ]);
+      const deletedIds = new Set(
+        sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id)
+      );
+      setNoteRows(selectNoteHistoryRows(sources, deletedIds));
+      setNoteCaptureAttempts(attempts);
+      // 開いているメモ詳細が削除伝播・外部変更で通常表示から外れたら閉じる
+      // （PR #128 Codex P2：背景の削除伝播後に古い本文を表示し続けない）。
+      setSelectedNote((current) => {
+        if (!current) return current;
+        const fresh = sources.find((source) => source.id === current.id);
+        if (!fresh || deletedIds.has(current.id)) return null;
+        return fresh;
+      });
+    } catch (error) {
+      console.error("Failed to load notes for history", error);
+      setNoteRows([]);
+    }
+  };
   useEffect(() => {
+    void reloadNoteRows();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultHandle, refreshToken]);
+
+  const searchActive = searchKeyword.trim() !== "" || searchKinds.size > 0;
+  useEffect(() => {
+    if (!searchActive) {
+      setSearchConversations(null);
+      return;
+    }
     let cancelled = false;
-    void (async () => {
-      try {
-        const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
-        if (cancelled) return;
-        const deletedIds = new Set(
-          sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id)
-        );
-        setNoteRows(selectNoteHistoryRows(sources, deletedIds));
-      } catch (error) {
-        if (cancelled) return;
-        console.error("Failed to load notes for history", error);
-        setNoteRows([]);
-      }
-    })();
+    void getAllConversations()
+      .then((conversations) => {
+        if (!cancelled) setSearchConversations(conversations);
+      })
+      .catch((error) => {
+        console.error("Failed to load conversations for history search", error);
+        if (!cancelled) setSearchConversations([]);
+      });
     return () => {
       cancelled = true;
     };
-  }, [vaultHandle, refreshToken]);
+  }, [searchActive, refreshToken]);
+
+  const searchResults = useMemo(() => {
+    if (!searchActive) return null;
+    return searchHistory({
+      // 削除マーカー・削除overlay下のメモは noteRows の時点で除外済み
+      notes: noteRows.map((row) => row.source),
+      conversations: searchConversations ?? [],
+      kinds: searchKinds,
+      keyword: searchKeyword,
+    });
+  }, [searchActive, noteRows, searchConversations, searchKinds, searchKeyword]);
+
+  const toggleSearchKind = (kind: HistorySearchKind) => {
+    setSearchKinds((prev) => {
+      const next = new Set(prev);
+      if (next.has(kind)) next.delete(kind);
+      else next.add(kind);
+      return next;
+    });
+  };
+
+  const openSearchResult = (result: HistorySearchResult) => {
+    setDetailUnavailable(false);
+    setRawConversationView(false);
+    if (result.kind === "note" && result.note) {
+      setSelectedConversation(null);
+      setSelectedMemory(null);
+      setSelectedNote(result.note);
+      const day = jstDateOf(result.note.createdAt);
+      if (day) {
+        setSelectedDay(day);
+        setViewYear(Number(day.slice(0, 4)));
+        setViewMonth(Number(day.slice(5, 7)));
+      }
+      return;
+    }
+    if (result.conversation) {
+      const conversation = result.conversation;
+      setSelectedNote(null);
+      setSelectedMemory(null);
+      const day = conversationLogicalDay(conversation.id, conversation.startedAt, jstDateOf(conversation.startedAt) ?? todayKey(), conversation.realtimeDiary?.date);
+      setSelectedDay(day);
+      setViewYear(Number(day.slice(0, 4)));
+      setViewMonth(Number(day.slice(5, 7)));
+      setSelectedConversation(conversation);
+    }
+  };
+
+  /** メモ詳細の「記憶する」スイッチ（NotePanelと同じ意味・同じ永続化経路）。 */
+  const toggleNoteMemorize = async (note: Source, enabled: boolean) => {
+    try {
+      const result = await withVaultWorldRead(() => setNoteMemorize(note.id, enabled));
+      if (result.outcome === "refused") return;
+      setSelectedNote(result.source);
+      onRequestVaultFlush?.();
+      if (!enabled) {
+        void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
+      } else {
+        void requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
+          void reloadNoteRows();
+        });
+      }
+      void reloadNoteRows();
+    } catch (error) {
+      console.error("Failed to toggle note memorize", error);
+    }
+  };
+
+  /** メモ詳細からのMemory形成手動再試行（失敗時のみ表示）。 */
+  const retryNoteCapture = async (note: Source) => {
+    await requestNoteCapture(note.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    void reloadNoteRows();
+  };
 
   // race対策：月Index読み込み・日付詳細読み込み・詳細（Conversation/Memory本体）読み込み
   // それぞれについて、呼び出しごとにインクリメントするリクエストID。resolve/reject時に
@@ -885,6 +1012,9 @@ export default function HistoryPanel({
         // 旧世代・削除済みメモ由来等）は、Vault day-fileや履歴索引に残っていても
         // 通常の記録として表示しない。マーカー自体はSourceであり履歴に出ない。
         const suspendedNoteIds = await loadSuspendedNoteMemoryIds();
+        // 追加の非同期読み取りの間にも日付が変わりうる。state・キャッシュを
+        // 更新する前にリクエストの有効性を再確認する（PR #128 Codex P2）。
+        if (dayRequestRef.current !== requestId) return;
         const memoryRowsNext = perBucket
           .flatMap((r) => r.memories)
           .filter((row) => !suspendedNoteIds.has(row.id))
@@ -1333,7 +1463,80 @@ export default function HistoryPanel({
           </>
         </div>
 
-        {selectedDay && (
+        <div className="mt-3 flex shrink-0 flex-col gap-2">
+          <input
+            type="search"
+            data-testid="history-search-input"
+            aria-label="記録を検索"
+            value={searchKeyword}
+            onChange={(event) => setSearchKeyword(event.target.value)}
+            placeholder="キーワードで検索"
+            className="w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
+          />
+          <div className="flex flex-wrap gap-1.5">
+            {HISTORY_SEARCH_KINDS.map((kind) => {
+              const active = searchKinds.has(kind);
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  data-testid={`history-search-kind-${kind}`}
+                  aria-pressed={active}
+                  onClick={() => toggleSearchKind(kind)}
+                  className={`rounded-full border px-3 py-1 text-xs transition ${
+                    active
+                      ? "border-stone-800 bg-stone-800 text-stone-50 dark:border-stone-200 dark:bg-stone-200 dark:text-stone-900"
+                      : "border-stone-300/70 text-stone-500 hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                  }`}
+                >
+                  {HISTORY_SEARCH_KIND_LABEL[kind]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {searchActive && !selectedNote && !selectedConversation && !selectedMemory ? (
+          <div className="mt-3 min-h-0 flex-1 overflow-y-auto" data-testid="history-search-results">
+            <div className="flex flex-col gap-2 border-t border-black/5 pt-3 dark:border-white/10">
+              {searchConversations === null ? (
+                <p className="text-sm text-stone-400 dark:text-stone-500">読み込んでいます…</p>
+              ) : !searchResults || searchResults.results.length === 0 ? (
+                <p className="text-sm text-stone-400 dark:text-stone-500">見つかりませんでした。</p>
+              ) : (
+                <>
+                  {searchResults.results.map((result) => (
+                    <button
+                      key={`${result.kind}-${result.id}`}
+                      type="button"
+                      data-testid="history-search-result"
+                      onClick={() => openSearchResult(result)}
+                      className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                    >
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
+                          {HISTORY_SEARCH_KIND_LABEL[result.kind]}
+                        </span>
+                        <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">
+                          {jstDateOf(result.at) ?? result.at.slice(0, 10)}
+                          {jstTimeOf(result.at) ? `・${jstTimeOf(result.at)}` : ""}
+                        </span>
+                      </span>
+                      <span className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+                        {result.excerpt || "（本文なし）"}
+                      </span>
+                    </button>
+                  ))}
+                  {searchResults.truncated && (
+                    <p className="text-xs text-stone-400 dark:text-stone-500">
+                      多いため新しい順に一部だけ表示しています。キーワードを絞ってください。
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        ) : selectedDay && (
           <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
             <div className="flex flex-col gap-3 border-t border-black/5 pt-3 dark:border-white/10">
               <p className="text-xs text-stone-400 dark:text-stone-500">{selectedDay}</p>
@@ -1623,16 +1826,68 @@ export default function HistoryPanel({
                   <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                     {selectedNote.content}
                   </p>
-                  {onOpenNote && (
-                    <button
-                      type="button"
-                      data-testid="history-note-edit"
-                      onClick={() => onOpenNote(selectedNote.id)}
-                      className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                    >
-                      編集する
-                    </button>
-                  )}
+                  {(() => {
+                    const memorizeEnabled = isNoteMemorizeEnabled(selectedNote);
+                    const attempt = noteCaptureAttempts[selectedNote.id];
+                    const captureFailed =
+                      memorizeEnabled &&
+                      !isNoteCaptured(selectedNote) &&
+                      !!attempt &&
+                      attempt.hash === noteContentHash(selectedNote.content);
+                    return (
+                      <>
+                        {captureFailed && (
+                          <p data-testid="history-note-capture-failed" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
+                            記憶に反映できていません
+                            <button
+                              type="button"
+                              data-testid="history-note-capture-retry"
+                              onClick={() => void retryNoteCapture(selectedNote)}
+                              className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100"
+                            >
+                              もう一度反映する
+                            </button>
+                          </p>
+                        )}
+                        <label className="flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={memorizeEnabled}
+                            aria-label="記憶する"
+                            data-testid="history-note-memorize-switch"
+                            onClick={() => void toggleNoteMemorize(selectedNote, !memorizeEnabled)}
+                            className={`relative h-6 w-11 shrink-0 rounded-full transition ${memorizeEnabled ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
+                          >
+                            <span
+                              className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${memorizeEnabled ? "left-[22px]" : "left-0.5"}`}
+                            />
+                          </button>
+                          記憶する
+                        </label>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {onOpenNote && (
+                            <button
+                              type="button"
+                              data-testid="history-note-edit"
+                              onClick={() => onOpenNote(selectedNote.id)}
+                              className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                            >
+                              編集する
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="history-note-delete"
+                            onClick={() => setNoteDeleteOpen(true)}
+                            className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                          >
+                            削除
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               ) : conversationRows.length === 0 && selectedDayNoteRows.length === 0 ? (
                 <p className="text-sm text-stone-400 dark:text-stone-500">この日の記録はありません。</p>
@@ -1666,6 +1921,19 @@ export default function HistoryPanel({
           </div>
         )}
       </div>
+      {noteDeleteOpen && selectedNote && (
+        <DeleteNoteDialog
+          noteId={selectedNote.id}
+          onClose={(result) => {
+            setNoteDeleteOpen(false);
+            if (result.changed) {
+              setSelectedNote(null);
+              onRequestVaultFlush?.();
+              void reloadNoteRows();
+            }
+          }}
+        />
+      )}
       {deleteRequest && (
         <DeleteConversationDialog
           request={deleteRequest}

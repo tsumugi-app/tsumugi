@@ -1486,7 +1486,11 @@ export default function ChatScreen() {
               () => confirmNoteSourcesAfterZeroCandidateLightCheck(handle, discovery)
             );
             if (generation !== vaultGenerationRef.current) return;
-            if (confirmed.length > 0) flushPendingToVaultInBackground(handle);
+            if (confirmed.length > 0) {
+              flushPendingToVaultInBackground(handle);
+              // 確認完了で保留が解けたメモ由来Memoryを履歴へ反映する
+              bumpHistoryRefreshToken();
+            }
           }
         } else if ((count > 0 || discovery.readFailedCandidates.length > 0) && count <= VAULT_STATUS_AUTO_CLASSIFY_LIMIT) {
           if (await waitForBackgroundFlushToSettle(VAULT_SWITCH_SETTLE_TIMEOUT_MS)) {
@@ -1494,7 +1498,13 @@ export default function ChatScreen() {
             const result = await withVaultWorldRead(() => classifyVaultLightCheckCandidates(handle, discovery));
             if (generation !== vaultGenerationRef.current) return;
             // 分類で自動適用した削除マーカーのVault側残りは計画再開で消す（単位4-4）。
-            void autoResumeNoteDeletions({ kind: "ready", root: handle }).catch(() => {});
+            void autoResumeNoteDeletions({ kind: "ready", root: handle })
+              .then((r) => { if (r.resumed > 0) bumpHistoryRefreshToken(); })
+              .catch(() => {});
+            // 削除マーカー・削除overlayの自動適用を履歴へ通知する。履歴を開いた
+            // まま背景で伝播が確定しても、古いカード・本文を残さない
+            // （PR #128 Codex P2）。
+            bumpHistoryRefreshToken();
             measure = lightCheckMeasureFrom(discovery, result.counts);
             autoClassified = true;
             if (unresolvedLightCheckCount(result.counts) > 0) {
@@ -4834,7 +4844,11 @@ export default function ChatScreen() {
         return;
       }
       const result = await withVaultWorldRead(() => classifyVaultLightCheckCandidates(vaultHandle, stored.discovery));
-      void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle }).catch(() => {});
+      void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle })
+        .then((r) => { if (r.resumed > 0) bumpHistoryRefreshToken(); })
+        .catch(() => {});
+      // 背景経路と同じく、削除伝播の確定を履歴へ通知する（PR #128 Codex P2）
+      bumpHistoryRefreshToken();
       if (generation !== vaultGenerationRef.current) {
         // classify実行中にVaultが切り替わった：この結果は今のVaultのものではない。
         vaultLightCheckDiscoveryRef.current = null;
@@ -7142,6 +7156,21 @@ export default function ChatScreen() {
               setHistoryInitialMemoryId(undefined);
               setNoteInitialId(noteId);
               setNoteOpen(true);
+            }}
+            provider={chatProvider}
+            onNoteMemoriesCaptured={(memories) => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              } else if ((vaultStatus === "not-connected" || vaultStatus === "unsupported") && !isVaultSwitchingRef.current && !crossTabStale) {
+                void runNoteCleanup({ kind: "none" }).catch(() => {});
+              }
+              enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
+              connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
+            }}
+            onRequestVaultFlush={() => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              }
             }}
             onClose={() => {
               setHistoryOpen(false);

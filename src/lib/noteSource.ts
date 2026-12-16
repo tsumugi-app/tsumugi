@@ -38,6 +38,13 @@ export const NOTE_CAPTURED_HASH_KEY = "capturedHash" as const;
 export const NOTE_CURRENT_MEMORY_IDS_KEY = "currentMemoryIds" as const;
 /** 削除マーカー（単位4-1）の削除時刻キー。マーカーの sourceDetail にだけ現れる。 */
 export const NOTE_DELETED_AT_KEY = "deletedAt" as const;
+/**
+ * 「記憶する」スイッチのキー（2026-12-16 実機確認で決定）。デフォルトはオン
+ * （記憶する）であり、キーが無い状態がオンを表す。オフのときだけ "0" を書く。
+ * 旧版 parser は sourceDetail の bag 全体を保持して書き戻すため、旧版への
+ * 切り戻しでも設定は残る。マーカー化では他のキーと一緒に落とす。
+ */
+export const NOTE_MEMORIZE_KEY = "memorize" as const;
 /** 削除マーカーの固定 title（本文由来の見出しを残さない。オーナー判断 2026-12-15）。 */
 export const NOTE_DELETION_MARKER_TITLE = "削除済み" as const;
 
@@ -272,6 +279,47 @@ export function makeNoteDeletionMarker(source: Source, deletedAt?: string | Date
     createdAt: source.createdAt,
     updatedAt: strictlyLaterIso(source.updatedAt, at),
   };
+}
+
+/**
+ * 「記憶する」スイッチがオンか。キーが無い＝オン（デフォルト）。
+ * "0" のときだけオフとし、それ以外の値はオンとして読む（壊れた値で
+ * 意図せず記憶を止めない。オフは明示的な意思表示でのみ成立する）。
+ * メモでない Source は対象外として true を返す（呼び出し側はメモ判定を先に行う）。
+ */
+export function isNoteMemorizeEnabled(source: Pick<Source, "sourceType" | "sourceDetail"> | null | undefined): boolean {
+  if (!isNoteSource(source)) return true;
+  return source!.sourceDetail![NOTE_MEMORIZE_KEY] !== "0";
+}
+
+/**
+ * 「記憶する」スイッチを設定した新しい Source を返す（元は変更しない）。
+ * オンではキーを落とし、オフでは "0" を書く。キー順序は
+ * withNoteCaptureState と同じ固定順（format → capturedHash →
+ * currentMemoryIds → その他名前順）で、順序だけの偽不一致を作らない。
+ * `updatedAt` は進めない——版を進めるかは呼び出し側の責務。
+ * Capture 状態（capturedHash / currentMemoryIds）の付け替えは行わない
+ * （オフ時の現行集合の空化と掃除記録は db.ts の setNoteMemorize が担う）。
+ */
+export function withNoteMemorize(source: Source, enabled: boolean): Source {
+  const state = readNoteCaptureState(source);
+  const base = state ? withNoteCaptureState(source, state) : { ...source, sourceDetail: { ...source.sourceDetail } };
+  const detail: Record<string, string> = {};
+  for (const key of Object.keys(base.sourceDetail ?? {}).sort((a, b) => {
+    const rank = (k: string) => (k === NOTE_FORMAT_KEY ? 0 : k === NOTE_CAPTURED_HASH_KEY ? 1 : k === NOTE_CURRENT_MEMORY_IDS_KEY ? 2 : 3);
+    return rank(a) - rank(b) || a.localeCompare(b);
+  })) {
+    if (key === NOTE_MEMORIZE_KEY) continue;
+    detail[key] = base.sourceDetail![key];
+  }
+  if (!enabled) {
+    // memorize は「その他」として名前順の位置へ入れる
+    const entries = Object.entries(detail);
+    const at = entries.findIndex(([key]) => key !== NOTE_FORMAT_KEY && key !== NOTE_CAPTURED_HASH_KEY && key !== NOTE_CURRENT_MEMORY_IDS_KEY && key > NOTE_MEMORIZE_KEY);
+    entries.splice(at === -1 ? entries.length : at, 0, [NOTE_MEMORIZE_KEY, "0"]);
+    return { ...base, sourceDetail: Object.fromEntries(entries) };
+  }
+  return { ...base, sourceDetail: detail };
 }
 
 /** 現在の本文が Capture 完了済みか。状態不明（null）は未捕捉として扱う。 */
