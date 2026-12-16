@@ -131,6 +131,14 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   /** 最後にIDBへ書いた本文（開いた直後はそのメモの本文）。同一内容を書き直さない判定に使う。 */
   const savedContentRef = useRef("");
   const memorizeRef = useRef(true);
+  /**
+   * 画面で表示している「記憶する」設定のうち、まだSourceへ永続化できていない
+   * 希望値（null＝未永続化なし）。新規メモの初回自動保存中に切り替えると、
+   * 保存側は切替前の値でSourceを構築済みのため、保存完了後にこの希望値と
+   * Sourceを照合してsetNoteMemorizeで反映する（PR #128 Codex P2）。
+   * flushSaveの直列化の中で照合するため、保存・閉じる操作は照合完了まで待つ。
+   */
+  const pendingMemorizeRef = useRef<boolean | null>(null);
   const saveBlockedRef = useRef(saveBlocked);
   const onRequestVaultFlushRef = useRef(onRequestVaultFlush);
   useEffect(() => {
@@ -156,10 +164,14 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     };
   }, []);
 
+  // reloadの競合対策：後から始めた読み直しだけを反映する（切替・保存の確定前に
+  // 始めた読み直しが後から解決して古い版へ巻き戻さない）。
+  const reloadRequestRef = useRef(0);
   const reload = useCallback(async () => {
+    const requestId = ++reloadRequestRef.current;
     try {
       const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reloadRequestRef.current !== requestId) return;
       const deletedIds = new Set(sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id));
       deletedOverlayIdsRef.current = deletedIds;
       setDeletedOverlayIds(deletedIds);
@@ -168,9 +180,17 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
       const current = editorSourceRef.current;
       if (current) {
         const fresh = sources.find((source) => source.id === current.id);
-        if (fresh && isNoteSource(fresh) && !isNoteDeletionMarker(fresh) && fresh.content === savedContentRef.current && fresh !== current) {
+        // updatedAtが現在の基準版より古い読み直し結果では巻き戻さない
+        // （「記憶する」切替の確定直後に、確定前の読み直しが解決した場合等）。
+        if (fresh && isNoteSource(fresh) && !isNoteDeletionMarker(fresh) && fresh.content === savedContentRef.current && fresh.updatedAt >= current.updatedAt && fresh !== current) {
           editorSourceRef.current = fresh;
           setEditor({ source: fresh });
+          // 未永続化の切替希望が無いときは、表示も保存済みの設定へ揃える
+          // （別画面・Capture着地で設定が変わっていた場合に画面だけ古くしない）。
+          if (pendingMemorizeRef.current === null) {
+            memorizeRef.current = isNoteMemorizeEnabled(fresh);
+            setMemorize(memorizeRef.current);
+          }
         }
       }
     } catch {
@@ -198,6 +218,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           openedContentRef.current = target.content;
           contentRef.current = target.content;
           firstDirtyAtRef.current = null;
+          pendingMemorizeRef.current = null;
           memorizeRef.current = isNoteMemorizeEnabled(target);
           setMemorize(memorizeRef.current);
           setContent(target.content);
@@ -278,6 +299,47 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     const run = async (): Promise<boolean> => {
       for (;;) {
         if (discardRef.current) return true; // 破棄を選んだ後は新しい書き込みを開始しない
+        // 「記憶する」の未永続化希望値とSourceの照合（PR #128 Codex P2）。
+        // 新規メモの初回保存中に切り替えると、保存側は切替前の値でSourceを
+        // 構築済みのため、ここで保存完了後のSourceへ希望値を反映する。
+        // 同一本文の保存・終了でもこの照合を通るため、設定が取り残されない。
+        const pendingMemorize = pendingMemorizeRef.current;
+        const sourceBeforeSave = editorSourceRef.current;
+        if (sourceBeforeSave && pendingMemorize !== null && isNoteMemorizeEnabled(sourceBeforeSave) === pendingMemorize) {
+          pendingMemorizeRef.current = null; // 既に一致している（構築時に反映済み等）
+        } else if (sourceBeforeSave && pendingMemorize !== null) {
+          if (saveBlockedRef.current) return false; // 希望値は保持し、切替完了後に反映する
+          saveInFlightRef.current = true;
+          if (mountedRef.current) setSaveState("saving");
+          try {
+            const result = await withVaultWorldRead(() => setNoteMemorize(sourceBeforeSave.id, pendingMemorize));
+            saveInFlightRef.current = false;
+            if (result.outcome === "refused") {
+              // 反映できない記録（削除overlay等）では、画面だけが違う状態を
+              // 残さず、表示をSourceの実際の設定へ戻す。
+              pendingMemorizeRef.current = null;
+              memorizeRef.current = isNoteMemorizeEnabled(sourceBeforeSave);
+              if (mountedRef.current) setMemorize(memorizeRef.current);
+            } else {
+              editorSourceRef.current = result.source;
+              savedContentRef.current = result.source.content;
+              // 待っている間にさらに切り替えられていたら、その希望値を次周で照合する
+              if (pendingMemorizeRef.current === pendingMemorize) pendingMemorizeRef.current = null;
+              vaultFlushPendingRef.current = true;
+              scheduleVaultFlushIdle();
+              if (mountedRef.current) setEditor({ source: result.source });
+            }
+          } catch (error) {
+            saveInFlightRef.current = false;
+            if (mountedRef.current) {
+              if (error instanceof SourceVersionConflictError) setSaveState("conflict");
+              else if (error instanceof StaleVaultTabError || error instanceof IncompleteVaultWorldError) setSaveState("stale");
+              else setSaveState("error");
+            }
+            return false; // 希望値は保持され、次の保存で再照合される
+          }
+          continue;
+        }
         const snapshot = contentRef.current;
         const current = editorSourceRef.current;
         const isEmpty = normalizeNoteContent(snapshot).trim() === "";
@@ -316,11 +378,18 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           return false;
         }
         saveInFlightRef.current = false;
-        if (contentRef.current === snapshot) {
+        // 保存中に「記憶する」が切り替えられていた場合は、本文が最新でも
+        // 次周の照合でSourceへ反映してから完了する（表示だけオフ／オンにしない）。
+        const pendingAfterSave = pendingMemorizeRef.current;
+        const memorizeSettled =
+          pendingAfterSave === null ||
+          (editorSourceRef.current !== null && isNoteMemorizeEnabled(editorSourceRef.current) === pendingAfterSave);
+        if (memorizeSettled) pendingMemorizeRef.current = null;
+        if (contentRef.current === snapshot && memorizeSettled) {
           if (mountedRef.current) setSaveState("saved");
           return true;
         }
-        // 保存中にさらに書かれていた。最新本文でもう一度書く（取り残さない）。
+        // 保存中にさらに書かれていた／設定が切り替えられていた。最新状態でもう一度回す。
         if (mountedRef.current) setSaveState("dirty");
       }
     };
@@ -341,9 +410,10 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     }, wait);
   }, [flushSave]);
 
-  // 保存先の切替が終わったら、待っていた分をそのまま保存する。
+  // 保存先の切替が終わったら、待っていた分をそのまま保存する
+  // （本文だけでなく「記憶する」の未永続化希望値も対象）。
   useEffect(() => {
-    if (!saveBlocked && contentRef.current !== savedContentRef.current) {
+    if (!saveBlocked && (contentRef.current !== savedContentRef.current || pendingMemorizeRef.current !== null)) {
       void flushSave();
     }
   }, [saveBlocked, flushSave]);
@@ -386,6 +456,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     openedContentRef.current = "";
     contentRef.current = "";
     firstDirtyAtRef.current = null;
+    pendingMemorizeRef.current = null;
     memorizeRef.current = true;
     setMemorize(true);
     setContent("");
@@ -417,6 +488,9 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     const source = editorSourceRef.current;
     if (!source || saveBlockedRef.current) return;
     if (!memorizeRef.current) return;
+    // 「記憶する」の希望値がまだSourceへ反映されていない間は送らない
+    // （通常は直前のflushSave照合で解消している。防御）。
+    if (pendingMemorizeRef.current !== null && isNoteMemorizeEnabled(source) !== pendingMemorizeRef.current) return;
     // 別端末で削除されたメモは、判断が決まるまでMemory化しない（単位4-4）。
     if (deletedOverlayIdsRef.current.has(source.id)) return;
     if (normalizeNoteContent(source.content).trim() === "") return;
@@ -427,16 +501,23 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   }, [provider, onNoteMemoriesCaptured, reload]);
 
   /**
-   * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態だけを
-   * 変え、作成時にSourceへ書く。既存メモでは未保存分を先に保存してから
-   * 設定を永続化する。オフでは由来Memoryが即座に利用停止し、物理掃除は
-   * 既存の旧世代掃除へ委ねる。オンへ戻したらその時点でMemory形成を要求する。
+   * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
+   * 作成時にSourceへ書く。初回自動保存が既に開始している場合は、保存側が
+   * 切替前の値でSourceを構築済みのため、希望値をpendingMemorizeRefへ記録し、
+   * flushSaveの照合で保存完了後のSourceへ必ず反映する（PR #128 Codex P2：
+   * 画面だけオフでSourceはオンのまま、という状態を作らない。オン→オフも
+   * オフ→オンも同じ経路）。既存メモでは未保存分を先に保存してから設定を
+   * 永続化する。永続化自体も保存チェーンへ直列化し、切替中に追記された本文の
+   * 自動保存と競合して版競合にならないようにする。オフでは由来Memoryが
+   * 即座に利用停止し、物理掃除は既存の旧世代掃除へ委ねる。オンへ戻したら
+   * その時点でMemory形成を要求する。
    */
   const toggleMemorize = async (enabled: boolean) => {
     if (stale) return;
     const source = editorSourceRef.current;
     if (!source) {
       memorizeRef.current = enabled;
+      pendingMemorizeRef.current = enabled;
       setMemorize(enabled);
       return;
     }
@@ -446,30 +527,41 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
       setCloseBlocked(true);
       return;
     }
-    const current = editorSourceRef.current;
-    if (!current) return;
-    try {
-      const result = await withVaultWorldRead(() => setNoteMemorize(current.id, enabled));
-      if (result.outcome === "refused") return;
-      editorSourceRef.current = result.source;
-      savedContentRef.current = result.source.content;
-      memorizeRef.current = enabled;
-      setMemorize(enabled);
-      setEditor({ source: result.source });
-      vaultFlushPendingRef.current = true;
-      requestVaultFlush();
-      if (!enabled) {
-        // 掃除は投影完了後のゲート判定で進む。ここでは自動再開の契機だけ与える。
-        void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
-      } else {
-        openedContentRef.current = "";
-        void requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
-          if (mountedRef.current) void reload();
-        });
+    const targetId = editorSourceRef.current?.id;
+    if (!targetId) return;
+    const persist = async (): Promise<boolean> => {
+      // 待っている間に別のメモへ切り替わっていたら、この切替は適用しない
+      if (editorSourceRef.current?.id !== targetId) return true;
+      try {
+        const result = await withVaultWorldRead(() => setNoteMemorize(targetId, enabled));
+        if (result.outcome === "refused") return true;
+        if (editorSourceRef.current?.id !== targetId) return true;
+        editorSourceRef.current = result.source;
+        savedContentRef.current = result.source.content;
+        memorizeRef.current = enabled;
+        pendingMemorizeRef.current = null;
+        setMemorize(enabled);
+        setEditor({ source: result.source });
+        vaultFlushPendingRef.current = true;
+        requestVaultFlush();
+        if (!enabled) {
+          // 掃除は投影完了後のゲート判定で進む。ここでは自動再開の契機だけ与える。
+          void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
+        } else {
+          openedContentRef.current = "";
+          void requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
+            if (mountedRef.current) void reload();
+          });
+        }
+        return true;
+      } catch {
+        if (mountedRef.current) setSaveState("error");
+        return false;
       }
-    } catch {
-      setSaveState("error");
-    }
+    };
+    const result = saveChainRef.current.then(persist, persist);
+    saveChainRef.current = result;
+    await result;
   };
 
   /** 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。 */
@@ -567,6 +659,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     if (normalizeNoteContent(contentRef.current).trim() === "") return;
     editorSourceRef.current = null;
     savedContentRef.current = "";
+    pendingMemorizeRef.current = memorizeRef.current;
     setEditor({ source: null });
     setSaveState("dirty");
     void flushSave();

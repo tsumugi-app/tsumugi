@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { ulid } from "ulid";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, historyDayBucketMonths, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
 import type { Conversation, MemoryObject } from "./types";
 
 const T0 = "2026-09-25T10:00:00.000Z";
@@ -358,4 +358,57 @@ test("calendar is more compact vertically (spacing classes), without shrinking n
   assert.ok(panel.includes("rounded-xl border px-1 py-1 text-xs transition"), "day cell padding 6px -> 4px (same number size text-xs)");
   assert.ok(panel.includes('mt-3 min-h-0 flex-1 overflow-y-auto') && panel.includes("border-t border-black/5 pt-3"), "space below the calendar 20px/16px -> 12px/12px");
   assert.ok(panel.includes("px-3 py-1 text-xs text-stone-500") && panel.includes("前月") && panel.includes("翌月"), "前月/翌月 buttons keep their size");
+});
+
+// ===========================================================================
+// 月索引が揃うまで日付詳細を開始しない（PR #128 Codex P2）
+// 検索結果を開いて選択日と表示月が同時に変わると、日付詳細effectが古い月索引と
+// monthLoading=falseのまま走り、対象日のv1索引を未登録と誤認して会話・日記の
+// IDを空として読み、通常Memoryだけの不完全な結果でv2化して既存索引を失いうる。
+// ===========================================================================
+
+test("historyDayBucketMonths: 月中は当月のみ、月初は前月、月末は翌月も必要", () => {
+  assert.deepEqual(historyDayBucketMonths("2026-12-16"), ["2026-12"]);
+  assert.deepEqual(historyDayBucketMonths("2026-12-01").sort(), ["2026-11", "2026-12"]);
+  assert.deepEqual(historyDayBucketMonths("2026-12-31").sort(), ["2026-12", "2027-01"]);
+  assert.deepEqual(historyDayBucketMonths("2027-01-01").sort(), ["2026-12", "2027-01"]);
+});
+
+test("historyMonthIndexesCoverDay: 表示月と前後月以外の検索結果は索引未取得として開始禁止", () => {
+  // 2026-12を表示中（取得済みは前月・当月・翌月）。遠い月の検索結果は未カバー。
+  const loaded = ["2026-12", "2026-11", "2027-01"];
+  assert.equal(historyMonthIndexesCoverDay("2026-08-15", loaded), false);
+  assert.equal(historyMonthIndexesCoverDay("2027-03-10", loaded), false);
+  // 当月・前後月の中はカバー済み（月初・月末のbucket月も含めて判定する）
+  assert.equal(historyMonthIndexesCoverDay("2026-12-16", loaded), true);
+  assert.equal(historyMonthIndexesCoverDay("2026-12-01", loaded), true);
+  assert.equal(historyMonthIndexesCoverDay("2026-12-31", loaded), true);
+  assert.equal(historyMonthIndexesCoverDay("2026-11-30", loaded), true); // bucketは11月と12月
+  assert.equal(historyMonthIndexesCoverDay("2027-01-31", loaded), false); // 翌日bucketの2027-02が無い
+  assert.equal(historyMonthIndexesCoverDay("2026-11-01", loaded), false); // 前日bucketの2026-10が無い
+});
+
+test("historyMonthIndexesCoverDay: 未取得（null）を含む索引一式では開始しない", () => {
+  assert.equal(historyMonthIndexesCoverDay("2026-12-16", [null, null, null]), false);
+  assert.equal(historyMonthIndexesCoverDay("2026-12-16", ["2026-12", null, null]), true);
+  assert.equal(historyMonthIndexesCoverDay("2026-12-01", ["2026-12", null, "2027-01"]), false);
+  assert.equal(historyMonthIndexesCoverDay("2026-12-16", []), false);
+});
+
+test("HistoryPanel: 日付詳細は取得済みキー一致＋全bucket月カバーを開始条件にし、索引なしではv2化しない", () => {
+  const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
+  // 開始条件：保持中の索引一式が現在のVault・表示月・refreshTokenに対する取得済みであること
+  assert.ok(panel.includes("loadedMonthKey.handle !== vaultHandle"), "vault identity gate");
+  assert.ok(panel.includes("loadedMonthKey.year !== viewYear") && panel.includes("loadedMonthKey.month !== viewMonth"), "view month gate");
+  assert.ok(panel.includes("loadedMonthKey.refreshToken !== refreshToken"), "refresh gate");
+  assert.ok(
+    panel.includes("historyMonthIndexesCoverDay(selectedDay, [monthIndex?.month, prevMonthIndex?.month, nextMonthIndex?.month])"),
+    "bucket month coverage gate"
+  );
+  // ゲートは解決（resolveBucketDayRecords）の定義・実行より前にある
+  assert.ok(panel.indexOf("historyMonthIndexesCoverDay(selectedDay") < panel.indexOf("async function resolveBucketDayRecords"));
+  // 防御：索引スナップショットが無い状態ではlazy upgrade（v2化）を実行しない
+  assert.ok(panel.includes("if (snapshot !== null && (hadExistingEntry || hasAnyData))"), "no v2 upgrade without the month index snapshot");
+  // 取得済みキーは索引一式と同じタイミングでのみ設定され、失敗時は設定されない
+  assert.ok(panel.includes("setLoadedMonthKey({ handle, year: targetYear, month: targetMonth, refreshToken })"));
 });

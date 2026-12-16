@@ -26,7 +26,7 @@ import {
   CONVERSATION_ENTRY_KIND_LABEL,
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
 import { getAllConversations, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
 import DeleteNoteDialog from "@/components/DeleteNoteDialog";
@@ -391,6 +391,22 @@ export default function HistoryPanel({
   /** 翌月の月Index：月末日のリアルタイム日記は、端末の時間帯によって翌月1日のStorage Bucketにある（対象日は月末日） */
   const [nextMonthIndex, setNextMonthIndex] = useState<HistoryMonthIndex | null>(null);
   const [monthLoading, setMonthLoading] = useState(true);
+  /**
+   * 現在保持している月Index一式が「どのVault・表示月・refreshTokenに対して
+   * 取得済みか」。月IndexのsetStateと同じタイミングでのみ更新する。
+   * 日付詳細effectは、選択日と表示月が同時に変わる経路（検索結果を開く、
+   * 日付跨ぎで今日へ進む等）やVault切替・refreshToken変化の直後のコミットでも
+   * 古い月IndexとmonthLoading=falseのまま走りうるため、monthLoadingだけでは
+   * 「対象月の索引が揃った」ことを判定できない（PR #128 Codex P2）。
+   * このキーと表示状態が一致し、かつ選択日の全bucket月が取得済みになるまで
+   * 日付詳細の読み込みを開始しない。
+   */
+  const [loadedMonthKey, setLoadedMonthKey] = useState<{
+    handle: FileSystemDirectoryHandle;
+    year: number;
+    month: number;
+    refreshToken: number | undefined;
+  } | null>(null);
   const [conversationRows, setConversationRows] = useState<ConversationRow[]>([]);
   const [memoryRows, setMemoryRows] = useState<MemoryRow[]>([]);
   /**
@@ -454,13 +470,19 @@ export default function HistoryPanel({
    * 端末内のSourceと削除overlayを読み直す。読み込み失敗時はメモ行を空にする
    * （会話・日記の表示は止めない）。
    */
+  // reloadNoteRowsの競合対策：後から始めた読み直しだけを反映する。切替・削除の
+  // 前に始めた読み直しが後から解決して、古い本文・古い「記憶する」状態で
+  // 詳細表示を上書きしないようにする。
+  const noteReloadRequestRef = useRef(0);
   const reloadNoteRows = async () => {
+    const requestId = ++noteReloadRequestRef.current;
     try {
       const [sources, gate, attempts] = await Promise.all([
         getAllSources(),
         readNoteInvalidationSnapshot(),
         loadNoteCaptureAttempts(),
       ]);
+      if (noteReloadRequestRef.current !== requestId) return; // 後発の読み直しが優先
       const deletedIds = new Set(
         sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id)
       );
@@ -468,13 +490,16 @@ export default function HistoryPanel({
       setNoteCaptureAttempts(attempts);
       // 開いているメモ詳細が削除伝播・外部変更で通常表示から外れたら閉じる
       // （PR #128 Codex P2：背景の削除伝播後に古い本文を表示し続けない）。
+      // ただし切替・編集の確定結果より古い版（updatedAtが前）では上書きしない
+      // （読み直しの開始が確定前で、解決だけが後になった場合の巻き戻し防止）。
       setSelectedNote((current) => {
         if (!current) return current;
         const fresh = sources.find((source) => source.id === current.id);
         if (!fresh || deletedIds.has(current.id)) return null;
-        return fresh;
+        return fresh.updatedAt >= current.updatedAt ? fresh : current;
       });
     } catch (error) {
+      if (noteReloadRequestRef.current !== requestId) return;
       console.error("Failed to load notes for history", error);
       setNoteRows([]);
     }
@@ -637,6 +662,7 @@ export default function HistoryPanel({
       setMonthIndex(null);
       setPrevMonthIndex(null);
       setNextMonthIndex(null);
+      setLoadedMonthKey(null);
       setMonthLoading(false);
       return;
     }
@@ -665,6 +691,7 @@ export default function HistoryPanel({
       setMonthIndex(null);
       setPrevMonthIndex(null);
       setNextMonthIndex(null);
+      setLoadedMonthKey(null);
       pendingInitialMemoryIdRef.current = initialMemoryId;
       if (targetYear !== viewYear || targetMonth !== viewMonth) {
         setViewYear(targetYear);
@@ -695,6 +722,9 @@ export default function HistoryPanel({
         setMonthIndex(index);
         setPrevMonthIndex(prevIndex);
         setNextMonthIndex(nextIndex);
+        // 索引一式と「取得済み」キーを同じコミットで揃える。日付詳細effectは
+        // このキーが現在の表示状態と一致するまで開始しない（loadedMonthKey参照）。
+        setLoadedMonthKey({ handle, year: targetYear, month: targetMonth, refreshToken });
         setMonthLoading(false);
       })
       .catch((error) => {
@@ -703,6 +733,11 @@ export default function HistoryPanel({
         setMonthIndex(null);
         setPrevMonthIndex(null);
         setNextMonthIndex(null);
+        // 取得失敗時は「取得済み」にしない。索引なしで日付詳細を解決すると
+        // v1索引のIDを空と誤認して不完全なv2化を招くため、読み込み中表示の
+        // まま止める（readHistoryMonthIndex自体は失敗を空索引へfallbackする
+        // ため、通常この経路には入らない）。
+        setLoadedMonthKey(null);
         setMonthLoading(false);
       });
     // initialMemoryIdは「vaultHandleが変わった時にリセットする」という目的だけで
@@ -814,9 +849,31 @@ export default function HistoryPanel({
    * monthLoading完了を待つ（月Index・前月Indexが無いとv1/v2の判定自体ができないため）。
    * `skipDayFetchRef`がtrue（キャッシュヒット、またはvaultHandle/selectedDayが無い）
    * の場合は何もしない。
+   *
+   * さらに、保持中の月Index一式が現在のVault・表示月・refreshTokenに対して
+   * 取得済みであり（`loadedMonthKey`一致）、選択日の全bucket月をカバーして
+   * いることを開始条件にする（PR #128 Codex P2）。検索結果（メモ・会話）を
+   * 開いて選択日と表示月が同時に変わる経路では、このeffectが古い月Indexと
+   * monthLoading=falseのまま走り、対象日のv1索引を未登録と誤認して
+   * 会話・ReflectionのIDを空として読み、通常Memoryだけの不完全な結果で
+   * lazy upgrade（v2化）まで実行して既存の会話・日記を索引から失いうる。
+   * 同種経路（カレンダーの月移動は選択日をnullにするため対象外、日付跨ぎで
+   * 今日へ進む経路・Vault切替・refreshToken変化）も同じ条件で塞ぐ。
+   * 条件を満たさない間は開始せず、月Index取得完了時の再実行に委ねる
+   * （依存配列にloadedMonthKey・viewYear・viewMonth・各月Indexを含む）。
    */
   useEffect(() => {
     if (!vaultHandle || !selectedDay || monthLoading || skipDayFetchRef.current) return;
+    if (
+      !loadedMonthKey ||
+      loadedMonthKey.handle !== vaultHandle ||
+      loadedMonthKey.year !== viewYear ||
+      loadedMonthKey.month !== viewMonth ||
+      loadedMonthKey.refreshToken !== refreshToken
+    ) {
+      return;
+    }
+    if (!historyMonthIndexesCoverDay(selectedDay, [monthIndex?.month, prevMonthIndex?.month, nextMonthIndex?.month])) return;
     const requestId = dayRequestRef.current;
     const handle = vaultHandle;
     const logicalDay = selectedDay;
@@ -942,7 +999,11 @@ export default function HistoryPanel({
       // 見つかった日だけを対象にする——完全に空の日を新規に書き込む必要は無いため。
       const hadExistingEntry = !!dayEntry;
       const hasAnyData = conversationsFull.length > 0 || normalMemoriesFull.length > 0 || reflectionsFull.length > 0;
-      if (hadExistingEntry || hasAnyData) {
+      // 防御：bucket月の索引スナップショットが無い状態では絶対にv2化しない。
+      // 索引未取得を「未登録」と誤認した不完全な結果（会話・ReflectionのIDが
+      // 空）でupgradeすると、既存v1索引の会話・日記が失われ修復できない
+      // （PR #128 Codex P2。開始条件のゲートで通常は到達しない）。
+      if (snapshot !== null && (hadExistingEntry || hasAnyData)) {
         const v2Entry: HistoryDayIndexV2 = {
           conversations: conversationsFull.map((c) => ({
             id: c.id,
@@ -1022,7 +1083,7 @@ export default function HistoryPanel({
         setDayLoading(false);
       }
     })();
-  }, [vaultHandle, selectedDay, monthIndex, prevMonthIndex, nextMonthIndex, monthLoading, refreshToken]);
+  }, [vaultHandle, selectedDay, monthIndex, prevMonthIndex, nextMonthIndex, monthLoading, refreshToken, loadedMonthKey, viewYear, viewMonth]);
 
   // Conversation History（STEP 3）：v1 fallback由来の行は`row.full`に本体が既に
   // 入っているため、追加readなしで即座に使える（seed）。純粋な導出値（setStateしない）。
