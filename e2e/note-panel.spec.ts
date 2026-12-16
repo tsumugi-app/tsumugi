@@ -767,3 +767,41 @@ test("note panel: toggling 記憶する off during the first autosave persists t
   await page.getByTestId("history-note-card").filter({ hasText: "初回保存中に切るメモ" }).first().click();
   await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
 });
+
+test("note panel: rapid on->off->on keeps only the new generation; off note stays user-searchable", async ({ page }) => {
+  await seed(page);
+  const bodies: any[] = [];
+  await fakeCaptureApi(page, bodies);
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-editor").fill("高速切替のメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect.poll(async () => (await noteMemoryState(page)).memories.length).toBe(1);
+  const oldId = (await noteMemoryState(page)).memories[0].id;
+  await page.getByTestId("note-close").click();
+
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await page.getByTestId("history-note-card").filter({ hasText: "高速切替" }).first().click();
+  // off and immediately back on, without waiting for physical cleanup
+  await page.getByTestId("history-note-memorize-switch").click();
+  await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
+  // while off, the owner can still find the note by search
+  await page.getByTestId("history-note-detail").getByRole("button", { name: "戻る" }).click();
+  await page.getByTestId("history-search-input").fill("高速切替");
+  await expect(page.getByTestId("history-search-result")).toHaveCount(1);
+  await page.getByTestId("history-search-input").fill("");
+  await page.getByTestId("history-note-card").filter({ hasText: "高速切替" }).first().click();
+  await page.getByTestId("history-note-memorize-switch").click();
+  await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "true");
+  // exactly one current Memory, and it is not the old generation
+  await expect.poll(async () => {
+    const s = await noteMemoryState(page);
+    return JSON.parse(s.currentMemoryIds ?? "[]").length;
+  }, { timeout: 30_000 }).toBe(1);
+  const state = await noteMemoryState(page);
+  expect(JSON.parse(state.currentMemoryIds ?? "[]")).not.toContain(oldId);
+  await expect.poll(async () => (await noteMemoryState(page)).memories.length, { timeout: 60_000 }).toBe(1);
+  expect((await noteMemoryState(page)).memories[0].id).not.toBe(oldId);
+});

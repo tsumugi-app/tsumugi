@@ -72,3 +72,12 @@ test("キーワード空・種類指定だけでも一覧になる", () => {
   });
   assert.deepEqual(results.map((r) => r.id), ["n1"]);
 });
+
+test("記憶するオフのメモも利用者自身の検索では見つかる", () => {
+  const off = note("n-off", "秘密の味噌汁メモ");
+  off.sourceDetail = { ...off.sourceDetail, memorize: "0" };
+  const { results } = searchHistory({
+    notes: [off], conversations: [], kinds: new Set(["note"]), keyword: "味噌汁",
+  });
+  assert.deepEqual(results.map((r) => r.id), ["n-off"]);
+});
