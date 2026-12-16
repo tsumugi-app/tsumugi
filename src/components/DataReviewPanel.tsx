@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type { Tombstone } from "@/lib/db";
 import { listIncompleteDeletions } from "@/lib/deleteFlow";
+import { tombstoneKindLabel } from "@/lib/dataLifecycle";
 import DataAdvancedPanel from "@/components/DataAdvancedPanel";
 import DeleteConversationDialog, { type DeleteRequest } from "@/components/DeleteConversationDialog";
 
@@ -43,7 +44,7 @@ export default function DataReviewPanel() {
             <p className="text-xs text-stone-500">削除が途中で止まっています。データは安全に保護されていて、削除した記録が戻ることはありません。</p>
             <ul className="flex flex-col gap-2">
               {incomplete.map((t) => {
-                const label = `${t.kind === "conversation" ? "会話" : "記憶"} …${t.id.slice(-6)}（${t.deletedAt.slice(0, 10)}に削除）`;
+                const label = `${tombstoneKindLabel(t)} …${t.id.slice(-6)}（${t.deletedAt.slice(0, 10)}に削除）`;
                 return (
                   <li key={`${t.kind}:${t.id}`} className={CARD}>
                     <p className="break-words [overflow-wrap:anywhere]">{label}</p>

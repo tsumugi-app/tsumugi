@@ -53,6 +53,7 @@ import {
 } from "./markdown";
 import {
   VaultAdoptTargetExistsError,
+  VaultNoteWriteBackHeldError,
   VaultRecordNeedsResyncError,
   conversationsSemanticEqual,
   dayFileNameFor,
@@ -569,7 +570,9 @@ export async function appendLocalRecordsToVault(
       const message =
         error instanceof VaultAdoptTargetExistsError
           ? "保存先に同じ名前のファイルが既にあるため、追加しませんでした。"
-          : error instanceof VaultRecordNeedsResyncError
+          : error instanceof VaultNoteWriteBackHeldError
+            ? "メモの現在の状態では保存先へ書き戻せないため、追加していません。状態が確定すれば自動で保存されます。"
+            : error instanceof VaultRecordNeedsResyncError
             ? "保存先の状態により、追加できませんでした。"
             : `追加できませんでした（${errorMessage(error)}）`;
       result.items.push({ ...base, outcome: "failed", message });

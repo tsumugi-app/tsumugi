@@ -678,6 +678,49 @@ test("Migration W: Sourceのidb-only／both-same／conflict／Vault-onlyが混�
   assert.equal(vault.get(sourcePath(vaultOnlySrc)), markdownMod.sourceToMarkdown(vaultOnlySrc));
 });
 
+test("Migration W2: Sourceの正当な後継（canonicalのupdatedAtが新しい）はlegitimate-successorとしてoutbox化され、同版の外部編集はconflictのまま", async () => {
+  // 入り口再編・単位2で projection / legacy writer と successor 判定を統一した。
+  // 分類が決めるのは enqueue 可否だけであり、Vault ファイルの上書き可否は
+  // projection 側の Registry hash 証明が引き続き決める（外部編集は held になる。
+  // vaultProjection.test.ts の Projection Source K/L/M で確認済み）。
+  const vault = new FakeVault();
+  await dbMod.clearMemoryData();
+
+  // メモ編集：Vault側は旧版、canonicalは新しい版 → legitimate-successor
+  const noteOnDisk = source("mig-w2-note-a", { sourceDetail: { format: "note/1", currentMemoryIds: "[]" } });
+  const noteCanonical: Source = { ...noteOnDisk, content: "編集後の本文", updatedAt: "2026-05-01T10:00:00.000Z" };
+  vault.put(sourcePath(noteOnDisk), markdownMod.sourceToMarkdown(noteOnDisk));
+  // 既存インポートSourceの正当な更新も同じく successor（全Source共通判定で壊れない）
+  const importedOnDisk = source("mig-w2-imp-b", { sourceType: "markdown" as Source["sourceType"], sourceDetail: { fileName: "note.md" } });
+  const importedCanonical: Source = { ...importedOnDisk, content: "取り込み直した本文", updatedAt: "2026-05-01T10:00:00.000Z" };
+  vault.put(sourcePath(importedOnDisk), markdownMod.sourceToMarkdown(importedOnDisk));
+  // 外部編集（同版の食い違い）は successor ではなく conflict のまま
+  const externalOnDisk = source("mig-w2-ext-c", { content: "外部エディタで書き換えた本文" });
+  const externalCanonical = source("mig-w2-ext-c");
+  vault.put(sourcePath(externalOnDisk), markdownMod.sourceToMarkdown(externalOnDisk));
+  // canonicalより新しいupdatedAtを持つ外部編集も successor ではない
+  const newerExternalOnDisk = source("mig-w2-new-d", { content: "外部で進んだ版", updatedAt: "2026-05-01T11:00:00.000Z" });
+  const newerExternalCanonical: Source = { ...newerExternalOnDisk, content: "端末側の版", updatedAt: "2026-05-01T10:00:00.000Z" };
+  vault.put(sourcePath(newerExternalOnDisk), markdownMod.sourceToMarkdown(newerExternalOnDisk));
+
+  await seedIdbSource(noteCanonical);
+  await seedIdbSource(importedCanonical);
+  await seedIdbSource(externalCanonical);
+  await seedIdbSource(newerExternalCanonical);
+
+  const result = await migrationMod.runProductionBootstrapMigration(makeEnv(vault));
+  assert.equal(result.phase, "done");
+  assert.equal(result.sourceSummary.legitimateSuccessor, 2, "メモ編集とインポートSourceの正当な更新はsuccessor分類");
+  assert.equal(result.sourceSummary.conflict, 2, "同版・外部先行の食い違いはconflictのまま");
+  assert.ok(await dbMod.getVaultOutboxEntry(`source:${noteCanonical.id}`), "successorはoutbox化される（上書き可否はprojectionのRegistry証明が決める）");
+  assert.ok(await dbMod.getVaultOutboxEntry(`source:${importedCanonical.id}`));
+  assert.equal(await dbMod.getVaultOutboxEntry(`source:${externalCanonical.id}`), undefined, "conflictはoutbox化されない");
+  assert.equal(await dbMod.getVaultOutboxEntry(`source:${newerExternalCanonical.id}`), undefined);
+  // migration自体はVaultファイルを書き換えない
+  assert.equal(vault.get(sourcePath(noteOnDisk)), markdownMod.sourceToMarkdown(noteOnDisk));
+  assert.equal(vault.get(sourcePath(externalOnDisk)), markdownMod.sourceToMarkdown(externalOnDisk));
+});
+
 test("Migration X: Reflection/Source両方のenqueue途中でkillしても、restartで残りが完了しdoneになる", async () => {
   const vault = new FakeVault();
   await dbMod.clearMemoryData();

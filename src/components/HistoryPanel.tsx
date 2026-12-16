@@ -27,6 +27,11 @@ import {
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
+import { getAllSources, readNoteInvalidationSnapshot } from "@/lib/db";
+import { applicableOverlayEntry } from "@/lib/noteInvalidation";
+import { noteHistoryDays, noteHistoryRowsForDay, selectNoteHistoryRows, type NoteHistoryRow } from "@/lib/noteHistory";
+import type { Source } from "@/lib/types";
 
 /** MemoryType（英語の列挙値）をUI表示用の日本語ラベルへ変換する。既存のtypes.tsの語彙のみを使う。 */
 const MEMORY_TYPE_LABEL: Record<MemoryType, string> = {
@@ -282,6 +287,7 @@ export default function HistoryPanel({
   refreshToken,
   sessionCapturedMemories = [],
   onConversationDeleted,
+  onOpenNote,
 }: {
   onClose: () => void;
   /**
@@ -308,6 +314,12 @@ export default function HistoryPanel({
   sessionCapturedMemories?: MemoryObject[];
   /** 会話の削除が完了した（または途中まで進んだ）とき。ChatScreen側が、保持している表示用の状態を整理し、一覧を読み直させる。 */
   onConversationDeleted?: (conversationId: string | undefined) => void;
+  /**
+   * メモ詳細の「編集する」導線（入り口再編・単位5）。編集自体は既存の
+   * NotePanel経路へつなぐため、ChatScreen側で履歴を閉じてNotePanelを
+   * そのメモのエディタで開く。渡されなければ編集ボタンは出さない。
+   */
+  onOpenNote?: (noteId: string) => void;
 }) {
   const [viewYear, setViewYear] = useState(() => getJstYearMonth().year);
   const [viewMonth, setViewMonth] = useState(() => getJstYearMonth().month);
@@ -365,6 +377,16 @@ export default function HistoryPanel({
   const [monthLoading, setMonthLoading] = useState(true);
   const [conversationRows, setConversationRows] = useState<ConversationRow[]>([]);
   const [memoryRows, setMemoryRows] = useState<MemoryRow[]>([]);
+  /**
+   * 「書き留める」メモの表示行（入り口再編・単位5）。メモは端末内
+   * （IndexedDB）が正であり、Vault projectionの完了を待たずに表示する。
+   * 保存先が未接続でもメモだけはカレンダー・履歴に出る（書き留める自体が
+   * 保存先なしで成立するため）。削除マーカー・削除overlay下のメモは
+   * selectNoteHistoryRows が除外する。
+   */
+  const [noteRows, setNoteRows] = useState<NoteHistoryRow[]>([]);
+  /** メモ詳細（原文全体の閲覧）。開いている間だけ保持する。 */
+  const [selectedNote, setSelectedNote] = useState<Source | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
   /** 一覧行タップ時のオンデマンド詳細読み込み中だけtrue（v2の日、または本体未読の行）。 */
   const [detailLoading, setDetailLoading] = useState(false);
@@ -398,8 +420,35 @@ export default function HistoryPanel({
     setDetailUnavailable(false);
     setSelectedConversation(null);
     setSelectedMemory(null);
+    setSelectedNote(null);
     setRawConversationView(false);
   }, [refreshToken]);
+
+  /**
+   * メモ行の読み込み（単位5）。マウント時・refreshToken変化時・保存先切替時に
+   * 端末内のSourceと削除overlayを読み直す。読み込み失敗時はメモ行を空にする
+   * （会話・日記の表示は止めない。記録自体はNotePanelから確認できる）。
+   */
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
+        if (cancelled) return;
+        const deletedIds = new Set(
+          sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id)
+        );
+        setNoteRows(selectNoteHistoryRows(sources, deletedIds));
+      } catch (error) {
+        if (cancelled) return;
+        console.error("Failed to load notes for history", error);
+        setNoteRows([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [vaultHandle, refreshToken]);
 
   // race対策：月Index読み込み・日付詳細読み込み・詳細（Conversation/Memory本体）読み込み
   // それぞれについて、呼び出しごとにインクリメントするリクエストID。resolve/reject時に
@@ -483,6 +532,7 @@ export default function HistoryPanel({
       setSelectedDay(todayKey());
       setSelectedMemory(null);
       setSelectedConversation(null);
+      setSelectedNote(null);
       setRawConversationView(false);
       setDetailUnavailable(false);
       setMonthIndex(null);
@@ -820,8 +870,13 @@ export default function HistoryPanel({
           // Conversation History（STEP 3）：card一覧を時系列順にする（idのULIDは
           // 生成時刻で辞書順ソート可能。既存のmemoryRowsNextのcreatedAtソートと同じ考え方）。
           .sort((a, b) => a.id.localeCompare(b.id));
+        // 表示漏れ最終確認（単位4-5）：利用停止中のメモ由来Memory（編集で置き換わった
+        // 旧世代・削除済みメモ由来等）は、Vault day-fileや履歴索引に残っていても
+        // 通常の記録として表示しない。マーカー自体はSourceであり履歴に出ない。
+        const suspendedNoteIds = await loadSuspendedNoteMemoryIds();
         const memoryRowsNext = perBucket
           .flatMap((r) => r.memories)
+          .filter((row) => !suspendedNoteIds.has(row.id))
           .filter((row) => logicalDateOfMemoryRow(row) === logicalDay)
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
@@ -1039,6 +1094,13 @@ export default function HistoryPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dayLoading, memoryRows]);
 
+  /** メモがある日の集合（丸印用）と、選択日のメモ行（単位5）。 */
+  const noteDays = useMemo(() => noteHistoryDays(noteRows), [noteRows]);
+  const selectedDayNoteRows = useMemo(
+    () => (selectedDay ? noteHistoryRowsForDay(noteRows, selectedDay) : []),
+    [noteRows, selectedDay]
+  );
+
   /**
    * カレンダーのマス目1日分（Logical Date）に記録があるかどうか（丸印の表示用）。
    * JST日付モデル Phase 1：Logical Date `day`自身のStorage Bucketに加え、前日の
@@ -1052,6 +1114,9 @@ export default function HistoryPanel({
    * Phase 1の制約——最終報告のリスク欄参照）。
    */
   function dayHasRecord(day: string): boolean {
+    // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
+    // メモだけの日も見つけられるようにする）。
+    if (noteDays.has(day)) return true;
     // Conversation History v2：ドット ＝ その日にHistoryで表示するConversationが1件以上ある。
     // 日付一覧がConversationの行を絞り込むのと同じ論理日の判定（`conversationLogicalDay`）を使い、
     // 通常Memory・Reflectionだけを理由にはドットを付けない。
@@ -1137,6 +1202,7 @@ export default function HistoryPanel({
     setSelectedDay(null);
     setSelectedMemory(null);
     setSelectedConversation(null);
+    setSelectedNote(null);
     setRawConversationView(false);
     setDetailUnavailable(false);
   }
@@ -1145,6 +1211,7 @@ export default function HistoryPanel({
     setSelectedDay(day);
     setSelectedMemory(null);
     setSelectedConversation(null);
+    setSelectedNote(null);
     setRawConversationView(false);
     setDetailUnavailable(false);
     // 前の日付の表示が一瞬でも残らないよう、ここで即座に更新する（実際の
@@ -1185,10 +1252,12 @@ export default function HistoryPanel({
             </button>
           </div>
 
-          {!vaultHandle ? (
-            <p className="text-sm text-stone-400 dark:text-stone-500">保存先が接続されていません。</p>
-          ) : (
-            <>
+          {!vaultHandle && (
+            <p className="text-sm text-stone-400 dark:text-stone-500">
+              保存先が接続されていません。書き留めたメモだけを表示しています。
+            </p>
+          )}
+          <>
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -1248,11 +1317,10 @@ export default function HistoryPanel({
                   </div>
                 ))}
               </div>
-            </>
-          )}
+          </>
         </div>
 
-        {vaultHandle && selectedDay && (
+        {selectedDay && (
           <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
             <div className="flex flex-col gap-3 border-t border-black/5 pt-3 dark:border-white/10">
               <p className="text-xs text-stone-400 dark:text-stone-500">{selectedDay}</p>
@@ -1460,7 +1528,40 @@ export default function HistoryPanel({
                     削除
                   </button>
                 </div>
-              ) : conversationRows.length === 0 ? (
+              ) : selectedNote ? (
+                // メモ詳細（単位5）：記録日時と保存された本文全体。表示用の省略は
+                // 一覧側だけであり、ここでは原文をそのまま出す。編集は既存の
+                // NotePanel経路へつなぐ（重複実装を避ける）。
+                <div className="flex flex-col gap-3" data-testid="history-note-detail">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNote(null)}
+                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                  >
+                    戻る
+                  </button>
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-medium text-stone-500 dark:text-stone-400">書き留める</span>
+                    <span className="text-stone-400 dark:text-stone-500">
+                      {jstDateOf(selectedNote.createdAt) ?? selectedNote.createdAt.slice(0, 10)}
+                      {jstTimeOf(selectedNote.createdAt) ? `・${jstTimeOf(selectedNote.createdAt)}` : ""}
+                    </span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+                    {selectedNote.content}
+                  </p>
+                  {onOpenNote && (
+                    <button
+                      type="button"
+                      data-testid="history-note-edit"
+                      onClick={() => onOpenNote(selectedNote.id)}
+                      className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                    >
+                      編集する
+                    </button>
+                  )}
+                </div>
+              ) : conversationRows.length === 0 && selectedDayNoteRows.length === 0 ? (
                 <p className="text-sm text-stone-400 dark:text-stone-500">この日の記録はありません。</p>
               ) : (
                 <div className="flex flex-col gap-4">
@@ -1475,6 +1576,14 @@ export default function HistoryPanel({
                           loading={!row.full && !fetchedConversationById.has(row.id)}
                           onClick={() => void openConversationRow(row)}
                         />
+                      ))}
+                    </div>
+                  )}
+                  {selectedDayNoteRows.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <p className="text-xs text-stone-400 dark:text-stone-500">書き留める</p>
+                      {selectedDayNoteRows.map((row) => (
+                        <NoteCard key={row.id} row={row} onClick={() => setSelectedNote(row.source)} />
                       ))}
                     </div>
                   )}
@@ -1493,6 +1602,7 @@ export default function HistoryPanel({
               // 詳細画面は閉じる（削除した会話・記憶を表示し続けない）。一覧の読み直しは、ChatScreen側のrefreshTokenで行う。
               setSelectedMemory(null);
               setSelectedConversation(null);
+              setSelectedNote(null);
               setRawConversationView(false);
               onConversationDeleted?.(result.conversationId);
             }
@@ -1552,6 +1662,30 @@ function ConversationCard({
       */}
       <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
         {displayTitle ?? (loading ? "読み込んでいます…" : "詳細を読み込めませんでした")}
+      </p>
+    </button>
+  );
+}
+
+/**
+ * メモのカード（入り口再編・単位5）。既存の日記・会話カードと同じ形で、
+ * 種類（書き留める）・記録時刻・本文の書き出しだけを出す。書き出しは
+ * 表示用の省略であり、保存原文は詳細でそのまま確認できる。
+ */
+function NoteCard({ row, onClick }: { row: NoteHistoryRow; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      data-testid="history-note-card"
+      onClick={onClick}
+      className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">書き留める</span>
+        <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">{jstTimeOf(row.createdAt) ?? ""}</span>
+      </div>
+      <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+        {row.excerpt || "（本文なし）"}
       </p>
     </button>
   );

@@ -462,3 +462,191 @@ test("保存先の版を採用：保存先で根拠メタデータが消され�
   assert.equal(record?.evidencePositions, undefined);
   assert.equal(record?.evidenceQuotes, undefined);
 });
+
+test("unit4-1 inspect: tombstoned Source, marker canonical, deleted-overlay body and suspended note Memory offer no choices", async () => {
+  const noteSrc = require("./noteSource") as typeof import("./noteSource");
+  const world = makeWorld();
+  const T0 = "2026-12-15T00:00:00.000Z";
+  const note = (id: string, content: string) => ({
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T0, updatedAt: T0,
+  }) as never;
+  // マーカーcanonical（tombstone無しでも選択肢なし）
+  await db.putSourceWithOutbox(noteSrc.makeNoteDeletionMarker(note("u4-cf-marker", "本文"), "2026-12-15T01:00:00.000Z"));
+  let view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: "u4-cf-marker" });
+  assert.equal(view.state, "blocked");
+  assert.deepEqual(view.choices, []);
+  // tombstone済みSource（実判定。以前は固定falseだった）
+  await db.putSourceWithOutbox(note("u4-cf-tomb", "本文"));
+  const cur = (await db.readMemoryRepairSettings([db.TOMBSTONES_KEY]))[db.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:u4-cf-tomb"] = { v: 1, kind: "source", id: "u4-cf-tomb", deletedAt: T0, vault: "unverified", cascade: true, sourceType: "note" };
+  await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: "u4-cf-tomb" });
+  assert.equal(view.state, "blocked");
+  assert.equal(view.blockReason, "tombstoned");
+  assert.deepEqual(view.choices, []);
+  delete map["source:u4-cf-tomb"];
+  const cur2 = (await db.readMemoryRepairSettings([db.TOMBSTONES_KEY]))[db.TOMBSTONES_KEY] ?? null;
+  await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur2, target: JSON.stringify(map) }] });
+  // 削除overlay下の本文canonical
+  await db.clearNoteInvalidationState();
+  await db.putSourceWithOutbox(note("u4-cf-overlay", "本文"));
+  await db.recordNoteOverlay("u4-cf-overlay", { kind: "deleted", deletedAt: T0, vaultUpdatedAt: T0 }, T0);
+  view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: "u4-cf-overlay" });
+  assert.equal(view.state, "blocked");
+  assert.equal(view.blockReason, "note-superseded");
+  assert.deepEqual(view.choices, []);
+  await db.clearNoteInvalidationState();
+  // 利用停止メモ由来Memory（Source不在）
+  await db.putMemoryObject({
+    ...kdRecord("u4-cf-mem", "本文", T0), conversationId: undefined, sourceId: "u4-cf-missing",
+    metadata: { id: "meta-u4", source: "ai-capture", schemaVersion: "0.1", createdAt: T0, updatedAt: T0, sourceType: "note", sourceDetail: { sourceId: "u4-cf-missing" } },
+  } as never);
+  view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: "u4-cf-mem" });
+  assert.equal(view.state, "blocked");
+  assert.equal(view.blockReason, "note-superseded");
+  assert.deepEqual(view.choices, []);
+  assert.ok(conflict.BLOCK_REASON_TEXT["note-superseded"].length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// Unit 4-4: deletion-marker dedicated conflict route + generation conflicts
+// ---------------------------------------------------------------------------
+const noteSrc44 = require("./noteSource") as typeof import("./noteSource");
+const vault44 = require("./vault") as typeof import("./vault");
+const T44 = "2026-12-15T00:00:00.000Z";
+const note44 = (id: string, content: string, ids: string[], updatedAt = T44) => ({
+  id, sourceType: "note", title: content, content,
+  sourceDetail: { format: "note/1", capturedHash: noteSrc44.noteContentHash(content), currentMemoryIds: JSON.stringify(ids) },
+  createdAt: T44, updatedAt,
+}) as never;
+const derived44 = (id: string, sourceId: string) => ({
+  ...kdRecord(id, `由来の本文 ${id}`, T44), conversationId: undefined, sourceId,
+  metadata: { id: `meta-${id}`, source: "ai-capture", schemaVersion: "0.1", createdAt: T44, updatedAt: T44, sourceType: "note", sourceDetail: { sourceId } },
+}) as never;
+const sourcePath44 = (id: string) => `Sources/${vault44.fileNameFor(id, T44)}`;
+async function seedNoteDeleted(world: ConflictWorld, id: string) {
+  await db.clearNoteInvalidationState();
+  const body = note44(id, `未同期の本文 ${id}`, [`${id}-mem`]);
+  await db.putSourceWithOutbox(body);
+  await db.putMemoryObject(derived44(`${id}-mem`, id));
+  const marker = noteSrc44.makeNoteDeletionMarker(body as never, "2026-12-15T01:00:00.000Z");
+  await writeTextTo(world.root, sourcePath44(id), markdown.sourceToMarkdown(marker));
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: id });
+  return { body, marker, view };
+}
+
+test("unit4-4 inspect: Vault marker / device body is the dedicated route (3 choices, no diff, no adopt-device)", async () => {
+  const world = makeWorld();
+  const { view } = await seedNoteDeleted(world, "u44-cf-inspect");
+  assert.equal(view.state, "note-deleted", JSON.stringify(view));
+  assert.deepEqual(view.choices, [], "normal choices are not offered");
+  assert.deepEqual(view.noteDeletedChoices, ["accept-delete", "save-as-new-then-accept", "hold"]);
+  assert.equal(conflict.NOTE_DELETED_CHOICE_LABEL["accept-delete"], "削除を受け入れる");
+  assert.equal(conflict.NOTE_DELETED_CHOICE_LABEL["save-as-new-then-accept"], "別のメモとして保存してから削除を受け入れる");
+  assert.equal(conflict.NOTE_DELETED_CHOICE_LABEL.hold, "今は決めない");
+  assert.equal(view.diff, undefined, "no body diff");
+  assert.equal(view.deviceText, undefined);
+  assert.equal(view.vaultText, undefined);
+  assert.ok(view.snapshot);
+});
+
+test("unit4-4 accept-delete: marker applied, derived deleted, no kept version and no backup ZIP", async () => {
+  const world = makeWorld();
+  const { view } = await seedNoteDeleted(world, "u44-cf-accept");
+  const outcome = await conflict.resolveNoteDeletedConflict(conflictEnv(world), view.snapshot!, "accept-delete");
+  assert.equal(outcome.kind, "note-deleted-done", JSON.stringify(outcome));
+  if (outcome.kind !== "note-deleted-done") return;
+  assert.equal(outcome.resolved, true);
+  assert.equal(outcome.newNoteId, null);
+  assert.equal(noteSrc44.isNoteDeletionMarker(await db.getSource("u44-cf-accept")), true);
+  assert.equal(await db.getMemoryObject("u44-cf-accept-mem"), undefined, "derived Memory deleted");
+  assert.equal((await db.getTombstone("source", "u44-cf-accept"))?.cascade, true);
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 0, "no kept version of the deleted body");
+  assert.equal([...world.files.keys()].some((p) => p.endsWith(".zip")), false, "no backup ZIP on the dedicated route");
+});
+
+test("unit4-4 save-as-new: new Source id, body preserved as a normal note, old Source/Memory not revived", async () => {
+  const world = makeWorld();
+  const { view } = await seedNoteDeleted(world, "u44-cf-save");
+  const outcome = await conflict.resolveNoteDeletedConflict(conflictEnv(world), view.snapshot!, "save-as-new-then-accept");
+  assert.equal(outcome.kind, "note-deleted-done", JSON.stringify(outcome));
+  if (outcome.kind !== "note-deleted-done") return;
+  assert.ok(outcome.newNoteId && outcome.newNoteId !== "u44-cf-save", "new Source id");
+  const fresh = await db.getSource(outcome.newNoteId!);
+  assert.equal(fresh?.content, "未同期の本文 u44-cf-save");
+  assert.equal(noteSrc44.isNoteDeletionMarker(fresh), false);
+  assert.equal((await db.getVaultOutboxEntry(`source:${outcome.newNoteId}`))?.status, "pending", "new note is a normal save/Capture target");
+  assert.equal(noteSrc44.isNoteDeletionMarker(await db.getSource("u44-cf-save")), true, "original deletion completed after the new save");
+  assert.equal(await db.getMemoryObject("u44-cf-save-mem"), undefined, "old derived Memory not revived");
+  assert.equal([...world.files.keys()].some((p) => p.endsWith(".zip")), false);
+});
+
+test("unit4-4 hold: nothing changes", async () => {
+  const world = makeWorld();
+  const { view } = await seedNoteDeleted(world, "u44-cf-hold");
+  const outcome = await conflict.resolveNoteDeletedConflict(conflictEnv(world), view.snapshot!, "hold");
+  assert.equal(outcome.kind, "note-deleted-done");
+  assert.equal((await db.getSource("u44-cf-hold"))?.content, "未同期の本文 u44-cf-hold");
+  assert.ok(await db.getMemoryObject("u44-cf-hold-mem"));
+  assert.equal(await db.getTombstone("source", "u44-cf-hold"), undefined);
+});
+
+test("unit4-4 device marker / Vault body (external resurrection): blocked, no choices, guided to 「削除を続ける」", async () => {
+  const world = makeWorld();
+  await db.clearNoteInvalidationState();
+  const body = note44("u44-cf-resurrect", "復活した本文", []);
+  await db.putSourceWithOutbox(noteSrc44.makeNoteDeletionMarker(body as never, "2026-12-15T01:00:00.000Z"));
+  await writeTextTo(world.root, sourcePath44("u44-cf-resurrect"), markdown.sourceToMarkdown(body as never));
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: "u44-cf-resurrect" });
+  assert.equal(view.state, "blocked");
+  assert.equal(view.blockReason, "note-marker");
+  assert.deepEqual(view.choices, []);
+  assert.match(conflict.BLOCK_REASON_TEXT["note-marker"], /削除を続ける/);
+  const list = await conflict.listKeptVersions(asRoot(world));
+  assert.equal(list.versions.length, 0, "body is not left as a kept version");
+});
+
+test("unit4-4 both-body generation conflict adopt-vault: overlay released and old local generation swept", async () => {
+  const world = makeWorld();
+  await db.clearNoteInvalidationState();
+  const id = "u44-cf-gen-vault";
+  await db.putSourceWithOutbox(note44(id, "端末の世代", [`${id}-old`]));
+  await db.putMemoryObject(derived44(`${id}-old`, id));
+  const vaultGen = note44(id, "保存先の世代", [`${id}-new`], "2026-12-15T02:00:00.000Z");
+  await writeTextTo(world.root, sourcePath44(id), markdown.sourceToMarkdown(vaultGen as never));
+  await db.propagateNoteVaultSource(vaultGen as never);
+  assert.equal((await db.readNoteInvalidationSnapshot()).overlay?.entries[id]?.kind, "superseded");
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-vault");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  assert.equal((await db.getSource(id))?.content, "保存先の世代");
+  assert.equal((await db.readNoteInvalidationSnapshot()).overlay?.entries[id], undefined, "overlay released");
+  assert.equal(await db.getMemoryObject(`${id}-old`), undefined, "old local generation swept after adoption");
+});
+
+test("unit4-4 both-body generation conflict adopt-device: overlay released, device generation usable again", async () => {
+  const world = makeWorld();
+  await db.clearNoteInvalidationState();
+  const id = "u44-cf-gen-device";
+  await db.putSourceWithOutbox(note44(id, "端末の世代", [`${id}-old`], "2026-12-15T03:00:00.000Z"));
+  await db.putMemoryObject(derived44(`${id}-old`, id));
+  const vaultGen = note44(id, "保存先の世代", [`${id}-new`], "2026-12-15T02:00:00.000Z");
+  await writeTextTo(world.root, sourcePath44(id), markdown.sourceToMarkdown(vaultGen as never));
+  await db.recordNoteOverlay(id, {
+    kind: "superseded", vaultUpdatedAt: "2026-12-15T02:00:00.000Z",
+    currentMemoryIds: [`${id}-new`], capturedHash: noteSrc44.noteContentHash("保存先の世代"),
+  });
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "source", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-device");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  assert.equal((await db.readNoteInvalidationSnapshot()).overlay?.entries[id], undefined, "overlay released on adopt-device + projection proof");
+  assert.ok(await db.getMemoryObject(`${id}-old`), "device generation retained");
+  const text = new TextDecoder().decode((await readBytesFrom(world.root, sourcePath44(id)))!);
+  assert.match(text, /端末の世代/, "Vault file takes the device version");
+});

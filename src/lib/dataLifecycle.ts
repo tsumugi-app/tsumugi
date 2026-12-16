@@ -20,9 +20,39 @@ import {
   type Tombstone,
 } from "./db";
 import { dayFileNameFor } from "./vault";
-import { parseFrontmatter, parseMemoryDayFile } from "./markdown";
+import { parseFrontmatter, parseMemoryDayFile, parseSourceMarkdown } from "./markdown";
+import { isNoteDeletionMarker } from "./noteSource";
 
 export const PURGE_AFTER_DAYS = 30;
+
+/** Display label for a record kind (unit 4-1): 会話 / 記憶 / ふりかえり / メモ (note Source) / 素材. */
+export function recordKindLabel(recordType: string, sourceType?: string): string {
+  if (recordType === "conversation") return "会話";
+  if (recordType === "reflection") return "ふりかえり";
+  if (recordType === "source") return sourceType === "note" ? "メモ" : "素材";
+  return "記憶";
+}
+/** Display label for a tombstone (a note Source tombstone shows as メモ）. */
+export function tombstoneKindLabel(t: Pick<Tombstone, "kind" | "sourceType">): string {
+  return recordKindLabel(t.kind, t.sourceType);
+}
+
+/**
+ * A Source cascade tombstone, or a child Memory tombstone of one. These are
+ * excluded from purge / "allow it back" / "keep the Vault copy" (unit 4-1):
+ * the deletion marker stays the Vault form and the guard is never lifted here.
+ */
+export function isSourceCascadeTombstone(t: Tombstone, all: readonly Tombstone[] = []): boolean {
+  if (t.kind === "source" && t.cascade === true) return true;
+  if (t.kind === "memory" && t.sourceId) {
+    return all.some((x) => x.kind === "source" && x.id === t.sourceId && x.cascade === true);
+  }
+  return false;
+}
+/** A note old-generation cleanup tombstone (unit 4-3): likewise never purgeable, keepable or liftable here. */
+export function isNoteCleanupTombstone(t: Tombstone): boolean {
+  return t.kind === "memory" && t.noteCleanup === true;
+}
 export type VaultPresence = "absent" | "present" | "unknown";
 
 async function readTextIfExists(root: FileSystemDirectoryHandle, path: string): Promise<string | null> {
@@ -117,13 +147,54 @@ export async function checkTombstoneInVault(root: FileSystemDirectoryHandle, t: 
   } catch { return "unknown"; }
 }
 
+export type NoteMarkerPresence = "marker" | "body" | "absent" | "unknown";
+
+/**
+ * Read-only check for a deleted note's Vault form (unit 4-4): "marker" only
+ * when every visible copy of the Source is a strict deletion marker (so the
+ * UI may say the body is gone), "body" when any copy still holds a body,
+ * "absent" when no copy exists, "unknown" when the scan could not complete.
+ */
+export async function checkNoteDeletionMarkerInVault(root: FileSystemDirectoryHandle, sourceId: string): Promise<NoteMarkerPresence> {
+  let scanned = 0;
+  let foundMarker = false;
+  const walk = async (dir: FileSystemDirectoryHandle): Promise<NoteMarkerPresence | null> => {
+    for await (const [name, handle] of (dir as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+      if (name.startsWith(".")) continue;
+      if (handle.kind === "directory") {
+        const inner = await walk(handle as FileSystemDirectoryHandle);
+        if (inner !== null) return inner;
+      } else if (name.toLowerCase().endsWith(".md")) {
+        if (++scanned > MAX_FILES_SCANNED) return "unknown";
+        const text = await (await (handle as FileSystemFileHandle).getFile()).text();
+        for (const fm of frontmatterBlocks(text)) {
+          const parsed = parseFrontmatter(`---\n${fm.replace(/^\r?\n/, "").replace(/\r/g, "")}\n---\n`)?.frontmatter;
+          if (parsed?.id !== sourceId) continue;
+          const source = parseSourceMarkdown(text);
+          if (!source || source.id !== sourceId) return "unknown";
+          if (isNoteDeletionMarker(source)) foundMarker = true;
+          else return "body";
+        }
+      }
+    }
+    return null;
+  };
+  try {
+    const verdict = await walk(root);
+    if (verdict !== null) return verdict;
+    return foundMarker ? "marker" : "absent";
+  } catch { return "unknown"; }
+}
+
 /** Read-only. Does the Vault hold a copy of this record (by frontmatter id, wherever the file is; Sources included)? Used before the user may close a stuck entry with "keep both as they are", and by the startup check of accepted entries. */
 export async function findRecordInVault(root: FileSystemDirectoryHandle, id: string): Promise<VaultPresence> {
   try { return await scanVaultForId(root, id); } catch { return "unknown"; }
 }
 
 /** Pure. Why a tombstone may or may not be forgotten now. */
-export function purgeDecision(t: Tombstone, now: string, retentionDays: number = PURGE_AFTER_DAYS): { purgeable: boolean; reason: "vault-copy-may-exist" | "kept-by-user" | "too-recent" | "ok" } {
+export function purgeDecision(t: Tombstone, now: string, retentionDays: number = PURGE_AFTER_DAYS, all: readonly Tombstone[] = []): { purgeable: boolean; reason: "vault-copy-may-exist" | "kept-by-user" | "too-recent" | "source-cascade" | "note-cleanup" | "ok" } {
+  if (isNoteCleanupTombstone(t)) return { purgeable: false, reason: "note-cleanup" };
+  if (isSourceCascadeTombstone(t, all)) return { purgeable: false, reason: "source-cascade" };
   // Offline tabs, external copies and recovery archives have no bounded retention time.
   if (t.physicalDeletion) return { purgeable: false, reason: "vault-copy-may-exist" };
   if (t.vault === "kept") return { purgeable: false, reason: "kept-by-user" };
@@ -148,7 +219,8 @@ export async function verifyTombstone(root: FileSystemDirectoryHandle, kind: Tom
 
 /** The user keeps the Vault copy on purpose: the tombstone stays (the copy still can not re-enter the app) and is never purged automatically. */
 /** Only if the tombstone is still exactly the one the user saw (another tab may have changed it meanwhile). Returns whether it was applied. */
-export const keepVaultCopy = (seen: Tombstone, now: string = new Date().toISOString()): Promise<boolean> => setTombstoneVaultStateIfUnchanged(seen, "kept", now);
+export const keepVaultCopy = (seen: Tombstone, now: string = new Date().toISOString(), all: readonly Tombstone[] = []): Promise<boolean> =>
+  isSourceCascadeTombstone(seen, all) || isNoteCleanupTombstone(seen) ? Promise.resolve(false) : setTombstoneVaultStateIfUnchanged(seen, "kept", now);
 
 /** "Allow it back": lifts the tombstone. The deleted record is NOT recreated; it can be restored from the Vault again if the Vault still holds it. */
 /** Only if the tombstone is still exactly the one the user saw (a newer deletion by another tab is never erased by a stale click). Returns whether it was lifted, or "parent-guard" when
@@ -163,8 +235,9 @@ export const allowBack = (seen: Tombstone): Promise<boolean | "parent-guard"> =>
 export async function purgeEligibleTombstones(root: FileSystemDirectoryHandle | null, now: string = new Date().toISOString(), retentionDays: number = PURGE_AFTER_DAYS): Promise<{ kind: Tombstone["kind"]; id: string }[]> {
   const purged: { kind: Tombstone["kind"]; id: string }[] = [];
   if (!root) return purged;
-  for (const t of await listTombstones()) {
-    if (!purgeDecision(t, now, retentionDays).purgeable) continue;
+  const all = await listTombstones();
+  for (const t of all) {
+    if (!purgeDecision(t, now, retentionDays, all).purgeable) continue;
     const presence = await checkTombstoneInVault(root, t);
     if (presence === "present") { await setTombstoneVaultStateIfUnchanged(t, "unverified", now); continue; }
     if (presence !== "absent") continue;

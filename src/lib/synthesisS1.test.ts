@@ -491,7 +491,10 @@ test("static boundary: Synthesis code reads Memories / Conversations only, never
       assert.ok(!/vault|outbox|capture|connect|sync|recordAdapter|dataLifecycle|memoryRepair/i.test(spec), `${f} imports ${m[1]}`);
     }
     const dbImport = text.match(/import \{([^}]+)\} from "\.\/db"/);
-    if (dbImport) assert.deepEqual(dbImport[1].split(",").map((x) => x.trim()).sort(), ["getAllConversations", "getAllMemoryObjects"], `${f} may only read from db.ts`);
+    // synthesisChat reads Memories through the usable pool (entry redesign unit 3: suspended
+    // note-derived Memories never enter Synthesis material); still read-only.
+    if (dbImport) assert.deepEqual(dbImport[1].split(",").map((x) => x.trim()).sort(), f === "lib/synthesisChat.ts" ? ["getAllConversations"] : ["getAllConversations", "getAllMemoryObjects"], `${f} may only read from db.ts`);
+    if (f === "lib/synthesisChat.ts") assert.match(text, /import \{ loadUsableMemoryPool \} from "\.\/noteMemoryPool"/);
     assert.ok(!/putMemoryObject|deleteMemory|putConversation|enqueue|writeMemoryObjectMarkdown|persistCapture/.test(text), `${f} must not write Memories / Conversations / the Vault`);
   }
   // the AI and its key come from the shared request helper, which reads only the chosen AI and that AI's key
@@ -502,4 +505,41 @@ test("static boundary: Synthesis code reads Memories / Conversations only, never
   assert.ok(/openDB\(SYNTHESIS_DB_NAME/.test(store) && !/openDB\("tsumugi"/.test(store), "its own database, never the Memory database");
   assert.ok(/isWipePending\(\)/.test(store), "never opened while the device wipe is pending");
   assert.ok(/"tsumugi-synthesis"/.test(src("lib/dataWipe.ts")), "the full wipe knows the database by name");
+});
+
+test("unit4-5: evidence invalidated during generation is dropped before commit and never delivered", async () => {
+  const memories = fictionalSynthesisMemories();
+  const store = createMemorySynthesisStore();
+  const api = fakeApi();
+  let reads = 0;
+  let droppedId = "";
+  // 1回目の読み（計画・材料）では全件有効。commit直前の再読では、生成項目の
+  // 証拠1件が利用停止でプールから外れている（生成中にメモが編集・削除された相当）。
+  const d = deps(store, memories, api.callApi, NOW);
+  const callApi: SynthesisRunDeps["callApi"] = async (payload) => {
+    const work = (payload.clusters as SynthesisCluster[]).find((c) => c.theme === "仕事")!;
+    droppedId = work.evidence[0].id;
+    return api.callApi(payload);
+  };
+  const out = await runSynthesisOnce({
+    ...d,
+    callApi,
+    readMemories: async () => {
+      reads += 1;
+      return reads === 1 ? memories : memories.filter((m) => m.id !== droppedId);
+    },
+  });
+  assert.equal(out.status, "done");
+  assert.ok(droppedId, "証拠IDが特定できている");
+  const s = store.snapshot();
+  assert.ok(
+    s.hypotheses.every((h) => h.evidence.every((e) => e.memoryId !== droppedId)),
+    "無効化証拠を持つ仮説はcommit前に落とされ着地しない",
+  );
+  // 配送側の二重防御：仮説が残っていても、証拠がプールに無いものは配送されない
+  const { store: store2, memories: memories2 } = await firstRun();
+  const hyp = store2.snapshot().hypotheses[0];
+  const withoutEvidence = memories2.filter((m) => m.id !== hyp.evidence[0].memoryId);
+  const { items } = usableItemsForChat(store2.snapshot(), withoutEvidence, NOW);
+  assert.ok(items.every((item) => !item.evidenceIds.includes(hyp.evidence[0].memoryId)), "無効化証拠の仮説は配送されない");
 });

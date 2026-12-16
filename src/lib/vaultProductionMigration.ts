@@ -38,6 +38,7 @@ import {
   parseSourceMarkdown,
 } from "./markdown";
 import { isLegitimatePredecessor, isMemoryLegitimateSuccessor, isMemorySame } from "./vaultProjection";
+import { isSourceLegitimateSuccessor } from "./noteSource";
 import type { Conversation, MemoryObject, Source } from "./types";
 
 /**
@@ -356,7 +357,13 @@ export const sourceMigrationConfig: SingleFileMigrationConfig<Source> = {
   pathFor: (s) => `Sources/${fileNameFor(s.id, s.createdAt)}`,
   toMarkdown: sourceToMarkdown,
   parseMarkdown: parseSourceMarkdownSafe,
-  isLegitimateSuccessor: null, // Source：既存実装に安全な後継版の前例が無いため、内容不一致は無条件でconflict
+  // 入り口再編・単位2で projection / legacy writer と同じ successor 判定に統一した
+  // （以前は null＝内容不一致は無条件 conflict）。ここでの分類が決めるのは outbox への
+  // enqueue 可否だけであり、Vault ファイルの上書き可否は projection 側の Registry hash
+  // 証明（実ファイル＝Tsumugi が最後に書いた版）が引き続き決める。外部編集された
+  // ファイルは successor 分類で enqueue されても projection で held になり上書きされない
+  // （Conversation / Memory / Reflection の既存分類と同じ意味論）。
+  isLegitimateSuccessor: isSourceLegitimateSuccessor,
 };
 
 function tallySingleFile(classifications: SingleFileClassification[], vaultOnlyCount: number): ProductionMigrationSummary {
