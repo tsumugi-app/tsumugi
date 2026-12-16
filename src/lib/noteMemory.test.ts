@@ -162,3 +162,11 @@ test("unit4-5 suspended ids for display: old generation, edited note current set
   // overlay破損はfail-closed
   assert.deepEqual([...suspendedNoteMemoryIds([noteMem("m-cur", "n1")], [current], null)], ["m-cur"]);
 });
+
+test("記憶するオフのメモ由来Memoryは、現行集合にあっても利用停止する", () => {
+  const source = capturedNote("s1", "本文", ["m1"]);
+  assert.deepEqual([...usableNoteMemoryIds([source])], ["m1"]);
+  const off = { ...source, sourceDetail: { ...source.sourceDetail, memorize: "0" } };
+  assert.equal(usableNoteMemoryIds([off]).size, 0);
+  assert.equal(isUsableMemory(noteMem("m1", "s1"), [off]), false);
+});

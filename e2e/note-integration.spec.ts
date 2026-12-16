@@ -69,7 +69,7 @@ async function openApp(page: Page) {
 async function openNotes(page: Page) {
   await page.getByRole("button", { name: "書き留める", exact: true }).click();
   await expect(page.getByTestId("note-panel")).toBeVisible();
-  await expect(page.getByTestId("note-new")).toBeVisible();
+  await expect(page.getByTestId("note-editor")).toBeVisible();
 }
 
 async function openHistory(page: Page) {
@@ -136,13 +136,13 @@ const vaultFiles = (page: Page): Promise<Record<string, string>> => page.evaluat
 });
 const vaultText = async (page: Page) => Object.entries(await vaultFiles(page)).map(([p, t]) => `${p}\n${t}`).join("\n");
 
-/** create a note from the home entry, close it (Capture), and wait for the derived Memory; leaves the list open */
+/** create a note from the home entry, 保存 (Capture), and wait for the derived Memory; leaves the blank editor open */
 async function createCapturedNote(page: Page, body: string, summary: string): Promise<string> {
   await openNotes(page);
-  await page.getByTestId("note-new").click();
   await page.getByTestId("note-editor").fill(body);
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
-  await page.getByTestId("note-back").click();
+  await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-editor")).toHaveValue("");
   await expect.poll(async () => (await idbState(page)).memories.map((m) => m.summary), { timeout: 30_000 }).toContain(summary);
   const note = (await idbState(page)).notes.find((n) => n.content === body);
   expect(note, "created note exists in IndexedDB").toBeTruthy();
@@ -153,7 +153,7 @@ async function createCapturedNote(page: Page, body: string, summary: string): Pr
  * Wait until the note and its Memory have reached the Vault and the sync ledger
  * matches the local version. Note-derived Memory write-back is held until the
  * note Source is confirmed against the Vault (unit 4-1 gate), which the startup
- * classification does, so this reloads once and reopens the note list.
+ * classification does, so this reloads once and reopens the writing screen.
  */
 async function waitNoteSynced(page: Page, noteId: string, bodyMarker: string, summary: string) {
   // let the Source projection settle first, so the startup classification after
@@ -271,7 +271,7 @@ test("integration A: note -> capture -> chat payload -> calendar/history -> edit
   await expect(page.getByTestId("note-editor")).toHaveValue("青岳登山の計画（架空）\n旧本文の詳細行");
   await page.getByTestId("note-editor").fill("青岳登山の計画（架空）\n書き換えた本文の詳細行");
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
-  await page.getByTestId("note-back").click();
+  await page.getByTestId("note-save").click();
   await expect.poll(async () => (await idbState(page)).memories.map((m) => m.summary), { timeout: 90_000 }).toEqual(["青岳新世代の要約"]);
   await page.getByTestId("note-close").click();
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
@@ -291,7 +291,7 @@ test("integration A: note -> capture -> chat payload -> calendar/history -> edit
   await closeHistory(page);
 });
 
-test("integration B: deleting a captured note shows the derived-Memory count, removes body+Memories from IDB and every Vault file (marker stays), never reaches chat/list/calendar, and does not revive on reload; emptying also shows the count", async ({ page }) => {
+test("integration B: deleting a captured note shows the derived-Memory count, removes body+Memories from IDB and every Vault file (marker stays), never reaches chat/calendar, and does not revive on reload; emptying also shows the count", async ({ page }) => {
   test.setTimeout(240_000);
   await seed(page);
   const ai = await fakeAi(page, [
@@ -306,16 +306,19 @@ test("integration B: deleting a captured note shows the derived-Memory count, re
   // the body and both derived Memories really reached the Vault before deletion
   await waitNoteSynced(page, noteId, "消える本文の行", "削除要約乙");
 
-  // delete from the list: the dialog states the derived-Memory count as a number
-  await page.getByTestId("note-delete").click();
+  // delete from the calendar detail: the dialog states the derived-Memory count as a number
+  await page.getByTestId("note-close").click();
+  await openHistory(page);
+  await page.getByTestId("history-note-card").filter({ hasText: "削除対象メモ" }).first().click();
+  await page.getByTestId("history-note-delete").click();
   const dialog = page.getByTestId("note-delete-dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("このメモと、ここから生まれた記憶 2 件を削除します。");
   await confirmNoteDelete(page);
   await expect(dialog).toContainText("削除しました");
   await page.getByTestId("note-delete-close").click();
-  await expect(page.getByText("まだメモはありません。")).toBeVisible();
-  await expect(page.getByTestId("note-list-item")).toHaveCount(0);
+  await expect(page.getByTestId("history-note-card")).toHaveCount(0);
+  await closeHistory(page);
 
   // IndexedDB: derived Memories gone; the Source remains only as the deletion marker
   await expect.poll(async () => {
@@ -338,8 +341,6 @@ test("integration B: deleting a captured note shows the derived-Memory count, re
   expect(markerFile, "deletion marker file remains in the Vault").toBeTruthy();
   expect(markerFile![1]).toContain("削除済み");
   expect(markerFile![1]).not.toContain("消える本文の行");
-  await page.getByTestId("note-close").click();
-  await expect(page.getByTestId("note-panel")).toHaveCount(0);
 
   // conversation payload and calendar/history carry nothing of the deleted note
   const payload = await sendChat(page, ai, `${KEYWORD}の話をしよう（架空）`, true);
@@ -350,33 +351,32 @@ test("integration B: deleting a captured note shows the derived-Memory count, re
   await expect(page.getByText("消える本文の行")).toHaveCount(0);
   await closeHistory(page);
 
-  // reload: the deleted note does not revive in the list or the calendar
+  // reload: the deleted note does not revive on the calendar
   await openApp(page);
-  await openNotes(page);
-  await expect(page.getByText("まだメモはありません。")).toBeVisible();
-  await expect(page.getByTestId("note-list-item")).toHaveCount(0);
-  await page.getByTestId("note-close").click();
   await openHistory(page);
   await expect(page.getByTestId("history-note-card")).toHaveCount(0);
   await closeHistory(page);
 
   // emptying a captured note also asks with the derived-Memory count as a number
   await createCapturedNote(page, "空化対象メモ（架空）", "空化要約");
-  await page.getByTestId("note-list-item").click();
+  await page.getByTestId("note-close").click();
+  await openHistory(page);
+  await page.getByTestId("history-note-card").filter({ hasText: "空化対象メモ" }).first().click();
+  await page.getByTestId("history-note-edit").click();
   await page.getByTestId("note-editor").fill("");
   await expect(page.getByTestId("note-save-status")).toContainText("削除するか確認します");
-  await page.getByTestId("note-back").click();
+  await page.getByTestId("note-close").click();
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("本文を空にしました");
   await expect(dialog).toContainText("記憶 1 件");
   await confirmNoteDelete(page);
   await expect(dialog).toContainText("削除しました");
   await page.getByTestId("note-delete-close").click();
-  await expect(page.getByText("まだメモはありません。")).toBeVisible();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
   await expect.poll(async () => (await idbState(page)).memories.map((m) => m.summary), { timeout: 60_000 }).not.toContain("空化要約");
 });
 
-test("integration C: after Vault projection, wiping the IDB records and running the restore scan brings the note back (no Capture API), into list/calendar/chat; the deleted note stays gone", async ({ page }) => {
+test("integration C: after Vault projection, wiping the IDB records and running the restore scan brings the note back (no Capture API), into calendar/chat; the deleted note stays gone", async ({ page }) => {
   test.setTimeout(240_000);
   await seed(page);
   const ai = await fakeAi(page, [
@@ -392,10 +392,10 @@ test("integration C: after Vault projection, wiping the IDB records and running 
   // a second note is captured and then deleted, so its marker is what the Vault holds
   const deletedId = await createCapturedNote(page, "復元削除メモ（架空）\n戻らない本文の行", "復元削除要約");
   await waitNoteSynced(page, deletedId, "戻らない本文の行", "復元削除要約");
-  const item = page.getByTestId("note-list-item").filter({ hasText: "復元削除メモ" });
-  await expect(item).toHaveCount(1);
-  // delete buttons are newest-first; the deleted-target note is the newest
-  await page.getByTestId("note-delete").first().click();
+  await page.getByTestId("note-close").click();
+  await openHistory(page);
+  await page.getByTestId("history-note-card").filter({ hasText: "復元削除メモ" }).first().click();
+  await page.getByTestId("history-note-delete").click();
   await expect(page.getByTestId("note-delete-dialog")).toContainText("記憶 1 件");
   await confirmNoteDelete(page);
   await expect(page.getByTestId("note-delete-dialog")).toContainText("削除しました");
@@ -441,13 +441,8 @@ test("integration C: after Vault projection, wiping the IDB records and running 
   // restoration is state recovery, not re-capture
   expect(ai.captureBodies).toHaveLength(captureCallsBeforeWipe);
 
-  // the alive note is back in the list and on today's calendar; the deleted one is not
+  // the alive note is back on today's calendar; the deleted one is not
   await openApp(page);
-  await openNotes(page);
-  await expect(page.getByTestId("note-list-item")).toHaveCount(1);
-  await expect(page.getByTestId("note-list-item").first()).toContainText("復元対象メモ（架空）");
-  await expect(page.getByText("復元削除メモ")).toHaveCount(0);
-  await page.getByTestId("note-close").click();
   await openHistory(page);
   await expect(page.getByTestId("history-note-card")).toHaveCount(1);
   await expect(page.getByTestId("history-note-card").first()).toContainText("復元対象メモ（架空）");
@@ -461,7 +456,7 @@ test("integration C: after Vault projection, wiping the IDB records and running 
   expect(ai.captureBodies).toHaveLength(captureCallsBeforeWipe);
 });
 
-test("integration D1: a synced note deleted on another device (Vault file replaced by the marker) is auto-applied on reload and leaves list/calendar/chat", async ({ page }) => {
+test("integration D1: a synced note deleted on another device (Vault file replaced by the marker) is auto-applied on reload and leaves calendar/chat", async ({ page }) => {
   test.setTimeout(240_000);
   await seed(page);
   const ai = await fakeAi(page, [{ match: "伝播同期メモ", summaries: ["伝播同期要約"] }]);
@@ -483,10 +478,6 @@ test("integration D1: a synced note deleted on another device (Vault file replac
   // the Vault-side derived Memory copy is cleaned up by the resumed deletion plan
   await expect.poll(async () => (await vaultText(page)).includes("伝播同期要約"), { timeout: 90_000 }).toBe(false);
 
-  await openNotes(page);
-  await expect(page.getByText("まだメモはありません。")).toBeVisible();
-  await expect(page.getByTestId("note-list-item")).toHaveCount(0);
-  await page.getByTestId("note-close").click();
   await openHistory(page);
   await expect(page.getByTestId("history-note-card")).toHaveCount(0);
   await expect(page.getByText("伝播で消える本文")).toHaveCount(0);
@@ -524,13 +515,12 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
     };
   }, { timeout: 90_000 }).toEqual({ content: "伝播競合メモ（架空）\n競合する本文\n未同期の追記（架空）", overlay: true });
 
-  // the editor warns that it was deleted on another device
-  await openNotes(page);
-  await page.getByTestId("note-list-item").first().click();
-  await expect(page.getByTestId("note-deleted-overlay-warning")).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByTestId("note-deleted-overlay-warning")).toContainText("別の端末で削除されたメモです");
-  await page.getByTestId("note-close").click();
-  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  // the note under the deleted overlay is excluded from normal calendar display;
+  // resolution goes through the Settings conflict section below
+  await openHistory(page);
+  await expect(page.getByTestId("history-note-card")).toHaveCount(0);
+  await expect(page.getByText("競合する本文")).toHaveCount(0);
+  await closeHistory(page);
 
   // the suspended Memory does not reach conversation
   const payload1 = await sendChat(page, ai, `${KEYWORD}の話をしよう（架空）`, true);
@@ -549,14 +539,13 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
   await externalChange.locator("..").getByRole("button", { name: "確認する", exact: true }).click();
   await expect(page.getByText(/素材：伝播競合メモ（架空）：保存先で、外部での変更の確認が必要な状態です/)).toBeVisible({ timeout: 120_000 });
 
-  // after reload the body is still kept (not auto-deleted) with the warning
+  // after reload the body is still kept (not auto-deleted), still off the calendar
   await openApp(page);
-  await openNotes(page);
-  await expect(page.getByTestId("note-list-item")).toHaveCount(1);
-  await page.getByTestId("note-list-item").first().click();
-  await expect(page.getByTestId("note-editor")).toHaveValue("伝播競合メモ（架空）\n競合する本文\n未同期の追記（架空）");
-  await expect(page.getByTestId("note-deleted-overlay-warning")).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId("note-close").click();
+  await openHistory(page);
+  await expect(page.getByTestId("history-note-card")).toHaveCount(0);
+  await closeHistory(page);
+  expect((await idbState(page)).notes.find((n) => n.id === noteId)?.content)
+    .toBe("伝播競合メモ（架空）\n競合する本文\n未同期の追記（架空）");
   const payload2 = await sendChat(page, ai, `${KEYWORD}の続きを話そう（架空）`, true);
   expect(JSON.stringify(payload2)).not.toContain("伝播旧要約");
 
@@ -605,13 +594,14 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
     oldSummaryGone: true,
   });
 
-  // the saved note is a normal note in the list; the deleted original is not
+  // the saved note is a normal note on the calendar; the deleted original is not
   await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
   await page.getByRole("button", { name: "ホームへ戻る" }).click();
-  await openNotes(page);
-  await expect(page.getByTestId("note-panel")).toBeVisible();
-  await expect(page.getByTestId("note-list-item")).toHaveCount(1);
-  await page.getByTestId("note-list-item").first().click();
+  await openHistory(page);
+  await expect(page.getByTestId("history-note-card")).toHaveCount(1);
+  await page.getByTestId("history-note-card").first().click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("未同期の追記（架空）");
+  await page.getByTestId("history-note-edit").click();
   await expect(page.getByTestId("note-editor")).toHaveValue("伝播競合メモ（架空）\n競合する本文\n未同期の追記（架空）");
   await expect(page.getByTestId("note-deleted-overlay-warning")).toHaveCount(0);
   await page.getByTestId("note-close").click();

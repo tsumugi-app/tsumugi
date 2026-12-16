@@ -15,7 +15,7 @@ import type { AIProviderName } from "./ai/types";
 import { type VaultOutboxEntry, vaultOutboxIdFor, buildOutboxEntryForUpdate } from "./vaultOutbox";
 import { type VaultIdentityRecord, VAULT_IDENTITY_RECORD_ID } from "./vaultIdentity";
 import type { MigrationJournalEntry } from "./vaultMigrationJournal";
-import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState, withNoteMemorize } from "./noteSource";
 import { invalidatedNoteMaterialIds, isNoteDerivedMemory, usableNoteMemoryIds } from "./noteMemory";
 import {
   appendNoteCleanupEntry, parseNoteCleanupWorklist, removeNoteCleanupEntry, serializeNoteCleanupWorklist,
@@ -2940,6 +2940,9 @@ export async function commitNoteCaptureResult(
     if (gate.overlay === null) throw new NoteOverlayCorruptError();
     if (applicableOverlayEntry(gate.overlay, gate.vaultId, snapshot.id)?.kind === "deleted") throw new TombstonedRecordError("source", snapshot.id);
     if (!stored || !isNoteSource(stored)) result = { outcome: "source-missing" };
+    // 「記憶する」が生成中にオフへ切り替わっていたら着地させない（意思表示を
+    // 後から覆さない）。本文は未捕捉のまま残り、オンへ戻した時点で再形成できる。
+    else if (!isNoteMemorizeEnabled(stored)) result = { outcome: "source-changed" };
     else if (stored.content !== snapshot.content) result = { outcome: "source-changed" };
     else {
       const state = readNoteCaptureState(stored);
@@ -3007,6 +3010,92 @@ export async function commitNoteCaptureResult(
   }
   await tx.done;
   return result!;
+}
+
+export type SetNoteMemorizeResult =
+  | { outcome: "updated"; source: Source; supersededIds: string[] }
+  | { outcome: "unchanged"; source: Source }
+  | { outcome: "refused"; reason: string };
+
+/**
+ * 「記憶する」スイッチの切り替え（2026-12-16 実機確認で決定）。
+ *
+ * オフへ切り替える場合：設定を Source へ永続化し、現行集合を空にして
+ * 由来 Memory を即座に利用停止する。旧現行集合は旧世代掃除の worklist へ
+ * 同じトランザクションで記録し、物理掃除は既存の安全機構（noteCleanup）に
+ * 委ねる（担保できない間は利用停止保持）。capturedHash は現在本文の
+ * ハッシュに揃える——「この本文は意図的に記憶しない」状態として確定させ、
+ * 掃除ゲート（捕捉済み本文・現行集合外）を満たすためであり、本文を
+ * AI へ送ったという意味ではない。
+ *
+ * オンへ戻す場合：設定を落とし、capturedHash を外して未捕捉に戻す。
+ * 呼び出し側がその時点で Capture を要求する。現行集合はそのまま残し、
+ * 次の着地で世代交代として掃除記録される。
+ *
+ * 削除マーカー・削除overlay・overlay破損・tombstone のあるメモでは
+ * 切り替えない（削除意思の伝播を邪魔しない）。
+ */
+export async function setNoteMemorize(
+  sourceId: string,
+  enabled: boolean,
+  now: string = new Date().toISOString(),
+): Promise<SetNoteMemorizeResult> {
+  const db = await getDB();
+  const tx = db.transaction(["sources", "vaultOutbox", "settings", "vaultIdentity"], "readwrite");
+  let result: SetNoteMemorizeResult = { outcome: "refused", reason: "source-missing" };
+  try {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", sourceId)) throw new TombstonedRecordError("source", sourceId);
+    const sources = tx.objectStore("sources");
+    const stored = (await sources.get(sourceId)) as Source | undefined;
+    const gate = await readNoteGateInTx(tx);
+    if (!stored || !isNoteSource(stored)) result = { outcome: "refused", reason: "source-missing" };
+    else if (isNoteDeletionMarker(stored)) result = { outcome: "refused", reason: "source-marker" };
+    else if (gate.overlay === null) result = { outcome: "refused", reason: "overlay-corrupt" };
+    else if (applicableOverlayEntry(gate.overlay, gate.vaultId, sourceId)?.kind === "deleted") {
+      result = { outcome: "refused", reason: "deleted-overlay" };
+    } else if (isNoteMemorizeEnabled(stored) === enabled) {
+      result = { outcome: "unchanged", source: stored };
+    } else {
+      const state = readNoteCaptureState(stored);
+      const hash = noteContentHash(stored.content);
+      let next: Source;
+      let supersededIds: string[] = [];
+      if (!enabled) {
+        supersededIds = [...(state?.currentMemoryIds ?? [])];
+        next = withNoteMemorize(withNoteCaptureState(stored, { capturedHash: hash, currentMemoryIds: [] }), false);
+        if (supersededIds.length > 0) {
+          const settings = tx.objectStore("settings");
+          const worklist = parseNoteCleanupWorklist(await settings.get(NOTE_CLEANUP_WORKLIST_KEY));
+          if (worklist) {
+            const nextWorklist = appendNoteCleanupEntry(worklist, {
+              sourceId, capturedHash: hash, supersededIds, landedAt: now,
+            });
+            if (nextWorklist.length !== worklist.length) {
+              await settings.put(serializeNoteCleanupWorklist(nextWorklist), NOTE_CLEANUP_WORKLIST_KEY);
+            }
+          }
+        }
+      } else {
+        next = withNoteMemorize(
+          withNoteCaptureState(stored, { currentMemoryIds: [...(state?.currentMemoryIds ?? [])] }),
+          true,
+        );
+      }
+      next = { ...next, updatedAt: strictlyLaterInstant(stored.updatedAt, now) };
+      const outbox = tx.objectStore("vaultOutbox");
+      const id = vaultOutboxIdFor("source", next.id);
+      await Promise.all([
+        sources.put(next),
+        outbox.put(buildOutboxEntryForUpdate(await outbox.get(id), "source", next.id, next.updatedAt, now)),
+      ]);
+      result = { outcome: "updated", source: next, supersededIds };
+    }
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result;
 }
 
 /**

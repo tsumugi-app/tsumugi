@@ -20,7 +20,7 @@ import { captureNote } from "./capture";
 import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, saveNoteCaptureAttemptsRaw } from "./db";
 import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
-import { isNoteCaptured, isNoteDeletionMarker, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
+import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { AIProviderName } from "./ai/types";
@@ -177,6 +177,7 @@ export function requestNoteCapture(sourceId: string, options: NoteCaptureRequest
     const previous = await existing.promise;
     const source = await getSource(sourceId).catch(() => undefined);
     if (source && !isNoteSource(source)) return "skipped";
+    if (source && !isNoteMemorizeEnabled(source)) return "skipped";
     if (source && normalizeNoteContent(source.content).trim() === "") return "skipped";
     if (source && isNoteCaptured(source)) return "already";
     // 同じ本文への重複要求は、先行処理の失敗を自動で再試行しない。
@@ -200,6 +201,8 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
       if (!source || !isNoteSource(source)) return "skipped";
       // Deletion marker / deleted overlay / corrupt overlay: never send to the AI.
       if (isNoteDeletionMarker(source)) return "skipped";
+      // 「記憶する」オフの間はAIへ送らない（明示的な意思表示を優先する）。
+      if (!isNoteMemorizeEnabled(source)) return "skipped";
       const gate = await readNoteInvalidationSnapshot();
       if (gate.overlay === null || applicableOverlayEntry(gate.overlay, gate.vaultId, sourceId)?.kind === "deleted") return "skipped";
       entry.targetHash = noteContentHash(source.content);
