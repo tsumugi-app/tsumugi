@@ -115,6 +115,12 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
   const [memorize, setMemorize] = useState(true);
   const [content, setContent] = useState("");
+  /**
+   * 編集対象（initialNoteId）の初期読み込み中か。読み込み完了前に空のtextareaへ
+   * 入力できると、完了時に保存済み本文で無条件に置き換えて入力を失うため、
+   * 解決が終わるまで入力・保存・「記憶する」切替を無効にする（PR #128 Codex P2）。
+   */
+  const [initialLoading, setInitialLoading] = useState(!!initialNoteId);
   const [saveState, setSaveState] = useState<SaveState>("idle");
   /** 「保存」確定後、空白へ切り替わるまでの「保存しました。」表示中か。 */
   const [savedConfirmation, setSavedConfirmation] = useState(false);
@@ -129,6 +135,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
   const contentRef = useRef("");
+  const initialLoadingRef = useRef(!!initialNoteId);
   /** エディタを開いた時点の保存済み本文。閉じるときに変わっていればMemory化の対象にする。 */
   const openedContentRef = useRef("");
   /** 編集中メモの保存済みSource（新規で未保存ならnull）。保存のたびに最新へ差し替える。 */
@@ -238,6 +245,17 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
         }
       } catch {
         // 読み込み失敗時は空白の新しいメモのままにする（記録には触れていない）
+      } finally {
+        // 対象が見つかった場合も見つからなかった場合も、ここで初めて入力を
+        // 受け付ける。読み込み中の入力自体を無効にしているため、保存済み本文の
+        // 反映が利用者の入力を上書きすることはない。
+        if (!cancelled) {
+          initialLoadingRef.current = false;
+          setInitialLoading(false);
+          if (saveBlockedRef.current !== "stale") {
+            requestAnimationFrame(() => editorRef.current?.focus());
+          }
+        }
       }
     })();
     return () => {
@@ -496,6 +514,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   };
 
   const handleChange = (value: string) => {
+    if (initialLoadingRef.current) return; // 初期読み込み中は入力を受け付けない（上書き防止）
     if (savedConfirmationRef.current) {
       // 「保存しました。」表示中に書き始めたら、表示を即座に終えて
       // 入力分だけを新しいメモの本文にする（IMEの変換中入力も同じ経路）。
@@ -551,7 +570,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
    * その時点でMemory形成を要求する。
    */
   const toggleMemorize = async (enabled: boolean) => {
-    if (stale) return;
+    if (stale || initialLoadingRef.current) return;
     const source = editorSourceRef.current;
     if (!source) {
       memorizeRef.current = enabled;
@@ -614,6 +633,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
    * 表示は保存確定の後に出すため、表示中に画面を離れても記録は失われない。
    */
   const saveAndStartNew = async () => {
+    if (initialLoadingRef.current) return; // 編集対象の解決前に空白メモとして保存しない
     if (saveAndStartNewInFlightRef.current || savedConfirmation) return; // 連打・表示中の再押下
     if (emptiedExistingNow()) {
       setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "new" });
@@ -738,6 +758,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const editingDeletedOverlay = !!editingSource && deletedOverlayIds.has(editingSource.id);
 
   const saveStatusText = (() => {
+    if (initialLoading) return "読み込み中…";
     if (savedConfirmation) return "";
     if (saveBlocked === "switching" && saveState !== "saved") return "保存先の切り替え中のため、保存を待っています";
     if (emptiedExisting) return "本文が空です。閉じるときに、このメモを削除するか確認します";
@@ -790,9 +811,10 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
             aria-label="メモ本文"
             value={content}
             onChange={(event) => handleChange(event.target.value)}
-            readOnly={stale}
-            autoFocus={!stale}
-            placeholder={savedConfirmation ? "" : "自由に書いてください"}
+            readOnly={stale || initialLoading}
+            disabled={initialLoading}
+            autoFocus={!stale && !initialLoading}
+            placeholder={savedConfirmation ? "" : initialLoading ? "読み込み中…" : "自由に書いてください"}
             className={`min-h-0 w-full flex-1 resize-none rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-base leading-relaxed outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:focus:border-stone-400 ${savedConfirmation ? "text-transparent caret-transparent" : "text-stone-800 dark:text-stone-100"}`}
           />
           {savedConfirmation && (
@@ -814,7 +836,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
                 aria-checked={memorize}
                 aria-label="記憶する"
                 data-testid="note-memorize-switch"
-                disabled={stale || editingDeletedOverlay || savedConfirmation}
+                disabled={stale || initialLoading || editingDeletedOverlay || savedConfirmation}
                 onClick={() => void toggleMemorize(!memorize)}
                 className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${memorize ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
               >
@@ -827,7 +849,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
             <button
               type="button"
               data-testid="note-save"
-              disabled={stale || savedConfirmation}
+              disabled={stale || initialLoading || savedConfirmation}
               onClick={() => void saveAndStartNew()}
               className="rounded-full bg-stone-800 px-6 py-2 text-sm text-stone-50 transition hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-200 dark:text-stone-900 dark:hover:bg-stone-100"
             >
