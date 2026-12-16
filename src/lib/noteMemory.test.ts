@@ -170,3 +170,19 @@ test("記憶するオフのメモ由来Memoryは、現行集合にあっても�
   assert.equal(usableNoteMemoryIds([off]).size, 0);
   assert.equal(isUsableMemory(noteMem("m1", "s1"), [off]), false);
 });
+
+test("記憶するOFFは着地前確認の無効化として扱われ、ON→OFF→ONでも旧世代は戻らない", async () => {
+  const { invalidatedNoteMaterialIds, suspendedNoteMemoryIds } = await import("./noteMemory");
+  const on = capturedNote("s1", "本文", ["m-old"]);
+  // 処理開始時の材料 m-old は、生成中にOFFへ切り替わると無効化される
+  // （会話応答破棄・Capture着地拒否・Connect/Revisit/Synthesis着地前確認の共通判定）
+  const off = { ...on, sourceDetail: { ...on.sourceDetail, memorize: "0", currentMemoryIds: "[]" } };
+  assert.deepEqual(invalidatedNoteMaterialIds(["m-old"], usableNoteMemoryIds([off])), ["m-old"]);
+  assert.deepEqual([...suspendedNoteMemoryIds([noteMem("m-old", "s1")], [off])], ["m-old"]);
+  // 短時間でONへ戻し再Captureが着地しても、現行は新世代だけ。旧世代は
+  // 有効集合へ戻らず、利用停止のまま（掃除worklist側で物理削除される）
+  const backOn = capturedNote("s1", "本文", ["m-new"]);
+  assert.deepEqual([...usableNoteMemoryIds([backOn])], ["m-new"]);
+  assert.deepEqual(invalidatedNoteMaterialIds(["m-old"], usableNoteMemoryIds([backOn])), ["m-old"]);
+  assert.deepEqual([...suspendedNoteMemoryIds([noteMem("m-old", "s1"), noteMem("m-new", "s1")], [backOn])], ["m-old"]);
+});

@@ -398,3 +398,13 @@ test("記憶するスイッチ: デフォルトはオン、オフだけ memorize
   assert.equal(marker.sourceDetail?.[note.NOTE_MEMORIZE_KEY], undefined);
   assert.equal(note.isNoteDeletionMarker(marker), true);
 });
+
+test("記憶する切替の版は後継として伝播し、古い版は新しい設定を上書きできない", () => {
+  const base = note.createNoteSource("本文", T, "note-mem-2");
+  const off = { ...note.withNoteMemorize(base, false), updatedAt: T2 };
+  assert.equal(note.isSourceLegitimateSuccessor(base, off), true, "オフ版はオン版の後継");
+  assert.equal(note.isSourceLegitimateSuccessor(off, base), false, "古いオン版はオフ版を上書きできない");
+  const backOn = { ...note.withNoteMemorize(off, true), updatedAt: "2026-12-15T03:00:00.000Z" };
+  assert.equal(note.isSourceLegitimateSuccessor(off, backOn), true);
+  assert.equal(note.isSourceLegitimateSuccessor(backOn, off), false);
+});
