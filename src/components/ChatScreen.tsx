@@ -48,6 +48,7 @@ import {
   applyVaultLightCheckCandidates,
   checkVaultIdentity,
   classifyVaultLightCheckCandidates,
+  confirmNoteSourcesAfterZeroCandidateLightCheck,
   collectAllMarkdownFiles,
   countVaultLightCheckCandidates,
   ensureVaultBaseline,
@@ -1470,7 +1471,19 @@ export default function ChatScreen() {
         // 候補が少数なら、Level 3まで読み取り専用で自動分類する（Tsumugi管理外のMarkdownだけで
         // 「外部の変更がある可能性があります」が出続けないように）。候補が多い場合は自動分類せず、
         // 「確認する」にする。
-        if ((count > 0 || discovery.readFailedCandidates.length > 0) && count <= VAULT_STATUS_AUTO_CLASSIFY_LIMIT) {
+        if (count === 0 && discovery.readFailedCandidates.length === 0) {
+          // 候補ゼロでは分類末尾のSource確認へ到達しないため、正常経路の
+          // 確認だけを明示的に行う。再起動で無効化された確認済み集合を
+          // ここで再構築し、保留中のメモ由来Memoryを自動再開する。
+          if (await waitForBackgroundFlushToSettle(VAULT_SWITCH_SETTLE_TIMEOUT_MS)) {
+            if (generation !== vaultGenerationRef.current) return;
+            const confirmed = await withVaultWorldRead(
+              () => confirmNoteSourcesAfterZeroCandidateLightCheck(handle, discovery)
+            );
+            if (generation !== vaultGenerationRef.current) return;
+            if (confirmed.length > 0) flushPendingToVaultInBackground(handle);
+          }
+        } else if ((count > 0 || discovery.readFailedCandidates.length > 0) && count <= VAULT_STATUS_AUTO_CLASSIFY_LIMIT) {
           if (await waitForBackgroundFlushToSettle(VAULT_SWITCH_SETTLE_TIMEOUT_MS)) {
             if (generation !== vaultGenerationRef.current) return;
             const result = await withVaultWorldRead(() => classifyVaultLightCheckCandidates(handle, discovery));

@@ -2116,6 +2116,45 @@ test("unit4-1 resync: added marker imports under tombstone; added body under tom
   assert.equal(await db.getSource("u4-rs-body"), undefined, "本文は復活しない");
 });
 
+test("unit4 light-check zero candidates: session confirmation completes without classify and releases held Memory; deletion marker is not confirmed", async () => {
+  await prepareResyncWorld();
+  const note = u4Note("u4-lc-zero", "本文", ["u4-lc-zero-mem"]);
+  const markerBody = u4Note("u4-lc-zero-marker", "消える本文");
+  const marker = noteSrc.makeNoteDeletionMarker(markerBody, T2);
+  await db.putSourceWithOutbox(note);
+  await db.putSourceWithOutbox(markerBody);
+  await u4Tombstone(marker.id);
+  await db.putSourceWithOutbox(marker);
+  await db.putMemoryObject(u4NoteMem("u4-lc-zero-mem", note.id));
+  const heldEntry = await db.putMemoryObjectWithOutbox(u4NoteMem("u4-lc-zero-mem", note.id));
+  assert.equal(heldEntry.heldReason, "note-source-unconfirmed", "再起動直後は未確認で保留");
+
+  const notePath = `Sources/${vault.fileNameFor(note.id, note.createdAt)}`;
+  const noteText = markdown.sourceToMarkdown(note);
+  const markerPath = `Sources/${vault.fileNameFor(marker.id, marker.createdAt)}`;
+  const markerText = markdown.sourceToMarkdown(marker);
+  const v = new MemVault({ [notePath]: noteText, [markerPath]: markerText });
+  seedRegistryEntry(v, note.id, notePath, {
+    recordType: "source", mtime: 0, size: bytes(noteText).length,
+    contentHash: vault.hashVaultText(noteText), memberIds: [note.id],
+  });
+  seedRegistryEntry(v, marker.id, markerPath, {
+    recordType: "source", mtime: 0, size: bytes(markerText).length,
+    contentHash: vault.hashVaultText(markerText), memberIds: [marker.id],
+  });
+
+  const discovery = await vault.performVaultLightCheckDiscovery(v.dir());
+  assert.equal(vault.countVaultLightCheckCandidates(discovery), 0, "候補ゼロの正常経路");
+  assert.equal(discovery.readFailedCandidates.length, 0);
+  assert.equal(discovery.level2Completed, true);
+  const confirmed = await vault.confirmNoteSourcesAfterZeroCandidateLightCheck(v.dir(), discovery);
+  assert.deepEqual(confirmed, [note.id], "通常メモだけ確認完了し、削除マーカーは確認完了にしない");
+  assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-zero-mem"))?.status, "pending", "保留が解除され自動再開する");
+  const snapshot = await db.readNoteInvalidationSnapshot();
+  assert.ok(snapshot.confirmed?.sourceIds.includes(note.id));
+  assert.equal(snapshot.confirmed?.sourceIds.includes(marker.id), false, "マーカーは確認済み集合へ入らない");
+});
+
 test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a candidate invalidates confirmation mid-session", async () => {
   await prepareResyncWorld();
   const note = u4Note("u4-lc-1", "本文", ["u4-lc-mem"]);

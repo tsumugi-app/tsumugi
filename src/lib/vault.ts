@@ -6498,6 +6498,73 @@ export function countVaultLightCheckCandidates(discovery: VaultLightCheckDiscove
   );
 }
 
+/**
+ * Registryがokで、ローカル本文から生成したMarkdownのhashがRegistry記載と
+ * 一致するメモSourceだけを「Vault側状態確認済み」にする共通処理。
+ * 削除マーカーは確認対象にしない（削除済みSourceの確認完了として扱わない）。
+ * 分類経路と候補ゼロ経路で同じ判定を使うため、ここへ集約する。
+ */
+async function confirmRegistryMatchedNoteSources(
+  root: FileSystemDirectoryHandle,
+  gateAtStart: Awaited<ReturnType<typeof readNoteInvalidationSnapshot>>,
+  excludedSourceIds: ReadonlySet<string>
+): Promise<string[]> {
+  const gateNow = await readNoteInvalidationSnapshot();
+  if (gateNow.vaultId !== gateAtStart.vaultId || gateNow.epoch !== gateAtStart.epoch) return [];
+  const alreadyConfirmed = new Set(
+    gateNow.confirmed?.vaultId === gateNow.vaultId && gateNow.confirmed?.epoch === gateNow.epoch
+      ? gateNow.confirmed.sourceIds
+      : []
+  );
+  const notes = (await getAllSources()).filter(
+    (note) => isNoteSource(note) && !isNoteDeletionMarker(note)
+  );
+  const confirm: string[] = [];
+  for (const note of notes) {
+    if (alreadyConfirmed.has(note.id) || excludedSourceIds.has(note.id)) continue;
+    const lookup = await lookupVaultRegistryRecord(root, note.id);
+    if (lookup.entry?.status !== "ok") continue;
+    if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\r\n/g, "\n"))) continue;
+    confirm.push(note.id);
+  }
+  if (confirm.length === 0) return [];
+  // Registry照合中にローカル本文が変わったSourceは、照合した版とは別物なので
+  // 確認済みにしない。保存先切替もmark側のexpectedで最終確認する。
+  const currentById = new Map((await getAllSources()).map((source) => [source.id, source]));
+  const stillMatched = confirm.filter((id) => {
+    const before = notes.find((note) => note.id === id);
+    const current = currentById.get(id);
+    return !!before && !!current && isNoteSource(current) && !isNoteDeletionMarker(current)
+      && sourceToMarkdown(current) === sourceToMarkdown(before);
+  });
+  if (stillMatched.length === 0) return [];
+  await markNoteSourcesConfirmed(stillMatched, { vaultId: gateAtStart.vaultId, epoch: gateAtStart.epoch });
+  return stillMatched;
+}
+
+/**
+ * 候補ゼロのlight-checkでもセッションのSource確認を完了する。
+ *
+ * 確認済み集合はセッション束縛のため再起動後は空になる。一方、候補ゼロでは
+ * 分類（`classifyVaultLightCheckCandidates`）が呼ばれない経路があり、その末尾の
+ * 確認処理へ到達しないと、投影済みSourceに由来するMemory更新が
+ * `note-source-unconfirmed` のまま保留され続ける。Level 2が完走し、未知pathも
+ * 読み取り失敗も無い正常経路に限って、分類末尾と同じRegistry一致確認を行う。
+ * 戻り値は今回新たに確認済みになったSource id（呼び出し元がflush再開に使う）。
+ */
+export async function confirmNoteSourcesAfterZeroCandidateLightCheck(
+  root: FileSystemDirectoryHandle,
+  discovery: VaultLightCheckDiscoveryResult
+): Promise<string[]> {
+  if (
+    countVaultLightCheckCandidates(discovery) !== 0
+    || discovery.readFailedCandidates.length !== 0
+    || !discovery.level2Completed
+  ) return [];
+  const gateAtStart = await readNoteInvalidationSnapshot();
+  return confirmRegistryMatchedNoteSources(root, gateAtStart, new Set());
+}
+
 // ---------------------------------------------------------------------------
 // Vault Registry（Step 4b：resync applyの実装）
 //
@@ -8888,19 +8955,11 @@ export async function classifyVaultLightCheckCandidates(
       }).map((note) => note.id);
       if (invalidate.length > 0) await invalidateNoteSourcesConfirmed(invalidate);
       if (discovery.unknownPathCandidates.length === 0 && discovery.level2Completed && state.unreadableFiles.length === 0) {
-        const confirm: string[] = [];
-        const alreadyConfirmed = new Set(gateNow.confirmed?.vaultId === gateNow.vaultId && gateNow.confirmed?.epoch === gateNow.epoch ? gateNow.confirmed.sourceIds : []);
-        for (const note of notes) {
-          if (alreadyConfirmed.has(note.id)) continue;
-          if (candidateSourceIds.has(note.id)) continue;
-          const record = recordByKey.get(note.id);
-          if (record && record.outcome !== "unchanged") continue;
-          const lookup = await lookupVaultRegistryRecord(root, note.id);
-          if (lookup.entry?.status !== "ok") continue;
-          if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\r\n/g, "\n"))) continue;
-          confirm.push(note.id);
+        const excluded = new Set(candidateSourceIds);
+        for (const record of records) {
+          if (record.recordType === "source" && record.outcome !== "unchanged") excluded.add(record.registryKey);
         }
-        if (confirm.length > 0) await markNoteSourcesConfirmed(confirm, { vaultId: gateAtStart.vaultId, epoch: gateAtStart.epoch });
+        await confirmRegistryMatchedNoteSources(root, gateAtStart, excluded);
       }
     }
   }

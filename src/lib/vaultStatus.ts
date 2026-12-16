@@ -28,6 +28,7 @@ import { jstDateOf } from "./dateModel";
 import {
   applyVaultLightCheckCandidates,
   classifyVaultLightCheckCandidates,
+  confirmNoteSourcesAfterZeroCandidateLightCheck,
   countVaultLightCheckCandidates,
   performVaultLightCheckDiscovery,
   readVaultRegistrySnapshotStrict,
@@ -320,6 +321,9 @@ export async function collectVaultStatusFindings(root: FileSystemDirectoryHandle
   const discovery = await performVaultLightCheckDiscovery(root);
   const candidateCount = countVaultLightCheckCandidates(discovery);
   const classified = candidateCount > 0 || discovery.readFailedCandidates.length > 0;
+  // 候補ゼロでは分類を呼ばないため、その末尾にあるSource確認も走らない。
+  // 状態確認の正常経路でもセッション確認を完了し、保留を解除する。
+  if (!classified) await confirmNoteSourcesAfterZeroCandidateLightCheck(root, discovery);
   const result: VaultLightCheckClassifyResult = classified
     ? await classifyVaultLightCheckCandidates(root, discovery)
     : {
