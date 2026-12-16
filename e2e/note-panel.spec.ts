@@ -814,3 +814,66 @@ test("note panel: rapid on->off->on keeps only the new generation; off note stay
   await expect.poll(async () => (await noteMemoryState(page)).memories.length, { timeout: 60_000 }).toBe(1);
   expect((await noteMemoryState(page)).memories[0].id).not.toBe(oldId);
 });
+
+test("note panel: input stays disabled until the edit target finishes loading (PR #128 P2)", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+
+  await openNotes(page);
+  await page.getByTestId("note-editor").fill("読み込み待ちのメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await page.getByTestId("history-note-card").filter({ hasText: "読み込み待ちのメモ" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+
+  // hold a readwrite transaction on the sources store so the editor's initial
+  // IndexedDB read (getAllSources) cannot complete until released
+  await page.evaluate(() => {
+    (window as any).__holdSourcesRelease = false;
+    (window as any).__holdSourcesAcquired = false;
+    const open = indexedDB.open("tsumugi");
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("sources", "readwrite");
+      const store = tx.objectStore("sources");
+      const keepAlive = () => {
+        const req = store.get("__hold__");
+        req.onsuccess = () => {
+          (window as any).__holdSourcesAcquired = true;
+          if (!(window as any).__holdSourcesRelease) keepAlive();
+          else db.close();
+        };
+      };
+      keepAlive();
+    };
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__holdSourcesAcquired === true)).toBe(true);
+
+  await page.getByTestId("history-note-edit").click();
+  await expect(page.getByTestId("note-panel")).toBeVisible();
+  const editor = page.getByTestId("note-editor");
+  // while loading, the empty textarea must not accept input that the loaded
+  // body would then overwrite; save and the memorize switch wait too
+  await expect(editor).toBeDisabled();
+  await expect(page.getByTestId("note-save")).toBeDisabled();
+  await expect(page.getByTestId("note-memorize-switch")).toBeDisabled();
+  await editor.click({ force: true });
+  await page.keyboard.type("先に入力した分");
+  await expect(editor).toHaveValue("");
+
+  await page.evaluate(() => { (window as any).__holdSourcesRelease = true; });
+  await expect(editor).toBeEnabled();
+  await expect(editor).toHaveValue("読み込み待ちのメモ（架空）");
+
+  // input after loading is kept and autosaved
+  await editor.fill("読み込み待ちのメモ（架空）\n読み込み後に追記");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  expect(await sourceContents(page)).toContain("読み込み待ちのメモ（架空）\n読み込み後に追記");
+});
