@@ -22,7 +22,7 @@ import type {
   VaultStatus,
 } from "./ChatScreen";
 import type { VaultBackend, VaultHoldReason } from "@/lib/vault";
-import { listKeptVersions, type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot } from "@/lib/vaultConflictResolution";
+import { listKeptVersions, type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { recoveryDoneMessage, recoveryHeadingText } from "@/lib/vaultRecoveryUiText";
 import {
   RECOVERY_ATTENTION_TEXT, RECOVERY_CHECKING_TEXT, RECOVERY_DATA_KEPT_TEXT, RECOVERY_FAILED_TEXT, RECOVERY_INTERRUPTED_TEXT, RECOVERY_RECHECK_BUTTON,
@@ -33,6 +33,7 @@ import type { VaultStatusView } from "@/lib/vaultStatus";
 import { autoRepairOutcomeView, NEXT_ACTION_TEXT, OPFS_REPAIR_NOTE, type AutoRepairOutcome } from "@/lib/vaultAutoRepair";
 import type { Tombstone } from "@/lib/db";
 import { listIncompleteDeletions } from "@/lib/deleteFlow";
+import { tombstoneKindLabel } from "@/lib/dataLifecycle";
 import DeleteConversationDialog, { type DeleteRequest } from "./DeleteConversationDialog";
 
 /**
@@ -165,7 +166,7 @@ export default function SettingsPanel({
   /** 配信中のビルドより古いコードが動いている（開きっぱなしのタブ等） */
   appOutdated?: boolean;
   activeConversationId?: string | null;
-  onResolveConflict?: (snapshot: ConflictSnapshot, choice: ConflictChoice) => Promise<ConflictOutcome>;
+  onResolveConflict?: (snapshot: ConflictSnapshot, choice: ConflictChoice | NoteDeletedChoice) => Promise<ConflictOutcome>;
   /** 「詳細な管理」パネル（Issue #70）を開く。開閉状態はChatScreen側が持つ。 */
   onOpenVaultManagement: () => void;
   /** 直前の競合解決の結果（ChatScreen側で保持。無ければnull）。 */
@@ -704,7 +705,7 @@ export default function SettingsPanel({
             Codex監査対応：「保留」は内部処理感が強いため避け、ユーザー向け3状態
             （外部変更候補／保存先への未反映／記録を開けない）の表現に統一する。
           */}
-          {vaultHoldReasons && (
+          {vaultHoldReasons && (vaultHoldReasons["baseline-not-established"] + vaultHoldReasons["needs-resync"] + vaultHoldReasons.missing + vaultHoldReasons.conflict > 0) && (
             <div className="flex flex-col gap-1 rounded-xl bg-amber-50/60 px-3 py-2 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
               <span>保存先に反映されていない記録があります。</span>
               <span className="text-xs text-stone-500 dark:text-stone-400">記録は端末内に保持されています。</span>
@@ -1487,7 +1488,7 @@ export default function SettingsPanel({
                 type="button"
                 onClick={() => {
                   const t = incompleteDeletions[0];
-                  setDeletionDialog({ type: "continue", tombstone: t, label: `${t.kind === "conversation" ? "会話" : "記憶"} …${t.id.slice(-6)}（${t.deletedAt.slice(0, 10)}に削除）` });
+                  setDeletionDialog({ type: "continue", tombstone: t, label: `${tombstoneKindLabel(t)} …${t.id.slice(-6)}（${t.deletedAt.slice(0, 10)}に削除）` });
                 }}
                 className="self-start rounded-full border border-stone-300/70 px-4 py-2 text-sm transition hover:bg-stone-900/5 dark:border-stone-600/70 dark:hover:bg-white/10"
               >

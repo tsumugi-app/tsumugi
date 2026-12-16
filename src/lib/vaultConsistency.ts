@@ -13,6 +13,19 @@
  *   別タブの保存もこの前後比較で検出できる。
  */
 
+/** Note write-back hold reasons (noteInvalidation.ts; duplicated here to keep this classifier import-free and pure). */
+const isNoteWriteBackHeldReason = (reason: string | null | undefined): boolean =>
+  reason === "note-memory-suspended" || reason === "note-source-unconfirmed" || reason === "source-deleted-overlay";
+/**
+ * A note body held under a deleted overlay is not normal waiting: the user
+ * must choose (accept the deletion / save as a new note / decide later), so
+ * it surfaces as a needsChoice finding that reaches the conflict section.
+ * Suspended / unconfirmed note Memories stay excluded (they resolve by
+ * themselves once the Source state is settled; there is no user choice).
+ */
+const isNoteDeletedOverlayHold = (e: SaveProgressEntry): boolean =>
+  e.status === "held" && e.heldReason === "source-deleted-overlay" && e.id.startsWith("source:");
+
 /** 保存の進行状況（Outboxとsync ledger）。読み取りのみ（db.ts `readVaultSaveProgress`）。 */
 export interface SaveProgressEntry {
   id: string;
@@ -67,7 +80,7 @@ export type ConsistencyReason =
   | "save-pending" | "shared-save-pending" | "save-retrying" | "read-error" | "read-during-save" | "record-changed"
   | "local-only" | "metadata"
   | "day-file-merge" | "registry-mismatch" | "save-held"
-  | "different-content" | "multiple-copies"
+  | "different-content" | "multiple-copies" | "note-deleted"
   | "unreadable-file" | "trace-without-file" | "invalid-local" | "other";
 
 export type ConsistencyRecordType = "conversation" | "memory" | "reflection" | "source" | "file";
@@ -173,7 +186,7 @@ function saveStateOf(
   const pending = a.filter((e) => e.status === "pending");
   if (pending.some((e) => !(e.attempts >= STALLED_SAVE_ATTEMPTS && e.lastError))) return "saving";
   if (pending.length) return "retrying";
-  if (a.some((e) => e.status === "held")) return "held";
+  if (a.some((e) => e.status === "held" && !isNoteWriteBackHeldReason(e.heldReason))) return "held";
   // Outbox以前の保存経路（sync ledgerだけ）：一度保存できた記録の、まだ反映されていない新しい版
   if (!a.length && record && record.syncState.savedUpdatedAt !== null && record.syncState.matchesLocal === false) return "saving";
   return "settled";
@@ -219,6 +232,12 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     findings.push(f);
   };
   const stateOf = (type: string, id: string) => saveStateOf(recordOf(type, id), type, id, ob, oa, before.ledger, after.ledger);
+  // Note write-back holds are never repair targets while suspended /
+  // unconfirmed / under a deleted overlay, so the plan loops below skip
+  // them. A deleted-overlay note body still needs the user's choice; that
+  // finding is added explicitly from the held outbox entry further down.
+  const noteHeldIds = new Set(after.outbox.filter((e) => e.status === "held" && isNoteWriteBackHeldReason(e.heldReason))
+    .map((e) => e.id.slice(e.id.indexOf(":") + 1)));
   /**
    * 他の記録の保存が進行中（止まっていない保存待ちのOutbox entryがある）間に、共有のファイルを通して見える差分。
    * 保存（projection）は本体のMarkdownを書いてから管理情報を更新し、Outboxの進行は最後にだけ記録する。そのため保存中の記録Bの
@@ -270,6 +289,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   for (const op of plan.ops) {
     if (ledgerOnlyProvenByOutbox(op, oa)) continue;
     for (const m of op.members) {
+      if (noteHeldIds.has(m.id)) continue;
       const r = recordById.get(m.id);
       const type = asRecordType(r?.recordType ?? "memory");
       const historyStepNeeded = op.kind === "repair" && !!op.steps && op.steps.history !== undefined && op.steps.history !== "not-needed";
@@ -278,6 +298,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   }
 
   for (const h of plan.held) {
+    if (noteHeldIds.has(h.recordId)) continue;
     // 走査全体の問題（読めないファイル等）で保留になっただけの記録は、ファイルの問題として下で数える
     if (h.reason === "scan-incomplete" || h.reason === "not-confirmed") continue;
     const type = asRecordType(h.recordType);
@@ -314,6 +335,14 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     if (e.status !== "held") continue;
     const sep = e.id.indexOf(":");
     if (sep <= 0) continue;
+    // 削除overlay下のメモ本文は利用者の選択待ち（削除受入／別メモ保存／今は決めない）。
+    // findingsから除外すると競合セクションへ到達できないため、needsChoiceとして出す。
+    // 由来Memoryの利用停止・未確認保留は通常の待ちのまま除外する。
+    if (isNoteDeletedOverlayHold(e)) {
+      add({ category: "needsChoice", reason: "note-deleted", recordType: "source", recordId: e.id.slice(sep + 1) });
+      continue;
+    }
+    if (isNoteWriteBackHeldReason(e.heldReason)) continue;
     add(heldFinding(asRecordType(e.id.slice(0, sep)), e.id.slice(sep + 1)));
   }
 

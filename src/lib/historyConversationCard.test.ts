@@ -261,27 +261,29 @@ test("summary and content that are effectively the same are not shown twice", ()
   assert.equal(isEffectivelySameText("今日は  洗車をした", "今日は洗車をした"), true);
   assert.equal(isEffectivelySameText("要約", "もっと長い内容"), false);
 });
-test("list: only Conversation cards (no independent Memory / Reflection section or card)", () => {
+test("list: Conversation and note cards only (no independent Memory / Reflection section or card)", () => {
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
-  const list = panel.slice(panel.indexOf("conversationRows.length === 0 ? ("), panel.indexOf("function ConversationCard("));
-  assert.ok(list.includes("<ConversationCard") && !list.includes("MEMORY_TYPE_LABEL") && !list.includes("openMemoryRow") && !/>記憶</.test(list), "A/B/C/D/E: the day list renders ConversationCard only");
+  const list = panel.slice(panel.indexOf("conversationRows.length === 0 && selectedDayNoteRows.length === 0 ? ("), panel.indexOf("function ConversationCard("));
+  // 入り口再編・単位5：メモ（書き留める）は同じ日付軸の記録としてカード表示する。
+  // 通常Memory／Reflectionを独立項目として出さない点は従来どおり。
+  assert.ok(list.includes("<ConversationCard") && list.includes("<NoteCard") && !list.includes("MEMORY_TYPE_LABEL") && !list.includes("openMemoryRow") && !/>記憶</.test(list), "A/B/C/D/E: the day list renders ConversationCard and NoteCard only");
   assert.ok(panel.includes("const displayTitle = full ? conversationHeading(full) : null;") && !panel.includes("full.title?.trim()"), "the card heading is the first user message");
 });
-test("detail: 日記 shows 振り返り (Reflection + keywords), 会話 shows 記憶 (normal Memories); 会話全文を見る is last for both", () => {
+test("detail: 振り返り (Reflection + keywords) whenever one exists, 会話/話す also shows 記憶 (normal Memories); 会話全文を見る is last for both", () => {
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
   const start = panel.indexOf("selectedConversationTitle}</p>"), end = panel.indexOf("会話全文を見る", start);
   const detail = panel.slice(start, end);
   assert.ok(detail.indexOf("selectedConversationReflection") < detail.indexOf("selectedConversationMemories"), "Reflection block, then Memory block, then the raw-view button");
   assert.ok(detail.includes(">振り返り<") && detail.includes("selectedConversationReflection.keywords") && detail.includes(">記憶<"), "O/P: 振り返り + keywords; I: 記憶");
-  assert.ok(panel.includes('selectedConversationEntryKind === "diary"') && panel.includes('selectedConversationEntryKind === "conversation"'), "N/Q: Reflection only for 日記, normal Memories only for 会話");
+  assert.ok(!panel.includes('selectedConversationEntryKind === "diary"') && panel.includes('selectedConversationEntryKind === "conversation"'), "入り口再編・単位1: Reflection is shown whenever one exists (話す included); normal Memories only for 会話/話す");
   assert.ok(panel.includes("selectedConversationMemories && selectedConversationMemories.length > 0") && panel.includes("selectedConversationReflection && ("), "L/R: empty sections are not rendered");
   assert.equal(panel.indexOf("会話全文を見る", end + 10), -1, "S: the raw-view button is the last element");
 });
-test("T: the helpers are read-only and the Reflection effect only runs for 日記", () => {
+test("T: the helpers are read-only and the Reflection effect runs for any entry kind", () => {
   const lib = fs.readFileSync("src/lib/historyConversationCard.ts", "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   assert.ok(!/putConversation|putMemoryObject|persistCapture|writeMemoryObjectMarkdown|createInsightMemoryObject|readReflectionById|\.put\(/.test(lib), "no writes; readReflectionById is not reused for normal Memories");
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
-  assert.ok(panel.includes('conversationEntryTypeOf(selectedConversation) !== "diary"') && panel.includes('conversationEntryTypeOf(selectedConversation) !== "conversation"'));
+  assert.ok(!panel.includes('conversationEntryTypeOf(selectedConversation) !== "diary"') && panel.includes('conversationEntryTypeOf(selectedConversation) !== "conversation"'), "入り口再編・単位1: Reflection resolution is not diary-gated; Memories stay conversation-only");
   assert.ok(panel.includes("readMemoriesForDay(handle, day)"), "normal Memories use the existing day-file reader");
 });
 

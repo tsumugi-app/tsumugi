@@ -77,6 +77,24 @@ export function validStatedAt(value: unknown): string | undefined {
   return new Date(timestamp).toISOString() === normalizedInput ? value : undefined;
 }
 
+/**
+ * Memory の帰属（`sourceId`）の複写先。top-level `sourceId` は旧版 parser が
+ * 読み捨てるため、`metadata.sourceDetail.sourceId` にも複写しておく
+ * （旧版が書き戻しても帰属が残り、新 parser は複写から復元できる）。
+ * 複写キーは末尾に固定し、既存の無関係なキーは順序ごと保持する。
+ * `sourceId` が無い Memory では detail を一切変えない（既存出力は不変）。
+ */
+function memorySourceDetailForMarkdown(memoryObject: MemoryObject): Record<string, string> | undefined {
+  const detail = memoryObject.metadata.sourceDetail;
+  if (!memoryObject.sourceId) return detail;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(detail ?? {})) {
+    if (key !== "sourceId") out[key] = value;
+  }
+  out.sourceId = memoryObject.sourceId;
+  return out;
+}
+
 export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
   const datePart = memoryObject.date.slice(0, 10);
   const frontmatter = toFrontmatter({
@@ -86,6 +104,8 @@ export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
     types: memoryObject.types,
     keywords: memoryObject.keywords.length > 0 ? memoryObject.keywords : undefined,
     conversationId: memoryObject.conversationId,
+    // 由来 Source（メモ等）。無い Memory にはキー自体を書かない（既存出力不変）。
+    sourceId: memoryObject.sourceId || undefined,
     topicId: memoryObject.topicId,
     eventTime: memoryObject.eventTime,
     eventTimePrecision: memoryObject.eventTimePrecision,
@@ -107,7 +127,7 @@ export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
     evidencePositions: memoryObject.evidencePositions && memoryObject.evidencePositions.length > 0 ? JSON.stringify(memoryObject.evidencePositions) : undefined,
     source: memoryObject.metadata.source,
     sourceType: memoryObject.metadata.sourceType,
-    sourceDetail: stringifySourceDetail(memoryObject.metadata.sourceDetail),
+    sourceDetail: stringifySourceDetail(memorySourceDetailForMarkdown(memoryObject)),
     aiProvider: memoryObject.metadata.aiProvider,
     confidence: memoryObject.metadata.confidence,
     schemaVersion: memoryObject.metadata.schemaVersion,
@@ -179,6 +199,8 @@ export function conversationToMarkdown(conversation: Conversation): string {
     // `recordDrafts` を素通しで書き戻す互換性保護。新しいペイロードの書き出しは
     // まだ行わないため、保持していない会話にはキー自体を書かない（現行挙動不変）。
     recordDrafts: conversation.preservedRecordDrafts ? conversation.preservedRecordDrafts : undefined,
+    // 入り口再編・単位1：振り返りの要否判定・生成が未完了のときだけ書く（types.ts参照）。
+    reflectionPending: conversation.reflectionPending ? true : undefined,
     source: conversation.metadata.source,
     sourceType: conversation.metadata.sourceType,
     sourceDetail: stringifySourceDetail(conversation.metadata.sourceDetail),
@@ -327,6 +349,42 @@ function extractAfterHeading(body: string, heading: string): string {
   const index = body.indexOf(marker);
   if (index === -1) return "";
   return body.slice(index + marker.length).trim();
+}
+
+/**
+ * Source 本文の抽出（原文保持）。serializer（`sourceToMarkdown`）は無変更で
+ * `# {title}\n\n## Content\n{content}\n` と書くため、parser 側だけを変える：
+ * - 区切りは行頭固定の `## Content` 行だけを対象にする（title が
+ *   `## Content` そのものでも見出し行 `# ## Content` とは誤認しない。
+ *   title に改行＋`## Content` が注入された形でも、serializer が書いた
+ *   見出し全体との前方一致を先に試すため本文を誤読しない）
+ * - trim しない。先頭・末尾の空白、空行、タブ、全角空白、空白だけの本文を
+ *   そのまま返し、serializer がフレーミングとして付けた末尾改行を
+ *   正確に1つだけ剥がす（ファイル末尾に改行が無い外部編集形はそのまま取る）
+ * CRLF→LF は `parseFrontmatter` 入口の正規化で済んでいる（許容済みの唯一の変化）。
+ * Memory 本文（`## Summary`）の trim は対象外で従来どおり。
+ */
+function extractSourceContent(body: string, title: string): string {
+  const marker = "## Content\n";
+  let start = -1;
+  // serializer が書いた形そのもの（見出し行＋空行＋区切り）との前方一致を優先する。
+  for (const prefix of [`\n# ${title}\n\n${marker}`, `# ${title}\n\n${marker}`]) {
+    if (body.startsWith(prefix)) {
+      start = prefix.length;
+      break;
+    }
+  }
+  if (start === -1) {
+    if (body.startsWith(marker)) {
+      start = marker.length;
+    } else {
+      const index = body.indexOf(`\n${marker}`);
+      if (index === -1) return "";
+      start = index + 1 + marker.length;
+    }
+  }
+  const rest = body.slice(start);
+  return rest.endsWith("\n") ? rest.slice(0, -1) : rest;
 }
 
 /**
@@ -568,12 +626,18 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const evidencePositions = parseEvidencePositions(frontmatter.evidencePositions);
   const corrections = parseCorrections(frontmatter.corrections);
   const statedAt = validStatedAt(frontmatter.statedAt);
+  const metadataSourceDetail = parseSourceDetail(frontmatter.sourceDetail);
+  // 由来 Source：top-level `sourceId` を優先し、無ければ旧版書き戻しでも残る
+  // `metadata.sourceDetail.sourceId` の複写から復元する。どちらも無ければ従来どおり未設定。
+  const detailSourceId = metadataSourceDetail?.sourceId;
+  const sourceId = asString(frontmatter.sourceId) || (typeof detailSourceId === "string" && detailSourceId ? detailSourceId : undefined);
 
   return {
     id,
     date,
     types,
     conversationId: asString(frontmatter.conversationId),
+    ...(sourceId ? { sourceId } : {}),
     topicId: asString(frontmatter.topicId),
     eventTime,
     eventTimePrecision,
@@ -605,7 +669,7 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
       aiProvider: asString(frontmatter.aiProvider),
       source,
       sourceType,
-      sourceDetail: parseSourceDetail(frontmatter.sourceDetail),
+      sourceDetail: metadataSourceDetail,
       confidence: typeof frontmatter.confidence === "number" ? frontmatter.confidence : undefined,
       createdAt,
       updatedAt,
@@ -705,6 +769,8 @@ export function parseConversationMarkdown(raw: string): Conversation | null {
     ...(recordDraftsRawString(frontmatter.recordDrafts) !== undefined
       ? { preservedRecordDrafts: recordDraftsRawString(frontmatter.recordDrafts) }
       : {}),
+    // 入り口再編・単位1：true の場合だけ未完了として読み取る（それ以外は未設定）。
+    ...(frontmatter.reflectionPending === true ? { reflectionPending: true } : {}),
     createdAt,
     updatedAt,
     metadata: {
@@ -874,12 +940,13 @@ export function parseSourceMarkdown(markdown: string): Source {
 
   const createdAt = asString(frontmatter.createdAt) ?? "";
   const updatedAt = asString(frontmatter.updatedAt) ?? createdAt;
+  const title = asString(frontmatter.title) ?? "";
 
   return {
     id,
     sourceType,
-    title: asString(frontmatter.title) ?? "",
-    content: extractAfterHeading(body, "Content"),
+    title,
+    content: extractSourceContent(body, title),
     sourceDetail: parseSourceDetail(frontmatter.sourceDetail),
     attachmentId: asString(frontmatter.attachmentId),
     createdAt,

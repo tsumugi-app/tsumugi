@@ -19,13 +19,14 @@
 "use client";
 
 import {
-  getAllMemoryObjects,
   getConversation,
   loadLastPromptedMemoryIds,
   updateMemoryRevisitPrompt,
   saveLastPromptedMemoryIds,
 } from "./db";
 import { selectedAiHeaders, type AiRequestOptions } from "./selectedAi";
+import { isUsableMemoryNow, loadUsableMemoryPool } from "./noteMemoryPool";
+import { isNoteDerivedMemory } from "./noteMemory";
 import { getJstTodayDateString } from "./jstDate";
 import { jstDateOf } from "./dateModel";
 import {
@@ -77,7 +78,8 @@ function pickRandom<T>(items: T[]): T | undefined {
  * たびに条件を緩め、最後まで候補が無いときだけ諦める。
  */
 async function selectCandidateMemory() {
-  const [all, lastPromptedIds, willState] = await Promise.all([getAllMemoryObjects(), loadLastPromptedMemoryIds(), loadProfileWillState()]);
+  // 利用停止中のメモ由来Memoryは問いかけ候補に入れない（noteMemory.ts）
+  const [all, lastPromptedIds, willState] = await Promise.all([loadUsableMemoryPool(), loadLastPromptedMemoryIds(), loadProfileWillState()]);
   // 意思適用（ラインC段階1）：意思が読めない間は過去からの問いかけを出さない。
   // 前提範囲では、遮断 claim の言明を含む要約・問いかけ文の記録を候補から外す。
   if (willReadStateIsFailClosed(willState)) return undefined;
@@ -126,6 +128,10 @@ async function resolveOriginalEntryType(memory: MemoryObject): Promise<Conversat
  * 再生成（API再呼び出し）はしない。
  */
 export async function generateRevisitPrompt(memory: MemoryObject, options?: AiRequestOptions): Promise<string | undefined> {
+  // 着地前確認（単位4-5）：Capture直後経路はスナップショットを材料にするため、
+  // 生成冒頭で利用停止を確認し、無効化済みならAPIを呼ばない。生成中の無効化は
+  // 書き戻しtx（updateMemoryRevisitPrompt）と返却・送信直前の再確認で止める。
+  if (isNoteDerivedMemory(memory) && !(await isUsableMemoryNow(memory))) return undefined;
   // 意思適用（ラインC段階1）：意思が読めない間・遮断 claim の言明を含む記録からは生成しない。
   const willState = await loadProfileWillState();
   if (willReadStateIsFailClosed(willState)) return undefined;
@@ -213,6 +219,10 @@ async function generateTopPromptImpl(): Promise<TopPrompt | undefined> {
 
     const persona = await resolveOriginalPersona(memory);
     const entryType = await resolveOriginalEntryType(memory);
+
+    // 着地前確認（単位4-5）：返却直前に再確認し、選定・生成中にメモが編集・
+    // 削除されていたら問いかけを取り下げる（表示済み記録も付けない）。
+    if (isNoteDerivedMemory(memory) && !(await isUsableMemoryNow(memory))) return undefined;
 
     // 実際にユーザーへ表示することが確定した時点でのみ「表示済み」として記録する。
     const lastPromptedIds = await loadLastPromptedMemoryIds();

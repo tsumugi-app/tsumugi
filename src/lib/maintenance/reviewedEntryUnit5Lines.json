@@ -1,0 +1,17 @@
+{
+  "lines": [
+    "+/** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */",
+    "+const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);",
+    "+initialNoteId={noteInitialId}",
+    "+onClose={() => {",
+    "+onOpenNote={(noteId) => {",
+    "+setHistoryInitialMemoryId(undefined);",
+    "+setHistoryOpen(false);",
+    "+setNoteInitialId(noteId);",
+    "+setNoteInitialId(undefined);",
+    "+setNoteOpen(false);",
+    "+setNoteOpen(true);",
+    "+}}",
+    "-onClose={() => setNoteOpen(false)}"
+  ]
+}

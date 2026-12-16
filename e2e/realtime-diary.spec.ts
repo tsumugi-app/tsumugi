@@ -81,7 +81,7 @@ async function fakeApi(page: Page, captureReplies: Reply[] = [], diaryReplies: R
 async function startApp(page: Page) {
   await page.goto(BASE);
   await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function talk(page: Page, words: string, replies: number) {
   await page.locator("footer textarea").fill(words);
@@ -113,15 +113,15 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     await seed(page);
     const calls = await fakeApi(page);
     await startApp(page);
-    // the normal diary and the conversation are still there, next to the new entry
-    await expect(page.getByRole("button", { name: "日記", exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "会話", exact: true })).toBeVisible();
+    // 話す is there next to the realtime diary; the old 日記 entry is gone (entry redesign unit 1)
+    await expect(page.getByRole("button", { name: "話す", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "日記", exact: true })).toHaveCount(0);
     await startButton(page).click();
     await talk(page, "架空の朝の出来事です", 1);
     await expect(page.getByTestId("diary-time")).toHaveCount(1);
     await expect(page.getByTestId("diary-time")).toHaveText(/^(\d{1,2}\/\d{1,2} )?\d{1,2}:\d{2}$/);
-    // the normal diary's end is not offered here; the pause is
-    await expect(page.getByRole("button", { name: "本日はここまで" })).toHaveCount(0);
+    // the unified end （会話を終える） is not offered here; the pause is
+    await expect(page.getByRole("button", { name: "会話を終える" })).toHaveCount(0);
     await page.getByRole("button", { name: "一時保存して閉じる" }).click();
     await expect(continueButton(page)).toBeVisible({ timeout: 30_000 });
     await expect(startButton(page)).toHaveCount(0);
@@ -158,14 +158,14 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     expect(calls.chat).toBe(2);
   });
 
-  test("the normal diary is unchanged: 本日はここまで is offered, and going home still makes its Memory", async ({ page }) => {
+  test("話す offers the unified end 会話を終える, and going home still makes its Memory", async ({ page }) => {
     test.setTimeout(120_000);
     await seed(page);
     const calls = await fakeApi(page);
     await startApp(page);
-    await page.getByRole("button", { name: "日記", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await talk(page, "架空のふつうの日記です", 1);
-    await expect(page.getByRole("button", { name: "本日はここまで" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "会話を終える" })).toBeVisible();
     await expect(page.getByRole("button", { name: "一時保存して閉じる" })).toHaveCount(0);
     await expect(page.getByTestId("diary-time")).toHaveCount(0);
     await homeButton(page).click();
@@ -188,7 +188,7 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     // the next start: nothing left that it may take
     await page.reload();
     await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
-    await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
     await page.waitForTimeout(6_000);
     expect(calls.capture.length).toBe(1);
     for (const id of ["rt-today", "rt-yesterday"]) {
@@ -216,7 +216,7 @@ const nav = (page: Page) => page.getByRole("navigation", { name: "メインナ�
 async function reopen(page: Page) {
   await page.reload();
   await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function startDiary(page: Page) {
   await startButton(page).click();
@@ -663,7 +663,7 @@ test.describe("realtime diary: the same diary written on in two tabs", () => {
 // Before the integration (owner 2026-11-08): the realtime diary's own reply style, and History in the device's time zone
 // ---------------------------------------------------------------------------
 test.describe("realtime diary: its own reply style", () => {
-  test("only the realtime diary asks for its reply style; the normal diary and the conversation do not", async ({ page }) => {
+  test("only the realtime diary asks for its reply style; 話す does not", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page);
     const calls = await fakeApi(page);
@@ -673,11 +673,11 @@ test.describe("realtime diary: its own reply style", () => {
     await talk(page, "架空の昼の出来事です", 2);
     await homeButton(page).click();
     await expect(continueButton(page)).toBeVisible({ timeout: 30_000 });
-    await page.getByRole("button", { name: "日記", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await talk(page, "架空のふつうの日記です", 1);
     await homeButton(page).click();
-    await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 30_000 });
-    await page.getByRole("button", { name: "会話", exact: true }).click();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 30_000 });
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await talk(page, "架空の相談です", 1);
     expect(calls.chatModes).toEqual(["realtime-diary", "realtime-diary", undefined, undefined]);
   });

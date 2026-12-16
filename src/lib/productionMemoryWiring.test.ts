@@ -560,18 +560,28 @@ test("dual writer: bootstrap and legacy Memory writes never drop already-written
   } finally { release(); primitives.writeFileInDir = oldWrite; }
 });
 
-test("Source same-ID different-content stays conflict through the production legacy writer", async () => {
+test("Source successor lands through the production legacy writer; an external edit stays conflict", async () => {
   await setUpVaultWorld();
   const vault = new FakeVault();
   const original = source("source-conflict");
   await sourceMod.persistSource(null, original);
   await bootstrapMod.runSaveFoundationBootstrap(makeEnv(vault));
   const filePath = `Sources/${vaultMod.fileNameFor(original.id, original.createdAt)}`;
-  const before = vault.get(filePath);
-  await sourceMod.persistSource(vault.root(), { ...original, content: "different", updatedAt: "2026-10-02T00:00:00.000Z" });
-  assert.equal(vault.get(filePath), before);
+  // 入り口再編・単位2：同一記録の新しい版（updatedAtが進み、実ファイルが
+  // Registry hashと一致＝外部編集されていない）は正当な編集として着地する。
+  const edited = { ...original, content: "different", updatedAt: "2026-10-02T00:00:00.000Z" };
+  await sourceMod.persistSource(vault.root(), edited);
+  assert.equal(vault.get(filePath), markdownMod.sourceToMarkdown(edited as never));
   await bootstrapMod.runSaveFoundationBootstrap(makeEnv(vault));
-  assert.equal(vault.get(filePath), before);
+  assert.equal(vault.get(filePath), markdownMod.sourceToMarkdown(edited as never));
+  assert.equal((await dbMod.getVaultOutboxEntry(`source:${original.id}`))?.status, "done");
+  // 外部編集されたファイルは、新しいcanonicalでも上書きせずheldに残る。
+  const externallyEdited = markdownMod.sourceToMarkdown({ ...edited, content: "external" } as never);
+  vault.put(filePath, externallyEdited);
+  await sourceMod.persistSource(vault.root(), { ...edited, content: "newer local", updatedAt: "2026-10-03T00:00:00.000Z" });
+  assert.equal(vault.get(filePath), externallyEdited);
+  await bootstrapMod.runSaveFoundationBootstrap(makeEnv(vault));
+  assert.equal(vault.get(filePath), externallyEdited);
   assert.equal((await dbMod.getVaultOutboxEntry(`source:${original.id}`))?.status, "held");
 });
 

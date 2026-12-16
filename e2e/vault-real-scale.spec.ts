@@ -192,7 +192,7 @@ async function startApp(page: Page, label: string) {
   await open.waitFor({ timeout: 120_000 });
   const openVisible = Date.now() - t0;
   await open.click();
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 120_000 });
   const homeVisible = Date.now() - t0;
   return { label, openVisible, homeVisible, t0 };
 }
@@ -258,7 +258,7 @@ test("at real size: the empty AI turns are not a conflict anywhere, Settings end
   });
   const third = await startApp(page, "before a new conversation");
   const inputAt = Date.now();
-  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.getByRole("button", { name: "話す", exact: true }).click();
   await page.locator("footer textarea").fill("架空の新しい話題");
   await page.locator("footer").getByRole("button", { name: "送る" }).click();
   report("perf-first-send", { fromHome: Date.now() - inputAt });
@@ -700,7 +700,7 @@ test("the conversation open on screen, edited outside: 更新する shows the ed
   const send = async (text: string) => { await page.locator("footer textarea").fill(text); await page.locator("footer").getByRole("button", { name: "送る" }).click(); };
   await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
   // 1. the conversation is open, and saved
-  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.getByRole("button", { name: "話す", exact: true }).click();
   await send(BEFORE);
   await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 60_000 });
   const id = await page.evaluate(async () => { const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); const all: any[] = await new Promise((res) => { const q = db.transaction("conversations").objectStore("conversations").getAll(); q.onsuccess = () => res(q.result); }); db.close(); return all.filter((c) => !c.id.startsWith("scale-") && c.turns.length > 0).map((c) => c.id)[0]; });
@@ -760,7 +760,7 @@ test("更新する pressed while a message to the same conversation is still on 
   const close = () => page.getByRole("button", { name: "閉じる", exact: true }).first().click();
   const fileWith = (needle: string) => page.evaluate(async (text) => { const root = await navigator.storage.getDirectory(); let found = ""; const walk = async (d: any, prefix: string): Promise<void> => { for await (const [name, h] of d.entries()) { if (h.kind === "directory") await walk(h, `${prefix}${name}/`); else if ((await (await h.getFile()).text()).includes(text)) found = `${prefix}${name}`; } }; await walk(await root.getDirectoryHandle("Conversations"), "Conversations/"); return found; }, needle);
   await close();
-  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.getByRole("button", { name: "話す", exact: true }).click();
   await send(BEFORE);
   await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 60_000 });
   await expect.poll(async () => { const f = await fileWith(BEFORE); return f ? await textAt(page, f) : ""; }, { timeout: 60_000 }).toContain("架空の返答です。");
@@ -817,7 +817,7 @@ test("a Memory edited outside: 確認する then 更新する takes the text in,
   });
   await startApp(page, "search");
   const sent = page.waitForRequest((q) => q.url().includes("/api/chat"));
-  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.getByRole("button", { name: "話す", exact: true }).click();
   await page.locator("footer textarea").fill("架空の外部編集のことを覚えてる？");
   await page.locator("footer").getByRole("button", { name: "送る" }).click();
   expect((await sent).postData() ?? "", "the memory search finds the edited text").toContain(EDIT);
