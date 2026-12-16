@@ -2007,6 +2007,36 @@ async function u4Tombstone(id: string): Promise<void> {
   await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
 }
 
+test("unit4-3 cleanup plan: target restored into the Vault Source's current set stops the plan; outside the set and note-deletion cascade still plan", () => {
+  const cleanupTomb = {
+    v: 1, kind: "memory", id: "u43-old", deletedAt: T2, date: T, vault: "unverified",
+    noteCleanup: true, cleanupSourceId: "u43-note", cleanupIds: ["u43-old"],
+  } as unknown as Parameters<typeof deletion.buildVaultDeletionPlan>[1];
+  const dayFile = markdown.memoryObjectToMarkdown(u4NoteMem("u43-old", "u43-note"));
+  const filesWith = (note: Source) => new Map<string, string>([
+    [`Sources/${vault.fileNameFor(note.id, note.createdAt)}`, markdown.sourceToMarkdown(note)],
+    ["Memories/2026-10-20.md", dayFile],
+  ]);
+  // 現行集合の外（通常の旧世代掃除）：計画できる
+  const plan = deletion.buildVaultDeletionPlan(filesWith(u4Note("u43-note", "本文", ["u43-new"])), cleanupTomb, "delete-vault", 0);
+  assert.ok(plan.ids.includes("u43-old"));
+  // 別端末が対象を現行集合へ戻した：手動再開でも計画生成で止まる
+  assert.throws(
+    () => deletion.buildVaultDeletionPlan(filesWith(u4Note("u43-note", "本文", ["u43-old"])), cleanupTomb, "delete-vault", 0),
+    /vault-deletion:cleanup-target-current/,
+  );
+  // マーカー（メモ削除済み）の現行集合は空：掃除は計画できる
+  const marker = noteSrc.makeNoteDeletionMarker(u4Note("u43-note", "本文", ["u43-old"]), T2);
+  assert.ok(deletion.buildVaultDeletionPlan(filesWith(marker), cleanupTomb, "delete-vault", 0).ids.includes("u43-old"));
+  // メモ削除（全由来対象）は現行集合内でも計画できる（区別を壊さない）
+  const cascadeTomb = {
+    v: 1, kind: "source", id: "u43-note", deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note",
+    markerCreatedAt: T, markerUpdatedAt: T2, deletedSourceUpdatedAt: T,
+  } as unknown as Parameters<typeof deletion.buildVaultDeletionPlan>[1];
+  const cascadePlan = deletion.buildVaultDeletionPlan(filesWith(u4Note("u43-note", "本文", ["u43-old"])), cascadeTomb, "delete-vault", 0);
+  assert.ok(cascadePlan.ids.includes("u43-old"));
+});
+
 test("unit4-1 legacy writer: marker canonical writes under tombstone; body snapshot over marker and suspended Memory are refused", async () => {
   await prepareResyncWorld();
   const v = new MemVault({ ...U4_BASELINE });

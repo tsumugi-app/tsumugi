@@ -48,7 +48,7 @@ export const NOTE_MEMORY_SUSPENDED_REASON = "note-memory-suspended" as const;
 /** 書き戻し保留の held 理由（Source 状態未確認、§6.3）。同上。 */
 export const NOTE_SOURCE_UNCONFIRMED_REASON = "note-source-unconfirmed" as const;
 export type NoteWriteBackBlockReason = typeof NOTE_MEMORY_SUSPENDED_REASON | typeof NOTE_SOURCE_UNCONFIRMED_REASON;
-/** 非マーカー canonical が削除 overlay の下で投影を止められている held 理由。同様に注意喚起・状態集計から除外する（解決は単位4-4の競合経路）。 */
+/** 非マーカー canonical が削除 overlay の下で投影を止められている held 理由。利用者の選択待ちとして整合性確認では needsChoice に出し、競合経路（単位4-4）へ到達できるようにする。 */
 export const SOURCE_DELETED_OVERLAY_REASON = "source-deleted-overlay" as const;
 
 /** メモ無効化まわりの「通常の待ち」held 理由か（問題として数えない）。 */
@@ -69,6 +69,13 @@ export interface NoteOverlayState {
 export interface NoteConfirmedSourcesState {
   vaultId: string | null;
   epoch: number;
+  /**
+   * 確認を行ったセッション（ページ読み込み）の識別子。前セッションの確認は
+   * 今回の確認として扱わない：閉じている間に他端末が削除・更新した可能性が
+   * あるため、起動時の再確認が済むまで由来Memoryの書き戻しを保留する。
+   * 旧形式（sessionId無し）は null＝前セッション扱い。
+   */
+  sessionId: string | null;
   sourceIds: string[];
 }
 
@@ -237,30 +244,33 @@ export function deriveNoteOverlayEntry(vaultSource: Source): NoteOverlayEntry | 
 
 /** 確認済み集合を読む。未設定は空、破損は null（未確認として扱う＝保留側）。 */
 export function parseNoteConfirmedSourcesState(raw: unknown): NoteConfirmedSourcesState | null {
-  if (raw === undefined || raw === null) return { vaultId: null, epoch: 0, sourceIds: [] };
+  if (raw === undefined || raw === null) return { vaultId: null, epoch: 0, sessionId: null, sourceIds: [] };
   if (typeof raw !== "string") return null;
   let v: unknown;
   try { v = JSON.parse(raw); } catch { return null; }
   if (!isObj(v)) return null;
   if (!(v.vaultId === null || typeof v.vaultId === "string")) return null;
   if (typeof v.epoch !== "number" || !Number.isSafeInteger(v.epoch) || v.epoch < 0) return null;
+  if (!(v.sessionId === undefined || v.sessionId === null || (typeof v.sessionId === "string" && v.sessionId.length > 0))) return null;
   if (!Array.isArray(v.sourceIds) || v.sourceIds.some((id) => typeof id !== "string" || id.length === 0)) return null;
-  return { vaultId: v.vaultId as string | null, epoch: v.epoch, sourceIds: [...new Set(v.sourceIds as string[])] };
+  return { vaultId: v.vaultId as string | null, epoch: v.epoch, sessionId: (v.sessionId as string | null | undefined) ?? null, sourceIds: [...new Set(v.sourceIds as string[])] };
 }
 
 export function serializeNoteConfirmedSourcesState(state: NoteConfirmedSourcesState): string {
   return JSON.stringify(state);
 }
 
-/** その Source の Vault 側状態が確認済みか（vaultId・epoch 束縛。切替で無効化）。 */
+/** その Source の Vault 側状態が確認済みか（vaultId・epoch・セッション束縛。切替と再起動で無効化）。 */
 export function isNoteSourceConfirmed(
   state: NoteConfirmedSourcesState | null,
   currentVaultId: string | null,
   epoch: number,
   sourceId: string,
+  sessionId?: string,
 ): boolean {
   if (!state) return false;
   if (state.vaultId !== currentVaultId || state.epoch !== epoch) return false;
+  if (sessionId !== undefined && state.sessionId !== sessionId) return false;
   return state.sourceIds.includes(sourceId);
 }
 

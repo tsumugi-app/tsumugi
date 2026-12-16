@@ -16,6 +16,15 @@
 /** Note write-back hold reasons (noteInvalidation.ts; duplicated here to keep this classifier import-free and pure). */
 const isNoteWriteBackHeldReason = (reason: string | null | undefined): boolean =>
   reason === "note-memory-suspended" || reason === "note-source-unconfirmed" || reason === "source-deleted-overlay";
+/**
+ * A note body held under a deleted overlay is not normal waiting: the user
+ * must choose (accept the deletion / save as a new note / decide later), so
+ * it surfaces as a needsChoice finding that reaches the conflict section.
+ * Suspended / unconfirmed note Memories stay excluded (they resolve by
+ * themselves once the Source state is settled; there is no user choice).
+ */
+const isNoteDeletedOverlayHold = (e: SaveProgressEntry): boolean =>
+  e.status === "held" && e.heldReason === "source-deleted-overlay" && e.id.startsWith("source:");
 
 /** 保存の進行状況（Outboxとsync ledger）。読み取りのみ（db.ts `readVaultSaveProgress`）。 */
 export interface SaveProgressEntry {
@@ -71,7 +80,7 @@ export type ConsistencyReason =
   | "save-pending" | "shared-save-pending" | "save-retrying" | "read-error" | "read-during-save" | "record-changed"
   | "local-only" | "metadata"
   | "day-file-merge" | "registry-mismatch" | "save-held"
-  | "different-content" | "multiple-copies"
+  | "different-content" | "multiple-copies" | "note-deleted"
   | "unreadable-file" | "trace-without-file" | "invalid-local" | "other";
 
 export type ConsistencyRecordType = "conversation" | "memory" | "reflection" | "source" | "file";
@@ -223,8 +232,10 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     findings.push(f);
   };
   const stateOf = (type: string, id: string) => saveStateOf(recordOf(type, id), type, id, ob, oa, before.ledger, after.ledger);
-  // Note write-back holds are normal waiting: the record is not a finding and
-  // never a repair target while suspended / unconfirmed.
+  // Note write-back holds are never repair targets while suspended /
+  // unconfirmed / under a deleted overlay, so the plan loops below skip
+  // them. A deleted-overlay note body still needs the user's choice; that
+  // finding is added explicitly from the held outbox entry further down.
   const noteHeldIds = new Set(after.outbox.filter((e) => e.status === "held" && isNoteWriteBackHeldReason(e.heldReason))
     .map((e) => e.id.slice(e.id.indexOf(":") + 1)));
   /**
@@ -321,9 +332,17 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
 
   // 保存処理が保留（held）にしたままの記録も、走査で差分として見えなかったかどうかに関わらず隠さない（保留が残る間は「最新」にしない）
   for (const e of after.outbox) {
-    if (e.status !== "held" || isNoteWriteBackHeldReason(e.heldReason)) continue;
+    if (e.status !== "held") continue;
     const sep = e.id.indexOf(":");
     if (sep <= 0) continue;
+    // 削除overlay下のメモ本文は利用者の選択待ち（削除受入／別メモ保存／今は決めない）。
+    // findingsから除外すると競合セクションへ到達できないため、needsChoiceとして出す。
+    // 由来Memoryの利用停止・未確認保留は通常の待ちのまま除外する。
+    if (isNoteDeletedOverlayHold(e)) {
+      add({ category: "needsChoice", reason: "note-deleted", recordType: "source", recordId: e.id.slice(sep + 1) });
+      continue;
+    }
+    if (isNoteWriteBackHeldReason(e.heldReason)) continue;
     add(heldFinding(asRecordType(e.id.slice(0, sep)), e.id.slice(sep + 1)));
   }
 

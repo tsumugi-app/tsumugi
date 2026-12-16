@@ -5,14 +5,14 @@
 import {
   beginPhysicalDeletion, finishPhysicalDeletion, getTombstone, readPhysicalDeletionJournal,
   getVaultIdentityRecord, getActiveVaultEpoch, getCommittedVaultEpoch, getVaultWorldJournalVersion,
-  getRegistryGenerationEpoch, bumpRegistryGenerationEpoch, loadVaultHandle, type Tombstone,
+  getRegistryGenerationEpoch, bumpRegistryGenerationEpoch, loadVaultHandle, getSource, type Tombstone,
 } from "./db";
 import { isRecoveryBlockingNormalWrites } from "./vaultRecoveryJournal";
 import { withVaultSaveLock } from "./vaultSaveLock";
 import { writeFileHandleContent } from "./vaultWriter";
 import type { MemoryObject, Source } from "./types";
 import { parseFrontmatter, parseMemoryDayFile, memoryObjectToMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
-import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, NOTE_CURRENT_MEMORY_IDS_KEY, NOTE_DELETED_AT_KEY, NOTE_DELETION_MARKER_TITLE, NOTE_FORMAT, NOTE_FORMAT_KEY } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, NOTE_CURRENT_MEMORY_IDS_KEY, NOTE_DELETED_AT_KEY, NOTE_DELETION_MARKER_TITLE, NOTE_FORMAT, NOTE_FORMAT_KEY } from "./noteSource";
 import { computeMonthAggregate, fileNameFor, getVaultBackend, hashVaultText, dayFileRegistryKey, vaultRegistryBucketOf, hasAnyDetachedVaultWriteInFlightAnyTab, type HistoryMonthIndex } from "./vault";
 
 export interface DeletionEdit { path: string; before: string | null; after: string | null }
@@ -150,6 +150,48 @@ function entryAction(p: Entry, t: Tombstone): "keep" | "delete" | "marker" {
 }
 const target = (p: Entry, t: Tombstone): boolean => entryAction(p, t) !== "keep";
 
+/**
+ * Unit 4-3 cleanup re-verification (every execution path: first run, manual
+ * "continue deleting", repair, one-click retry): a cleanup target must still
+ * be OUTSIDE the note's current Memory set in the Vault copy of the Source.
+ * Another device may have restored the id into the current set after the
+ * local deletion; the Source file is not itself a plan edit, so plan
+ * rebuild/equality alone cannot catch that. A marker's current set is empty.
+ * An unreadable capture state stops the plan (cannot confirm). No Source
+ * file in the Vault means no current set exists there to restore into.
+ * Note deletion (source cascade, all derived Memories) is unaffected.
+ */
+function assertCleanupTargetsNotCurrent(files: Map<string, string>, t: Tombstone): void {
+  if (!isNoteCleanupPlan(t)) return;
+  const targets = new Set(t.cleanupIds!);
+  for (const [path, text] of files) {
+    if (!path.toLowerCase().endsWith(".md") || path.startsWith(".tsumugi/")) continue;
+    for (const p of entries(text)) {
+      if (!p.fm || p.fm.id !== t.cleanupSourceId || entryKind(p.fm) !== "source") continue;
+      if (p.fm.tsumugi !== true) return fail("matching-record-not-owned");
+      let source: Source;
+      try { source = parseSourceMarkdown(p.raw); } catch { return fail("cleanup-source-unreadable"); }
+      if (isNoteDeletionMarker(source)) continue;
+      if (!isNoteSource(source)) return fail("ambiguous-record-kind");
+      const state = readNoteCaptureState(source);
+      if (!state) return fail("cleanup-source-state-unknown");
+      if (state.currentMemoryIds.some((id) => targets.has(id))) return fail("cleanup-target-current");
+    }
+  }
+}
+
+/** The same re-verification against the local canonical Source (preview/confirm). */
+async function assertCleanupTargetsNotCurrentLocally(t: Tombstone): Promise<void> {
+  if (!isNoteCleanupPlan(t)) return;
+  const local = await getSource(t.cleanupSourceId!);
+  if (!local || isNoteDeletionMarker(local)) return;
+  if (!isNoteSource(local)) return fail("ambiguous-record-kind");
+  const state = readNoteCaptureState(local);
+  if (!state) return fail("cleanup-source-state-unknown");
+  const targets = new Set(t.cleanupIds!);
+  if (state.currentMemoryIds.some((id) => targets.has(id))) return fail("cleanup-target-current");
+}
+
 /** Change only known reference fields in frontmatter; body and unknown fields stay byte-for-byte. */
 function withoutDeletedReferences(entry: Entry, ids: Set<string>): Entry {
   const f = entry.fm; if (f?.tsumugi !== true) return entry;
@@ -209,6 +251,7 @@ function markerMarkdown(t: Tombstone, vaultSource?: Source): string | null {
 
 /** Pure plan builder used by both browser and fault-injection tests. No file is created. */
 export function buildVaultDeletionPlan(files: Map<string, string>, t: Tombstone, vaultId: string, epoch: number, priorIds: string[] = [], priorDays: string[] = [], options: VaultDeletionPlanOptions = {}): VaultDeletionPlan {
+  assertCleanupTargetsNotCurrent(files, t);
   const sourceCascade = isSourceCascade(t);
   // Records actually removed. For a note cascade the Source itself is NOT removed: its file
   // becomes the deletion marker and its index/Registry rows are retained with the marker hash.
@@ -444,6 +487,7 @@ export async function previewVaultDeletion(root: FileSystemDirectoryHandle, seen
     if (saved) validateSavedPlan(saved, t, vaultId, epoch, true);
     if (saved) await assertReplayable(root, saved);
     const priorIds = saved?.ids ?? [];
+    await assertCleanupTargetsNotCurrentLocally(t);
     return buildVaultDeletionPlan(await inventory(root), t, vaultId, epoch, priorIds, saved?.affectedDays ?? [], options);
   });
 }
@@ -457,6 +501,7 @@ export async function confirmVaultDeletion(root: FileSystemDirectoryHandle, conf
       const saved: VaultDeletionPlan = JSON.parse(raw); validateSavedPlan(saved, confirmed.tombstone, vaultId, epoch, true);
       await assertReplayable(root, saved);
     }
+    await assertCleanupTargetsNotCurrentLocally(confirmed.tombstone);
     const now = confirmed.repairOf
       ? await buildRepairPlan(root, confirmed.tombstone, vaultId, epoch)
       : buildVaultDeletionPlan(await inventory(root), confirmed.tombstone, vaultId, epoch, confirmed.ids, confirmed.affectedDays ?? [], options);
@@ -490,6 +535,9 @@ async function buildRepairPlan(root: FileSystemDirectoryHandle, seen: Tombstone,
   if (current.physicalDeletionParent) return fail("parent-deletion-required");
   const raw = await readPhysicalDeletionJournal(seen.kind, seen.id); if (!raw) return fail("journal-missing");
   const saved: VaultDeletionPlan = JSON.parse(raw); validateSavedPlan(saved, seen, vaultId, epoch, true);
+  // Repair replays saved edits without rebuilding the plan, so re-verify here too.
+  assertCleanupTargetsNotCurrent(await inventory(root), current);
+  await assertCleanupTargetsNotCurrentLocally(current);
   const edits: DeletionEdit[] = [];
   // Preserve the previously confirmed AFTER text. No parsing/reserializing a possibly torn file.
   for (const e of saved.edits) edits.push({ ...e, before: await read(root, e.path) });
@@ -519,6 +567,9 @@ export async function retryVaultDeletion(root: FileSystemDirectoryHandle, seen: 
     if (!raw) return fail("journal-missing");
     const plan: VaultDeletionPlan = JSON.parse(raw);
     validateSavedPlan(plan, seen, vaultId, epoch);
+    // One-click retry replays the saved plan; re-verify the current set first.
+    assertCleanupTargetsNotCurrent(await inventory(root), current);
+    await assertCleanupTargetsNotCurrentLocally(current);
     await execute(root, plan);
   }, "readwrite");
 }

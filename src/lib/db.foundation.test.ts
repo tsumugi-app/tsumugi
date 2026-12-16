@@ -1214,6 +1214,31 @@ test("unit4-1 write-back gate: unconfirmed held, confirm resumes, invalidate re-
   await dbMod.putSourceWithOutbox({ ...captured, updatedAt: "2026-12-16T03:00:00.000Z" } as Source, U4_T3);
 });
 
+test("unit4 write-back gate: previous session's confirmation is invalid after restart until re-confirmed", async () => {
+  await dbMod.clearNoteInvalidationState();
+  const captured = noteSourceMod.withNoteCaptureState(u4Note("u4-gate-2", "本文"), {
+    capturedHash: noteSourceMod.noteContentHash("本文"), currentMemoryIds: ["u4-gm-2"],
+  });
+  await dbMod.putSourceWithOutbox(captured);
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-2"], undefined, U4_T2);
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-gm-2", "u4-gate-2"), "memory", U4_T2)).status, "pending", "同セッションの確認済みは書き戻せる");
+  // 再起動（新セッション）：保存された確認済み集合はそのままでは効かない。
+  // 起動時flushがlight-checkより先に走っても、由来Memoryは保留される。
+  dbMod.beginNewNoteGateSession("u4-restart-session");
+  const snap = await dbMod.readNoteInvalidationSnapshot();
+  assert.deepEqual(snap.confirmed?.sourceIds, [], "前セッションの確認済みは無効化される");
+  const held = await dbMod.putMemoryObjectWithOutbox(u4Mem("u4-gm-2", "u4-gate-2", U4_T3), "memory", U4_T3);
+  assert.equal(held.status, "held");
+  assert.equal(held.heldReason, "note-source-unconfirmed", "再確認が済むまで保留");
+  assert.ok(await dbMod.getMemoryObject("u4-gm-2"), "canonical保存は止めない");
+  // 通常Memoryは再起動後も止めない
+  assert.equal((await dbMod.putMemoryObjectWithOutbox(memory("u4-normal-2"), "memory", U4_T3)).status, "pending");
+  // 再確認で自動再開し、その確認は現セッションのものとして記録される
+  await dbMod.markNoteSourcesConfirmed(["u4-gate-2"], undefined, U4_T3);
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-gm-2"))?.status, "pending");
+  assert.deepEqual((await dbMod.readNoteInvalidationSnapshot()).confirmed?.sourceIds, ["u4-gate-2"]);
+});
+
 test("unit4-1 overlay: record subtracts and holds, release conditions, persistence, bootstrap re-registration", async () => {
   await dbMod.clearNoteInvalidationState();
   const captured = noteSourceMod.withNoteCaptureState(u4Note("u4-ov-1", "本文"), {

@@ -653,6 +653,21 @@ function throwSourceWriteBlock(block: SourceWriteBlock, id: string): never {
   throw new TombstonedRecordError("source", id);
 }
 
+/**
+ * このページ読み込み（セッション）の識別子。確認済み集合はセッション束縛：
+ * 前セッションで確認済みでも、閉じている間に他端末が削除・更新した可能性が
+ * あるため、再起動後は Source の再確認が済むまで由来Memoryの書き戻しを
+ * 保留する（起動時 flush の再投影窓を塞ぐ）。モジュール読み込み＝セッション
+ * 開始なので、起動処理の順序に依存せず最初から無効化されている。
+ */
+let noteGateSessionId: string = globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random()}`;
+
+/** 新しいセッションとして扱い直す（再起動の再現・テスト用）。前セッションの確認済みは無効になる。 */
+export function beginNewNoteGateSession(sessionId?: string): string {
+  noteGateSessionId = sessionId ?? globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random()}`;
+  return noteGateSessionId;
+}
+
 interface NoteGateState {
   /** applicable overlay (vaultId-mismatched state reads as empty), or null when corrupt (fail-closed) */
   overlay: NoteOverlayState | null;
@@ -676,9 +691,14 @@ async function readNoteGateInTx(tx: { objectStore(name: string): any }): Promise
     : parsedOverlay.vaultId === vaultId ? parsedOverlay
     : { vaultId, epoch: parsedOverlay.epoch, entries: {} };
   const epochStatus = parseStoredEpoch(epochRaw);
+  const parsedConfirmed = parseNoteConfirmedSourcesState(confirmedRaw);
+  // 前セッションの確認は今回の確認ではない（再起動で無効化。overlay自体は保持される）
+  const confirmed = parsedConfirmed && parsedConfirmed.sessionId !== noteGateSessionId
+    ? { ...parsedConfirmed, sourceIds: [] }
+    : parsedConfirmed;
   return {
     overlay,
-    confirmed: parseNoteConfirmedSourcesState(confirmedRaw),
+    confirmed,
     vaultId,
     epoch: epochStatus.status === "valid" ? epochStatus.epoch : epochStatus.status === "missing" ? 0 : -1,
   };
@@ -800,8 +820,8 @@ const NOTE_GATE_STORES = ["settings", "sources", "memoryObjects", "vaultOutbox",
 async function markNoteSourcesConfirmedInTx(tx: { objectStore(name: string): any }, sourceIds: readonly string[], now: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
   if (sourceIds.length === 0) return;
   const gate = await readNoteGateInTx(tx);
-  const base: NoteConfirmedSourcesState = gate.confirmed && gate.confirmed.vaultId === gate.vaultId && gate.confirmed.epoch === gate.epoch
-    ? gate.confirmed : { vaultId: gate.vaultId, epoch: gate.epoch, sourceIds: [] };
+  const base: NoteConfirmedSourcesState = gate.confirmed && gate.confirmed.vaultId === gate.vaultId && gate.confirmed.epoch === gate.epoch && gate.confirmed.sessionId === noteGateSessionId
+    ? gate.confirmed : { vaultId: gate.vaultId, epoch: gate.epoch, sessionId: noteGateSessionId, sourceIds: [] };
   const merged = [...new Set([...base.sourceIds, ...sourceIds])];
   await tx.objectStore("settings").put(serializeNoteConfirmedSourcesState({ ...base, sourceIds: merged }), NOTE_CONFIRMED_SOURCES_KEY);
   await reconcileNoteMemoryOutboxInTx(tx, now, new Set(sourceIds));
@@ -1769,7 +1789,7 @@ export async function propagateNoteVaultSource(
             const entry = deriveNoteOverlayEntry(vaultSource)!;
             const recorded = await recordOverlayEntryInTx(tx, gate, vaultSource.id, entry, now);
             if (recorded && storedBody) {
-              // 本文の投影も止める（held理由は注意喚起・集計から除外される通常の待ち）。
+              // 本文の投影も止める（held理由は整合性確認で選択待ちとして競合経路へつなぐ）。
               const outbox = tx.objectStore("vaultOutbox");
               const entryId = vaultOutboxIdFor("source", vaultSource.id);
               const base = buildOutboxEntryForUpdate(await outbox.get(entryId), "source", vaultSource.id, storedBody.updatedAt, now);

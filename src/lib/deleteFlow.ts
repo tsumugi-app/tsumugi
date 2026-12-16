@@ -99,6 +99,9 @@ export function explainDeletionError(error: unknown): string {
     case "verification-failed":
     case "final-verification-failed": return "書き込んだ内容を確認できませんでした。データは保護されたままです。もう一度「削除を続ける」を押してください。";
     case "source-changed": return "保存先にあるこのメモが、削除を確認したときより新しい内容になっています（別の端末で編集された可能性があります）。保存先は変更していません。「削除を続ける」で、現在の内容を確認してから進めてください。";
+    case "cleanup-target-current": return "整理しようとした古い記憶が、別の端末で再び現在の記憶に戻っています。現在有効な記憶を消さないため、整理を止めました。保存先は変更していません。";
+    case "cleanup-source-state-unknown":
+    case "cleanup-source-unreadable": return "メモの現在の状態を保存先で確認できないため、古い記憶の整理を止めました。何も削除していません。";
     case "copy-reappeared": return "削除したはずの記録のファイルが、保存先にもう一度現れました(他のアプリや別の端末の同期の可能性があります)。同期を止めてから、もう一度「削除を続ける」を押してください。";
     case "matching-record-not-owned": return "保存先に同じIDのファイルがありますが、Tsumugiが作ったものと確認できないため、削除していません。";
     case "scan-too-large":

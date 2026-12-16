@@ -68,13 +68,23 @@ export async function runBackgroundRecoveryCheck<P>(deps: RecoveryBackgroundDeps
   }
 }
 
+/**
+ * 記録済みの「正常」を信じずに確認し直すべき保留か。利用停止・未確認の
+ * メモ由来Memoryは通常の待ちなので含めない。削除overlay下のメモ本文は
+ * 利用者の選択待ちなので含める（含めないと、overlay記録前に「正常」が
+ * 記録されていた場合に競合セクションへ永遠に到達できない）。
+ */
+export const heldSaveNeedsRecheck = (e: { heldReason: string | null; recordType: string }): boolean =>
+  !isNoteWriteBackHeldReason(e.heldReason)
+  || (e.heldReason === "source-deleted-overlay" && e.recordType === "source");
+
 /** 本番の依存（IndexedDBの設定領域・Vault identity）。 */
 export const productionRecoveryBackgroundDeps = <P>(check: () => Promise<{ report: ConsistencyReport; plan: P }>, build: string = APP_BUILD_ID): RecoveryBackgroundDeps<P> => ({
   build,
   worldKey: getRecoveryCheckWorldKey,
   readMarker: getRecoveryCheckMarker,
   writeMarker: setRecoveryCheckMarker,
-  hasHeldSaves: async () => (await getHeldVaultOutboxEntries()).some((e) => !isNoteWriteBackHeldReason(e.heldReason)),
+  hasHeldSaves: async () => (await getHeldVaultOutboxEntries()).some(heldSaveNeedsRecheck),
   check,
 });
 

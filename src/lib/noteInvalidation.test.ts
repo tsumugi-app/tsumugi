@@ -100,14 +100,20 @@ test("deriveNoteOverlayEntry: マーカー→削除、捕捉済み新本文→�
   assert.equal(deriveNoteOverlayEntry({ ...noteSource("i1", "x"), sourceType: "markdown", sourceDetail: undefined } as Source), null);
 });
 
-test("確認済み集合: vaultId・epoch束縛、破損は未確認", () => {
-  const state = { vaultId: "v1", epoch: 2, sourceIds: ["n1"] };
+test("確認済み集合: vaultId・epoch・セッション束縛、破損は未確認", () => {
+  const state = { vaultId: "v1", epoch: 2, sessionId: "s1", sourceIds: ["n1"] };
   assert.deepEqual(parseNoteConfirmedSourcesState(serializeNoteConfirmedSourcesState(state)), state);
   assert.equal(isNoteSourceConfirmed(state, "v1", 2, "n1"), true);
+  assert.equal(isNoteSourceConfirmed(state, "v1", 2, "n1", "s1"), true);
+  assert.equal(isNoteSourceConfirmed(state, "v1", 2, "n1", "s2"), false, "前セッションの確認は再起動で無効");
   assert.equal(isNoteSourceConfirmed(state, "v2", 2, "n1"), false);
   assert.equal(isNoteSourceConfirmed(state, "v1", 3, "n1"), false, "切替（epoch進行）で無効");
   assert.equal(isNoteSourceConfirmed(parseNoteConfirmedSourcesState("{broken"), "v1", 2, "n1"), false);
-  assert.deepEqual(parseNoteConfirmedSourcesState(undefined), { vaultId: null, epoch: 0, sourceIds: [] });
+  assert.deepEqual(parseNoteConfirmedSourcesState(undefined), { vaultId: null, epoch: 0, sessionId: null, sourceIds: [] });
+  // 旧形式（sessionId無し）は前セッション扱いで、現セッションの確認にはならない
+  const legacy = parseNoteConfirmedSourcesState(JSON.stringify({ vaultId: "v1", epoch: 2, sourceIds: ["n1"] }));
+  assert.equal(legacy?.sessionId, null);
+  assert.equal(isNoteSourceConfirmed(legacy, "v1", 2, "n1", "s1"), false);
 });
 
 test("書き戻し遮断述語: 利用停止が先、未確認が次、通常Memoryは止めない", () => {
