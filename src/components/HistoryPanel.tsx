@@ -27,6 +27,7 @@ import {
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { getConversation, getMemoryObject } from "@/lib/db";
 
 /** MemoryType（英語の列挙値）をUI表示用の日本語ラベルへ変換する。既存のtypes.tsの語彙のみを使う。 */
 const MEMORY_TYPE_LABEL: Record<MemoryType, string> = {
@@ -281,6 +282,7 @@ export default function HistoryPanel({
   initialMemoryId,
   refreshToken,
   sessionCapturedMemories = [],
+  onRetryReflection,
   onConversationDeleted,
 }: {
   onClose: () => void;
@@ -306,6 +308,13 @@ export default function HistoryPanel({
    * （IndexedDB全件取得は行わない。今日の日付のものだけを対象にidで重複排除する）。
    */
   sessionCapturedMemories?: MemoryObject[];
+  /**
+   * 入り口再編・単位1：終了時に振り返りが未生成のまま残った会話
+   * （reflectionPending）の再試行。ChatScreen側がCapture再実行→条件判定→
+   * 生成までを行う。true＝未生成状態が解消した（生成済み、または条件を
+   * 満たさないことが確定した）。
+   */
+  onRetryReflection?: (conversationId: string) => Promise<boolean>;
   /** 会話の削除が完了した（または途中まで進んだ）とき。ChatScreen側が、保持している表示用の状態を整理し、一覧を読み直させる。 */
   onConversationDeleted?: (conversationId: string | undefined) => void;
 }) {
@@ -329,6 +338,9 @@ export default function HistoryPanel({
    * （詳細は各setSelectedConversation呼び出し箇所のコメント参照）。
    */
   const [rawConversationView, setRawConversationView] = useState(false);
+  /** 振り返り再試行（入り口再編・単位1）の実行中／直近の失敗。対象会話が変わったら失敗表示は消す。 */
+  const [retryingReflection, setRetryingReflection] = useState(false);
+  const [reflectionRetryFailedFor, setReflectionRetryFailedFor] = useState<string | null>(null);
   /**
    * Conversation History（STEP 3、要件3/5/7、2026-10-01修正）：選択中の日のConversation
    * card・detailへ表示するための、本体（title・persona・turns）とReflectionの、
@@ -930,8 +942,10 @@ export default function HistoryPanel({
   }, [vaultHandle, conversationRows, memoryRows, fetchedConversationById, fetchedReflectionById]);
 
   useEffect(() => {
-    // Reflectionを出すのは「日記」だけ（「会話」には通常Memoryを出す）。
-    if (!vaultHandle || !selectedConversation || conversationEntryTypeOf(selectedConversation) !== "diary") return;
+    // 入り口再編・単位1：「話す」（conversation）にも振り返りが生成されうるため、
+    // entry kindを問わずReflectionを解決する。存在しなければ表示されない
+    // （過去の会話に遡及生成はしない）。
+    if (!vaultHandle || !selectedConversation) return;
     const conversation = selectedConversation;
     if (primaryReflectionByConversationId.has(conversation.id)) return;
     const handle = vaultHandle;
@@ -1091,7 +1105,7 @@ export default function HistoryPanel({
   // Conversation History v2：見出しはAI生成titleではなく、最初のユーザー発言（取得できない場合だけ既存title）。
   const selectedConversationTitle = selectedConversation ? conversationHeading(selectedConversation) : null;
   // primary（`memoryObjectIds`→Reflection）で解決できなかった場合だけ、既存の`conversationId`関連付けを使う。
-  const selectedConversationReflection = selectedConversation && selectedConversationEntryKind === "diary"
+  const selectedConversationReflection = selectedConversation
     ? selectConversationReflection(
         selectedConversation,
         primaryReflectionByConversationId.get(selectedConversation.id),
@@ -1346,7 +1360,7 @@ export default function HistoryPanel({
                     {selectedConversationEntryKind !== "diary" && (
                       <p className="whitespace-pre-wrap text-lg text-stone-800 dark:text-stone-100">{selectedConversationTitle}</p>
                     )}
-                    {/* 日記：Reflection（本文＋既存keywords）。通常Memoryは独立項目として出さない。 */}
+                    {/* Reflection（本文＋既存keywords）。存在する場合のみ表示（過去の会話には無い）。 */}
                     {selectedConversationReflection && (
                       <div className="flex flex-col gap-2 pt-2">
                         <p className="text-xs text-stone-400 dark:text-stone-500">振り返り</p>
@@ -1366,7 +1380,67 @@ export default function HistoryPanel({
                         )}
                       </div>
                     )}
-                    {/* 会話：そのConversationから作られた通常Memory（summary・content・keywords。同じ文章は二重表示しない）。 */}
+                    {/* conversation（話す／過去の会話）：そのConversationから作られた通常Memory。振り返りと併記する。 */}
+                    {/* 入り口再編・単位1：振り返り未生成（reflectionPending）の再試行導線。 */}
+                    {selectedConversation.reflectionPending && !selectedConversationReflection && onRetryReflection && (
+                      <div className="flex flex-col items-start gap-1.5 pt-2">
+                        <p className="text-xs text-stone-500 dark:text-stone-400">
+                          {reflectionRetryFailedFor === selectedConversation.id
+                            ? "振り返りを作れませんでした。会話と記憶は保存されています。"
+                            : "この会話の振り返りは、まだ作られていません。"}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={retryingReflection}
+                          onClick={() => {
+                            const targetId = selectedConversation.id;
+                            setRetryingReflection(true);
+                            void onRetryReflection(targetId)
+                              .then(async (settled) => {
+                                if (settled) {
+                                  setReflectionRetryFailedFor(null);
+                                  // Codex P2：reflectionPendingだけを更新すると、生成された
+                                  // 振り返りのIDが選択中ConversationのmemoryObjectIdsに
+                                  // 無いため詳細に表示されない。保存後のConversation本体を
+                                  // 読み直して選択状態へ反映し、新しい振り返りも解決する
+                                  // （Vault反映前でも端末内保存から読める）。
+                                  const fresh = await getConversation(targetId).catch(() => undefined);
+                                  setSelectedConversation((prev) =>
+                                    prev && prev.id === targetId
+                                      ? (fresh ?? { ...prev, reflectionPending: undefined })
+                                      : prev
+                                  );
+                                  const reflection = fresh
+                                    ? (
+                                        await Promise.all(
+                                          fresh.memoryObjectIds.map((id) => getMemoryObject(id).catch(() => undefined))
+                                        )
+                                      ).find((memory) => memory?.metadata.source === "system-generated")
+                                    : undefined;
+                                  setPrimaryReflectionByConversationId((prev) => {
+                                    const next = new Map(prev);
+                                    if (reflection) next.set(targetId, reflection);
+                                    else next.delete(targetId);
+                                    return next;
+                                  });
+                                  setMemoriesByConversationId((prev) => {
+                                    const next = new Map(prev);
+                                    next.delete(targetId);
+                                    return next;
+                                  });
+                                } else {
+                                  setReflectionRetryFailedFor(targetId);
+                                }
+                              })
+                              .catch(() => setReflectionRetryFailedFor(targetId))
+                              .finally(() => setRetryingReflection(false));
+                          }}
+                          className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+                        >
+                          {retryingReflection ? "振り返っています…" : "振り返りを作る"}
+                        </button>
+                      </div>
+                    )}
                     {selectedConversationMemories && selectedConversationMemories.length > 0 && (
                       <div className="flex flex-col gap-3 pt-2">
                         <p className="text-xs text-stone-400 dark:text-stone-500">記憶</p>

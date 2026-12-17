@@ -24,7 +24,8 @@ import { rememberContextBuilderReport } from "@/lib/contextBuilderStore";
 import { isVaultStartupInProgress } from "@/lib/vaultStartupState";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Conversation, ConversationTurn, MemoryObject, MemoryType, Persona } from "@/lib/types";
-import type { ConversationEntryKind } from "@/lib/conversationEntryKind";
+import { conversationEntryTypeOf, type ConversationEntryKind } from "@/lib/conversationEntryKind";
+import { buildReflectionSource, existingReflectionOf, normalMemoriesOf, shouldGenerateReflection } from "@/lib/endReflection";
 import { endsWithInterruptedReply, isBlankAiReply, isSupersededTurn, newestInterruptedConversation, retryableTurns, turnsForAi } from "@/lib/aiReplyOutcome";
 import { diaryDateOf, diaryTimeLabelAt, isOpenRealtimeDiary, isRealtimeDiaryComplete, keepsEveryTurn, needsDiaryDayChange, previousDiaryDate, realtimeDiariesToFinish, resumableRealtimeDiary } from "@/lib/realtimeDiary";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
@@ -39,7 +40,7 @@ import { chatSendErrorStatus, parseChatErrorKind, CHAT_SEND_ERROR_TEXT, type Cha
 import { runAutoCapture, type AutoCaptureDeps } from "@/lib/autoCaptureRun";
 import { NoUserKeyError, isUsableUserKey } from "@/lib/apiKeyHeader";
 import { writeRealtimeDiaryText } from "@/lib/realtimeDiaryText";
-import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture } from "@/lib/conversationLocks";
+import { AUTO_CAPTURE_RUN_LOCK, REALTIME_DIARY_AUTO_RUN_LOCK, conversationLocksSupported, holdConversationOpen, ifConversationFree, ifLockFree, ifRealtimeDiaryFree, realtimeDiaryFinishLock, withConversationCapture, withConversationReflection } from "@/lib/conversationLocks";
 import { appendTurn, captureConversation, createConversation, persistCapture, persistCaptureAtomically, persistConversation } from "@/lib/capture";
 import { addProfileWillRecords, loadProfileWillRecordsStrict } from "@/lib/profileWillDevice";
 import {
@@ -264,7 +265,7 @@ type CaptureStatus = "idle" | "saving" | "saved" | "partial" | "error";
  * （会話中は毎ターンCaptureしていないため）。ボタン押下からここまで画面上に一切表示が
  * 無かったため追加した（UI改善のみ）。
  */
-type ReflectionStatus = "idle" | "capturing" | "generating" | "done" | "error" | "unavailable";
+type ReflectionStatus = "idle" | "capturing" | "generating" | "done" | "error" | "unavailable" | "pending" | "other-ai";
 export type RestoreStatus = "idle" | "restoring" | "done";
 /**
  * 「Markdownをエクスポート」「この端末のデータを削除」（iPhone/iPad＝OPFSが対象）の
@@ -496,11 +497,13 @@ const PERSONAS: {
     openingMessage: "最近、何について知りたいですか？",
   },
   {
+    // 入り口再編・単位1（2026-12-15）：「話す」入口。相談・探究だけでなく日常の
+    // 出来事や何気ない話も自然に始められる文言にする（オーナー指定）。
     value: "analyst",
-    label: "相談・創造",
+    label: "話す",
     hint: "整理する",
-    placeholder: "今、一緒に考えたいことは？",
-    openingMessage: "今、何について一緒に考えてみたいですか？",
+    placeholder: "自由に話してください",
+    openingMessage: "今日は、どんなことを話そうか？",
   },
 ];
 
@@ -4927,154 +4930,17 @@ export default function ChatScreen() {
   }
 
   /**
-   * 「本日はここまで」。UI_UX.md「Users never press Save」の"Save"ではない
-   * （保存は既にCaptureが自動で行っている）。あくまで任意の締めくくりの操作。
-   * 既存のCaptureは呼ばない。既存のmemoryObjectを材料に、別のinsight MemoryObjectを1つ作る。
+   * 入り口再編・単位1（2026-12-15）：終了操作の統一。終了ボタンは「会話を終える」
+   * 1つで、振り返り（Reflection）の生成有無をユーザーに選択させない。
    *
-   * 順序について（handleEndConversationとの違い）：handleEndConversationとは異なり、
-   * ここではendedAtをCaptureより先に確定させない。conversation.endedAtは、
-   * Reflection生成（/api/reflect）・insight Memoryの保存まで全て成功した最後の時点
-   * （下記）でのみセットする。理由：Reflectionが失敗した場合（reflectionStatus==="error"）
-   * でも会話を「未終了」のまま残し、ユーザーが同じ会話に対してもう一度「本日はここまで」を
-   * 押して再試行できるようにするため。もしendedAtを先に確定させてしまうと、Reflection失敗時に
-   * 「終了したのに振り返りが無い」という中途半端な状態になり、再試行の手段も無くなる。
-   * Conversation本文自体（会話のターン）はendedAtの有無に関わらずAI返信のたびに既に
-   * persistConversationで保存済みのため、この順序でもConversation本文が失われることはない。
-   */
-  async function handleEndSession() {
-    // Vault境界の安全性：切替処理中は新規のReflection開始をさせない。
-    if (openConversationUpdatingRef.current || isVaultSwitchingRef.current || crossTabStale) return;
-    const endTask = beginMemoryTask();
-    try {
-      // UI改善：ボタン押下の直後、Boundary Captureの解決を待つ前から状態を表示する。
-      setReflectionStatus("capturing");
-      // Conversation Boundary（このConversationの唯一のCapture機会）をここで実行する。
-      // 会話中は毎ターンCaptureしていないため、ここで初めて/api/captureが呼ばれる
-      // （runConversationBoundaryが内部でMemory保存・Connectまで完了させる）。
-      // awaitVaultSync=false：ユーザー操作の完了をIndexedDB保存で確定させ、Vaultへの
-      // 反映は待たない（Beta修正。詳細はcapture.tsのpersistCapture/persistConversation参照）。
-      const latestMemoryObjects = await runConversationBoundary(latestConversationRef.current, "interactive", false);
-
-      if (latestMemoryObjects.length === 0) {
-        // Captureがまだ一度も成功していない（進行中 or 失敗）。
-        // 無反応にはせず、ユーザーに次にどうすればよいか分かる状態にする。
-        setReflectionStatus("unavailable");
-        return;
-      }
-
-      // Reflection冪等性ガード（STEP 2-B、最小実装）：データ層にidempotency guardが
-      // 無いため、このConversationに既にReflection（insight MemoryObject）が存在する場合は
-      // 新しいLLM callも新しい保存も行わず、既存のReflectionをそのまま表示するだけにする
-      // （勝手な上書き・再生成はしない）。conversationIdを基準にした既存データモデルへの
-      // 最小限の確認のみで、新しい保存基盤・schemaは追加しない。
-      const existingReflection = (await withVaultWorldRead(() => getAllMemoryObjects())).find(
-        (memoryObject) => isReflectionSummary(memoryObject) && memoryObject.conversationId === conversation.id
-      );
-      if (existingReflection) {
-        setReflectionText(existingReflection.content);
-        setSessionCapturedMemories(latestMemoryObjects);
-        setReflectionStatus("done");
-        return;
-      }
-
-      setReflectionStatus("generating");
-      try {
-        // 振り返り（/api/reflect）はMemoryObjectを1件受け取る既存の設計のため、
-        // 今回のConversationから生まれた複数Memoryを1つにまとめた材料として渡す
-        // （reflection.ts / /api/reflect側は変更しない）。
-        const reflectionSource: MemoryObject = {
-          ...latestMemoryObjects[0],
-          summary: latestMemoryObjects.map((memory) => memory.summary).join(" / "),
-          content: latestMemoryObjects.map((memory) => memory.content).join("\n\n"),
-          keywords: [...new Set(latestMemoryObjects.flatMap((memory) => memory.keywords))],
-        };
-
-        // STEP 2-B：title専用の追加LLM callは行わない。同じgenerateSessionReflection
-        // call（/api/reflectの1回のgenerateStructured call）がtitle/reflectionを同時に返す。
-        const { title, reflection: text, aiProvider } = await generateSessionReflection(persona, reflectionSource);
-        const insightMemory = createInsightMemoryObject(conversation, reflectionSource, text, aiProvider);
-        const endedConversation: Conversation = {
-          ...latestConversationRef.current,
-          title,
-          endedAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          memoryObjectIds: [...latestConversationRef.current.memoryObjectIds, insightMemory.id],
-        };
-
-        // 既存のwriteConversationMarkdown / writeMemoryObjectMarkdown / putConversation / putMemoryObjectを
-        // そのまま再利用する（persistCaptureは会話1件+MemoryObject複数件を書き出す処理として、
-        // Capture専用ではなくそのまま使い回せる）。
-        // awaitVaultSync=false：ユーザー操作の完了をIndexedDB保存で確定させ、Vaultへの
-        // 反映は待たない（reflectionFailedIdsはIndexedDB保存の成否のみを表すため、
-        // この変更でも判定の意味は変わらない）。
-        const { failedMemoryIds: reflectionFailedIds, backgroundSyncPromise: reflectionBackgroundSyncPromise } =
-          await trackConversationWrite(persistCapture(vaultHandle, endedConversation, [insightMemory], "interactive", false));
-        // H4 Codexレビュー指摘High-2対応：この関数自体が既にbeginMemoryTask()で追跡中の
-        // 親taskであるため、ここで子として登録すればdrainPendingMemoryTasksが確実に待てる。
-        if (reflectionBackgroundSyncPromise) trackMemoryTask(reflectionBackgroundSyncPromise);
-        if (reflectionFailedIds.length > 0) {
-          // insight MemoryのIndexedDB保存自体が失敗した場合は、Reflectionを「完了」として
-          // 表示しない（黙って失われた記憶を「保存できた」と伝えないため）。
-          console.error("Reflection insight memory failed to persist", reflectionFailedIds);
-          setReflectionStatus("error");
-          return;
-        }
-
-        setConversation(endedConversation);
-        latestConversationRef.current = endedConversation;
-        setReflectionText(text);
-        // UI改善：「今日、こんなことを覚えました」用。今回のCaptureで生成・更新された
-        // Memory（latestMemoryObjects、insight Memory自体は含まない）をそのまま保持する。
-        setSessionCapturedMemories(latestMemoryObjects);
-        setReflectionStatus("done");
-
-        // Connect（ROADMAP.md Phase 2）。latestMemoryObjects分は既にrunConversationBoundary内で
-        // Connect済みのため、ここではこのReflection自体（insightMemory）だけを追加でConnectする。
-        // Reflection表示をブロックしないよう非同期で走らせる（connectConversationBoundaryを
-        // そのまま再利用。失敗してもReflection自体は成功しているためreflectionStatusには
-        // 影響させない。未Connectのまま残っても次回起動時のキャッチアップで再試行される）。
-        connectConversationBoundary(Promise.resolve([insightMemory]));
-        // Memory Synthesis S1（試験・既定OFF）：必要なテーマだけ裏で生成（1日1回まで。待たない・失敗しても何も変えない）
-        runSynthesisAfterSession();
-      } catch (error) {
-        if (handleStaleVaultTabError(error)) {
-          setReflectionStatus("error");
-          return;
-        }
-        console.error("Failed to generate session reflection", error);
-        setReflectionStatus("error");
-      }
-    } finally {
-      endTask();
-    }
-  }
-
-  /**
-   * 「この会話を終える」。「今日はここまで」（handleEndSession、日記＝persona==="companion"
-   * 専用、AIに1日の振り返り文＝insight MemoryObjectを新しく生成させる重い処理）とは別の、
-   * 「会話」（companion以外のpersona）向けの軽量な区切り操作。
-   *
-   * これは「保存」ボタンではない。Conversation本文はAI返信のたびに既に
-   * persistConversationで保存され続けている。ここで新たに行うのは次の2つだけ：
-   *   1. conversation.endedAtをセットして、このConversationに区切りをつける
-   *      （handleSend()の「endedAtが立っている会話には追記せず新規作成する」分岐が
-   *      既に存在するため、これだけで「次に話しかけたら新しい会話になる」が成立する。
-   *      新しいstate・新しい判定ロジックは増やさない）。
-   *   2. Conversation Boundaryとして、まだCaptureされていなければここでCaptureする
-   *      （runConversationBoundary。会話中は毎ターンCaptureしていないため、多くの場合
-   *      ここが唯一のCapture機会になる）。
-   * 新しいMemoryObjectは作らない（handleEndSessionのinsight生成とは異なる）。
-   *
-   * 順序について（Conversation保存とCapture/Memory生成の責務分離）：endedAt付き
-   * Conversationの保存を、Captureより先に行う。これにより、直後のCapture
-   * （AI呼び出し）が失敗したりブラウザが閉じられたりしても、会話が「終了した」
-   * 状態のままConversation本文自体は確実に保存されている状態を作る。ただし、
-   * 画面上でボタンが消える（conversation state更新）タイミングはCapture完了後まで
-   * 据え置く（UI改善。処理中にボタンだけ消えて結果が出るまで空白になる問題への対策）。
-   *
-   * 会話境界からの離脱という点でhandleSwitchPersona/handleGoToTop/handleSend内の
-   * 終了済み会話からの新規開始と同じ性質を持つため、同様にrunConversationBoundary()
-   * を呼ぶ（Capture・Connect自体の実装には一切触れない）。
+   * 順序：endedAt と reflectionPending を先に保存 → Capture → 条件
+   * （lib/endReflection.ts。旧日記入口、または Capture 結果に "diary" type を
+   * 含む場合）を満たせば振り返りを自動生成 → 結果カード。
+   * 振り返り生成の失敗は終了・本文保存・Capture済みMemoryに影響しない。
+   * 未完了の間は reflectionPending が立ったまま残り、結果カード／履歴詳細から
+   * 再試行できる（handleRetryReflection）。現行 handleEndSession の欠陥
+   * （振り返り失敗後に再試行できず、未終了のまま追記できて追記分が二度と
+   * Capture されない）は、endedAt を振り返り成功に紐付けないことで解消する。
    */
   async function handleEndConversation() {
     // Vault境界の安全性：切替処理中は新規の会話終了（Capture）開始をさせない。
@@ -5082,63 +4948,241 @@ export default function ChatScreen() {
     const endTask = beginMemoryTask();
     setEndingConversation(true);
     try {
+      const now = new Date().toISOString();
       const endedConversation: Conversation = {
         ...latestConversationRef.current,
-        endedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        endedAt: latestConversationRef.current.endedAt ?? now,
+        reflectionPending: true,
+        updatedAt: now,
       };
-
-      // Conversation本文（endedAt付き）をCaptureより先に保存する。これにより、
-      // 直後のCapture（AI呼び出し）が失敗したりブラウザが閉じられたりしても、
-      // 会話は「終了した」状態のままConversation本文自体は確実に保存されている
-      // （Capture＝Memory生成の成否とは独立した保存。今回のConversation保存/Capture
-      // 責務分離の目的そのもの）。
-      // awaitVaultSync=false：ここでの「保存完了」はIndexedDBへの保存成功のみで確定させ、
-      // Vaultへの反映は待たない（Beta修正。ユーザー操作をVault I/Oの遅さから切り離す）。
-      const { backgroundSyncPromise: endedConversationBackgroundSyncPromise } = await trackConversationWrite(persistConversation(
+      // Conversation本文（endedAt付き）をCaptureより先に保存する。直後のCaptureや
+      // 振り返り生成が失敗したりブラウザが閉じられたりしても、会話は「終了した」
+      // 状態のまま本文が確実に保存されている（awaitVaultSync=false：IndexedDBへの
+      // 保存成功で確定させ、Vaultへの反映は待たない）。
+      const { backgroundSyncPromise } = await trackConversationWrite(persistConversation(
         vaultHandle,
         endedConversation,
         "interactive",
         false
       ));
-      // H4 Codexレビュー指摘High-2対応：この関数自体が既にbeginMemoryTask()で追跡中の
-      // 親taskであるため、ここで子として登録すればdrainPendingMemoryTasksが確実に待てる。
-      if (endedConversationBackgroundSyncPromise) trackMemoryTask(endedConversationBackgroundSyncPromise);
-      // refだけ先に更新する（React stateはまだここでは更新しない）。
-      // runConversationBoundaryはこのrefをCapture対象・成功時のマージ元として読むため、
-      // 先にendedAt付きにしておく必要がある（そうしないと、Capture成功時に
-      // runConversationBoundaryが書き戻すConversationからendedAtが消えてしまう）。
-      latestConversationRef.current = endedConversation;
+      if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
+      // refだけ先に更新する（runConversationBoundaryがCapture対象・成功時の
+      // マージ元として読むため。endedAtが書き戻しで消えないようにする）。
+      // ただし保存待ちの間にホームへ戻る・次の会話を始める等で画面の会話が
+      // 切り替わっていたら、終了対象で上書きしない（Codex P1：振り返りの
+      // 対象は終了した会話のIDに固定する）。
+      if (latestConversationRef.current.id === endedConversation.id) {
+        latestConversationRef.current = endedConversation;
+      }
 
-      // Conversation Boundary。runConversationBoundaryが内部でCapture・Memory保存・
-      // Connectまで完了させる（未Captureの場合のみ実行、既にCapture済みなら何もしない）。
-      // awaitVaultSync=false：同様にIndexedDB保存の成功だけを待ち、Vaultへの反映は待たない。
-      const latestMemoryObjects = await runConversationBoundary(endedConversation, "interactive", false);
+      const capturedMemories = await runConversationBoundary(endedConversation, "interactive", false);
+      const outcome = boundaryOutcomeRef.current;
+      const memories = await endMemoriesOf(endedConversation.id, capturedMemories);
 
-      // UI改善：conversation stateへの反映（＝ボタンをJSXから消す条件）を、ここまで
-      // 遅らせる。以前はendedAtの反映がCapture開始前に起きていたため、「ボタンが
-      // 消えてから結果カードが出るまで」に何も表示されない空白区間が生じていた
-      // （処理中なのか押せたのかエラーなのか分からない、という指摘）。
-      // latestConversationRef.currentをそのまま読むことで、runConversationBoundaryが
-      // Capture成功時に書き戻したstatus/memoryObjectIds等も含めて反映する。
-      setConversation(latestConversationRef.current);
-
-      setEndedCaptureOutcome(boundaryOutcomeRef.current);
-      setEndedConversationMemories(latestMemoryObjects);
-      // HistoryPanel「今日」即時マージ対応（handleEndSessionと同じ思想）：Vault/History
-      // Indexへの反映（上のrunConversationBoundaryはawaitVaultSync=falseで、Vault反映は
-      // 待っていない）を待たずに、既にIndexedDBへは保存済みのこのセッションのMemoryを
-      // HistoryPanelがすぐ表示できるようにする。以前はここで反映されず、handleEndSession
-      // （日記）専用の経路になっていたため、「この会話を終える」直後にHistoryPanelを開くと
-      // 通常会話由来のMemoryだけがまだ見えない、という非対称があった。
-      setSessionCapturedMemories(latestMemoryObjects);
-      // Memory Synthesis S1（試験・既定OFF）：必要なテーマだけ裏で生成（1日1回まで。待たない・失敗しても何も変えない）
+      // 振り返りの対象は、画面上の会話（latestConversationRef）ではなく、
+      // 終了対象のIDで保存済みのConversationに固定する。Capture待機中に
+      // ホームへ戻ったり次の発言で新しい会話を始めたりしても、旧会話の
+      // Memoryを材料に別会話へ振り返りを関連付けない。画面への反映も
+      // 対象IDが一致する場合だけにする。
+      const target =
+        (await withVaultWorldRead(() => getConversation(endedConversation.id)).catch(() => undefined)) ??
+        endedConversation;
+      const onScreen = latestConversationRef.current.id === endedConversation.id;
+      if (onScreen) {
+        // ボタンが消えるタイミング（conversation state反映）はCapture完了後まで
+        // 据え置く（処理中に空白区間を作らない既存のUI改善を維持）。
+        setConversation(latestConversationRef.current);
+        setEndedCaptureOutcome(outcome);
+        setEndedConversationMemories(memories);
+        // HistoryPanel「今日」即時マージ用（Vault反映を待たずに表示できるように）。
+        setSessionCapturedMemories(memories);
+      }
+      await settleReflectionAfterEnd(target, memories, outcome, onScreen);
+      // Memory Synthesis S1（試験・既定OFF）：必要なテーマだけ裏で生成（待たない）
       runSynthesisAfterSession();
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
       console.error("Failed to end conversation", error);
     } finally {
       setEndingConversation(false);
+      endTask();
+    }
+  }
+
+  /** 終了カード・振り返り材料に使う、この会話由来の通常Memory（Capture済み会話では保存済み分を読み直す）。 */
+  async function endMemoriesOf(conversationId: string, capturedMemories: MemoryObject[]): Promise<MemoryObject[]> {
+    if (capturedMemories.length > 0) return normalMemoriesOf(capturedMemories);
+    const all = await withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]);
+    return normalMemoriesOf(all.filter((memory) => memory.conversationId === conversationId));
+  }
+
+  /** reflectionPending を下ろして保存する（画面上の会話なら表示状態にも反映する）。 */
+  async function clearReflectionPending(target: Conversation) {
+    if (!target.reflectionPending) return;
+    const cleared: Conversation = { ...target, reflectionPending: undefined, updatedAt: new Date().toISOString() };
+    const { backgroundSyncPromise } = await trackConversationWrite(persistConversation(vaultHandle, cleared, "interactive", false));
+    if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
+    if (latestConversationRef.current.id === cleared.id) {
+      latestConversationRef.current = {
+        ...latestConversationRef.current,
+        reflectionPending: undefined,
+        title: cleared.title ?? latestConversationRef.current.title,
+        memoryObjectIds: cleared.memoryObjectIds,
+      };
+      setConversation(latestConversationRef.current);
+    }
+  }
+
+  /**
+   * 終了後の振り返りの要否判定と生成。生成成功・生成不要・既存振り返り確認で
+   * reflectionPending を下ろし、Capture未完了・生成失敗では立てたまま残す
+   * （再試行可能）。戻り値は "done"（振り返りあり）/ "not-needed" / "pending"。
+   *
+   * 同じ会話に対する生成は会話ID単位で排他する（Codex P2）：生成中は
+   * reflectionPending が立ったまま履歴詳細に再試行導線が見えるため、排他が
+   * 無いと終了時の生成と再試行が二重生成・二重保存になり、古い
+   * memoryObjectIds の書き戻しで一方の振り返りIDが関連付けから落ちる。
+   * 後から来た側はロック取得後に保存済みConversationを読み直して判定する
+   * （先行処理が保存済みなら既存振り返りとして "done" になり、再生成しない。
+   * 古い target のまま clearReflectionPending 等で書き戻すこともない）。
+   */
+  async function settleReflectionAfterEnd(
+    target: Conversation,
+    normalMemories: MemoryObject[],
+    outcome: BoundaryCaptureOutcome,
+    showOnScreen: boolean
+  ): Promise<"done" | "not-needed" | "pending"> {
+    return withConversationReflection(target.id, async () => {
+      const fresh = await withVaultWorldRead(() => getConversation(target.id)).catch(() => undefined);
+      return settleReflectionAfterEndLocked(fresh ?? target, normalMemories, outcome, showOnScreen);
+    });
+  }
+
+  async function settleReflectionAfterEndLocked(
+    target: Conversation,
+    normalMemories: MemoryObject[],
+    outcome: BoundaryCaptureOutcome,
+    showOnScreen: boolean
+  ): Promise<"done" | "not-needed" | "pending"> {
+    // 画面への反映は、対象会話が今も画面上にある場合だけ（生成待ちの間に
+    // ホームへ戻る・次の会話を始めた場合に、別会話の画面へ振り返りを出さない）。
+    const onScreen = () => showOnScreen && latestConversationRef.current.id === target.id;
+    const all = await withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]);
+    const own = all.filter((memory) => memory.conversationId === target.id);
+    const existing = existingReflectionOf(own);
+    if (existing) {
+      await clearReflectionPending(target);
+      if (onScreen()) {
+        setReflectionText(existing.content);
+        setReflectionStatus("done");
+      }
+      return "done";
+    }
+    // ロック待ちの間に先行処理（終了時の生成／別タブの再試行）が要否判定を
+    // 終えて reflectionPending を下ろしていたら、ここで改めて生成しない
+    // （過去会話への遡及生成をしない方針と同じく、未完了の印がある会話だけが対象）。
+    if (!target.reflectionPending) {
+      if (onScreen()) setReflectionStatus("idle");
+      return "not-needed";
+    }
+    // Captureが完了していない間は要否を判定できない。未完了として残し、
+    // 再試行時にCaptureからやり直す（自動処理でCaptureだけ進んだ場合も、
+    // 履歴詳細の再試行で判定・生成に到達できる）。
+    if (outcome === "failed" || outcome === "all-dropped" || outcome === "persist-failed" || outcome === "vault-edited" || outcome === "other-ai") {
+      if (onScreen()) setReflectionStatus("pending");
+      return "pending";
+    }
+    const material = normalMemories.length > 0 ? normalMemories : normalMemoriesOf(own);
+    if (!shouldGenerateReflection(conversationEntryTypeOf(target), material)) {
+      await clearReflectionPending(target);
+      if (onScreen()) setReflectionStatus("idle");
+      return "not-needed";
+    }
+    // 振り返りもMemory本文をAIへ送るため、Captureと同じ送信許可を呼び出し直前に
+    // 確認する（Codex P1：Capture成功後に振り返りだけ失敗した会話は、再試行時に
+    // runConversationBoundaryのmaySendConversationToを通らないため、AIを切り替えた
+    // 後だと別AIへ無許可で送信してしまう）。許可が無ければ生成せず、
+    // reflectionPendingを立てたまま残す（既存の終了操作の制約と同じ扱い。
+    // 許可するか、話したAIに戻せば再試行できる）。
+    const provider = await loadChatProvider();
+    if (!maySendConversationTo(target, provider, parseAutoCaptureSettings((await loadAutoCaptureRaw()).settings))) {
+      if (onScreen()) setReflectionStatus("other-ai");
+      return "pending";
+    }
+    if (onScreen()) setReflectionStatus("generating");
+    try {
+      const source = buildReflectionSource(material);
+      // 文体は従来の日記相当（温かさ）を維持する。persona引数は /api/reflect の
+      // 文体1行だけに効き、事実・感情を補完しない制約はプロンプト側で維持される。
+      const { title, reflection: text, aiProvider } = await generateSessionReflection("companion", source);
+      const insightMemory = createInsightMemoryObject(target, source, text, aiProvider);
+      const withInsight: Conversation = {
+        ...target,
+        title,
+        updatedAt: new Date().toISOString(),
+        memoryObjectIds: [...new Set([...target.memoryObjectIds, insightMemory.id])],
+      };
+      // reflectionPending は立てたまま保存し、insight の保存成功後に下ろす
+      // （保存失敗時に再試行の導線を失わないため）。
+      const { failedMemoryIds, backgroundSyncPromise } = await trackConversationWrite(
+        persistCapture(vaultHandle, withInsight, [insightMemory], "interactive", false)
+      );
+      if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
+      if (failedMemoryIds.length > 0) throw new Error("reflection insight memory failed to persist");
+      await clearReflectionPending(withInsight);
+      if (onScreen()) {
+        setReflectionText(text);
+        setReflectionStatus("done");
+      }
+      // insight自体だけを追加でConnectする（表示をブロックしない）。
+      connectConversationBoundary(Promise.resolve([insightMemory]));
+      return "done";
+    } catch (error) {
+      if (!handleStaleVaultTabError(error)) console.error("Failed to generate session reflection", error);
+      if (onScreen()) setReflectionStatus("error");
+      return "pending";
+    }
+  }
+
+  /**
+   * 振り返りの再試行（結果カード／履歴詳細から）。Captureが未完了ならそこから
+   * やり直し、要否判定・生成まで進める。過去会話への遡及生成はしない：
+   * reflectionPending が立っている会話（終了時に判定・生成が未完了だったもの）
+   * だけが対象で、呼び出し側はその場合にだけ導線を出す。
+   */
+  async function handleRetryReflection(targetId?: string): Promise<boolean> {
+    if (openConversationUpdatingRef.current || isVaultSwitchingRef.current || crossTabStale) return false;
+    const endTask = beginMemoryTask();
+    // 対象は開始時点で固定する（結果カード経由でも、待ち時間中に画面の会話が
+    // 切り替わったら別会話を対象にしない・画面へ反映しない）。
+    const pinnedId = targetId ?? latestConversationRef.current.id;
+    const showOnScreen = pinnedId === latestConversationRef.current.id;
+    const onScreen = () => showOnScreen && latestConversationRef.current.id === pinnedId;
+    if (showOnScreen) setEndingConversation(true);
+    try {
+      const stored = await withVaultWorldRead(() => getConversation(pinnedId));
+      if (!stored || !stored.reflectionPending) return false;
+      let capturedMemories: MemoryObject[] = [];
+      let outcome: BoundaryCaptureOutcome = "empty";
+      if (stored.status !== "captured") {
+        capturedMemories = await runConversationBoundary(stored, "interactive", false);
+        outcome = boundaryOutcomeRef.current;
+      }
+      const memories = await endMemoriesOf(stored.id, capturedMemories);
+      if (onScreen()) {
+        setEndedCaptureOutcome(outcome);
+        setEndedConversationMemories(memories);
+        setSessionCapturedMemories(memories);
+      }
+      const latest = (await withVaultWorldRead(() => getConversation(stored.id))) ?? stored;
+      const result = await settleReflectionAfterEnd(latest, memories, outcome, showOnScreen);
+      return result !== "pending";
+    } catch (error) {
+      if (!handleStaleVaultTabError(error)) console.error("Failed to retry reflection", error);
+      if (onScreen()) setReflectionStatus("error");
+      return false;
+    } finally {
+      if (showOnScreen) setEndingConversation(false);
       endTask();
     }
   }
@@ -5235,7 +5279,11 @@ export default function ChatScreen() {
     setSendStatus("idle");
     startWaiting();
 
-    // 「本日はここまで」で終了済みのConversationへは追記しない。
+    // 終了済み（endedAt）のConversationへは追記しない。Capture済み
+    // （status="captured"）の未終了Conversationも同様：追記しても再Captureされず
+    // 記憶化されないため、新しいConversationとして続ける（入り口再編・単位1。
+    // 旧「本日はここまで」後の追記がCaptureされない欠陥の解消。リアルタイム
+    // 日記と返答リトライは対象外）。
     // ページ再読み込みを挟まず、ここで新しいConversationを開始する
     // （Conversationは会話の文脈の単位であり、話題ごとのMemory分割とは別の話）。
     // conversation（closure変数）ではなくlatestConversationRefを読む。
@@ -5256,7 +5304,10 @@ export default function ChatScreen() {
       const date = diaryDateOf(new Date());
       if (baseConversation.realtimeDiary.date !== date) baseConversation = { ...baseConversation, realtimeDiary: { date } };
     }
-    if (baseConversation.endedAt) {
+    if (
+      baseConversation.endedAt ||
+      (baseConversation.status === "captured" && !baseConversation.realtimeDiary && !retryTurns)
+    ) {
       void trackMemoryTask(runConversationBoundary(baseConversation));
 
       // 終えたリアルタイム日記の画面で話し続けたら、新しいリアルタイム日記（その時点の対象日）として始める
@@ -6291,57 +6342,17 @@ export default function ChatScreen() {
                 </div>
               </div>
             )}
-            <p className="text-xl text-stone-500 dark:text-stone-400">今日は、どう話そう？</p>
+            <p className="text-xl text-stone-500 dark:text-stone-400">今日は、どうする？</p>
             {/*
-              「日記」＋「会話」の2本立て（今回のUX変更）。以前はここにPERSONASの
-              3ボタン（日記／探究／相談・創造）が並んでいたが、「探求」「相談・創造」を
-              ユーザー向けの別モードとして表示するのをやめ、1つの「会話」ボタンへ
-              まとめる。「日記」はこれまでどおりpersona="companion"のまま独立して残す。
-              「会話」はpersona="analyst"（既存の「相談・創造」の体験）を使う
-              （※coach/analystのどちらを割り当てても内部ロジック上は等価。ユーザーの
-              例示（相談・アイデア・整理）に近いanalystを選んだ）。
-              persona自体の型・/api/chat・/api/reflectのペルソナ別プロンプト分岐・
-              Retrievalの分岐・coach自体のロジックは一切削除・変更していない
-              （表示上の入口を2つにまとめただけ。内部ロジックは現状維持）。
-              「過去からの問いかけ」経由（handleTopPromptSend）自体は、この変更の対象外
-              として従来どおり残している（会話境界を大きく作り直さないため）。その会話中の
-              継続選択（下記、promptedMemoryId起点の入口）も、この2本立てと同じ
-              persona mapping（日記／会話）へ後日揃えた。
-
-              Entry Type / Persona分離（2026-10-01）：ここがConversation Entry Typeの
-              唯一の確定地点であり、button自身が「日記=diary」「会話=conversation」を
-              文字どおり知っている。以前はここでpersona stateを更新するだけで、
-              mount時に作られたplaceholder Conversation（persona="companion"のまま）を
-              そのまま使い続けていたため、「会話」を押して最初の1通を送った場合でも、
-              保存されるConversation.personaが"companion"のまま（＝AI応答はanalystとして
-              振る舞うのに、保存record・History表示だけ日記のまま）になるバグがあった
-              （handleSendの「baseConversation.endedAtが無ければ新規作成しない」分岐が、
-              このplaceholderを「既に使用中のConversation」として扱っていたため）。
-              ここで明示的に新しいConversationを作り直す（persona・entryTypeを確定時点の
-              値で直接渡す。setPersona後のstateから逆算しない）ことで、この根本原因を
-              解消する。
+              入り口再編・単位1（2026-12-15）：「日記」＋「会話」を「話す」1つに統合。
+              「話す」はpersona="analyst"、entryType="conversation"（従来の「会話」）。
+              リアルタイム日記は現状維持。「書き留める」は単位2以降で追加する。
+              過去データのpersona・entryType・履歴ラベルは変更しない。
+              Entry Type / Persona分離（2026-10-01）のとおり、ここで新しい
+              Conversationを作り直し、persona・entryTypeを確定時点の値で直接渡す
+              （placeholder Conversationを使い続ける旧バグの再発防止）。
             */}
             <div className="flex flex-wrap justify-center gap-3">
-              <button
-                onClick={() => {
-                  const fresh = createConversation("companion", "diary");
-                  setConversation(fresh);
-                  latestConversationRef.current = fresh;
-                  setPersona("companion");
-                  setEntryType("diary");
-                  setEntryConfirmed(true);
-                }}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
-              >
-                日記
-              </button>
-              <button
-                onClick={() => void handleOpenRealtimeDiary()}
-                disabled={isVaultSwitching || crossTabStale}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
-              >
-                {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
-              </button>
               <button
                 onClick={() => {
                   const fresh = createConversation("analyst", "conversation");
@@ -6353,7 +6364,14 @@ export default function ChatScreen() {
                 }}
                 className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
               >
-                会話
+                話す
+              </button>
+              <button
+                onClick={() => void handleOpenRealtimeDiary()}
+                disabled={isVaultSwitching || crossTabStale}
+                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+              >
+                {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
               </button>
               {/* 入り口再編・単位2「書き留める」。単位1（話す統合）との統合後は
                   「書き留める／話す／リアルタイム日記」の3入口になる。ここでは既存入口に加える形。 */}
@@ -6406,14 +6424,10 @@ export default function ChatScreen() {
         )}
 
         {/*
-          終了アクションはpersonaで出し分ける（今回のUX変更）。
-          - persona==="companion"（＝日記）：これまでどおり「本日はここまで」
-            （handleEndSession。AIが1日の振り返り＝insight MemoryObjectを新しく生成する）。
-          - persona!=="companion"（＝それ以外、UI上はすべて「会話」として扱う）：
-            新しい「この会話を終える」（handleEndConversation。振り返り生成はせず、
-            conversation.endedAtで区切りをつけ、今回のMemoryを確認できるようにするだけ）。
-          会話中に常時表示していた「記憶しました」カードは撤去した（Capture自体・
-          IndexedDB/Vaultへの保存は変更なくバックグラウンドで継続する。表示だけをやめた）。
+          入り口再編・単位1（2026-12-15）：終了アクションは「会話を終える」1つに統一。
+          振り返りの生成有無は終了時に選択させず、Capture結果による条件で自動判定する
+          （handleEndConversation / lib/endReflection.ts）。リアルタイム日記の終了は
+          従来どおり別扱い（下記）。
         */}
         {/* リアルタイム日記：ホームへ戻ると一時保存になる（会話は発言ごとに保存済み）。応答を待つ間は押せない（届いた返答も同じ会話に残すため） */}
         {conversation.realtimeDiary && !conversation.endedAt && conversation.turns.length > 0 && diaryFinish.kind !== "working" && (
@@ -6476,45 +6490,7 @@ export default function ChatScreen() {
           </div>
         )}
 
-        {persona === "companion" &&
-          !conversation.realtimeDiary &&
-          conversation.turns[conversation.turns.length - 1]?.role === "ai" &&
-          !conversation.endedAt && (
-          <div className="flex flex-col items-center gap-2 pt-4 text-center">
-            <button
-              onClick={() => void handleEndSession()}
-              disabled={reflectionStatus === "capturing" || reflectionStatus === "generating" || isVaultSwitching || crossTabStale}
-              className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
-            >
-              本日はここまで
-            </button>
-            {/*
-              UI改善（速度改善ではない）：以前はreflectionStatus==="generating"の区間
-              （＝runConversationBoundaryの解決後、/api/reflect呼び出し中）だけにテキストを
-              出していたため、ボタン押下からcapture待ちが終わるまでの数秒間、画面が完全に
-              無反応に見えていた。"capturing"を追加し、ボタン押下の直後から何かしらの文言を
-              出し続けるようにした。文言は段階で変える：capture待ち中は
-              「記憶を確認しています…」（実際に振り返りをまだ生成していないため）、
-              /api/reflect呼び出し中だけ「今日を振り返っています…」のまま。
-            */}
-            {reflectionStatus === "capturing" && (
-              <p className="text-xs text-stone-400 dark:text-stone-500">記憶を確認しています…</p>
-            )}
-            {reflectionStatus === "generating" && (
-              <p className="text-xs text-stone-400 dark:text-stone-500">今日を振り返っています…</p>
-            )}
-            {reflectionStatus === "error" && (
-              <p className="text-xs text-red-600 dark:text-red-400">振り返りの生成に失敗しました。</p>
-            )}
-            {reflectionStatus === "unavailable" && (
-              <p className="text-xs text-stone-400 dark:text-stone-500">
-                まだ記憶として保存できていないようです。少し待ってからもう一度お試しください。
-              </p>
-            )}
-          </div>
-        )}
-
-        {persona !== "companion" &&
+        {!conversation.realtimeDiary &&
           conversation.turns[conversation.turns.length - 1]?.role === "ai" &&
           !conversation.endedAt && (
           <div className="flex flex-col items-center gap-2 pt-4 text-center">
@@ -6523,73 +6499,36 @@ export default function ChatScreen() {
               disabled={endingConversation || isVaultSwitching || crossTabStale}
               className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
             >
-              この会話を終える
+              会話を終える
             </button>
-            {/*
-              UI改善（速度改善ではない）：以前はendingConversation中でもボタン自体は
-              disabledになるだけでテキストが無く、その後endedAtが確定した瞬間にボタンが
-              DOMから消え、結果カードが出るまでの間「何も無い」空白区間があった
-              （処理中／押せた／エラーか分からない、という指摘）。ボタンが消えるタイミングを
-              persistCapture成功後まで遅らせた上で、処理中はこのテキストを表示する。
-            */}
             {endingConversation && (
               <p className="text-xs text-stone-400 dark:text-stone-500">終えています…</p>
             )}
           </div>
         )}
 
-        {reflectionStatus === "done" && (
-          <div className="rounded-2xl border border-stone-300/60 bg-stone-100/60 px-5 py-4 dark:border-stone-700/60 dark:bg-stone-900/40">
-            <p className="mb-2 text-xs text-stone-400 dark:text-stone-500">今日の振り返り</p>
-            <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
-              {reflectionText}
-            </p>
-            {/*
-              UI改善：「保存した」ではなく「理解して覚えた」と感じられるよう、今回
-              Captureで生成・更新されたMemoryをsummary＋types（既存のMEMORY_TYPE_LABEL、
-              HistoryPanel.tsxと同じ表記）だけの静かな形で添える。content・keywords・
-              confidence・links等は表示しない（新しいAPI呼び出し・DB読み込みも無し。
-              handleEndSessionで既に取得済みのlatestMemoryObjectsをそのまま使う）。
-            */}
-            {sessionCapturedMemories.length > 0 && (
-              <div className="mt-3 border-t border-stone-300/60 pt-3 dark:border-stone-700/60">
-                <p className="mb-1.5 text-xs text-stone-400 dark:text-stone-500">今日、こんなことを覚えました</p>
-                <ul className="flex flex-col gap-1.5 text-sm text-stone-700 dark:text-stone-300">
-                  {sessionCapturedMemories.slice(0, 3).map((memory) => (
-                    <li key={memory.id} className="flex flex-wrap items-center gap-2">
-                      <span>・{memory.summary}</span>
-                      {memory.types.map((type) => (
-                        <span
-                          key={type}
-                          className="rounded-full border border-stone-300/60 px-2 py-0.5 text-[11px] text-stone-400 dark:border-stone-600/60 dark:text-stone-500"
-                        >
-                          {MEMORY_TYPE_LABEL[type] ?? type}
-                        </span>
-                      ))}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-        )}
-
         {/*
-          「この会話を終える」を押した直後だけ表示する結果カード。endedConversationMemoriesは
-          null＝会話中（非表示）、配列＝ちょうど終えた直後（0件を含む）。0件の場合に
-          「記憶しました」と偽らないよう、有無で文言ごと出し分ける（3.の要件）。
+          終了直後の結果カード。振り返りが生成された場合は振り返り＋覚えた内容を
+          併記し、ない場合は従来の会話終了カードを基本とする。生成失敗・Capture
+          未完了（reflectionPending）の場合は再試行の導線を出す。0件の場合に
+          「記憶しました」と偽らないよう、有無で文言ごと出し分ける。
         */}
         {endedConversationMemories !== null && (
           <div className="flex flex-col gap-2 rounded-2xl border border-stone-300/60 bg-stone-100/60 px-4 py-3 text-sm dark:border-stone-700/60 dark:bg-stone-900/40">
+            {reflectionStatus === "done" && (
+              <div className="flex flex-col gap-2">
+                <p className="text-xs text-stone-400 dark:text-stone-500">振り返り</p>
+                <p className="whitespace-pre-wrap leading-relaxed text-stone-700 dark:text-stone-300">{reflectionText}</p>
+              </div>
+            )}
+            {reflectionStatus === "generating" && (
+              <p className="text-xs text-stone-400 dark:text-stone-500">振り返っています…</p>
+            )}
             {endedConversationMemories.length > 0 ? (
               <>
-                <p className="text-stone-500 dark:text-stone-400">ここまでを記憶しました。</p>
-                {/*
-                  UI改善：summaryに加えて、既存のMEMORY_TYPE_LABEL（HistoryPanel.tsxと同じ
-                  表記）をtypesの補助ラベルとして添える。「保存した」ではなく「理解して
-                  分類し、覚えた」と感じられるようにする。content・keywords・confidence・
-                  links等は表示しない（新しいAPI呼び出し・DB読み込みは無し）。
-                */}
+                <p className="text-stone-500 dark:text-stone-400">
+                  {reflectionStatus === "done" ? "覚えた内容" : "ここまでを記憶しました。"}
+                </p>
                 <ul className="flex flex-col gap-1.5 text-stone-700 dark:text-stone-300">
                   {endedConversationMemories.slice(0, 3).map((memory) => (
                     <li key={memory.id} className="flex flex-wrap items-center gap-2">
@@ -6631,38 +6570,44 @@ export default function ChatScreen() {
                       : "今回は新しく記憶したことはありませんでした。"}
               </p>
             )}
+            {(reflectionStatus === "error" || reflectionStatus === "pending" || reflectionStatus === "other-ai") && (
+              <div className="flex flex-col items-start gap-1.5 border-t border-stone-300/60 pt-2 dark:border-stone-700/60">
+                <p className="text-xs text-stone-500 dark:text-stone-400">
+                  {reflectionStatus === "error"
+                    ? "振り返りの生成に失敗しました。会話と記憶は保存されています。"
+                    : reflectionStatus === "other-ai"
+                      ? "この会話には、いま選んでいるAI以外で話した部分があるため、振り返りのためにAIへは送っていません。会話と記憶は保存されています。設定の「閉じた会話の記憶」で許可できます。"
+                      : "記憶の反映が終わっていないため、振り返りもまだ確認できていません。"}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRetryReflection()}
+                  disabled={endingConversation || isVaultSwitching || crossTabStale}
+                  className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+                >
+                  もう一度試す
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         {/*
-          この2ボタンは「Personaを切り替えるナビゲーション」ではなく、過去からの問いかけ
-          （revisitPrompt）をきっかけに始まったConversationからだけ出す入口。判定は
-          turnsの文字列内容からの推測ではなく、Conversation生成時に明示的に立てる
-          promptedMemoryId（handleTopPromptSendが設定、通常のPersona選択や
-          handleSwitchPersonaが作るConversationには付かない）で行う。
-          通常トップ画面の「日記」＋「会話」の2本立て（f818292）と意味・persona
-          mappingを揃える：「日記」はpersona="companion"、「会話」はpersona="analyst"
-          （既存の「相談・創造」の体験、探究/coachは別モードとして表示しない）。
-          ここは会話進行中（turns.length > 0）からの遷移のため、通常トップの
-          setPersona/setEntryConfirmedではなく、既存のhandleSwitchPersona
-          （現在のConversationをboundary Captureしたうえで新しいConversationを
-          開始する）をそのまま使う（この関数自体は変更しない）。
+          過去からの問いかけ（revisitPrompt）をきっかけに始まったConversationからだけ
+          出す継続選択。入り口再編・単位1で「話す」1つに統合した（従来は日記／会話の
+          2ボタン）。判定は promptedMemoryId で行い、遷移は handleSwitchPersona
+          （現在のConversationをboundary Captureしたうえで新しいConversationを開始する）
+          をそのまま使う。
         */}
         {!showEntryScreen && !busy && conversation.turns.length > 0 && !!conversation.promptedMemoryId && (
           <div className="flex flex-col items-center gap-3 pt-6 text-center">
-            <p className="text-sm text-stone-500 dark:text-stone-400">今日は、どう話そう？</p>
+            <p className="text-sm text-stone-500 dark:text-stone-400">今日は、どうする？</p>
             <div className="flex flex-wrap justify-center gap-3">
-              <button
-                onClick={() => handleSwitchPersona("companion", "diary")}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
-              >
-                日記
-              </button>
               <button
                 onClick={() => handleSwitchPersona("analyst", "conversation")}
                 className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
               >
-                会話
+                話す
               </button>
             </div>
           </div>
@@ -7097,6 +7042,7 @@ export default function ChatScreen() {
             initialMemoryId={historyInitialMemoryId}
             refreshToken={historyRefreshToken}
             sessionCapturedMemories={sessionCapturedMemories}
+            onRetryReflection={(conversationId) => handleRetryReflection(conversationId)}
             onConversationDeleted={handleHistoryConversationDeleted}
             onClose={() => {
               setHistoryOpen(false);

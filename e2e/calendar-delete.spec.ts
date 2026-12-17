@@ -42,7 +42,7 @@ const vaultText = (page: Page) => page.evaluate(async () => {
 /** phones show the history button in the bottom bar; wide screens show it next to the input, which appears after the entry type was chosen */
 async function openHistoryButton(page: Page) {
   const history = page.getByRole("button", { name: "これまでの記憶を見る" });
-  if (!(await history.isVisible())) await page.getByRole("button", { name: "会話", exact: true }).click();
+  if (!(await history.isVisible())) await page.getByRole("button", { name: "話す", exact: true }).click();
   await history.click();
 }
 /** the app starts on a splash screen with one button */

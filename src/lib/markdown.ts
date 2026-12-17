@@ -199,6 +199,8 @@ export function conversationToMarkdown(conversation: Conversation): string {
     // `recordDrafts` を素通しで書き戻す互換性保護。新しいペイロードの書き出しは
     // まだ行わないため、保持していない会話にはキー自体を書かない（現行挙動不変）。
     recordDrafts: conversation.preservedRecordDrafts ? conversation.preservedRecordDrafts : undefined,
+    // 入り口再編・単位1：振り返りの要否判定・生成が未完了のときだけ書く（types.ts参照）。
+    reflectionPending: conversation.reflectionPending ? true : undefined,
     source: conversation.metadata.source,
     sourceType: conversation.metadata.sourceType,
     sourceDetail: stringifySourceDetail(conversation.metadata.sourceDetail),
@@ -767,6 +769,8 @@ export function parseConversationMarkdown(raw: string): Conversation | null {
     ...(recordDraftsRawString(frontmatter.recordDrafts) !== undefined
       ? { preservedRecordDrafts: recordDraftsRawString(frontmatter.recordDrafts) }
       : {}),
+    // 入り口再編・単位1：true の場合だけ未完了として読み取る（それ以外は未設定）。
+    ...(frontmatter.reflectionPending === true ? { reflectionPending: true } : {}),
     createdAt,
     updatedAt,
     metadata: {
