@@ -915,3 +915,44 @@ test("note panel: input stays disabled until the edit target finishes loading (P
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
   expect(await sourceContents(page)).toContain("読み込み待ちのメモ（架空）\n読み込み後に追記");
 });
+
+test("note capture failure finishing while history is open shows failure + retry without reopening (PR #128 Codex P2)", async ({ page }) => {
+  await seed(page);
+  // hold /api/capture until released, then fail it; every other /api/* fails at once
+  let releaseCapture!: () => void;
+  const captureGate = new Promise<void>((resolve) => { releaseCapture = resolve; });
+  let captureRequested = false;
+  await page.route("**/api/**", async (route) => {
+    if (route.request().url().includes("/api/capture")) {
+      captureRequested = true;
+      await captureGate;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+  await openApp(page);
+  await page.waitForTimeout(500);
+
+  await openNotes(page);
+  const editor = page.getByTestId("note-editor");
+  await editor.fill("反映待ちのメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await expect.poll(() => captureRequested).toBe(true);
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  // open history and the note detail while Capture is still in flight
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await page.getByTestId("history-note-card").filter({ hasText: "反映待ちのメモ" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await expect(page.getByTestId("history-note-capture-failed")).toHaveCount(0);
+
+  // Capture now fails: the open detail must show failure + retry on its own,
+  // without reopening history or reselecting the day
+  releaseCapture();
+  await expect(page.getByTestId("history-note-capture-failed")).toContainText("記憶に反映できていません");
+  await expect(page.getByTestId("history-note-capture-retry")).toBeVisible();
+});
