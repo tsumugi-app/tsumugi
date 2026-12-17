@@ -2000,10 +2000,14 @@ const u4NoteMem = (id: string, sourceId: string): MemoryObject => ({
   ...memory(id), conversationId: undefined, sourceId,
   metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
 } as unknown as MemoryObject);
-async function u4Tombstone(id: string): Promise<void> {
+async function u4Tombstone(id: string, confirmed?: Source): Promise<void> {
   const cur = (await db.readMemoryRepairSettings([db.TOMBSTONES_KEY]))[db.TOMBSTONES_KEY] ?? null;
   const map = cur ? JSON.parse(cur) : {};
-  map[`source:${id}`] = { v: 1, kind: "source", id, deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note" };
+  map[`source:${id}`] = {
+    v: 1, kind: "source", id, deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note",
+    // deleteNoteByUser が書く確認版ガード（単位4-2）。マーカー投影が本文を置き換える場合は必須
+    ...(confirmed ? { deletedSourceUpdatedAt: confirmed.updatedAt, deletedSourceHash: noteSrc.noteContentHash(confirmed.content) } : {}),
+  };
   await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
 }
 
@@ -2043,7 +2047,7 @@ test("unit4-1 legacy writer: marker canonical writes under tombstone; body snaps
   const body = u4Note("u4-lg-1", "消える本文");
   await db.putSourceWithOutbox(body);
   await vault.writeSourceMarkdown(v.dir(), body);
-  await u4Tombstone("u4-lg-1");
+  await u4Tombstone("u4-lg-1", body);
   const marker = noteSrc.makeNoteDeletionMarker(body, T2);
   await db.putSourceWithOutbox(marker);
   await vault.writeSourceMarkdown(v.dir(), marker);
@@ -2083,7 +2087,7 @@ test("unit4-1 flush: suspended/unconfirmed note Memories and deleted-overlay Sou
   await db.recordNoteOverlay("u4-fl-overlay", { kind: "deleted", deletedAt: T, vaultUpdatedAt: T }, T);
   const markerBody = u4Note("u4-fl-marker", "消える本文");
   await db.putSourceWithOutbox(markerBody);
-  await u4Tombstone("u4-fl-marker");
+  await u4Tombstone("u4-fl-marker", markerBody);
   await db.putSourceWithOutbox(noteSrc.makeNoteDeletionMarker(markerBody, T2));
 
   const result = await vault.flushPendingToVault(v.dir());

@@ -3438,7 +3438,7 @@ test("unit4-1 projection: marker canonical under tombstone projects as successor
   // tombstone + マーカーcanonical：heldにせず通常successorとして投影
   const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
   const map = cur ? JSON.parse(cur) : {};
-  map["source:u4-p-note-3"] = { v: 1, kind: "source", id: "u4-p-note-3", deletedAt: "2026-12-15T02:00:00.000Z", vault: "unverified", cascade: true, sourceType: "note" };
+  map["source:u4-p-note-3"] = { v: 1, kind: "source", id: "u4-p-note-3", deletedAt: "2026-12-15T02:00:00.000Z", vault: "unverified", cascade: true, sourceType: "note", deletedSourceUpdatedAt: body.updatedAt, deletedSourceHash: noteSrcMod.noteContentHash(body.content) };
   await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
   const marker = noteSrcMod.makeNoteDeletionMarker(body, "2026-12-15T02:00:00.000Z");
   const markerEntry = await dbMod.putSourceWithOutbox(marker);
@@ -3464,6 +3464,54 @@ test("unit4-1 projection: marker canonical under tombstone projects as successor
   assert.deepEqual(overlayResult, { status: "held", reason: "source-deleted-overlay" });
   assert.equal(vault.writeCount, writesBefore);
   await dbMod.clearNoteInvalidationState();
+});
+
+test("unit4-2 projection marker guard: registered Vault revision newer than the confirmed version is held, never overwritten; converges after the plan writes the marker", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  // Confirmed version (this device) projected normally first.
+  const body = u4NoteSource("u4-p-note-6", "確認した本文");
+  const bodyEntry = await dbMod.putSourceWithOutbox(body);
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), bodyEntry)).status, "done");
+  const path6 = sourcePath(body);
+  // Another device saved a newer revision and registered it (Registry hash proof
+  // matches), still older than the deletion marker below: successor + Registry
+  // proof alone would overwrite it.
+  const newer = { ...body, content: "別端末で編集した本文", title: "別端末", updatedAt: "2026-12-15T01:00:00.000Z" } as Source;
+  const newerText = markdownMod.sourceToMarkdown(newer);
+  vault.put(path6, newerText);
+  const shard = JSON.parse(vault.get(shardPath(body.id))!);
+  shard.files[path6].contentHash = vaultMod.hashVaultText(newerText);
+  shard.files[path6].size = newerText.length;
+  vault.put(shardPath(body.id), JSON.stringify(shard));
+  // Local deletion confirmed against `body` only (guard on the tombstone).
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:u4-p-note-6"] = {
+    v: 1, kind: "source", id: "u4-p-note-6", deletedAt: "2026-12-15T02:00:00.000Z", vault: "unverified",
+    cascade: true, sourceType: "note",
+    deletedSourceUpdatedAt: body.updatedAt, deletedSourceHash: noteSrcMod.noteContentHash(body.content),
+  };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  const marker = noteSrcMod.makeNoteDeletionMarker(body, "2026-12-15T02:00:00.000Z");
+  const markerEntry = await dbMod.putSourceWithOutbox(marker);
+  const held = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), markerEntry);
+  assert.deepEqual(held, { status: "held", reason: "source-markdown-conflict" });
+  assert.equal(vault.get(path6), newerText, "unconfirmed Vault revision is not overwritten");
+  assert.equal((await dbMod.getVaultOutboxEntry(markerEntry.id))!.status, "held");
+  // Explicit re-confirmation runs the deletion plan, which writes the marker and
+  // its Registry hash; the held projection then converges as a no-op.
+  const markerText = markdownMod.sourceToMarkdown(marker);
+  vault.put(path6, markerText);
+  const shard2 = JSON.parse(vault.get(shardPath(body.id))!);
+  shard2.files[path6].contentHash = vaultMod.hashVaultText(markerText);
+  shard2.files[path6].size = markerText.length;
+  vault.put(shardPath(body.id), JSON.stringify(shard2));
+  const done = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(markerEntry.id))!);
+  assert.equal(done.status, "done");
+  assert.equal(vault.get(path6), markerText);
 });
 
 test("unit4-1 bootstrap integrity: accepted-divergence entry with absent Vault copy is dispatch-held when suspended (no write-back)", async () => {

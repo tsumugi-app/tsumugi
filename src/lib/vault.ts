@@ -42,6 +42,7 @@ import {
   saveSourceAndMarkSynced,
   setVaultSyncState,
   sourceWriteBlockReason,
+  getNoteDeletionGuard,
   invalidateNoteSourcesConfirmed,
   markNoteSourcesConfirmed,
   propagateNoteVaultSource,
@@ -57,7 +58,7 @@ import { carryWebSearchActivityOnMerge } from "./webSearchActivity";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import { logTimingEvent } from "./debugTimingLog";
 import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { isNoteDeletionMarker, isNoteSource, isSourceLegitimateSuccessor, noteContentHash, readNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, isSourceLegitimateSuccessor, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
 import type { Conversation, MemoryObject, MemorySource, MemoryType, Source } from "./types";
 import {
   asString,
@@ -2546,6 +2547,16 @@ async function writeSourceMarkdownImpl(
       parsed = parseSourceMarkdown(existingText);
     } catch {
       parsed = null;
+    }
+    // Deletion-marker guard (unit 4-2): the marker is newer than any revision saved
+    // before the deletion, so successor + Registry proof alone would let this
+    // background write overwrite a Vault revision the user never confirmed deleting
+    // (the deletion plan refused it as source-changed and left it to the
+    // incomplete-deletion review). Refuse as a conflict until that explicit
+    // re-confirmation runs the plan; the Vault copy stays untouched.
+    if (parsed !== null && isNoteDeletionMarker(source)
+      && noteDeletionMarkerOverwriteIsUnconfirmed(parsed, await getNoteDeletionGuard(source.id))) {
+      throw new VaultRecordNeedsResyncError("source", registryKey, "conflict", "conflict");
     }
     const safeSuccessor =
       registeredVersion &&

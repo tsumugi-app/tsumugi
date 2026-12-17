@@ -1,5 +1,5 @@
 {
- "note": "Reviewed (entry redesign unit 4-1 foundation + 4-2 note deletion auto-resume wiring + 4-3 old-generation cleanup triggers + 4-4 cross-device propagation: classification overlay recording / deletion-marker auto-apply, apply-time body reflection and sweep, conflict dedicated-route wiring and deletion-plan resume triggers in ChatScreen, owner approval 2026-12-15/16): note deletion marker exception and non-marker overwrite refusal on every Source write path, suspended/unconfirmed note-derived Memory write-back blocking (projection dispatch, legacy writer, flush held counting), startup-flush re-projection hold gate with confirmation/invalidation, deleted/superseded overlay subtraction in Connect origin check, visibleHoldCount status exclusion in ChatScreen. Exact added / removed lines of connect.ts, ChatScreen.tsx, vaultProjection.ts and vault.ts only (never a pattern). Unit 4-5 landing checks (owner approval 2026-12-15/16): conversation material-set reassembly/discard wiring and Capture related-candidate IDs in ChatScreen, related-candidate ID collection in capture.ts, Connect origin-invalidation claim release in connect.ts. Exact added / removed lines only (never a pattern). Codex re-review P2 fix: zero-candidate light-check completes the session Source confirmation (shared Registry-match confirmation in vault.ts, ChatScreen wiring and flush resume; deletion markers are never confirmed by this path). Exact added / removed lines only (never a pattern).",
+ "note": "Reviewed (entry redesign unit 4-1 foundation + 4-2 note deletion auto-resume wiring + 4-3 old-generation cleanup triggers + 4-4 cross-device propagation: classification overlay recording / deletion-marker auto-apply, apply-time body reflection and sweep, conflict dedicated-route wiring and deletion-plan resume triggers in ChatScreen, owner approval 2026-12-15/16): note deletion marker exception and non-marker overwrite refusal on every Source write path, suspended/unconfirmed note-derived Memory write-back blocking (projection dispatch, legacy writer, flush held counting), startup-flush re-projection hold gate with confirmation/invalidation, deleted/superseded overlay subtraction in Connect origin check, visibleHoldCount status exclusion in ChatScreen. Exact added / removed lines of connect.ts, ChatScreen.tsx, vaultProjection.ts and vault.ts only (never a pattern). Unit 4-5 landing checks (owner approval 2026-12-15/16): conversation material-set reassembly/discard wiring and Capture related-candidate IDs in ChatScreen, related-candidate ID collection in capture.ts, Connect origin-invalidation claim release in connect.ts. Exact added / removed lines only (never a pattern). Codex re-review P2 fix: zero-candidate light-check completes the session Source confirmation (shared Registry-match confirmation in vault.ts, ChatScreen wiring and flush resume; deletion markers are never confirmed by this path). Exact added / removed lines only (never a pattern). Codex P1 fix on PR #130 (unit 4-2): both background marker writers (legacy flush in vault.ts, outbox projection in vaultProjection.ts) enforce the tombstone deletedSourceUpdatedAt/deletedSourceHash guard, so a registered Vault revision newer than the confirmed version is held as conflict instead of being overwritten by the deletion marker; only the explicit incomplete-deletion re-confirmation (deletion plan) may include it. Exact added lines of vault.ts and vaultProjection.ts only (never a pattern).",
  "lines": [
   "+",
   "+&& !(await sourceWriteBlockReason(vaultSource))) {",
@@ -509,6 +509,34 @@
   "-if (confirm.length > 0) await markNoteSourcesConfirmed(confirm, { vaultId: gateAtStart.vaultId, epoch: gateAtStart.epoch });",
   "-if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\\r\\n/g, \"\\n\"))) continue;",
   "-if (lookup.entry?.status !== \"ok\") continue;",
-  "-if (record && record.outcome !== \"unchanged\") continue;"
+  "-if (record && record.outcome !== \"unchanged\") continue;",
+  "+&& noteDeletionMarkerOverwriteIsUnconfirmed(onDisk, await getNoteDeletionGuard(canonical.id)),",
+  "+&& noteDeletionMarkerOverwriteIsUnconfirmed(parsed, await getNoteDeletionGuard(source.id))) {",
+  "+* Extra overwrite refusal checked before the successor rule (Source deletion",
+  "+* by this background projection even as a legitimate successor; held as conflict.",
+  "+* marker guard, unit 4-2): true means the on-disk copy must not be overwritten",
+  "+// (the deletion plan refused it as source-changed and left it to the",
+  "+// Deletion-marker guard (unit 4-2): a Vault revision newer than the version the",
+  "+// Deletion-marker guard (unit 4-2): the marker is newer than any revision saved",
+  "+// Registry 証明で投影する（単位4-1 §2.1）。ただし削除確認版より新しい",
+  "+// Vault版は未確認として上書きせず conflict で保留する（単位4-2 ガード）。",
+  "+// background write overwrite a Vault revision the user never confirmed deleting",
+  "+// before the deletion, so successor + Registry proof alone would let this",
+  "+// incomplete-deletion review). Refuse as a conflict until that explicit",
+  "+// overwritten by marker projection; it stays for the incomplete-deletion review,",
+  "+// re-confirmation runs the plan; the Vault copy stays untouched.",
+  "+// tombstone store 破損時は",
+  "+// user confirmed deleting (saved by another device before the deletion) is never",
+  "+// whose explicit re-confirmation runs the deletion plan instead.",
+  "+getNoteDeletionGuard,",
+  "+if (config.overwriteRefused && await config.overwriteRefused(parsed, canonical)) {",
+  "+if (parsed !== null && isNoteDeletionMarker(source)",
+  "+import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from \"./db\";",
+  "+import { isNoteDeletionMarker, isNoteSource, isSourceLegitimateSuccessor, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from \"./noteSource\";",
+  "+import { isNoteDeletionMarker, isNoteSource, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from \"./noteSource\";",
+  "+isNoteDeletionMarker(canonical)",
+  "+overwriteRefused: async (onDisk, canonical) =>",
+  "+overwriteRefused?: (onDisk: T, canonical: T) => Promise<boolean>;",
+  "+throw new ProjectionConflictError(`${config.recordType}-markdown-conflict`);"
  ]
 }

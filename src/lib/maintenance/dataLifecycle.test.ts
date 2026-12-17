@@ -1307,6 +1307,57 @@ test("unit4-2 plan: a Vault copy newer than the confirmed version stops the plan
   assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
 });
 
+test("unit4-2 marker guard: a registered Vault revision newer than the confirmed version but older than the deletion is not overwritten by background flush; explicit continue still completes", async () => {
+  const w = await noteWorld("np7");
+  // Another device saved (and registered) a newer revision before the deletion:
+  // local confirmed version is T, Vault copy is 02:00, deletion is 03:00, so the
+  // local marker (03:00) looks like a legitimate successor of the Vault copy.
+  const newer = { ...w.note, content: "別端末で編集した本文", title: "別端末", updatedAt: "2026-12-16T02:00:00.000Z" };
+  const newerText = md.sourceToMarkdown(newer);
+  w.v.put(w.sourcePath, newerText);
+  const bucket = vaultMod.vaultRegistryBucketOf(w.noteId);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(w.v.snapshot()[shardPath]);
+  shard.files[w.sourcePath].contentHash = vaultMod.hashVaultText(newerText);
+  shard.files[w.sourcePath].size = newerText.length;
+  w.v.put(shardPath, JSON.stringify(shard));
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  assert.equal(review.plan, null, "dry run refuses the changed Vault copy (source-changed)");
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.equal(out.status, "incomplete", "local marker created, Vault part left to review");
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText, "Vault copy untouched by execute");
+  // Closing the dialog requests a background flush: the marker must not overwrite
+  // the unseen revision as a legitimate successor.
+  const flush = await vaultMod.flushPendingToVault(w.root);
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText, "background flush does not overwrite the unconfirmed revision");
+  assert.ok(flush.heldByReason.conflict >= 1, `marker write held as conflict: ${JSON.stringify(flush.heldByReason)}`);
+  // The direct legacy writer refuses the same way.
+  const marker = (await dbm.getSource(w.noteId))!;
+  assert.equal(noteSrc.isNoteDeletionMarker(marker), true);
+  await assert.rejects(
+    () => vaultMod.writeSourceMarkdown(w.root, marker),
+    (e: unknown) => e instanceof vaultMod.VaultRecordNeedsResyncError,
+  );
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText);
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === w.noteId), "left to the incomplete-deletion UI");
+  // Explicit re-confirmation includes the changed copy and completes.
+  const cont = await flow.continueDelete(await noteTombstoneOf(w.noteId), w.access);
+  assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+  // After re-confirmation the background flush converges (marker over marker).
+  await vaultMod.flushPendingToVault(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+});
+
+test("unit4-2 marker guard: the confirmed Vault version itself is replaced by the marker on background flush (normal deletion still converges)", async () => {
+  const w = await noteWorld("np8");
+  const review = await flow.prepareNoteDelete(w.noteId, { kind: "none" }, "2026-12-16T03:00:00.000Z");
+  assert.deepEqual(await flow.executeNoteDelete(review, { kind: "none" }), { status: "done", vault: "not-connected" });
+  assert.ok(w.v.snapshot()[w.sourcePath].includes("秘密の本文"), "Vault copy is the confirmed version");
+  await vaultMod.flushPendingToVault(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true, "marker replaces the confirmed version");
+});
+
 test("unit4-2: local-only deletion converges by automatic resume after connecting (marker + derived Memories)", async () => {
   const w = await noteWorld("np3");
   const review = await flow.prepareNoteDelete(w.noteId, { kind: "none" }, "2026-12-16T03:00:00.000Z");

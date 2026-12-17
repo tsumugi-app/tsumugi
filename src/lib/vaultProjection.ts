@@ -20,10 +20,10 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot } from "./db";
+import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
 import { noteWriteBackBlockNow } from "./noteMemoryPool";
 import { applicableOverlayEntry, isNoteWriteBackHeldReason, SOURCE_DELETED_OVERLAY_REASON } from "./noteInvalidation";
-import { isNoteDeletionMarker, isNoteSource, noteContentHash, readNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import type { VaultOutboxEntry, ProjectionStepName, ProjectionStepState } from "./vaultOutbox";
 import type { VaultIdentityRecord } from "./vaultIdentity";
@@ -1097,6 +1097,12 @@ export interface SingleFileRecordConfig<T extends { id: string; createdAt: strin
    * Registry hash証明（実ファイル＝Tsumugiが最後に書いた版）を別途要求する。
    */
   isLegitimateSuccessor: ((onDisk: T, canonical: T) => boolean) | null;
+  /**
+   * Extra overwrite refusal checked before the successor rule (Source deletion
+   * marker guard, unit 4-2): true means the on-disk copy must not be overwritten
+   * by this background projection even as a legitimate successor; held as conflict.
+   */
+  overwriteRefused?: (onDisk: T, canonical: T) => Promise<boolean>;
   /** Historyへ計上するrecord type（Reflectionのみ）。Sourceは存在しないため省略する。 */
   historyRowFor?: (canonical: T) => { day: string; preview: string; createdAt: string };
   getCanonical: (id: string) => Promise<T | undefined>;
@@ -1123,6 +1129,9 @@ async function decideSingleFileMarkdown<T extends { id: string; createdAt: strin
   const parsed = config.parseMarkdown(read.text);
   if (read.text === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
   if (!parsed) throw new ProjectionConflictError(`${config.recordType}-markdown-unreadable`);
+  if (config.overwriteRefused && await config.overwriteRefused(parsed, canonical)) {
+    throw new ProjectionConflictError(`${config.recordType}-markdown-conflict`);
+  }
   if (config.isLegitimateSuccessor && config.isLegitimateSuccessor(parsed, canonical)) {
     if (!singleFileRewriteIsSafe(read.text, expectedContent, { hash: hashVaultText, registeredHash: await registeredContentHash(env, config.registryKeyFor(canonical), path), evolvingKeys: MEMORY_EVOLVING_KEYS, body: "same", reserialized: config.toMarkdown(parsed) })) throw new ProjectionConflictError(`${config.recordType}-markdown-edited-conflict`);
     return { kind: "update", path };
@@ -1406,13 +1415,22 @@ const sourceConfig: SingleFileRecordConfig<Source> = {
     }
   },
   isLegitimateSuccessor: isSourceLegitimateSuccessor,
+  // Deletion-marker guard (unit 4-2): a Vault revision newer than the version the
+  // user confirmed deleting (saved by another device before the deletion) is never
+  // overwritten by marker projection; it stays for the incomplete-deletion review,
+  // whose explicit re-confirmation runs the deletion plan instead.
+  overwriteRefused: async (onDisk, canonical) =>
+    isNoteDeletionMarker(canonical)
+    && noteDeletionMarkerOverwriteIsUnconfirmed(onDisk, await getNoteDeletionGuard(canonical.id)),
   getCanonical: getSource,
 };
 
 export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
   // 削除済み（tombstone）のSourceはVaultへ書き戻さない。ただし厳密な削除
   // マーカーは tombstone の Vault 表現そのものなので、通常の successor＋
-  // Registry 証明で投影する（単位4-1 §2.1）。tombstone store 破損時は
+  // Registry 証明で投影する（単位4-1 §2.1）。ただし削除確認版より新しい
+  // Vault版は未確認として上書きせず conflict で保留する（単位4-2 ガード）。
+  // tombstone store 破損時は
   // fail-closed でマーカー例外も開かない。非マーカー canonical が削除
   // overlay の下にある間も本文を書き戻さない。
   const canonical = await getSource(entry.recordId);

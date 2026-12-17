@@ -15,7 +15,7 @@ import type { AIProviderName } from "./ai/types";
 import { type VaultOutboxEntry, vaultOutboxIdFor, buildOutboxEntryForUpdate } from "./vaultOutbox";
 import { type VaultIdentityRecord, VAULT_IDENTITY_RECORD_ID } from "./vaultIdentity";
 import type { MigrationJournalEntry } from "./vaultMigrationJournal";
-import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState, type NoteDeletionGuard } from "./noteSource";
 import { invalidatedNoteMaterialIds, isNoteDerivedMemory, usableNoteMemoryIds } from "./noteMemory";
 import {
   appendNoteCleanupEntry, parseNoteCleanupWorklist, removeNoteCleanupEntry, serializeNoteCleanupWorklist,
@@ -595,6 +595,18 @@ export async function getTombstone(kind: TombstoneKind, id: string): Promise<Tom
   const map = parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY));
   if (map === null) throw new TombstoneStoreCorruptError();
   return map[tombstoneId(kind, id)];
+}
+/**
+ * The confirmed-deletion guard for a note marker write (unit 4-2): the version the
+ * user confirmed deleting, from the source cascade tombstone. Undefined when there
+ * is no such tombstone (or it carries no confirmed version) — the background marker
+ * writers then refuse to overwrite any body copy (fail closed; see
+ * noteDeletionMarkerOverwriteIsUnconfirmed). A corrupt tombstone store throws.
+ */
+export async function getNoteDeletionGuard(id: string): Promise<NoteDeletionGuard | undefined> {
+  const t = await getTombstone("source", id);
+  if (!t || t.cascade !== true || !t.deletedSourceUpdatedAt) return undefined;
+  return { deletedSourceUpdatedAt: t.deletedSourceUpdatedAt, deletedSourceHash: t.deletedSourceHash };
 }
 /** true when the record is tombstoned, and also when the tombstone store is unreadable (fail closed) */
 export async function isTombstoned(kind: TombstoneKind, id: string): Promise<boolean> {
