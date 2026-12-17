@@ -264,6 +264,8 @@ export type VaultStatus =
 /** Beta C3対応：フォルダ選択のキャンセル／接続失敗を、vaultStatusを汚さずに一時的なメッセージとして出す。 */
 export type VaultConnectFeedback = { kind: "cancelled" | "error"; message: string };
 type CaptureStatus = "idle" | "saving" | "saved" | "partial" | "error";
+/** Capture表示は対象の会話に紐付ける。別の会話のCapture結果を今の画面へ出さない。 */
+type CaptureStatusState = { kind: CaptureStatus; conversationId: string | null };
 /**
  * "capturing"：「本日はここまで」を押した直後〜runConversationBoundary()の解決待ちの間。
  * このConversationがまだCaptureされていなければ、ここで初めて/api/captureが呼ばれる
@@ -668,7 +670,8 @@ export default function ChatScreen() {
   // 「この会話を終える」結果カードで、「正常に0件」と「失敗／全drop」を区別するための結果
   // （endedConversationMemoriesが空のときだけ表示に使う。runConversationBoundaryが直前に記録する）。
   const [endedCaptureOutcome, setEndedCaptureOutcome] = useState<BoundaryCaptureOutcome>("empty");
-  const boundaryOutcomeRef = useRef<BoundaryCaptureOutcome>("empty");
+  const boundaryOutcomeRef = useRef(new Map<string, BoundaryCaptureOutcome>());
+  const endedConversationIdRef = useRef<string | null>(null);
   /** handleEndConversation実行中、ボタンの連打を防ぐためだけの表示用フラグ。 */
   const [endingConversation, setEndingConversation] = useState(false);
   /**
@@ -764,7 +767,16 @@ export default function ChatScreen() {
    * needs-permissionが続いていれば再度カードが表示される）。
    */
   const [vaultReauthDismissed, setVaultReauthDismissed] = useState(false);
-  const [captureStatus, setCaptureStatus] = useState<CaptureStatus>("idle");
+  const [captureStatus, setCaptureStatusState] = useState<CaptureStatusState>({ kind: "idle", conversationId: null });
+  const captureStatusRef = useRef<CaptureStatusState>({ kind: "idle", conversationId: null });
+  function setCaptureStatus(kind: CaptureStatus, conversationId: string | null = null) {
+    const next = { kind, conversationId };
+    captureStatusRef.current = next;
+    setCaptureStatusState(next);
+  }
+  function clearCaptureStatusFor(conversationId: string) {
+    if (captureStatusRef.current.conversationId === conversationId) setCaptureStatus("idle");
+  }
   const [sendStatus, setSendStatus] = useState<SendStatus>("idle");
   // 再読み込みの前に途中で止まった応答で終わった会話。ホーム画面から続きを開ける。
   const [interruptedConversation, setInterruptedConversation] = useState<Conversation | null>(null);
@@ -1797,13 +1809,14 @@ export default function ChatScreen() {
     auto?: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName }
   ): Promise<MemoryObject[]> {
     if (target.status === "captured" || target.turns.length === 0) {
-      boundaryOutcomeRef.current = "empty";
+      boundaryOutcomeRef.current.set(target.id, "empty");
+      if (target.status === "captured") clearCaptureStatusFor(target.id);
       connectConversationBoundary(Promise.resolve([]), priority);
       return [];
     }
     // 書きかけのリアルタイム日記：ホームへ戻る等の区切りは「一時保存」。AIへは送らず、Memoryは本人が日記を終えたときに作る
     if (isOpenRealtimeDiary(target)) {
-      boundaryOutcomeRef.current = "empty";
+      boundaryOutcomeRef.current.set(target.id, "empty");
       connectConversationBoundary(Promise.resolve([]), priority);
       return [];
     }
@@ -1822,14 +1835,14 @@ export default function ChatScreen() {
         if (auto ? fileState === "same" : fileState === "same" || fileState === "unknown") return false;
         if (auto) auto.result = "changed";
         else {
-          boundaryOutcomeRef.current = "vault-edited";
-          setCaptureStatus("error");
+          boundaryOutcomeRef.current.set(target.id, "vault-edited");
+          setCaptureStatus("error", target.id);
         }
         connectConversationBoundary(Promise.resolve([]), priority);
         return true;
       };
       if (!auto) {
-        setCaptureStatus("saving");
+        setCaptureStatus("saving", target.id);
         // 別タブや前回の起動で処理済みの会話には、AIを呼ばない。
         const processed = await withVaultWorldRead(async () => {
           const stored = await getConversation(target.id);
@@ -1841,8 +1854,8 @@ export default function ChatScreen() {
             latestConversationRef.current = { ...latestConversationRef.current, status: "captured", memoryObjectIds: processed.memoryObjectIds };
             setConversation(latestConversationRef.current);
           }
-          boundaryOutcomeRef.current = "empty";
-          setCaptureStatus("idle");
+          boundaryOutcomeRef.current.set(target.id, "empty");
+          clearCaptureStatusFor(target.id);
           connectConversationBoundary(Promise.resolve([]), priority);
           return [];
         }
@@ -1851,8 +1864,8 @@ export default function ChatScreen() {
       // 送り先は利用者が選んだAIだけ。会話の終了でも、選んでいるAI以外でも話した会話は、起動時の自動処理と同じ許可がなければ送らない。
       const ai: AiRequestOptions = auto ? { provider: auto.provider, requireUserKey: true } : { provider: await loadChatProvider() };
       if (!auto && !maySendConversationTo(target, ai.provider!, parseAutoCaptureSettings((await loadAutoCaptureRaw()).settings))) {
-        boundaryOutcomeRef.current = "other-ai";
-        setCaptureStatus("error");
+        boundaryOutcomeRef.current.set(target.id, "other-ai");
+        setCaptureStatus("error", target.id);
         connectConversationBoundary(Promise.resolve([]), priority);
         return [];
       }
@@ -1881,8 +1894,8 @@ export default function ChatScreen() {
       } catch (error) {
         if (auto || handleStaleVaultTabError(error)) throw error;
         console.error("Capture result could not be saved", error);
-        boundaryOutcomeRef.current = "persist-failed";
-        setCaptureStatus("partial");
+        boundaryOutcomeRef.current.set(target.id, "persist-failed");
+        setCaptureStatus("partial", target.id);
         connectConversationBoundary(Promise.resolve([]), priority);
         return [];
       }
@@ -1895,8 +1908,9 @@ export default function ChatScreen() {
       if (commit.outcome !== "committed") {
         if (auto) auto.result = commit.outcome === "already-captured" ? "already" : "changed";
         else {
-          boundaryOutcomeRef.current = commit.outcome === "already-captured" ? "empty" : "failed";
-          setCaptureStatus(commit.outcome === "already-captured" ? "idle" : "error");
+          boundaryOutcomeRef.current.set(target.id, commit.outcome === "already-captured" ? "empty" : "failed");
+          if (commit.outcome === "already-captured") clearCaptureStatusFor(target.id);
+          else setCaptureStatus("error", target.id);
         }
         connectConversationBoundary(Promise.resolve([]), priority);
         return [];
@@ -1930,14 +1944,20 @@ export default function ChatScreen() {
         }
 
         // 結果の区別（表示専用）：全drop＞正常0件／保存済み。全dropは「記憶なし」と区別する。
-        boundaryOutcomeRef.current =
+        boundaryOutcomeRef.current.set(
+          target.id,
           captureOutcome.kind === "all-dropped"
             ? "all-dropped"
             : captureOutcome.kind === "empty"
               ? "empty"
-              : "saved";
-        setCaptureStatus("saved");
-        window.setTimeout(() => setCaptureStatus("idle"), 2500);
+              : "saved"
+        );
+        setCaptureStatus("saved", target.id);
+        window.setTimeout(() => {
+          if (captureStatusRef.current.kind === "saved" && captureStatusRef.current.conversationId === target.id) {
+            setCaptureStatus("idle");
+          }
+        }, 2500);
       }
 
       enqueueRevisitPromptGeneration(persistedMemoryObjects, ai);
@@ -1947,8 +1967,8 @@ export default function ChatScreen() {
       if (auto) throw error;
       if (handleStaleVaultTabError(error)) return [];
       console.error("Failed to capture memory at conversation boundary", error);
-      boundaryOutcomeRef.current = "failed";
-      setCaptureStatus("error");
+      boundaryOutcomeRef.current.set(target.id, "failed");
+      setCaptureStatus("error", target.id);
       connectConversationBoundary(Promise.resolve([]), priority);
       return [];
     }
@@ -1976,6 +1996,17 @@ export default function ChatScreen() {
       capture: async (target, signal, onRequestSent, provider) => {
         const auto: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName } = { signal, onRequestSent, result: "changed", provider: provider as AIProviderName };
         await trackConversationWrite(captureConversationBoundaryBody(target, "background", true, auto));
+        if (auto.result === "saved" || auto.result === "empty" || auto.result === "already") {
+          // 再試行で保存できた会話の古い失敗表示は残さない（フッターも終了カードも）。
+          clearCaptureStatusFor(target.id);
+          boundaryOutcomeRef.current.set(target.id, auto.result === "saved" ? "saved" : "empty");
+          if (endedConversationIdRef.current === target.id) {
+            setEndedCaptureOutcome(auto.result === "saved" ? "saved" : "empty");
+            const all = await withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]);
+            const memories = all.filter((memory) => memory.conversationId === target.id);
+            if (memories.length > 0) setEndedConversationMemories(memories);
+          }
+        }
         return auto.result;
       },
       now: () => Date.now(),
@@ -5182,7 +5213,8 @@ export default function ChatScreen() {
       // Capture成功時に書き戻したstatus/memoryObjectIds等も含めて反映する。
       setConversation(latestConversationRef.current);
 
-      setEndedCaptureOutcome(boundaryOutcomeRef.current);
+      endedConversationIdRef.current = endedConversation.id;
+      setEndedCaptureOutcome(boundaryOutcomeRef.current.get(endedConversation.id) ?? "empty");
       setEndedConversationMemories(latestMemoryObjects);
       // HistoryPanel「今日」即時マージ対応（handleEndSessionと同じ思想）：Vault/History
       // Indexへの反映（上のrunConversationBoundaryはawaitVaultSync=falseで、Vault反映は
@@ -5887,8 +5919,8 @@ export default function ChatScreen() {
     if (current.status !== "captured") {
       if (!auto) {
         await runConversationBoundary(current, "interactive", false);
-        otherAi = boundaryOutcomeRef.current === "other-ai";
-        vaultEdited = boundaryOutcomeRef.current === "vault-edited";
+        otherAi = boundaryOutcomeRef.current.get(id) === "other-ai";
+        vaultEdited = boundaryOutcomeRef.current.get(id) === "vault-edited";
       } else {
         // 起動時の自動Captureと同じ経路（利用者自身のキーだけ、ファイルが同じときだけ）。既にこの日記のMemoryがあれば作らない（Vaultから戻るのを待つ）
         const target = current;
@@ -6959,18 +6991,37 @@ export default function ChatScreen() {
           Memoryの一覧（summary込み）。前者は経過、後者は結果のまとめであり、役割は
           重複しない。
         */}
-        <p
-          className={`mt-1 h-4 text-xs transition-opacity sm:mt-2 ${
-            captureStatus === "error" || captureStatus === "partial"
-              ? "text-red-600 dark:text-red-400"
-              : "text-stone-400 dark:text-stone-500"
-          }`}
-        >
-          {captureStatus === "saving" && "記憶しています…"}
-          {captureStatus === "saved" && "記憶しました。"}
-          {captureStatus === "partial" && "一部の記憶を保存できませんでした。会話は続けられます。"}
-          {captureStatus === "error" && "記憶の保存に失敗しました。"}
-        </p>
+        {(() => {
+          // Capture表示は対象の会話のものだけ出す。別の会話（裏で終わった会話等）の
+          // 結果が今の画面に残り続けたり、成功した会話に失敗と出たりしないようにする。
+          const visibleCaptureStatus =
+            captureStatus.conversationId === conversation.id ? captureStatus.kind : "idle";
+          return (
+            <p
+              className={`mt-1 h-4 text-xs transition-opacity sm:mt-2 ${
+                visibleCaptureStatus === "error" || visibleCaptureStatus === "partial"
+                  ? "text-red-600 dark:text-red-400"
+                  : "text-stone-400 dark:text-stone-500"
+              }`}
+            >
+              {visibleCaptureStatus === "saving" && "記憶しています…"}
+              {visibleCaptureStatus === "saved" && "記憶しました。"}
+              {visibleCaptureStatus === "partial" && "一部の記憶を保存できませんでした。会話は続けられます。"}
+              {visibleCaptureStatus === "error" && "記憶の保存に失敗しました。"}
+              {(visibleCaptureStatus === "error" || visibleCaptureStatus === "partial") &&
+                conversation.status !== "captured" && (
+                  <button
+                    type="button"
+                    onClick={() => void trackMemoryTask(runConversationBoundary(latestConversationRef.current, "interactive", false))}
+                    disabled={isVaultSwitching || crossTabStale}
+                    className="ml-2 underline decoration-red-300 underline-offset-4 transition hover:text-red-800 disabled:opacity-50 dark:decoration-red-800 dark:hover:text-red-200"
+                  >
+                    もう一度試す
+                  </button>
+                )}
+            </p>
+          );
+        })()}
         {sendStatus !== "idle" && sendStatus !== "emptyReply" && sendStatus !== "interrupted" && sendStatus !== "noteInvalidated" && (
           <p className="mt-1 text-xs text-red-600 dark:text-red-400">
             {CHAT_SEND_ERROR_TEXT[sendStatus]}
