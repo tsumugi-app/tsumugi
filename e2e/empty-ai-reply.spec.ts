@@ -226,7 +226,7 @@ test.describe("a reply cut off on its way, after a reload", () => {
     await startApp(page);
     await nav(page).getByRole("button", { name: "設定" }).click();
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
-    await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+    await page.getByTestId("panel-close").first().click();
     await page.getByRole("button", { name: "会話", exact: true }).click();
     await cutNext(page, PART);
     await send(page, SAID);
@@ -239,7 +239,7 @@ test.describe("a reply cut off on its way, after a reload", () => {
     await expect(check).toBeEnabled({ timeout: 60_000 }); await check.click();
     await page.getByRole("button", { name: "更新する", exact: true }).click({ timeout: 60_000 });
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
-    await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+    await page.getByTestId("panel-close").first().click();
     await expect(page.getByText(EDITED, { exact: true })).toBeVisible({ timeout: 10_000 });
     expect(marked(await opened(page))).toEqual([EDITED]);
     await retryButton(page).click();
@@ -264,7 +264,7 @@ test.describe("a reply cut off on its way, after a reload", () => {
       await nav(page).getByRole("button", { name: "これまでの記憶を見る" }).click();
       await page.getByRole("button", { name: new RegExp(SAID) }).first().click({ timeout: 30_000 });
       await page.getByRole("button", { name: "会話全文を見る" }).click();
-      return page.locator("div.flex.flex-col.gap-3", { has: page.getByRole("button", { name: "戻る" }) }).last();
+      return page.locator("div.flex.flex-col.gap-3", { hasText: SAID }).last();
     };
     let view = await history();
     await expect(view.getByText(CUT_LABEL)).toBeVisible();
@@ -472,7 +472,7 @@ test.describe("an AI reply with no words", () => {
     await startApp(page);
     await nav(page).getByRole("button", { name: "設定" }).click();
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
-    await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+    await page.getByTestId("panel-close").first().click();
     await page.getByRole("button", { name: "会話", exact: true }).click();
     await send(page, SAID);
     await expect(retryButton(page)).toBeVisible({ timeout: 30_000 });
@@ -484,7 +484,7 @@ test.describe("an AI reply with no words", () => {
     await expect(check).toBeEnabled({ timeout: 60_000 }); await check.click();
     await page.getByRole("button", { name: "更新する", exact: true }).click({ timeout: 60_000 });
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
-    await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+    await page.getByTestId("panel-close").first().click();
     await expect(page.getByText(EDITED, { exact: true })).toHaveCount(1, { timeout: 10_000 });
     await retryButton(page).click();
     await expect(page.getByText(REPLY, { exact: true })).toHaveCount(1, { timeout: 30_000 });

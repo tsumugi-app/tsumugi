@@ -20,11 +20,13 @@ type SaveStatus = "idle" | "saving" | "saved" | "error";
 export default function ImportPanel({
   vaultHandle,
   onClose,
+  onHome,
   disabled = false,
   trackTask,
 }: {
   vaultHandle: FileSystemDirectoryHandle | null;
   onClose: () => void;
+  onHome?: () => void;
   /** Vault境界の安全性：親（ChatScreen.tsx）が切替処理中のときtrue。保存ボタンを無効化する。 */
   disabled?: boolean;
   /**
@@ -165,13 +167,6 @@ export default function ImportPanel({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => goToView("menu")}
-                className="rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-              >
-                戻る
-              </button>
-              <button
-                type="button"
                 onClick={() => void handleSaveText()}
                 disabled={!textContent.trim() || saveStatus === "saving" || disabled}
                 className="rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900"
@@ -206,13 +201,6 @@ export default function ImportPanel({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => goToView("menu")}
-                className="rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-              >
-                戻る
-              </button>
-              <button
-                type="button"
                 onClick={() => void handleSaveMarkdown()}
                 disabled={!markdownFile || saveStatus === "saving" || disabled}
                 className="rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900"
@@ -230,7 +218,7 @@ export default function ImportPanel({
         )}
         </div>
       </div>
-      <PanelCloseButton onClick={onClose} />
+      <PanelCloseButton onClick={() => (view === "menu" ? onClose() : goToView("menu"))} onHome={onHome} />
     </div>
   );
 }

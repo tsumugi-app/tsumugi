@@ -290,6 +290,7 @@ interface DayCacheEntry {
  */
 export default function HistoryPanel({
   onClose,
+  onHome,
   vaultHandle,
   initialMemoryId,
   refreshToken,
@@ -301,6 +302,8 @@ export default function HistoryPanel({
   onRequestVaultFlush,
 }: {
   onClose: () => void;
+  /** ホームへ直接戻る（下部バー左下）。×は一つ戻る（詳細→一覧、一覧→閉じる） */
+  onHome?: () => void;
   /**
    * ChatScreen.tsx側の既存Vault state（変更なし）をそのまま渡してもらうだけ。
    * このコンポーネント自身はVault切替ロジックを一切持たない——propが変わった
@@ -1591,13 +1594,6 @@ export default function HistoryPanel({
                 <p className="text-sm text-stone-400 dark:text-stone-500">読み込んでいます…</p>
               ) : detailUnavailable ? (
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setDetailUnavailable(false)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-col gap-2 rounded-xl bg-amber-50/60 px-4 py-3 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
                     <p>この記録は現在開けません。</p>
                   </div>
@@ -1605,15 +1601,8 @@ export default function HistoryPanel({
               ) : selectedConversation && rawConversationView ? (
                 // Conversation History（STEP 3、要件10）：raw Conversation（Layer 3）。
                 // 既存のturns＋HistoryTurnBubble表示をそのまま再利用し、新しいレンダラーは
-                // 作らない。「戻る」はConversation detailへ戻る（一覧へは戻らない）。
+                // 作らない。下部バーの×はConversation detailへ戻る（一覧へは戻らない）。
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setRawConversationView(false)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <p className="text-xs text-stone-400 dark:text-stone-500">
                     {jstDateOf(selectedConversation.startedAt) ?? selectedConversation.startedAt.slice(0, 10)}・
                     {conversationEntryTypeLabel(selectedConversation)}
@@ -1632,16 +1621,6 @@ export default function HistoryPanel({
                 // ReflectionがないConversationは、titleだけで完結した記録として扱う
                 // （「振り返りがありません」のような強い表示はしない。要件19）。
                 <div className="flex flex-col gap-4">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedConversation(null);
-                      setRawConversationView(false);
-                    }}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2 text-xs">
                       {selectedConversationEntryKind && (
@@ -1737,13 +1716,6 @@ export default function HistoryPanel({
                 </div>
               ) : selectedMemory ? (
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMemory(null)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-400 dark:text-stone-500">
                     <span>{jstDateOf(selectedMemory.date) ?? selectedMemory.date.slice(0, 10)}</span>
                     {selectedMemory.types.map((type) => (
@@ -1795,13 +1767,6 @@ export default function HistoryPanel({
                 // 一覧側だけであり、ここでは原文をそのまま出す。編集は既存の
                 // NotePanel経路へつなぐ（重複実装を避ける）。
                 <div className="flex flex-col gap-3" data-testid="history-note-detail">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedNote(null)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex items-center gap-2 text-xs">
                     <span className="font-medium text-stone-500 dark:text-stone-400">書き留める</span>
                     <span className="text-stone-400 dark:text-stone-500">
@@ -1907,8 +1872,22 @@ export default function HistoryPanel({
           </div>
         )}
       </div>
-      {/* 閉じる×は中央寄せボックスの下端ではなく、下部ナビと同じライン（画面下端）に置く */}
-      <PanelCloseButton floating onClick={onClose} />
+      {/* 下部バーは中央寄せボックスの下端ではなく、下部ナビと同じライン（画面下端）に置く。
+          ×は一つ戻る：全文→詳細→一覧の順に一段ずつ戻り、一覧では閉じる。ホームは直接ホームへ */}
+      <PanelCloseButton
+        floating
+        onHome={onHome}
+        onClick={() => {
+          if (rawConversationView) setRawConversationView(false);
+          else if (detailUnavailable) setDetailUnavailable(false);
+          else if (selectedConversation) {
+            setSelectedConversation(null);
+            setRawConversationView(false);
+          } else if (selectedMemory) setSelectedMemory(null);
+          else if (selectedNote) setSelectedNote(null);
+          else onClose();
+        }}
+      />
       {noteDeleteOpen && selectedNote && (
         <DeleteNoteDialog
           noteId={selectedNote.id}

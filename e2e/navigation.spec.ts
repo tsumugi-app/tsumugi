@@ -154,7 +154,7 @@ for (const [name, size, phone] of VIEWPORTS) {
     const scrolledTo = await main.evaluate((el) => el.scrollTop);
     await history.click();
     await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "閉じる" }).click();
+    await page.getByTestId("panel-close").click();
     await expect(page.getByText("返答4の終わり")).toBeAttached();
     expect(Math.abs((await main.evaluate((el) => el.scrollTop)) - scrolledTo)).toBeLessThanOrEqual(2);
     await expect(input).toHaveValue("書きかけの文章（架空）");
@@ -163,10 +163,10 @@ for (const [name, size, phone] of VIEWPORTS) {
     // ＋ and settings still open their screens and come back to the same conversation
     await importButton.click();
     await expect(page.getByText("Import", { exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "閉じる" }).click();
+    await page.getByTestId("panel-close").click();
     await settings.click();
-    await expect(page.getByRole("button", { name: "閉じる" }).first()).toBeVisible();
-    await page.getByRole("button", { name: "閉じる" }).first().click();
+    await expect(page.getByTestId("panel-close").first()).toBeVisible();
+    await page.getByTestId("panel-close").first().click();
     await expect(input).toHaveValue("書きかけの文章（架空）");
 
     // home: ends the conversation (the usual boundary: the conversation is handed to Capture and stays on the device), a screen change (no reload), the draft is dropped
@@ -193,3 +193,53 @@ for (const [name, size, phone] of VIEWPORTS) {
     expect(await page.evaluate(() => (window as any).__noReload)).toBe(true);
   });
 }
+
+// Navigation unification (2026-12-17): every screen shares the bottom bar — home at the
+// bottom left (straight home), a circled × at the bottom right (one step back / close).
+test("navigation unification: panels show home + ×, history detail backs out with ×, conversation × returns home", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+
+  // history over the entry screen: both home and × are present; × closes back to entry
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("panel-home")).toBeVisible();
+  await expect(page.getByTestId("panel-close")).toBeVisible();
+  const homeBox = (await page.getByTestId("panel-home").boundingBox())!;
+  const closeBox = (await page.getByTestId("panel-close").boundingBox())!;
+  expect(homeBox.x).toBeLessThan(closeBox.x);
+  expect(closeBox.height).toBeGreaterThanOrEqual(44);
+  expect(closeBox.y + closeBox.height).toBeLessThanOrEqual(844);
+
+  // open yesterday's conversation detail: no 戻る button; × steps back to the list
+  const row = page.getByRole("button", { name: /昨日の散歩の話/ }).first();
+  if (await row.count()) {
+    await row.click();
+    await expect(page.getByRole("button", { name: "会話全文を見る" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "戻る", exact: true })).toHaveCount(1); // only the circled ×
+    await page.getByTestId("panel-close").click();
+    await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "会話全文を見る" })).toHaveCount(0);
+  }
+  // × on the list closes the panel
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+
+  // settings panel home button goes straight home (entry screen here)
+  await nav.getByRole("button", { name: "設定" }).click();
+  await expect(page.getByTestId("panel-home")).toBeVisible();
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByTestId("panel-close")).toHaveCount(0);
+  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+
+  // conversation: home (left) and circled × (right) both in the bottom bar; × returns home
+  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await expect(page.getByRole("button", { name: "ホームへ戻る" })).toBeVisible();
+  await expect(page.getByTestId("conversation-close")).toBeVisible();
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+});

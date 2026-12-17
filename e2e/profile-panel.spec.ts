@@ -60,15 +60,15 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await expect(page.getByText(/前提は、以前の会話であなた自身が述べた事実です/)).toBeVisible();
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(2);
 
-    // close the panel (its 閉じる is the last one in the DOM: the panel renders after Settings)
+    // close the panel (its × is the last panel-close in the DOM: the panel renders after Settings)
     // → back at Settings, which is still open with its entry row
-    await page.getByRole("button", { name: "閉じる" }).last().click();
+    await page.getByTestId("panel-close").last().click();
     await expect(page.getByText("現在の前提はありません。")).toHaveCount(0);
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(1);
     await expect(entry).toBeVisible();
 
     // closing Settings from here returns to the chat entry screen
-    await page.getByRole("button", { name: "閉じる" }).first().click();
+    await page.getByTestId("panel-close").first().click();
     await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
     await expect(entry).toHaveCount(0);
   });

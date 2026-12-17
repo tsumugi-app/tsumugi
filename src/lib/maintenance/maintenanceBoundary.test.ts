@@ -371,6 +371,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // HistoryPanel note detail edit導線 wiring in ChatScreen only. Plus (owner observation 2026-12-17) the
   // Capture status display fix: capture status and boundary outcome are keyed by conversation so a
   // previous conversation's failure notice never stays on the current screen; display state only.
+  // Plus (owner decision 2026-12-17) navigation unification: panels gain a home button beside the
+  // circled × (one step back), and the conversation bottom bar gains the same ×; wiring only.
   // Exact added / removed lines only (never a pattern)
   const entryUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit5Lines.json"), "utf8")).lines);
   const entryUnit5 = (l: string) => entryUnit5Lines.has(l[0] + l.slice(1).trim());

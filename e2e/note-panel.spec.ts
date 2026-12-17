@@ -234,7 +234,7 @@ test("note panel: delete from the calendar detail and from the editor removes th
   await page.getByTestId("note-delete-close").click();
   await expect(page.getByTestId("history-note-card")).toHaveCount(0);
   expect(await sourceContents(page)).not.toContain("カレンダーから消すメモ（架空）");
-  await page.getByRole("button", { name: "閉じる" }).click();
+  await page.getByTestId("panel-close").click();
 
   await openNotes(page);
   await page.getByTestId("note-editor").fill("編集画面から消すメモ（架空）");
@@ -835,7 +835,7 @@ test("note panel: rapid on->off->on keeps only the new generation; off note stay
   await page.getByTestId("history-note-memorize-switch").click();
   await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
   // while off, the owner can still find the note by search
-  await page.getByTestId("history-note-detail").getByRole("button", { name: "戻る" }).click();
+  await page.getByTestId("panel-close").click(); // × goes one step back: detail -> list
   await page.getByTestId("history-search-input").fill("高速切替");
   await expect(page.getByTestId("history-search-result")).toHaveCount(1);
   await page.getByTestId("history-search-input").fill("");

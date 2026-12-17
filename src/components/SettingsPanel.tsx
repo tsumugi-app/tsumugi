@@ -52,6 +52,7 @@ export default function SettingsPanel({
   restoreCandidate,
   restoreStatus,
   onClose,
+  onHome,
   onDeleteApiKey,
   onOpenApiKeySetup,
   onOpenProfileWill,
@@ -109,6 +110,8 @@ export default function SettingsPanel({
   restoreCandidate: RestoreCandidate | null;
   restoreStatus: RestoreStatus;
   onClose: () => void;
+  /** ホームへ直接戻る（下部バー左下）。渡されなければ出さない */
+  onHome?: () => void;
   onDeleteApiKey: (provider: SupportedChatProvider) => void;
   onOpenApiKeySetup: (provider: SupportedChatProvider) => void;
   /** 「前提と記憶の意思」の入口行から、その管理画面（ProfileWillPanel）を開く。件数の表示はこの画面では読み込まず、入口行だけを出す。 */
@@ -1616,7 +1619,7 @@ export default function SettingsPanel({
           </div>
         </div>
       )}
-      <PanelCloseButton onClick={onClose} />
+      <PanelCloseButton onClick={onClose} onHome={onHome} />
       {deletionDialog && (
         <DeleteConversationDialog request={deletionDialog} onClose={() => { setDeletionDialog(null); reloadIncompleteDeletions(); }} />
       )}
