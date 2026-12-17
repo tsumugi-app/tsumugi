@@ -956,3 +956,52 @@ test("note capture failure finishing while history is open shows failure + retry
   await expect(page.getByTestId("history-note-capture-failed")).toContainText("記憶に反映できていません");
   await expect(page.getByTestId("history-note-capture-retry")).toBeVisible();
 });
+
+test("note panel: toggling 記憶する after another tab edited the note does not overwrite that edit on close (PR #128 Codex P1)", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  await page.waitForTimeout(500);
+
+  await openNotes(page);
+  const editor = page.getByTestId("note-editor");
+  await editor.fill("競合メモ（架空）\n最初の本文");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  // reopen in the editor, then another tab saves a newer body underneath
+  await openNoteFromHistory(page, "競合メモ");
+  await expect(editor).toHaveValue("競合メモ（架空）\n最初の本文");
+  await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    await new Promise<void>((res, rej) => {
+      const tx = db.transaction("sources", "readwrite");
+      const store = tx.objectStore("sources");
+      const get = store.getAll();
+      get.onsuccess = () => {
+        const note = get.result.find((s: any) => s.content?.includes("競合メモ"));
+        note.content = "競合メモ（架空）\n別タブで書き換えた本文";
+        note.updatedAt = new Date(Date.now() + 60_000).toISOString();
+        store.put(note);
+      };
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  });
+
+  // toggling 記憶する must not adopt the other tab's version as this screen's
+  // save baseline while the editor still shows the old body
+  await page.getByTestId("note-memorize-switch").click();
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存できていません");
+  await expect(editor).toHaveValue("競合メモ（架空）\n最初の本文");
+
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  const contents = await sourceContents(page);
+  expect(contents).toContain("競合メモ（架空）\n別タブで書き換えた本文");
+  expect(contents).not.toContain("競合メモ（架空）\n最初の本文");
+});

@@ -341,8 +341,21 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           saveInFlightRef.current = true;
           if (mountedRef.current) setSaveState("saving");
           try {
-            const result = await withVaultWorldRead(() => setNoteMemorize(sourceBeforeSave.id, pendingMemorize));
+            // 保存基準の本文と一致するときだけ切り替える（PR #128 Codex P1）。
+            // 別タブが先に保存していたら、その版をこの画面の保存基準に採用せず
+            // 競合として扱う（古い表示本文で上書きしない）。
+            const result = await withVaultWorldRead(() =>
+              setNoteMemorize(sourceBeforeSave.id, pendingMemorize, new Date().toISOString(), sourceBeforeSave.content));
             saveInFlightRef.current = false;
+            if (result.outcome === "refused" && result.reason === "version-conflict") {
+              pendingMemorizeRef.current = null;
+              memorizeRef.current = isNoteMemorizeEnabled(sourceBeforeSave);
+              if (mountedRef.current) {
+                setMemorize(memorizeRef.current);
+                setSaveState("conflict");
+              }
+              return false;
+            }
             if (result.outcome === "refused") {
               // 反映できない記録（削除overlay等）では、画面だけが違う状態を
               // 残さず、表示をSourceの実際の設定へ戻す。
@@ -591,8 +604,22 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
       // 待っている間に別のメモへ切り替わっていたら、この切替は適用しない
       if (editorSourceRef.current?.id !== targetId) return true;
       try {
-        const result = await withVaultWorldRead(() => setNoteMemorize(targetId, enabled));
-        if (result.outcome === "refused") return true;
+        // 表示・保存基準の本文と一致するときだけ切り替える（PR #128 Codex P1）。
+        // 別タブが先に保存していたら切替結果を保存基準に採用せず、競合として
+        // 案内する（閉じるときに古い本文で別タブの変更を上書きしない）。
+        const baseline = editorSourceRef.current;
+        if (!baseline || baseline.id !== targetId) return true;
+        const result = await withVaultWorldRead(() =>
+          setNoteMemorize(targetId, enabled, new Date().toISOString(), baseline.content));
+        if (result.outcome === "refused") {
+          if (result.reason === "version-conflict" && mountedRef.current) setSaveState("conflict");
+          return result.reason !== "version-conflict";
+        }
+        // 防御：結果本文が保存基準と違う版は採用しない（上書き防止）
+        if (result.source.content !== baseline.content) {
+          if (mountedRef.current) setSaveState("conflict");
+          return false;
+        }
         if (editorSourceRef.current?.id !== targetId) return true;
         editorSourceRef.current = result.source;
         savedContentRef.current = result.source.content;

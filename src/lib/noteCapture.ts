@@ -17,7 +17,7 @@
  * 24時間上限（autoCapturePolicy）とは区別し、そちらへは数えない。
  */
 import { captureNote } from "./capture";
-import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, saveNoteCaptureAttemptsRaw } from "./db";
+import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, updateNoteCaptureAttemptsRaw } from "./db";
 import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
 import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
@@ -68,17 +68,21 @@ export async function loadNoteCaptureAttempts(): Promise<NoteCaptureAttempts> {
   }
 }
 
+// 試行記録の更新は単一トランザクション内の読み書きで行う（PR #128 Codex P2）。
+// 別メモ同士のCaptureが同時完了しても、一方の失敗記録が後勝ちで消えない。
 async function recordAttempt(id: string, hash: string, requested: boolean, lastResult: NoteCaptureAttempt["lastResult"]): Promise<void> {
   try {
-    const attempts = await loadNoteCaptureAttempts();
-    const prev = attempts[id];
-    attempts[id] = {
-      hash,
-      attempts: (prev?.hash === hash ? prev.attempts : 0) + (requested ? 1 : 0),
-      lastAttemptAt: new Date().toISOString(),
-      lastResult,
-    };
-    await saveNoteCaptureAttemptsRaw(JSON.stringify(attempts));
+    await updateNoteCaptureAttemptsRaw((raw) => {
+      const attempts = parseNoteCaptureAttempts(raw);
+      const prev = attempts[id];
+      attempts[id] = {
+        hash,
+        attempts: (prev?.hash === hash ? prev.attempts : 0) + (requested ? 1 : 0),
+        lastAttemptAt: new Date().toISOString(),
+        lastResult,
+      };
+      return JSON.stringify(attempts);
+    });
   } catch {
     // 試行記録は表示用の付随情報。書けなくても Capture の成否には影響させない。
   }
@@ -86,10 +90,12 @@ async function recordAttempt(id: string, hash: string, requested: boolean, lastR
 
 async function clearAttempt(id: string): Promise<void> {
   try {
-    const attempts = await loadNoteCaptureAttempts();
-    if (!(id in attempts)) return;
-    delete attempts[id];
-    await saveNoteCaptureAttemptsRaw(JSON.stringify(attempts));
+    await updateNoteCaptureAttemptsRaw((raw) => {
+      const attempts = parseNoteCaptureAttempts(raw);
+      if (!(id in attempts)) return null;
+      delete attempts[id];
+      return JSON.stringify(attempts);
+    });
   } catch {
     // 同上
   }
