@@ -595,7 +595,8 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
   });
 
   // the saved note is a normal note on the calendar; the deleted original is not
-  await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+  // (panel close is the bottom-right ×; the conflict section toggle is also named 閉じる)
+  await page.getByTestId("panel-close").last().click();
   await page.getByRole("button", { name: "ホームへ戻る" }).click();
   await openHistory(page);
   await expect(page.getByTestId("history-note-card")).toHaveCount(1);
