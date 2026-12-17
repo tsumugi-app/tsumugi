@@ -28,6 +28,7 @@ import type { ConversationEntryKind } from "@/lib/conversationEntryKind";
 import { endsWithInterruptedReply, isBlankAiReply, isSupersededTurn, newestInterruptedConversation, retryableTurns, turnsForAi } from "@/lib/aiReplyOutcome";
 import { diaryDateOf, diaryTimeLabelAt, isOpenRealtimeDiary, isRealtimeDiaryComplete, keepsEveryTurn, needsDiaryDayChange, previousDiaryDate, realtimeDiariesToFinish, resumableRealtimeDiary } from "@/lib/realtimeDiary";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
+import { CircledBackButton } from "@/components/PanelCloseButton";
 import { ReplyText } from "@/components/ReplyText";
 import { conversationFileState } from "@/lib/conversationFileCheck";
 import { classifyAutoCaptureFailure, maySendConversationTo, parseAutoCaptureSettings, parseAutoCaptureState, withChatProvider, type AutoCaptureResult } from "@/lib/autoCapturePolicy";
@@ -7145,17 +7146,11 @@ export default function ChatScreen() {
             <span className="hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
-            <button
-              type="button"
+            <CircledBackButton
               onClick={handleGoToTop}
-              aria-label="戻る"
-              data-testid="conversation-close"
-              className="absolute top-1/2 right-0 flex h-11 w-11 shrink-0 -translate-y-1/2 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200"
-            >
-              <span aria-hidden="true" className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/70 text-lg leading-none dark:border-stone-500/70">
-                ×
-              </span>
-            </button>
+              testId="conversation-close"
+              className="absolute top-1/2 right-0 -translate-y-1/2"
+            />
           )}
         </div>
         <p className="mt-1 hidden items-center gap-1.5 sm:flex">
