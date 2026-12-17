@@ -10,7 +10,7 @@ import Module from "node:module";
 
 const ROOT = path.join(__dirname, "..");
 const stubs: Record<string, unknown> = {
-  "./db": { getAllMemoryObjects: async () => [], getMemoryObject: async () => undefined },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getMemoryObject: async () => undefined },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown };

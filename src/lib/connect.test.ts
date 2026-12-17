@@ -30,11 +30,13 @@ const rec: {
   released: string[];
   claim: boolean;
   onJudge: (() => Promise<void>) | null;
+  /** Candidate ids actually sent to /api/connect. */
+  judgeCandidateIds: string[];
   /** Real projection persists `done` through the version-guarded outcome writer; mimic that. */
   markDone: boolean;
   /** Runs inside the (stubbed) projection of the given record, before it reports its outcome. */
   onProject: ((id: string) => Promise<void>) | null;
-} = { judgments: [], candidates: [], vaultWrites: [], vaultError: null, connected: [], released: [], claim: true, onJudge: null, markDone: false, onProject: null };
+} = { judgments: [], candidates: [], vaultWrites: [], vaultError: null, connected: [], released: [], claim: true, onJudge: null, judgeCandidateIds: [], markDone: false, onProject: null };
 
 class StaleVaultTabError extends Error {}
 class IncompleteVaultWorldError extends Error {}
@@ -99,9 +101,10 @@ const existingLink = (id: string, sourceId: string, targetId: string): Link => (
 function setup(judgments: Json[], candidateIds: string[]) {
   rec.judgments = judgments;
   rec.candidates = candidateIds.map((id) => ({ id, date: T0, summary: `要約-${id}`, keywords: ["k"] }));
-  rec.vaultWrites = []; rec.vaultError = null; rec.connected = []; rec.released = []; rec.claim = true; rec.onJudge = null; rec.markDone = false; rec.onProject = null;
+  rec.vaultWrites = []; rec.vaultError = null; rec.connected = []; rec.released = []; rec.claim = true; rec.onJudge = null; rec.judgeCandidateIds = []; rec.markDone = false; rec.onProject = null;
 }
-(globalThis as unknown as { fetch: unknown }).fetch = async () => {
+(globalThis as unknown as { fetch: unknown }).fetch = async (_url: unknown, init?: { body?: string }) => {
+  rec.judgeCandidateIds = (JSON.parse(init?.body ?? "{}").candidates ?? []).map((c: { id: string }) => c.id);
   if (rec.onJudge) await rec.onJudge();
   return { ok: true, status: 200, json: async () => ({ links: rec.judgments }) };
 };
@@ -295,6 +298,61 @@ test("M1: projection中にcanonicalが新versionへ更新されたら、古いve
   // 影響を受けない側のendpointは通常どおりsynced。
   const target = (await dbMod.getMemoryObject("m1-target-c"))!;
   assert.equal(await dbMod.getVaultSyncState("memory:m1-target-c"), target.updatedAt);
+});
+
+// ---------------------------------------------------------------------------
+// 入り口再編・単位3 Codex修正：メモ由来MemoryのConnect（自己除外・起点の着地前再確認）
+// ---------------------------------------------------------------------------
+
+const noteSourceMod = require(path.join(OUT, "lib/noteSource.js")) as typeof import("./noteSource");
+type Source = import("./types").Source;
+function noteOrigin(noteId: string, memoryId: string, content: string): { source: Source; origin: MemoryObject } {
+  const source = {
+    id: noteId, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", capturedHash: noteSourceMod.noteContentHash(content), currentMemoryIds: JSON.stringify([memoryId]) },
+    createdAt: T0, updatedAt: T0,
+  } as unknown as Source;
+  const origin = {
+    ...memory(memoryId), conversationId: undefined, sourceId: noteId,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId: noteId } },
+  } as unknown as MemoryObject;
+  return { source, origin };
+}
+
+test("メモ由来Memory自身はConnect候補から除外され、自己判定で採用枠を消費しない", async () => {
+  const { source, origin } = noteOrigin("note-self-1", "note-mem-self-1", "登山の計画を立てた");
+  await dbMod.putSourceWithOutbox(source);
+  await dbMod.putMemoryObjectWithOutbox(origin);
+  await dbMod.putMemoryObjectWithOutbox(memory("note-target-self-1"));
+  // Retrievalが起点自身を候補に含めて返しても、判定へは送らない
+  setup([judgment("note-mem-self-1", { strength: 0.99 }), judgment("note-target-self-1")], ["note-mem-self-1", "note-target-self-1"]);
+
+  await connectMod.connectMemory(VAULT, origin);
+
+  assert.deepEqual(rec.judgeCandidateIds, ["note-target-self-1"], "起点自身は判定候補に入らない");
+  const stored = (await dbMod.getMemoryObject("note-mem-self-1"))!;
+  assert.equal(stored.links.length, 1);
+  assert.equal(stored.links[0].targetId, "note-target-self-1", "有効な接続が自己判定に押し出されない");
+  assert.deepEqual(rec.connected, ["note-mem-self-1"]);
+});
+
+test("Connect判定中に元メモが編集されて起点が利用停止になったら、Linkを着地させない", async () => {
+  const { source, origin } = noteOrigin("note-stale-1", "note-mem-stale-1", "転職を考えた");
+  await dbMod.putSourceWithOutbox(source);
+  await dbMod.putMemoryObjectWithOutbox(origin);
+  await dbMod.putMemoryObjectWithOutbox(memory("note-target-stale-1"));
+  setup([judgment("note-target-stale-1")], ["note-target-stale-1"]);
+  // AI判定の最中に元メモが編集され、起点は現行集合の外（利用停止）になる
+  rec.onJudge = async () => {
+    await dbMod.putSourceWithOutbox({ ...source, content: "転職するつもりはない", updatedAt: "2026-02-01T06:00:00.000Z" } as Source);
+  };
+
+  await connectMod.connectMemory(VAULT, origin);
+
+  assert.equal((await dbMod.getMemoryObject("note-mem-stale-1"))!.links.length, 0, "停止済みの起点へLinkを書かない");
+  assert.equal((await dbMod.getMemoryObject("note-target-stale-1"))!.links.length, 0, "候補側にもLinkを書かない");
+  assert.deepEqual(rec.vaultWrites, []);
+  assert.deepEqual(rec.connected, ["note-mem-stale-1"]);
 });
 
 // ---------------------------------------------------------------------------

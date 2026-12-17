@@ -491,7 +491,10 @@ test("static boundary: Synthesis code reads Memories / Conversations only, never
       assert.ok(!/vault|outbox|capture|connect|sync|recordAdapter|dataLifecycle|memoryRepair/i.test(spec), `${f} imports ${m[1]}`);
     }
     const dbImport = text.match(/import \{([^}]+)\} from "\.\/db"/);
-    if (dbImport) assert.deepEqual(dbImport[1].split(",").map((x) => x.trim()).sort(), ["getAllConversations", "getAllMemoryObjects"], `${f} may only read from db.ts`);
+    // synthesisChat reads Memories through the usable pool (entry redesign unit 3: suspended
+    // note-derived Memories never enter Synthesis material); still read-only.
+    if (dbImport) assert.deepEqual(dbImport[1].split(",").map((x) => x.trim()).sort(), f === "lib/synthesisChat.ts" ? ["getAllConversations"] : ["getAllConversations", "getAllMemoryObjects"], `${f} may only read from db.ts`);
+    if (f === "lib/synthesisChat.ts") assert.match(text, /import \{ loadUsableMemoryPool \} from "\.\/noteMemoryPool"/);
     assert.ok(!/putMemoryObject|deleteMemory|putConversation|enqueue|writeMemoryObjectMarkdown|persistCapture/.test(text), `${f} must not write Memories / Conversations / the Vault`);
   }
   // the AI and its key come from the shared request helper, which reads only the chosen AI and that AI's key

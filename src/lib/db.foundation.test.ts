@@ -989,3 +989,105 @@ test("putSourceWithOutboxIfCurrent: a stale editor cannot overwrite a newer save
   await assert.rejects(() => dbMod.putSourceWithOutboxIfCurrent(note("復活", "2026-12-04T00:00:00.000Z"), v2), (e: Error) => e.name === "TombstonedRecordError");
   await dbMod.clearTombstone("source", "cas-note-1");
 });
+
+// ===========================================================================
+// 入り口再編・単位3：メモCapture結果の着地（commitNoteCaptureResult）
+// ===========================================================================
+
+const noteSourceMod = require(path.join(OUT, "lib/noteSource.js")) as typeof import("./noteSource");
+
+test("commitNoteCaptureResult: Memories + Capture state (positive set) + outbox land in one transaction; double landing and stale body are refused", async () => {
+  const note = (id: string, content: string, updatedAt: string = T): Source => ({
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt,
+  } as Source);
+  const noteMem = (id: string, sourceId: string): MemoryObject => ({
+    ...memory(id), conversationId: undefined, sourceId,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+  } as unknown as MemoryObject);
+
+  const snapshot = note("cap-note-1", "今日は転職を考えた");
+  await dbMod.putSourceWithOutbox(snapshot);
+  const result = await dbMod.commitNoteCaptureResult(snapshot, [noteMem("cap-mem-1", "cap-note-1")], NOW1);
+  assert.equal(result.outcome, "committed");
+  if (result.outcome !== "committed") return;
+  assert.deepEqual(result.memories.map((m) => m.id), ["cap-mem-1"]);
+  const storedSource = await dbMod.getSource("cap-note-1");
+  const state = noteSourceMod.readNoteCaptureState(storedSource!);
+  assert.equal(state?.capturedHash, noteSourceMod.noteContentHash("今日は転職を考えた"));
+  assert.deepEqual(state?.currentMemoryIds, ["cap-mem-1"]);
+  assert.ok(storedSource!.updatedAt > snapshot.updatedAt, "Capture状態はSourceの新しい版");
+  assert.equal((await dbMod.getMemoryObject("cap-mem-1"))?.sourceId, "cap-note-1");
+  assert.ok(await dbMod.getVaultOutboxEntry("memory:cap-mem-1"), "Memoryもprojection対象");
+  assert.equal((await dbMod.getVaultOutboxEntry("source:cap-note-1"))?.recordUpdatedAt, storedSource!.updatedAt);
+
+  // 同一本文への二重着地（別タブ・再試行）は何も書かない
+  const again = await dbMod.commitNoteCaptureResult(storedSource!, [noteMem("cap-mem-dup", "cap-note-1")], NOW1);
+  assert.equal(again.outcome, "already-captured");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-dup"), undefined, "重複Memoryを作らない");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, ["cap-mem-1"]);
+
+  // Capture中に本文が変わっていたら着地させない（旧世代は正の集合の外＝利用停止のまま）
+  const edited = { ...storedSource!, content: "転職するつもりはない", updatedAt: "2026-12-02T00:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(edited);
+  const stale = await dbMod.commitNoteCaptureResult(snapshot, [noteMem("cap-mem-stale", "cap-note-1")], NOW1);
+  assert.equal(stale.outcome, "source-changed");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-stale"), undefined);
+  assert.equal((await dbMod.getSource("cap-note-1"))?.content, "転職するつもりはない");
+
+  // 編集後本文の再Captureは新世代を正の集合にし、旧世代は消さずに集合の外へ（物理削除は単位4）
+  const recaptured = await dbMod.commitNoteCaptureResult(edited, [noteMem("cap-mem-2", "cap-note-1")], "2026-12-03T00:00:00.000Z");
+  assert.equal(recaptured.outcome, "committed");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, ["cap-mem-2"]);
+  assert.ok(await dbMod.getMemoryObject("cap-mem-1"), "旧世代は保持される（利用停止のみ）");
+
+  // 正常0件のCaptureも着地し、現行集合は空になる
+  const edited2 = { ...(await dbMod.getSource("cap-note-1"))!, content: "特に何もない日", updatedAt: "2026-12-04T00:00:00.000Z" } as Source;
+  await dbMod.putSourceWithOutbox(edited2);
+  const empty = await dbMod.commitNoteCaptureResult(edited2, [], "2026-12-05T00:00:00.000Z");
+  assert.equal(empty.outcome, "committed");
+  assert.deepEqual(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-1"))!)?.currentMemoryIds, []);
+});
+
+test("commitNoteCaptureResult: missing / non-note Source is skipped; lineage violations and tombstones refuse the whole landing", async () => {
+  const note = (id: string, content: string): Source => ({
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt: T,
+  } as Source);
+  const noteMem = (id: string, sourceId: string): MemoryObject => ({
+    ...memory(id), conversationId: undefined, sourceId,
+    metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
+  } as unknown as MemoryObject);
+
+  // 存在しないSource
+  assert.equal((await dbMod.commitNoteCaptureResult(note("cap-gone", "本文"), [noteMem("cap-mem-gone", "cap-gone")], NOW1)).outcome, "source-missing");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-gone"), undefined);
+
+  // インポートSource（メモ識別の両一致なし）は対象外
+  const imported = { id: "cap-imported", sourceType: "document", title: "資料", content: "資料本文", createdAt: T, updatedAt: T } as Source;
+  await dbMod.putSourceWithOutbox(imported);
+  assert.equal((await dbMod.commitNoteCaptureResult(imported, [noteMem("cap-mem-imp", "cap-imported")], NOW1)).outcome, "source-missing");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-imp"), undefined);
+  const halfNote = { ...note("cap-half", "本文"), sourceDetail: { currentMemoryIds: "[]" } } as Source;
+  await dbMod.putSourceWithOutbox(halfNote);
+  assert.equal((await dbMod.commitNoteCaptureResult(halfNote, [noteMem("cap-mem-half", "cap-half")], NOW1)).outcome, "source-missing");
+
+  // lineage違反（別Source由来・会話由来・明示識別なし）は全体を拒否し、状態も進めない
+  const target = note("cap-note-2", "対象の本文");
+  await dbMod.putSourceWithOutbox(target);
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [noteMem("cap-mem-x", "other-note")], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [{ ...noteMem("cap-mem-y", "cap-note-2"), conversationId: "c1" } as MemoryObject], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [{ ...noteMem("cap-mem-z", "cap-note-2"), metadata: { ...meta } } as unknown as MemoryObject], NOW1), (e: Error) => e.name === "MemoryLineageViolationError");
+  assert.equal(noteSourceMod.readNoteCaptureState((await dbMod.getSource("cap-note-2"))!)?.capturedHash, undefined, "拒否時はCapture状態が進まない");
+
+  // 削除済み（tombstone）メモへの着地は復活させない
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:cap-note-2"] = { v: 1, kind: "source", id: "cap-note-2", deletedAt: NOW1, vault: "unverified" };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  await assert.rejects(() => dbMod.commitNoteCaptureResult(target, [noteMem("cap-mem-tb", "cap-note-2")], NOW1), (e: Error) => e.name === "TombstonedRecordError");
+  assert.equal(await dbMod.getMemoryObject("cap-mem-tb"), undefined);
+  await dbMod.clearTombstone("source", "cap-note-2");
+});

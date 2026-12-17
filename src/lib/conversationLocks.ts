@@ -72,3 +72,11 @@ export async function withConversationReflection<T>(id: string, fn: () => Promis
     if (reflectionQueues.get(id) === queued) reflectionQueues.delete(id);
   }
 }
+
+const noteCaptureName = (id: string) => `tsumugi-note-capture-${id}`;
+
+/** for a note's Memory capture （書き留める）: waits for a Capture of the same note in another tab, so the stored state can be read again before calling the AI (double-landing is also refused inside the commit transaction) */
+export async function withNoteCapture<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  if (!conversationLocksSupported()) return fn();
+  return navigator.locks.request(noteCaptureName(id), fn) as Promise<T>;
+}

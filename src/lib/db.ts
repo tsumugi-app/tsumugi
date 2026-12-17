@@ -15,6 +15,7 @@ import type { AIProviderName } from "./ai/types";
 import { type VaultOutboxEntry, vaultOutboxIdFor, buildOutboxEntryForUpdate } from "./vaultOutbox";
 import { type VaultIdentityRecord, VAULT_IDENTITY_RECORD_ID } from "./vaultIdentity";
 import type { MigrationJournalEntry } from "./vaultMigrationJournal";
+import { isNoteSource, noteContentHash, readNoteCaptureState, withNoteCaptureState } from "./noteSource";
 
 interface TsumugiDB extends DBSchema {
   conversations: {
@@ -521,9 +522,11 @@ function parseTombstoneMap(raw: unknown): TombstoneMap | null {
 }
 export class TombstoneStoreCorruptError extends Error { constructor() { super("tombstone-store-corrupt"); this.name = "TombstoneStoreCorruptError"; } }
 const blockedByTombstone = (map: TombstoneMap | null, kind: TombstoneKind, id: string) => map === null || Object.prototype.hasOwnProperty.call(map, tombstoneId(kind, id));
-/** a Memory is blocked by its own tombstone OR by a cascade deletion of the conversation it belongs to */
-const memoryBlocked = (map: TombstoneMap | null, m: { id: string; conversationId?: string | null }) =>
-  blockedByTombstone(map, "memory", m.id) || (!!m.conversationId && map !== null && map[tombstoneId("conversation", m.conversationId)]?.cascade === true);
+/** a Memory is blocked by its own tombstone OR by a cascade deletion of the conversation / Source it belongs to */
+const memoryBlocked = (map: TombstoneMap | null, m: { id: string; conversationId?: string | null; sourceId?: string | null }) =>
+  blockedByTombstone(map, "memory", m.id)
+  || (!!m.conversationId && map !== null && map[tombstoneId("conversation", m.conversationId)]?.cascade === true)
+  || (!!m.sourceId && map !== null && map[tombstoneId("source", m.sourceId)]?.cascade === true);
 /** true when the Memory must not be (re)inserted: tombstoned itself, deleted with its conversation, or the tombstone store is unreadable (fail closed) */
 export async function isMemoryBlockedByTombstone(m: { id: string; conversationId?: string | null }): Promise<boolean> {
   const db = await getDB();
@@ -1708,6 +1711,71 @@ export async function commitCaptureResult(
   return result!;
 }
 
+export type NoteCaptureCommitResult =
+  | { outcome: "committed"; source: Source; memories: MemoryObject[] }
+  | { outcome: "already-captured" | "source-changed" | "source-missing" };
+
+/**
+ * The result of a note Capture （書き留める, entry redesign unit 3) is saved whole or not at all:
+ * the new Memories, their Outbox entries, and the Source's Capture state (capturedHash +
+ * currentMemoryIds, the positive set) in one transaction. Read again inside the transaction:
+ * a note another tab already captured for this exact body is left alone (`already-captured`,
+ * the double-landing guard), and so is one whose body changed after the AI call
+ * (`source-changed` — the result does not cover the current words; the old generation stays
+ * suspended by the positive set until a Capture of the current body lands). A tombstoned
+ * Source throws, so a Capture in flight during deletion never resurrects it.
+ * The previous generation is NOT physically deleted here: it falls out of the positive set
+ * and is suspended from every use path; physical cleanup is unit 4.
+ * `snapshot` is the Source version Capture read; only its id and content are compared.
+ */
+export async function commitNoteCaptureResult(
+  snapshot: Source,
+  memories: MemoryObject[],
+  now: string = new Date().toISOString(),
+): Promise<NoteCaptureCommitResult> {
+  const db = await getDB();
+  const tx = db.transaction(["sources", "memoryObjects", "vaultOutbox", "settings"], "readwrite");
+  let result: NoteCaptureCommitResult;
+  try {
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    if (blockedByTombstone(tombs, "source", snapshot.id)) throw new TombstonedRecordError("source", snapshot.id);
+    const sources = tx.objectStore("sources");
+    const stored = (await sources.get(snapshot.id)) as Source | undefined;
+    if (!stored || !isNoteSource(stored)) result = { outcome: "source-missing" };
+    else if (stored.content !== snapshot.content) result = { outcome: "source-changed" };
+    else {
+      const state = readNoteCaptureState(stored);
+      const hash = noteContentHash(stored.content);
+      if (state?.capturedHash === hash) result = { outcome: "already-captured" };
+      else {
+        const outbox = tx.objectStore("vaultOutbox");
+        const store = tx.objectStore("memoryObjects");
+        const saved: MemoryObject[] = [];
+        for (const memory of memories) {
+          // lineage: a note Capture may only save Memories of this note, explicitly marked as note-derived
+          if (memory.sourceId !== snapshot.id || memory.conversationId || memory.metadata?.sourceType !== "note") throw new MemoryLineageViolationError(memory.id);
+          if (memoryBlocked(tombs, memory)) continue;
+          const existing = (await store.get(memory.id)) as MemoryObject | undefined;
+          if (existing && existing.sourceId !== memory.sourceId) throw new MemoryLineageViolationError(memory.id);
+          const record = (await withoutDeletedLinksInTx(tx, memory, tombs, now)) ?? memory;
+          const id = vaultOutboxIdFor("memory", record.id);
+          await Promise.all([store.put(record), outbox.put(buildOutboxEntryForUpdate(await outbox.get(id), "memory", record.id, record.updatedAt, now))]);
+          saved.push(record);
+        }
+        // the Capture state is a new version of the Source (successor judgement needs a strictly later updatedAt)
+        const next = { ...withNoteCaptureState(stored, { capturedHash: hash, currentMemoryIds: saved.map((m) => m.id) }), updatedAt: strictlyLaterInstant(stored.updatedAt, now) };
+        const id = vaultOutboxIdFor("source", next.id);
+        await Promise.all([sources.put(next), outbox.put(buildOutboxEntryForUpdate(await outbox.get(id), "source", next.id, next.updatedAt, now))]);
+        result = { outcome: "committed", source: next, memories: saved };
+      }
+    }
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result!;
+}
+
 /**
  * A write by the app of a Memory snapshot taken earlier (another tab, a long-running migration, a Capture waiting for the AI) must not bring back a link to a Memory
  * the user deleted meanwhile: the link is dropped, as a NEW version later than both the snapshot and what is stored now, so the corrected record is what the Vault
@@ -1979,6 +2047,18 @@ export async function saveAutoCaptureSettingsRaw(json: string) {
 export async function saveAutoCaptureStateRaw(json: string) {
   const db = await getDB();
   await db.put("settings", json, AUTO_CAPTURE_STATE_KEY);
+}
+
+const NOTE_CAPTURE_ATTEMPTS_KEY = "noteCapture:attempts";
+
+/** メモ Capture の試行記録（端末だけの値で Vault には書かない）。値の解釈は noteCapture.ts。 */
+export async function loadNoteCaptureAttemptsRaw(): Promise<string | undefined> {
+  const db = await getDB();
+  return db.get("settings", NOTE_CAPTURE_ATTEMPTS_KEY);
+}
+export async function saveNoteCaptureAttemptsRaw(json: string) {
+  const db = await getDB();
+  await db.put("settings", json, NOTE_CAPTURE_ATTEMPTS_KEY);
 }
 
 /**
