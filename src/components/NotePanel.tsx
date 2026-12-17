@@ -66,6 +66,12 @@ export interface NotePanelProps {
   /** Memory化が着地したときの後処理（Vault flush・Connect・Revisit生成）。パネルを閉じた後でも呼ばれる。 */
   onNoteMemoriesCaptured?: (memories: MemoryObject[]) => void;
   /**
+   * Memory化タスクをChatScreenのVault切替drain（pendingMemoryTasksRef）へ登録する。
+   * 登録しないと、同一タブでVaultを切り替えた際に旧Vaultのcaptureが待たれず、
+   * 切替後の新Vaultに対して読み直し・着地が通ってしまう（Codex P1 on PR #129）。
+   */
+  onTrackMemoryTask?: <T>(promise: Promise<T>) => Promise<T>;
+  /**
    * Vault projectionの駆動依頼。ChatScreen側の既存background flush経路
    * （flushPendingToVaultInBackground：vault world lock・切替中断・stale処理込み）へ委ねる。
    * 保存先未接続なら何も起きない（IDBのoutboxに残り、接続後のflushで反映される）。
@@ -98,7 +104,7 @@ function sortNotes(notes: Source[]): Source[] {
   return [...notes].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   const [notes, setNotes] = useState<Source[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -376,10 +382,11 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     if (!source || saveBlockedRef.current) return;
     if (normalizeNoteContent(source.content).trim() === "") return;
     if (source.content === openedContentRef.current) return;
-    void requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
+    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
       if (mountedRef.current) void reload();
     });
-  }, [provider, onNoteMemoriesCaptured, reload]);
+  }, [provider, onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
 
   /** 手動再試行（失敗時・未反映時）。未保存分を先に保存し、保存確定した本文で実行する。 */
   const retryCapture = async () => {
@@ -391,7 +398,8 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     const source = editorSourceRef.current;
     if (!source || normalizeNoteContent(source.content).trim() === "") return;
     openedContentRef.current = source.content;
-    await requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    await (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture);
     if (mountedRef.current) void reload();
   };
 

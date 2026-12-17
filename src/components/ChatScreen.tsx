@@ -7068,6 +7068,7 @@ export default function ChatScreen() {
               enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
               connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
             }}
+            onTrackMemoryTask={trackMemoryTask}
             onRequestVaultFlush={() => {
               if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
                 flushPendingToVaultInBackground(vaultHandle);
