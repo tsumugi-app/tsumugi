@@ -202,6 +202,7 @@ import CopyButton from "./CopyButton";
 import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
 import NotePanel from "./NotePanel";
+import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import {
   computeLeafColorProgress,
   computeLeafProgress,
@@ -2577,7 +2578,8 @@ export default function ChatScreen() {
           // 利用者のAPIキーがない端末では、自動の処理で運営側のキーを使わない。
           const provider = await loadChatProvider();
           if (!(await userKeySaved(provider))) return;
-          const allMemories = await withVaultWorldRead(() => getAllMemoryObjects());
+          // 利用停止中のメモ由来MemoryはConnect対象にしない（入り口再編・単位3）
+          const allMemories = await withVaultWorldRead(() => loadUsableMemoryPool());
           const unconnected = await filterUnconnected(allMemories);
           const pending = [...unconnected]
             .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -7058,6 +7060,15 @@ export default function ChatScreen() {
             onClose={() => setNoteOpen(false)}
             saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
             aiLabel={PROVIDER_LABEL[chatProvider]}
+            provider={chatProvider}
+            onNoteMemoriesCaptured={(memories) => {
+              if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+                flushPendingToVaultInBackground(vaultHandle);
+              }
+              enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
+              connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
+            }}
+            onTrackMemoryTask={trackMemoryTask}
             onRequestVaultFlush={() => {
               if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
                 flushPendingToVaultInBackground(vaultHandle);

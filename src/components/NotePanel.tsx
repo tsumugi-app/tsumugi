@@ -1,11 +1,13 @@
 "use client";
 
 /**
- * 「書き留める」（入り口再編・単位2）のメモ一覧＋エディタ。全面オーバーレイの1パネル内に
+ * 「書き留める」（入り口再編・単位2・3）のメモ一覧＋エディタ。全面オーバーレイの1パネル内に
  * 一覧とエディタを持つ（開閉状態はChatScreen側、ここはonCloseを受けるだけ。既存パネルと同じ流儀）。
  *
- * 単位2の範囲：保存・閲覧・編集のみ。AI APIは一切呼ばない（返答・要約・振り返り表示なし、
- * Memory化もしない。Memory化は単位3）。APIキー未設定・API不可でも保存・閲覧・編集が成立する。
+ * 返答・要約・振り返りは表示しない。Memory化（単位3）は、新規作成・編集したメモを
+ * 閉じたときに、保存確定した本文だけを対象に裏側で行う（noteCapture.ts）。
+ * 変更のない開閉ではAIを呼ばない。失敗時は「記憶に反映できていません」と手動再試行を出す。
+ * APIキー未設定・API不可でも保存・閲覧・編集が成立する（Memory化だけが失敗として残る）。
  *
  * 自動保存（design §2.4）：IDBのみをデバウンス800ms＋最大待ち5秒で書く。書き込みは
  * withVaultWorldRead（共有ロック＋epoch確認）で包み、別タブのVault切替を跨いで旧Vaultの
@@ -20,7 +22,7 @@
  * 空の新規メモは記録を作らない。既存メモを空にした場合は元の記録を残す（削除は単位4。
  * データを勝手に消さないため、空本文では上書きしない）。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getAllSources, putSourceWithOutboxIfCurrent, SourceVersionConflictError } from "@/lib/db";
 import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } from "@/lib/vaultWorldLock";
 import {
@@ -28,10 +30,20 @@ import {
   isNoteCaptured,
   isNoteSource,
   normalizeNoteContent,
+  noteContentHash,
   noteExcerpt,
   updateNoteSource,
 } from "@/lib/noteSource";
-import type { Source } from "@/lib/types";
+import {
+  isNoteReflecting,
+  loadNoteCaptureAttempts,
+  noteCaptureActivityVersion,
+  requestNoteCapture,
+  subscribeNoteCaptureActivity,
+  type NoteCaptureAttempts,
+} from "@/lib/noteCapture";
+import type { AIProviderName } from "@/lib/ai/types";
+import type { MemoryObject, Source } from "@/lib/types";
 
 /** 自動保存のデバウンスと、書き続けてもここまでで一度保存する最大待ち（design §2.4：500ms〜1秒＋上限）。 */
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -47,8 +59,18 @@ export interface NotePanelProps {
    * "stale"：別タブで保存先が切り替わった古い画面。閲覧のみ（編集・新規作成は止める）。
    */
   saveBlocked?: "switching" | "stale" | null;
-  /** 将来Memory作成を送る先のAI名（説明文用。単位2では送信しない）。 */
+  /** Memory作成を送る先のAI名（説明文用）。 */
   aiLabel?: string;
+  /** Memory作成の送り先AI（利用者が選んでいるAI）。途中で選択が変われば別のAIへは送らない。 */
+  provider?: AIProviderName;
+  /** Memory化が着地したときの後処理（Vault flush・Connect・Revisit生成）。パネルを閉じた後でも呼ばれる。 */
+  onNoteMemoriesCaptured?: (memories: MemoryObject[]) => void;
+  /**
+   * Memory化タスクをChatScreenのVault切替drain（pendingMemoryTasksRef）へ登録する。
+   * 登録しないと、同一タブでVaultを切り替えた際に旧Vaultのcaptureが待たれず、
+   * 切替後の新Vaultに対して読み直し・着地が通ってしまう（Codex P1 on PR #129）。
+   */
+  onTrackMemoryTask?: <T>(promise: Promise<T>) => Promise<T>;
   /**
    * Vault projectionの駆動依頼。ChatScreen側の既存background flush経路
    * （flushPendingToVaultInBackground：vault world lock・切替中断・stale処理込み）へ委ねる。
@@ -82,7 +104,7 @@ function sortNotes(notes: Source[]): Source[] {
   return [...notes].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   const [notes, setNotes] = useState<Source[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -92,8 +114,14 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
   const [saveState, setSaveState] = useState<SaveState>("idle");
   /** 閉じようとして保存できなかったときの案内（保存せずに閉じる導線とセットで出す）。 */
   const [closeBlocked, setCloseBlocked] = useState(false);
+  /** Memory化の試行記録（失敗表示・手動再試行の判定用。本文は含まない）。 */
+  const [captureAttempts, setCaptureAttempts] = useState<NoteCaptureAttempts>({});
+  // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
+  const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
   const contentRef = useRef("");
+  /** エディタを開いた時点の保存済み本文。閉じるときに変わっていればMemory化の対象にする。 */
+  const openedContentRef = useRef("");
   /** 編集中メモの保存済みSource（新規で未保存ならnull）。保存のたびに最新へ差し替える。 */
   const editorSourceRef = useRef<Source | null>(null);
   /** 最後にIDBへ書いた本文（開いた直後はそのメモの本文）。同一内容を書き直さない判定に使う。 */
@@ -125,9 +153,20 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
 
   const reload = useCallback(async () => {
     try {
-      const sources = await getAllSources();
+      const [sources, attempts] = await Promise.all([getAllSources(), loadNoteCaptureAttempts()]);
       if (!mountedRef.current) return;
       setNotes(sortNotes(sources.filter(isNoteSource)));
+      setCaptureAttempts(attempts);
+      // Capture着地後の再読込では、開いているメモのCapture状態も新しい版へ合わせる
+      // （本文が保存済み内容と一致するときだけ。本文編集中の版は上書きしない）。
+      const current = editorSourceRef.current;
+      if (current) {
+        const fresh = sources.find((source) => source.id === current.id);
+        if (fresh && isNoteSource(fresh) && fresh.content === savedContentRef.current && fresh !== current) {
+          editorSourceRef.current = fresh;
+          setEditor((prev) => (prev ? { source: fresh } : prev));
+        }
+      }
       setLoadError(false);
     } catch {
       if (mountedRef.current) setLoadError(true);
@@ -140,9 +179,10 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
     let cancelled = false;
     void (async () => {
       try {
-        const sources = await getAllSources();
+        const [sources, attempts] = await Promise.all([getAllSources(), loadNoteCaptureAttempts()]);
         if (cancelled) return;
         setNotes(sortNotes(sources.filter(isNoteSource)));
+        setCaptureAttempts(attempts);
         setLoadError(false);
       } catch {
         if (!cancelled) setLoadError(true);
@@ -154,6 +194,19 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
       cancelled = true;
     };
   }, []);
+
+  // Capture の開始・完了通知で保存済み Source と試行記録を再取得する。閉じた後に
+  // 開き直したパネルは Capture 前の版を持っているため、再描画だけでは反映済み表示に
+  // ならず、編集保存も Capture 状態の変更を競合と判定してしまう。reload() は
+  // 編集中の本文を上書きせず、本文が保存済み内容と一致するときだけ基準版を進める。
+  const firstActivityRef = useRef(true);
+  useEffect(() => {
+    if (firstActivityRef.current) {
+      firstActivityRef.current = false;
+      return;
+    }
+    void reload();
+  }, [captureActivityVersion, reload]);
 
   const requestVaultFlush = useCallback(() => {
     if (vaultIdleTimerRef.current) {
@@ -296,6 +349,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
     discardRef.current = false;
     editorSourceRef.current = source;
     savedContentRef.current = source?.content ?? "";
+    openedContentRef.current = source?.content ?? "";
     contentRef.current = source?.content ?? "";
     firstDirtyAtRef.current = null;
     setContent(source?.content ?? "");
@@ -318,6 +372,37 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
     scheduleAutosave();
   };
 
+  /**
+   * 閉じる操作に伴うMemory化。新規作成・編集で本文が変わったメモだけを対象にし、
+   * 保存確定した本文で裏側に実行する（閉じる操作自体は待たせない）。
+   * 変更のない開閉・空メモ・保存先切替中/staleでは呼ばない。
+   */
+  const captureOnCloseIfChanged = useCallback(() => {
+    const source = editorSourceRef.current;
+    if (!source || saveBlockedRef.current) return;
+    if (normalizeNoteContent(source.content).trim() === "") return;
+    if (source.content === openedContentRef.current) return;
+    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
+      if (mountedRef.current) void reload();
+    });
+  }, [provider, onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
+
+  /** 手動再試行（失敗時・未反映時）。未保存分を先に保存し、保存確定した本文で実行する。 */
+  const retryCapture = async () => {
+    const ok = await flushSave();
+    if (!ok) {
+      setCloseBlocked(true);
+      return;
+    }
+    const source = editorSourceRef.current;
+    if (!source || normalizeNoteContent(source.content).trim() === "") return;
+    openedContentRef.current = source.content;
+    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    await (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture);
+    if (mountedRef.current) void reload();
+  };
+
   /** エディタを閉じて一覧へ戻る。最新本文のIDB保存完了を待ってから戻る。保存できなければ画面に留まり、理由と逃げ道を出す。 */
   const backToList = async () => {
     const ok = await flushSave();
@@ -329,6 +414,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
+    captureOnCloseIfChanged();
     requestVaultFlush();
     editorSourceRef.current = null;
     savedContentRef.current = "";
@@ -350,6 +436,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
+    captureOnCloseIfChanged();
     requestVaultFlush();
     onClose();
   };
@@ -400,6 +487,25 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
         return "";
     }
   })();
+
+  // Memory反映状態（保存状態とは分けて表示する）。件数は出さない。
+  const memoryStatus = (() => {
+    if (!editor || !editingSource) return null;
+    if (isNoteReflecting(editingSource.id)) return { kind: "reflecting" as const, text: "記憶に反映中…" };
+    if (isNoteCaptured(editingSource)) return { kind: "captured" as const, text: "記憶に反映済み" };
+    const attempt = captureAttempts[editingSource.id];
+    if (attempt && attempt.hash === noteContentHash(editingSource.content)) {
+      return { kind: "failed" as const, text: "記憶に反映できていません" };
+    }
+    return { kind: "pending" as const, text: "記憶にはまだ反映されていません" };
+  })();
+  const noteMemoryLabel = (note: Source): string | null => {
+    if (isNoteReflecting(note.id)) return "記憶に反映中…";
+    if (isNoteCaptured(note)) return null; // 正常時は一覧に出さない
+    const attempt = captureAttempts[note.id];
+    if (attempt && attempt.hash === noteContentHash(note.content)) return "記憶に反映できていません";
+    return null;
+  };
 
   return (
     <div data-testid="note-panel" className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
@@ -473,22 +579,28 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
                 </button>
               </p>
             )}
+            {memoryStatus && (
+              <p data-testid="note-memory-status" className="text-xs text-stone-400 dark:text-stone-500" aria-live="polite">
+                {memoryStatus.text}
+                {(memoryStatus.kind === "failed" || memoryStatus.kind === "pending") && !stale && (
+                  <button type="button" data-testid="note-capture-retry" onClick={() => void retryCapture()} className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100">
+                    {memoryStatus.kind === "failed" ? "もう一度反映する" : "記憶に反映する"}
+                  </button>
+                )}
+              </p>
+            )}
             <p className="text-xs leading-relaxed text-stone-400 dark:text-stone-500">
-              自動で保存されます。返事はしません。
-              {editingSource && !isNoteCaptured(editingSource)
-                ? "記憶にはまだ反映されていません（この段階ではMemoryを作成しません）。"
-                : ""}
+              自動で保存されます。返事はしません。閉じると、書いた内容から記憶を作成します。
             </p>
           </div>
         </div>
       ) : (
         <div className="flex-1 overflow-y-auto px-5 pb-8">
           <div className="mx-auto flex w-full max-w-md flex-col gap-3">
-            {/* design §3.4の二段構え（入り口側）。単位2ではMemory化しないことを偽らずに書く。 */}
+            {/* design §3.4の二段構え（入り口側）。裏側でAIへ送ることを偽らずに書く。 */}
             <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-              返事はしません。書いた内容は自動で保存されます。いまはまだ記憶（Memory）には反映されません。
-              完成後は、メモを閉じたときに、利用するAI{aiLabel ? `（いまは${aiLabel}）` : ""}へ送ってMemoryを作成します。
-              APIキーがなければ、保存だけして何も送りません。
+              返事はしません。書いた内容は自動で保存され、メモを閉じたときに、利用するAI{aiLabel ? `（いまは${aiLabel}）` : ""}へ送って記憶（Memory）を作成します。
+              AIが利用できないときは、保存だけして何も送りません。あとから会話の中で、関係する場面で触れることがあります。
             </p>
             {stale && (
               <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
@@ -528,6 +640,11 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, onRequ
                   <span className="mt-0.5 block truncate text-sm text-stone-700 dark:text-stone-200">
                     {noteExcerpt(note.content) || "（本文なし）"}
                   </span>
+                  {noteMemoryLabel(note) && (
+                    <span data-testid="note-list-memory-status" className="mt-0.5 block text-xs text-stone-400 dark:text-stone-500">
+                      {noteMemoryLabel(note)}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>

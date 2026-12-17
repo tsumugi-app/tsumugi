@@ -114,6 +114,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // productionBootstrap.ts and ChatScreen.tsx only (never a pattern)
   const issue69Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedIssue69Lines.json"), "utf8")).lines);
   const issue69 = (l: string) => issue69Lines.has(l[0] + l.slice(1).trim());
+  // Reviewed (entry redesign unit 3, owner approval 2026-12-15): note Memory formation — Capture core
+  // origin generalisation, usable-pool suspension in Capture/Connect, ChatScreen note-capture wiring,
+  // capture-route note origin. Exact added / removed lines only (never a pattern)
+  const entryUnit3Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit3Lines.json"), "utf8")).lines);
+  const entryUnit3 = (l: string) => entryUnit3Lines.has(l[0] + l.slice(1).trim());
   const diffLines = (f: string) => git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
   // Reviewed exception (automatic runs never use the server key): connect.ts may gain exactly this and nothing else
   const connectKeyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedConnectKeyLines.json"), "utf8")).lines);
@@ -136,7 +141,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // display). Exact added / removed lines of ChatScreen.tsx, the chat route and the capture route only
   const recordAltProtectionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedRecordAltProtectionLines.json"), "utf8")).lines);
   const recordAltProtection = (l: string) => recordAltProtectionLines.has(l[0] + l.slice(1).trim());
-  for (const l of git("diff", "-U0", ...range, "--", "src/lib/connect.ts").split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(connectKeyLines.has(l[0] + l.slice(1).trim()) || aiSelection(l) || willStage1(l), `src/lib/connect.ts must not be modified (unreviewed line): ${l}`);
+  for (const l of git("diff", "-U0", ...range, "--", "src/lib/connect.ts").split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x))) assert.ok(connectKeyLines.has(l[0] + l.slice(1).trim()) || aiSelection(l) || willStage1(l) || entryUnit3(l), `src/lib/connect.ts must not be modified (unreviewed line): ${l}`);
   // Reviewed (startup I/O): the check of every saved record runs once per build and day. These two files may gain exactly that and nothing else
   const doneIntegrityLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedDoneIntegrityLines.json"), "utf8")).lines);
   // Reviewed (Memory Graph P1-B): the startup sync of the confirmed names (People/) after the save-foundation bootstrap; and the chat screen passes the confirmed names (trial flag ON only). Exact lines only
@@ -186,6 +191,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (record contamination stage 1, owner conditional approval 2026-12-11): the capture route only marks
   // structured record turns as derivatives in the AI-responses context. Exact added lines only (never a pattern)
   const recordStage1Route = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => recordStage1(l) || recordAltProtection(l));
+  const entryUnit3Route = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => entryUnit3(l) || profilePremise(l) || modelSelection(l) || profileObservability(l) || evidenceSelection(l) || evidenceExcerpt(l) || recordStage1(l) || recordAltProtection(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
     for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -197,7 +203,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -278,6 +284,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceSelection(captureDiff[i])) captureDiff.splice(i, 1); // evidenceSelection-reviewed lines are pre-approved (Step 1 selection records in Capture)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceExcerpt(captureDiff[i])) captureDiff.splice(i, 1);
   for (let i = captureDiff.length - 1; i >= 0; i--) if (evidenceAdoption(captureDiff[i])) captureDiff.splice(i, 1); // evidenceAdoption-reviewed lines are pre-approved (storage-cap removal in Capture)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (entryUnit3(captureDiff[i])) captureDiff.splice(i, 1); // entryUnit3-reviewed lines are pre-approved (note Capture origin generalisation)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
@@ -359,6 +366,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const recordDetectorShadow = (l: string) => recordDetectorShadowLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (recordDetectorShadow(chatDiff[i])) chatDiff.splice(i, 1); // recordDetectorShadow-reviewed lines are pre-approved (shadow observation call)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit2(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit2-reviewed lines are pre-approved (書き留める entry wiring)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit3(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit3-reviewed lines are pre-approved (note-capture wiring)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
@@ -419,10 +427,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
  *   ChatScreen: manual restore from the Vault (explicit user action, trusts the Vault by design) and the revisit prompt (re-reads the record first).
  *   capture: new Memories / Reflections only (record + Outbox in one transaction).  connect: links (both ends + Outbox in one transaction).
  *   vaultConflictResolution: the user chose the Vault version of a conflicting record (conditional on the version the user saw; record + Outbox in one transaction; both versions kept first).
+ *   noteCapture: note Capture landing (new note-derived Memories + Capture state + Outbox in one transaction; lineage checked in db.ts).
  *   topPrompt: revisit prompt.  vault: applying a user's Vault edit (field merge, conflicts are held).  vaultProductionMigration: one-time migration.
  */
 test("Memory write surface: only the reviewed production files write Memory records or name the raw store", () => {
-  const WRITE = /\b(adoptVaultVersionWithOutbox|commitCaptureResult|putMemoryObject|putMemoryObjectWithOutbox|putCapturedMemoryWithOutbox|putMemoryObjectAndMarkSynced|updateMemoryRevisitPrompt|addMemoryLinkDurably|commitMemoryLinkRestoration|commitMemoryRepairTransaction|commitMaintenanceRestore|importMissingRecordsIfAbsent|restoreMemoryObjectIfNotNewer)\s*\(/g;
+  const WRITE = /\b(adoptVaultVersionWithOutbox|commitCaptureResult|commitNoteCaptureResult|putMemoryObject|putMemoryObjectWithOutbox|putCapturedMemoryWithOutbox|putMemoryObjectAndMarkSynced|updateMemoryRevisitPrompt|addMemoryLinkDurably|commitMemoryLinkRestoration|commitMemoryRepairTransaction|commitMaintenanceRestore|importMissingRecordsIfAbsent|restoreMemoryObjectIfNotNewer)\s*\(/g;
   const STORE = /["']memoryObjects["']/;
   const writers: Record<string, string[]> = {}, storeUsers: string[] = [];
   const walk = (d: string) => {
@@ -442,6 +451,7 @@ test("Memory write surface: only the reviewed production files write Memory reco
     "components/ChatScreen.tsx": ["restoreMemoryObjectIfNotNewer", "updateMemoryRevisitPrompt"],
     "lib/capture.ts": ["commitCaptureResult", "putCapturedMemoryWithOutbox"],
     "lib/connect.ts": ["addMemoryLinkDurably"],
+    "lib/noteCapture.ts": ["commitNoteCaptureResult"],
     "lib/topPrompt.ts": ["updateMemoryRevisitPrompt"],
     "lib/vault.ts": ["putMemoryObjectAndMarkSynced"],
     "lib/vaultConflictResolution.ts": ["adoptVaultVersionWithOutbox"],
@@ -573,6 +583,15 @@ test("every db.ts function that writes the Memory store applies the lineage inva
   assert.ok(deletionBody.includes('await removeMemoryInTx('));
   assert.ok(!/objectStore\("memoryObjects"\)\.(put|add)\(/.test(deletionBody));
   reviewed.add("beginPhysicalDeletion");
+  // Note Capture landing (entry redesign unit 3) applies its own sourceId lineage instead of the
+  // conversation invariant: only Memories of this note, explicitly marked note-derived, no conversation
+  // lineage, and an existing record of another Source is never overwritten.
+  const noteCaptureStart = heads.find((h) => h.name === "commitNoteCaptureResult")!;
+  const noteCaptureBody = src.slice(noteCaptureStart.at, heads.find((h) => h.at > noteCaptureStart.at)!.at);
+  assert.ok(noteCaptureBody.includes('memory.sourceId !== snapshot.id || memory.conversationId || memory.metadata?.sourceType !== "note"'));
+  assert.ok(noteCaptureBody.includes("existing.sourceId !== memory.sourceId"));
+  assert.ok(noteCaptureBody.includes("MemoryLineageViolationError"));
+  reviewed.add("commitNoteCaptureResult");
   // The auto repair's requeue never writes the Memory store (it reads the record and writes only the Outbox entry)
   const requeueStart = heads.find((h) => h.name === "requeueRecordForVault")!;
   const requeueBody = src.slice(requeueStart.at, heads.find((h) => h.at > requeueStart.at)!.at);

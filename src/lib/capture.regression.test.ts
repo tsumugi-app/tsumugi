@@ -40,10 +40,11 @@ type Step = { memories: Json[] } | { text: string } | { throw: true };
 
 // コンパイル後の配置：.test-out/lib/capture.regression.test.js → ROOTは.test-out
 const ROOT = path.join(__dirname, "..");
-const rec: { script: Step[] | null; fixed: Json[]; allMemories: Json[]; requests: ProviderRequest[] } = {
+const rec: { script: Step[] | null; fixed: Json[]; allMemories: Json[]; allSources: Json[]; requests: ProviderRequest[] } = {
   script: null,
   fixed: [],
   allMemories: [],
+  allSources: [],
   requests: [],
 };
 
@@ -62,7 +63,7 @@ const fakeProvider = {
 let debugEpoch = 1;
 const stubs: Record<string, unknown> = {
   "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
-  "./db": new Proxy({ loadApiKey: async () => "k", loadSelectedAi: async () => ({ provider: "gemini", key: "k" }), getAllMemoryObjects: async () => rec.allMemories }, { get: (t: Record<string, unknown>, k: string) => (k in t ? t[k] : async () => undefined) }),
+  "./db": new Proxy({ loadApiKey: async () => "k", loadSelectedAi: async () => ({ provider: "gemini", key: "k" }), getAllMemoryObjects: async () => rec.allMemories, getAllSources: async () => rec.allSources }, { get: (t: Record<string, unknown>, k: string) => (k in t ? t[k] : async () => undefined) }),
   "./vault": { isReflectionSummary: (m: { metadata: { source: string } }) => m.metadata.source === "system-generated" },
   "./vaultWorldLock": { getTabVaultEpoch: () => debugEpoch, withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
   "./debugTimingLog": { logTimingEvent: () => {} },
@@ -83,7 +84,11 @@ mod._resolveFilename = function (request, ...rest) {
   return origResolve.call(this, request.startsWith("@/") ? path.join(ROOT, request.slice(2)) : request, ...rest);
 };
 const captureRoute = require(path.join(ROOT, "app/api/capture/route.js")) as { POST: (req: Request) => Promise<Response> };
-const captureClient = require(path.join(ROOT, "lib/capture.js")) as { captureConversation: (conv: unknown, existing: unknown[]) => Promise<CaptureResult> };
+const captureClient = require(path.join(ROOT, "lib/capture.js")) as {
+  captureConversation: (conv: unknown, existing: unknown[]) => Promise<CaptureResult>;
+  captureNote: (source: unknown, options?: unknown) => Promise<{ memoryObjects: StoredMemory[]; outcome: CaptureResult["outcome"] }>;
+};
+const noteSourceMod = require(path.join(ROOT, "lib/noteSource.js")) as typeof import("./noteSource");
 
 // ---- 補助 ----
 const T0 = "2026-09-25T10:00:00.000Z";
@@ -1719,4 +1724,111 @@ test("根拠A: 200字より後ろの訂正文がエクサープト経由で保�
   const corrections = created.corrections as { targetMemoryId: string }[] | undefined;
   assert.equal(corrections?.length, 1, "訂正リンクが付く（先頭200字しか無かった従来は届かなかった）");
   assert.equal(corrections?.[0].targetMemoryId, reasonTarget.id);
+});
+
+// ===========================================================================
+// 入り口再編・単位3：メモCapture（由来一般化・provenance・形成範囲）
+// ===========================================================================
+
+async function runNoteCapture(source: Json, llmMemories: Json[] | null, opts: RunOptions & { allSources?: Json[]; script?: Step[] } = {}) {
+  rec.allMemories = opts.allMemories ?? [];
+  rec.allSources = opts.allSources ?? [];
+  rec.fixed = llmMemories ?? [];
+  rec.script = opts.script ? [...opts.script] : null;
+  rec.requests = [];
+  const prevFetch = global.fetch;
+  global.fetch = (async (url: string, init: RequestInit) => captureRoute.POST(new Request("http://x" + url, init))) as typeof fetch;
+  try {
+    const out = await captureClient.captureNote(source);
+    return { out, calls: rec.requests.length, firstReq: rec.requests[0] };
+  } finally {
+    global.fetch = prevFetch;
+    rec.script = null;
+    rec.allSources = [];
+  }
+}
+
+const NOTE_T = "2026-12-10T09:00:00.000Z";
+function noteSource(id: string, content: string): Json {
+  return {
+    id, sourceType: "note", title: "メモ", content,
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: NOTE_T, updatedAt: "2026-12-15T09:00:00.000Z",
+  };
+}
+
+test("単位3: メモCaptureは sourceId＋明示識別を持ち、会話血統を持たず、記録日時はメモ作成日時になる", async () => {
+  const body = "今日、転職を本気で考えた。給料よりも時間の使い方を変えたい。";
+  const { out, firstReq } = await runNoteCapture(noteSource("NOTE-1", body), [
+    { ...BASE, content: "転職を本気で考え、給料より時間の使い方を変えたいと書いた", summary: "転職と時間の使い方", keywords: ["転職", "時間"], evidenceUserMessageIndexes: [0] },
+  ]);
+  assert.equal(out.outcome.kind, "saved");
+  assert.equal(out.memoryObjects.length, 1);
+  const m = out.memoryObjects[0] as Json;
+  assert.equal(m.sourceId, "NOTE-1");
+  assert.equal(m.conversationId, undefined, "会話由来の血統を持たない");
+  assert.equal(m.date, NOTE_T, "記録日時はメモ作成日時（編集日時ではない）");
+  const metadata = m.metadata as Json;
+  assert.equal(metadata.sourceType, "note", "メモ由来の明示識別");
+  assert.equal((metadata.sourceDetail as Json).sourceId, "NOTE-1", "sourceId複写");
+  assert.ok(firstReq.userContent.includes("「書き留める」に書いたメモの本文"), "サーバへメモ由来として渡る");
+  assert.ok(firstReq.userContent.includes(body));
+});
+
+test("単位3: v1はMemory形成のみ——LLMが前提・人物・話題を返しても形成しない。意思形成もしない", async () => {
+  const body = "妻と話した。もうこの話は覚えないでほしいと引用した。田中さんと来週会う。";
+  const full = JSON.stringify({
+    memories: [{ ...BASE, content: "妻と話し、田中さんと来週会う予定を書いた", summary: "妻との話と田中さんとの予定", keywords: ["妻", "田中さん"], evidenceUserMessageIndexes: [0] }],
+    profileClaims: [{ claim: "覚えないでほしい", kind: "refusal" }],
+    personMentions: [{ name: "田中さん" }],
+    topicEvents: [{ topic: "予定" }],
+  });
+  const { out, firstReq } = await runNoteCapture(noteSource("NOTE-2", body), null, { script: [{ text: full }] });
+  assert.equal(out.memoryObjects.length, 1);
+  const m = out.memoryObjects[0] as Json;
+  assert.equal(m.profileClaims, undefined, "前提claimを形成しない");
+  assert.deepEqual(m.personIds, [], "人物言及を形成しない");
+  assert.equal((out as Json).profileWillRefusals, undefined, "メモ本文から意思を形成しない");
+  assert.ok(!firstReq.userContent.includes("profileClaims"), "サーバ側でも前提形成の指示を出さない");
+});
+
+test("単位3: 旧世代MemoryをexistingMemoryIdで指しても上書きせず、新世代として形成する", async () => {
+  const old = {
+    ...pastMemory({ id: "OLD-GEN", content: "転職したいと書いた", summary: "転職したい", keywords: ["転職"] }),
+    conversationId: undefined, sourceId: "NOTE-3",
+    metadata: { id: "meta", schemaVersion: "0.1", source: "ai-capture", sourceType: "note", sourceDetail: { sourceId: "NOTE-3" }, createdAt: NOTE_T, updatedAt: NOTE_T },
+  } as Json;
+  const body = "転職するつもりはないと書き直した。";
+  const { out } = await runNoteCapture(noteSource("NOTE-3", body), [
+    { ...BASE, existingMemoryId: "OLD-GEN", content: "転職するつもりはないと書き直した", summary: "転職しない", keywords: ["転職"], evidenceUserMessageIndexes: [0] },
+  ], { allMemories: [old] });
+  assert.equal(out.memoryObjects.length, 1);
+  assert.notEqual(out.memoryObjects[0].id, "OLD-GEN", "旧世代を上書きしない（世代交代）");
+  assert.equal((out.memoryObjects[0] as Json).sourceId, "NOTE-3");
+});
+
+test("単位3: 利用停止中のメモ由来Memoryは関連候補に入らず、現行のものだけが材料になる", async () => {
+  const usableNote = {
+    ...noteSource("NOTE-OK", "登山の計画を立てた"),
+    sourceDetail: { format: "note/1", capturedHash: noteSourceMod.noteContentHash("登山の計画を立てた"), currentMemoryIds: '["MEM-OK"]' },
+  } as Json;
+  const suspendedNote = {
+    ...noteSource("NOTE-NG", "編集前の本文"),
+    sourceDetail: { format: "note/1", capturedHash: noteSourceMod.noteContentHash("編集前の本文"), currentMemoryIds: '["MEM-NG"]' },
+    content: "編集後の本文（未捕捉）",
+  } as Json;
+  const mk = (id: string, sourceId: string, summary: string) => ({
+    ...pastMemory({ id, content: summary, summary, keywords: ["登山", "計画"] }),
+    conversationId: undefined, sourceId,
+    metadata: { id: "meta", schemaVersion: "0.1", source: "ai-capture", sourceType: "note", sourceDetail: { sourceId }, createdAt: NOTE_T, updatedAt: NOTE_T },
+  }) as Json;
+  const body = "登山の計画をさらに詰めた。装備を買い足す。";
+  const { firstReq } = await runNoteCapture(noteSource("NOTE-4", body), [
+    { ...BASE, content: "登山の計画を詰め、装備を買い足すと書いた", summary: "登山計画と装備", keywords: ["登山"], evidenceUserMessageIndexes: [0] },
+  ], {
+    allMemories: [mk("MEM-OK", "NOTE-OK", "登山の計画を立てた現行メモ"), mk("MEM-NG", "NOTE-NG", "登山の計画の旧世代メモ")],
+    allSources: [usableNote, suspendedNote],
+  });
+  assert.ok(firstReq.userContent.includes("現行メモ"), "現行世代は関連材料になる");
+  assert.ok(!firstReq.userContent.includes("旧世代メモ"), "利用停止中は材料に漏れない");
 });
