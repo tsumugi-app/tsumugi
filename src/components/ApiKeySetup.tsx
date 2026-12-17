@@ -1,5 +1,6 @@
 "use client";
 
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useEffect, useRef, useState } from "react";
 import { loadAiModelListCacheRaw, loadApiKey, loadChatModel, saveAiModelListCacheRaw, saveApiKey, saveChatModel } from "@/lib/db";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
@@ -252,7 +253,7 @@ export default function ApiKeySetup({
   const info = PROVIDER_INFO[activeProvider];
 
   return (
-    <div className="flex h-dvh flex-col items-center justify-center gap-8 bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col items-center justify-center gap-8 bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex w-full max-w-md flex-col gap-6">
         <div className="flex flex-col gap-2 text-center">
           <p className="text-xl text-stone-800 dark:text-stone-100">APIキーの設定</p>
@@ -338,15 +339,6 @@ export default function ApiKeySetup({
             <p className="text-xs text-red-600 dark:text-red-400">{errorMessage}</p>
           )}
 
-          {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              className="mt-1 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
-            >
-              閉じる
-            </button>
-          )}
         </div>
 
         <div className="flex flex-col gap-2">
@@ -397,6 +389,7 @@ export default function ApiKeySetup({
         </div>
       </div>
 
+      {onClose && <PanelCloseButton floating onClick={onClose} />}
       {helpOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-5"

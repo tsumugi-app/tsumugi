@@ -1,5 +1,6 @@
 "use client";
 
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { isSupersededTurn } from "@/lib/aiReplyOutcome";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1447,13 +1448,6 @@ export default function HistoryPanel({
         <div className="flex shrink-0 flex-col gap-2">
           <div className="flex items-center justify-between">
             <p className="text-lg text-stone-800 dark:text-stone-100">これまでの記憶</p>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-            >
-              閉じる
-            </button>
           </div>
 
           {!vaultHandle && (
@@ -1981,6 +1975,7 @@ export default function HistoryPanel({
             </div>
           </div>
         )}
+        <PanelCloseButton onClick={onClose} />
       </div>
       {noteDeleteOpen && selectedNote && (
         <DeleteNoteDialog

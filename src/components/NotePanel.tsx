@@ -28,6 +28,7 @@
  * 上書きしないため、空のまま強制終了した場合は元の記録が残る。削除はカレンダーの
  * メモ詳細とこの画面からでき、由来Memoryも一緒に削除される（DeleteNoteDialog）。
  */
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getAllSources, putSourceWithOutboxIfCurrent, readNoteInvalidationSnapshot, setNoteMemorize, SourceVersionConflictError } from "@/lib/db";
 import { applicableOverlayEntry } from "@/lib/noteInvalidation";
@@ -799,17 +800,9 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
             {editingSource ? formatNoteDate(editingSource.createdAt) : "新しいメモ"}
           </p>
         </div>
-        <button
-          type="button"
-          data-testid="note-close"
-          onClick={() => void closePanel()}
-          className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-        >
-          閉じる
-        </button>
       </div>
 
-      <div className="mx-auto flex w-full max-w-md flex-1 flex-col px-5 pb-8">
+      <div className="mx-auto flex w-full max-w-md min-h-0 flex-1 flex-col px-5 pb-2">
         <p className="pb-3 text-xs leading-relaxed text-stone-500 dark:text-stone-400">
           返事はしません。書いた内容は自動で保存され、「保存」を押すか閉じたときに、
           「記憶する」がオンなら利用するAI{aiLabel ? `（いまは${aiLabel}）` : ""}へ送って記憶を作成します。
@@ -913,6 +906,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           )}
         </div>
       </div>
+      <PanelCloseButton testId="note-close" onClick={() => void closePanel()} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}
