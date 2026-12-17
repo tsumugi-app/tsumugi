@@ -169,7 +169,6 @@ class FakeVault {
         const children = new Map<string, "directory" | "file">();
         for (const p of self.files.keys()) {
           if (prefix && !p.startsWith(`${prefix}/`)) continue;
-          if (!prefix && p.includes("/")) continue;
           const rel = prefix ? p.slice(prefix.length + 1) : p;
           const first = rel.split("/")[0];
           children.set(first, rel.includes("/") ? "directory" : "file");
@@ -192,6 +191,11 @@ class FakeVault {
         if (!f) throw new DOMException("no such file", "NotFoundError");
         return {
           size: f.content.length, lastModified: f.mtime,
+          // 復元スキャンのprobe（isLikelyTsumugiFile）が先頭だけ読むために使う
+          slice(start?: number, end?: number) {
+            const part = f.content.slice(start, end);
+            return { size: part.length, async text() { return part; } };
+          },
           async text() {
             self.readCount += 1;
             const captured = f.content;
@@ -1461,7 +1465,7 @@ test("Projection Source B: 既に同一内容が書かれている場合はno-op
   assert.equal(vault.writeCount, writesBefore);
 });
 
-test("Projection Source C: 内容が食い違う場合、legitimate successor概念が無いため無条件でheldになり、外部データを上書きしない", async () => {
+test("Projection Source C: 同版で内容が食い違う場合（successorでない）はheldになり、外部データを上書きしない", async () => {
   const vault = new FakeVault();
   seedVaultIdentityFile(vault);
   const s = source("src-c-1");
@@ -1550,6 +1554,172 @@ test("Projection Source I: projection完了後にもう一度reconcileしても�
   const second = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), doneEntry);
   assert.equal(second.status, "done");
   assert.equal(vault.writeCount, writesBefore);
+});
+
+
+// ---------------------------------------------------------------------------
+// 入り口再編・単位2：Source successor / tombstone着地 / Memory sourceId意味比較
+// ---------------------------------------------------------------------------
+
+const noteDetail = { format: "note/1", currentMemoryIds: "[]" };
+
+test("Projection Source J: メモ編集（successor＋Registry hash証明あり）は更新されてdoneになる", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = source("src-j-1", { title: "一行目", content: "  一行目\n旧本文  ", sourceDetail: { ...noteDetail } });
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v1))).status, "done");
+  const path = sourcePath(v1);
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v1));
+  const v2: Source = { ...v1, title: "新しい一行目", content: "新しい一行目\n新本文\n", updatedAt: "2026-03-01T10:00:00.000Z" };
+  const entry2 = await seedSourceCanonical(v2);
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), entry2);
+  assert.equal(result.status, "done");
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v2), "編集後の本文（末尾改行含む）がそのまま着地する");
+  const shard = JSON.parse(vault.get(shardPath(v1.id))!);
+  assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.sourceToMarkdown(v2)));
+});
+
+test("Projection Source K: 外部編集されたファイルはsuccessorでも上書きせずheld（外部データを失わない）", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = source("src-k-1", { sourceDetail: { ...noteDetail } });
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v1))).status, "done");
+  const path = sourcePath(v1);
+  const externallyEdited = markdownMod.sourceToMarkdown({ ...v1, content: "外部で書き換えられた内容" });
+  vault.put(path, externallyEdited);
+  const v2: Source = { ...v1, content: "端末側の新しい編集", updatedAt: "2026-03-01T10:00:00.000Z" };
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v2));
+  assert.equal(result.status, "held");
+  assert.equal(vault.get(path), externallyEdited, "外部編集は上書きされない");
+});
+
+test("Projection Source L: Registry証明の無い既存ファイルとの差異はsuccessorでもheld（未登録差異を上書きしない）", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = source("src-l-1", { sourceDetail: { ...noteDetail } });
+  const path = sourcePath(v1);
+  vault.put(path, markdownMod.sourceToMarkdown(v1)); // ファイルだけあってRegistryが無い
+  const v2: Source = { ...v1, content: "端末側の新しい編集", updatedAt: "2026-03-01T10:00:00.000Z" };
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v2));
+  assert.equal(result.status, "held");
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v1));
+});
+
+test("Projection Source M: 既存インポートSourceの外部編集conflictでもデータを失わない", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = source("src-m-1", { sourceType: "markdown" as Source["sourceType"], sourceDetail: { fileName: "note.md" } });
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v1))).status, "done");
+  const path = sourcePath(v1);
+  const externallyEdited = markdownMod.sourceToMarkdown({ ...v1, content: "外部エディタで直した本文" });
+  vault.put(path, externallyEdited);
+  const v2: Source = { ...v1, content: "端末側の版", updatedAt: "2026-03-01T10:00:00.000Z" };
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v2));
+  assert.equal(result.status, "held");
+  assert.equal(vault.get(path), externallyEdited);
+});
+
+test("Projection Source O: 既存インポートSourceの正当な後継（Registry証明あり）は着地する（全Source共通successorで通常更新が壊れない）", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const v1 = source("src-o-1", { sourceType: "markdown" as Source["sourceType"], sourceDetail: { fileName: "note.md" } });
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v1))).status, "done");
+  const path = sourcePath(v1);
+  const v2: Source = { ...v1, content: "取り込み直した本文", updatedAt: "2026-03-01T10:00:00.000Z" };
+  const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), await seedSourceCanonical(v2));
+  assert.equal(result.status, "done");
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v2));
+});
+
+test("Projection Source N: tombstoneのあるSourceはVaultへ書き戻さない（held・1byteも書かない）", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const s = source("src-n-1", { sourceDetail: { ...noteDetail } });
+  const entry = await seedSourceCanonical(s);
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:src-n-1"] = { v: 1, kind: "source", id: "src-n-1", deletedAt: T, vault: "unverified" };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  try {
+    const writesBefore = vault.writeCount;
+    const result = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), entry);
+    assert.deepEqual(result, { status: "held", reason: "source-tombstoned" });
+    assert.equal(vault.writeCount, writesBefore);
+    assert.equal(vault.get(sourcePath(s)), undefined, "削除済みメモがVaultへ復活しない");
+    // legacy writerも同じく拒否する
+    await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), s), /deleted-record-write-refused/);
+    assert.equal(vault.get(sourcePath(s)), undefined);
+  } finally {
+    await dbMod.clearTombstone("source", "src-n-1");
+  }
+  // tombstoneを外せば通常どおり着地する（pending entryを残さない）
+  const after = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry.id))!);
+  assert.equal(after.status, "done");
+  assert.equal(vault.get(sourcePath(s)), markdownMod.sourceToMarkdown(s));
+});
+
+test("Legacy Source writer: Registry一致の旧版だけsuccessorで上書きでき、外部編集・未登録差異はconflictで保持する", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  vault.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, updatedAt: T, lastFullResyncAt: null, baselineEstablishedAt: "2020-01-01T00:00:00.000Z" }));
+  const v1 = source("src-legacy-1", { sourceDetail: { ...noteDetail } });
+  await vaultMod.writeSourceMarkdown(vault.root(), v1);
+  const path = sourcePath(v1);
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v1));
+  const v2: Source = { ...v1, content: "編集後の本文", updatedAt: "2026-03-01T10:00:00.000Z" };
+  await vaultMod.writeSourceMarkdown(vault.root(), v2);
+  assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v2), "Registry証明のあるsuccessorは着地する");
+  // 外部編集後は上書きしない
+  const externallyEdited = markdownMod.sourceToMarkdown({ ...v2, content: "外部で書き換えられた内容" });
+  vault.put(path, externallyEdited);
+  const v3: Source = { ...v2, content: "さらに新しい端末側の編集", updatedAt: "2026-03-01T11:00:00.000Z" };
+  await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), v3));
+  assert.equal(vault.get(path), externallyEdited, "外部編集は保持される");
+  // 未登録の既存ファイルとの差異も上書きしない
+  const other = source("src-legacy-2", { sourceDetail: { ...noteDetail } });
+  const otherPath = sourcePath(other);
+  const preExisting = markdownMod.sourceToMarkdown({ ...other, content: "先にあった別内容" });
+  vault.put(otherPath, preExisting);
+  await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), { ...other, updatedAt: "2026-03-01T10:00:00.000Z" }));
+  assert.equal(vault.get(otherPath), preExisting);
+});
+
+test("memoryObjectsSemanticEqual: sourceIdを比較し、複写差だけでは偽不一致にしない", () => {
+  const day = "2026-05-20";
+  const base = memory("sem-src-1", day);
+  const withTop: MemoryObject = { ...base, conversationId: undefined, sourceId: "note-1" };
+  const parsed = markdownMod.parseMemoryObjectMarkdown(markdownMod.memoryObjectToMarkdown(withTop))!;
+  assert.equal(vaultMod.memoryObjectsSemanticEqual(withTop, parsed), true, "canonical(top-levelのみ)と往復後(複写付き)は同じ");
+  const copyOnly: MemoryObject = { ...base, conversationId: undefined, metadata: { ...base.metadata, sourceDetail: { sourceId: "note-1" } } };
+  assert.equal(vaultMod.memoryObjectsSemanticEqual(copyOnly, parsed), true, "旧版書き戻し後の複写のみでも同じ帰属");
+  const other: MemoryObject = { ...withTop, sourceId: "note-2" };
+  assert.equal(vaultMod.memoryObjectsSemanticEqual(withTop, other), false, "帰属が違えば不一致");
+  const none: MemoryObject = { ...base, conversationId: undefined };
+  assert.equal(vaultMod.memoryObjectsSemanticEqual(withTop, none), false, "帰属の有無は不一致");
+  assert.equal(vaultMod.memoryObjectsSemanticEqual(none, markdownMod.parseMemoryObjectMarkdown(markdownMod.memoryObjectToMarkdown(none))!), true, "sourceId無し既存Memoryは従来どおり");
+});
+
+
+test("復元スキャン: note Source（原文・Capture状態）とsourceId付きMemoryが保持される", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const noteSource = source("src-restore-1", {
+    title: "見出し", content: "  見出し\n原文のまま  \n\n",
+    sourceDetail: { format: "note/1", capturedHash: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", currentMemoryIds: '["mem-restore-1"]' },
+  });
+  vault.put(sourcePath(noteSource), markdownMod.sourceToMarkdown(noteSource));
+  const day = "2026-05-21";
+  const mem: MemoryObject = { ...memory("mem-restore-1", day), conversationId: undefined, sourceId: "src-restore-1" };
+  vault.put(`Memories/${day}.md`, markdownMod.memoryObjectToMarkdown(mem));
+  const scan = await vaultMod.scanVaultForRestore(vault.root());
+  const scannedSource = scan.sources.find((x) => x.id === "src-restore-1")!;
+  assert.ok(scannedSource);
+  assert.equal(scannedSource.content, noteSource.content, "先頭・末尾空白と末尾空行が原文のまま復元される");
+  assert.deepEqual(scannedSource.sourceDetail, noteSource.sourceDetail);
+  const scannedMemory = scan.memoryObjects.find((x) => x.id === "mem-restore-1")!;
+  assert.ok(scannedMemory);
+  assert.equal(scannedMemory.sourceId, "src-restore-1");
+  assert.equal(scannedMemory.metadata.sourceDetail?.sourceId, "src-restore-1");
 });
 
 test("reconcilePendingSources: pendingなsource entryだけをまとめて処理する", async () => {

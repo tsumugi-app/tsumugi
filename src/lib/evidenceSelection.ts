@@ -75,7 +75,8 @@ const SHA256_K: readonly number[] = [
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-function sha256HexSync(text: string): string {
+/** SHA-256 hex フル長（64桁）の同期版。本文ハッシュ（noteSource）等、切り詰めない用途向け。 */
+export function sha256HexSync(text: string): string {
   const bytes = new TextEncoder().encode(text);
   const bitLengthLow = (bytes.length << 3) >>> 0;
   const bitLengthHigh = Math.floor(bytes.length / 0x20000000) >>> 0;

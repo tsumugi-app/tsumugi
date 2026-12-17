@@ -1,0 +1,243 @@
+/**
+ * 「書き留める」メモ（入り口再編・単位2）の記録形式。
+ *
+ * メモは新しい記録型を作らず、既存の Source 基盤（IndexedDB `sources` /
+ * vaultOutbox / Vault `Sources/` Markdown / 復元・レジストリ）をそのまま使う。
+ * メモであることの識別は `sourceType: "note"` かつ
+ * `sourceDetail.format: "note/1"` の両方が揃った場合だけに厳密に絞る
+ * （既存インポート済み Source が意図せずメモ／Memory 化対象にならないため）。
+ *
+ * 本文の保存は原文保持が原則で、行う正規化は CRLF→LF のみ。先頭・末尾の
+ * 空白、空行、タブ、全角空白はそのまま保存・復元する（markdown.ts の
+ * `parseSourceMarkdown` が trim せずに読み戻す）。title・一覧見出し・
+ * 書き出し（excerpt）は表示用の派生値であり、保存原文とは分離する。
+ *
+ * Capture 状態は `sourceDetail` 内に文字列値だけで持つ：
+ *   - `format`: "note/1"（識別）
+ *   - `capturedHash`: 最後に Capture が完了した本文のハッシュ（未捕捉なら無し）
+ *   - `currentMemoryIds`: 現在有効な（現行世代の）Memory id 集合の JSON 文字列
+ * `sourceDetail` は旧版 parser が bag 全体を保持して書き戻すため、旧版への
+ * 切り戻し・旧版の書き戻しでも状態が残る（top-level の未知キーは旧版が
+ * 読み捨てる）。キー順序は format → capturedHash → currentMemoryIds →
+ * その他のキー（名前順）で固定し、`sourcesSemanticEqual` の JSON 文字列比較で
+ * 順序だけの偽不一致（held ノイズ）を作らない。
+ *
+ * このモジュールは保存・Capture・UI を行わない純粋な形式定義であり、
+ * db.ts / vault.ts へ依存しない（vault 側が successor 判定をここから借りる）。
+ */
+import { ulid } from "ulid";
+import { sha256HexSync } from "./evidenceSelection";
+import type { Source } from "./types";
+
+export const NOTE_SOURCE_TYPE = "note" as const;
+export const NOTE_FORMAT = "note/1" as const;
+
+/** `sourceDetail` 内の Capture 状態キー。 */
+export const NOTE_FORMAT_KEY = "format" as const;
+export const NOTE_CAPTURED_HASH_KEY = "capturedHash" as const;
+export const NOTE_CURRENT_MEMORY_IDS_KEY = "currentMemoryIds" as const;
+
+/** title（一覧見出し）の上限（コードポイント数）。表示用派生値にだけ掛かる。 */
+export const NOTE_TITLE_MAX_LENGTH = 80;
+/** 本文から見出しが取れないときの title。 */
+export const NOTE_UNTITLED = "無題";
+
+/**
+ * Capture 状態。`capturedHash` が無い＝現在の本文は未捕捉（pending は
+ * 「本文ハッシュ ≠ capturedHash」で導出する。status 自体は持たない）。
+ * `currentMemoryIds` は現行世代として有効な Memory の正の集合であり、
+ * ここに無いメモ由来 Memory は利用停止側に倒す（単位3/4 の判定材料）。
+ */
+export interface NoteCaptureState {
+  capturedHash?: string;
+  currentMemoryIds: string[];
+}
+
+/** メモ Source か。`sourceType` と format の両一致でのみ true。 */
+export function isNoteSource(source: Pick<Source, "sourceType" | "sourceDetail"> | null | undefined): boolean {
+  return !!source && source.sourceType === NOTE_SOURCE_TYPE && source.sourceDetail?.[NOTE_FORMAT_KEY] === NOTE_FORMAT;
+}
+
+/** 本文の保存時正規化。CRLF→LF のみで、それ以外は1文字も変えない。 */
+export function normalizeNoteContent(content: string): string {
+  return content.replace(/\r\n/g, "\n");
+}
+
+const truncateCodePoints = (text: string, max: number): string => {
+  const chars = Array.from(text);
+  return chars.length <= max ? text : chars.slice(0, max).join("");
+};
+
+/**
+ * title / 一覧見出し。最初の非空行（空白だけの行は飛ばす）を単一行化し、
+ * 前後の空白を落として上限で切る。取れなければ「無題」。
+ * 保存原文は変更しない（見出し生成と本文保存の分離）。
+ */
+export function noteTitle(content: string): string {
+  for (const line of normalizeNoteContent(content).split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed) return truncateCodePoints(trimmed, NOTE_TITLE_MAX_LENGTH);
+  }
+  return NOTE_UNTITLED;
+}
+
+/**
+ * 一覧・カレンダー用の書き出し。空白・改行を表示用に畳んで上限で切り、
+ * 切った場合は末尾に「…」を付ける。空本文は空文字列（表示側が決める）。
+ * 保存原文は変更しない。
+ */
+export function noteExcerpt(content: string, max: number = 80): string {
+  const collapsed = normalizeNoteContent(content).replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  const chars = Array.from(collapsed);
+  if (chars.length <= max) return collapsed;
+  return `${chars.slice(0, Math.max(0, max)).join("")}…`;
+}
+
+/**
+ * 本文ハッシュ。形式は `sha256:` + SHA-256 hex フル長（64桁）。
+ * 既存の同期 SHA-256 実装（`sha256HexSync`）をそのまま使う——計算自体は
+ * もともとフル長で行われており、切り詰めをやめる追加費用は無い。
+ * 本文ハッシュは今後 Memory の有効性（現行世代か否か）の判断材料になるため、
+ * 一般公開前の形式確定として切り詰めない形に固定する（オーナー指示
+ * 2026-12-15）。脅威モデルは攻撃ではなく、編集・復元・同期による
+ * 偶発的なずれの検出。入力は CRLF→LF 正規化後の原文であり、空白を落とす
+ * 正規化は入れない（先頭・末尾空白の変更も本文変更として検出する）。
+ */
+export function noteContentHash(content: string): string {
+  return `sha256:${sha256HexSync(normalizeNoteContent(content))}`;
+}
+
+const CAPTURED_HASH_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * Capture 状態を読む。戻り値の意味：
+ * - メモでない／状態の形式が不正（壊れた JSON、型違い、capturedHash の形式違い、
+ *   capturedHash だけあって現行集合が無い等）→ `null`（状態不明。呼び出し側は
+ *   安全側＝利用停止・再 Capture 対象として扱うこと）
+ * - メモ識別はあるが状態キーが両方とも無い → `{ currentMemoryIds: [] }`
+ *   （未捕捉・現行集合は空。旧版書き戻しや外部編集で状態が欠落しても、
+ *   旧 Memory が有効化されることはない安全側の解釈）
+ * - `currentMemoryIds` だけある → 未捕捉（前世代の集合が残っている形。
+ *   capturedHash が無い以上、現行集合として有効にはならない）
+ */
+export function readNoteCaptureState(source: Pick<Source, "sourceType" | "sourceDetail"> | null | undefined): NoteCaptureState | null {
+  if (!isNoteSource(source)) return null;
+  const detail = source!.sourceDetail!;
+  const rawHash = detail[NOTE_CAPTURED_HASH_KEY];
+  const rawIds = detail[NOTE_CURRENT_MEMORY_IDS_KEY];
+  if (rawHash === undefined && rawIds === undefined) return { currentMemoryIds: [] };
+  if (rawHash !== undefined && (typeof rawHash !== "string" || !CAPTURED_HASH_PATTERN.test(rawHash))) return null;
+  // capturedHash があるのに現行集合が無い形は自前の書き込みでは生じない。
+  // 「捕捉済みだが有効な Memory は0件」と誤読すると再 Capture も止まるため、
+  // 状態不明（null）として安全側に倒す。
+  if (rawHash !== undefined && rawIds === undefined) return null;
+  let currentMemoryIds: string[] = [];
+  if (rawIds !== undefined) {
+    if (typeof rawIds !== "string") return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawIds);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || parsed.some((id) => typeof id !== "string" || id.length === 0)) return null;
+    currentMemoryIds = [...new Set(parsed as string[])];
+  }
+  return { ...(rawHash !== undefined ? { capturedHash: rawHash } : {}), currentMemoryIds };
+}
+
+/**
+ * Capture 状態を `sourceDetail` へ書き込んだ新しい Source を返す（元は変更しない）。
+ * キー順序は format → capturedHash（あれば）→ currentMemoryIds → 無関係な
+ * 既存キー（名前順）で固定する。`updatedAt` は進めない——状態更新を新しい版
+ * として保存するかどうか（版を進めるか）は呼び出し側の責務。
+ */
+export function withNoteCaptureState(source: Source, state: NoteCaptureState): Source {
+  const detail: Record<string, string> = {};
+  detail[NOTE_FORMAT_KEY] = NOTE_FORMAT;
+  if (state.capturedHash !== undefined) detail[NOTE_CAPTURED_HASH_KEY] = state.capturedHash;
+  detail[NOTE_CURRENT_MEMORY_IDS_KEY] = JSON.stringify([...new Set(state.currentMemoryIds)]);
+  const others = Object.keys(source.sourceDetail ?? {})
+    .filter((key) => key !== NOTE_FORMAT_KEY && key !== NOTE_CAPTURED_HASH_KEY && key !== NOTE_CURRENT_MEMORY_IDS_KEY)
+    .sort();
+  for (const key of others) detail[key] = source.sourceDetail![key];
+  return { ...source, sourceDetail: detail };
+}
+
+const toIso = (now: string | Date | undefined): string =>
+  now === undefined ? new Date().toISOString() : now instanceof Date ? now.toISOString() : now;
+
+/** `base` より厳密に後の時刻。同一ミリ秒の連続編集でも版が進むようにする。 */
+function strictlyLaterIso(base: string, candidate: string): string {
+  const baseMs = Date.parse(base);
+  const candidateMs = Date.parse(candidate);
+  if (!Number.isFinite(baseMs)) return candidate;
+  if (Number.isFinite(candidateMs) && candidateMs > baseMs) return candidate;
+  return new Date(baseMs + 1).toISOString();
+}
+
+/**
+ * 新しいメモ Source。本文は CRLF→LF のみ正規化し、title は本文から生成、
+ * Capture 状態は未捕捉・現行集合なしの初期形式で持つ。
+ */
+export function createNoteSource(content: string, now?: string | Date, id?: string): Source {
+  const timestamp = toIso(now);
+  const normalized = normalizeNoteContent(content);
+  const base: Source = {
+    id: id ?? ulid(),
+    sourceType: NOTE_SOURCE_TYPE,
+    title: noteTitle(normalized),
+    content: normalized,
+    sourceDetail: { [NOTE_FORMAT_KEY]: NOTE_FORMAT },
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  return withNoteCaptureState(base, { currentMemoryIds: [] });
+}
+
+/**
+ * メモ本文の編集。id / createdAt / Capture 状態（sourceDetail）は維持し、
+ * title を再生成して `updatedAt` を厳密に進める（同一ミリ秒でも +1ms。
+ * successor 判定が「canonical の updatedAt が新しい」を要求するため）。
+ * 正規化後の本文が現在と同一なら、同一オブジェクトをそのまま返して
+ * 無駄な書き込み・版進行を避ける。
+ */
+export function updateNoteSource(source: Source, content: string, now?: string | Date): Source {
+  const normalized = normalizeNoteContent(content);
+  if (normalized === normalizeNoteContent(source.content)) return source;
+  return {
+    ...source,
+    title: noteTitle(normalized),
+    content: normalized,
+    updatedAt: strictlyLaterIso(source.updatedAt, toIso(now)),
+  };
+}
+
+/** 現在の本文が Capture 完了済みか。状態不明（null）は未捕捉として扱う。 */
+export function isNoteCaptured(source: Source): boolean {
+  const state = readNoteCaptureState(source);
+  return !!state?.capturedHash && state.capturedHash === noteContentHash(source.content);
+}
+
+/**
+ * Source の legitimate successor 判定（projection / legacy writer 共通）。
+ * Vault 上の旧版 `onDisk` に対して、canonical が「同じ記録の新しい版」と
+ * 言える条件だけを見る：同一 id / createdAt / sourceType / attachmentId で、
+ * canonical の `updatedAt` が厳密に新しいこと。
+ *
+ * これだけでは上書き可否は決まらない。外部編集の上書き防止は呼び出し側が
+ * 既存の `singleFileRewriteIsSafe`（Registry の contentHash と実ファイルの
+ * 一致＝Tsumugi が最後に書いた版そのものであることの証明）に委ねる。
+ * Registry 証明が無ければ、successor であっても held / conflict のままになる。
+ * 同一 `updatedAt` で内容が違う版は同版の食い違いとして successor にしない。
+ */
+export function isSourceLegitimateSuccessor(onDisk: Source, canonical: Source): boolean {
+  if (onDisk.id !== canonical.id) return false;
+  if (onDisk.createdAt !== canonical.createdAt) return false;
+  if (onDisk.sourceType !== canonical.sourceType) return false;
+  if ((onDisk.attachmentId ?? null) !== (canonical.attachmentId ?? null)) return false;
+  const onDiskMs = Date.parse(onDisk.updatedAt);
+  const canonicalMs = Date.parse(canonical.updatedAt);
+  return Number.isFinite(onDiskMs) && Number.isFinite(canonicalMs) && canonicalMs > onDiskMs;
+}
