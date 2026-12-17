@@ -45,7 +45,7 @@ async function fakeApi(page: Page) {
 async function openApp(page: Page) {
   await page.goto(BASE);
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
 test("settings scroll (PC): full-width scroll container, wheel works outside the column, header stays fixed", async ({ page }) => {
@@ -90,7 +90,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await seed(page);
     await fakeApi(page);
     await openApp(page);
-    await page.getByRole("button", { name: "会話", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     const footer = page.locator("footer");
     const input = footer.locator("textarea");
     const main = page.locator("main");
@@ -125,7 +125,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     // not a fixed ~100dvh estimate. After a long reply it is 0, so scrolling to the very end
     // leaves the end-conversation link at the bottom of the visible area with essentially no
     // scroll room below it (the fixed spacer left about a full screen of blank under the link).
-    const endLink = page.getByRole("button", { name: "この会話を終える" });
+    const endLink = page.getByRole("button", { name: "会話を終える" });
     await expect(endLink).toBeVisible({ timeout: 30_000 });
     await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await page.waitForTimeout(300);
@@ -162,7 +162,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     } else {
       await page.getByRole("button", { name: "トップ画面へ戻る" }).click();
     }
-    await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible();
     const spacerCount = await page.evaluate(() =>
       [...document.querySelectorAll("main div")].filter((e) => (e as HTMLElement).style.height.includes("100dvh")).length);
     expect(spacerCount).toBe(0);
@@ -187,14 +187,14 @@ test("conversation anchor (round 3): the spacer is re-measured when the scroll a
     }
   });
   await openApp(page);
-  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.getByRole("button", { name: "話す", exact: true }).click();
   const footer = page.locator("footer");
   const input = footer.locator("textarea");
   const main = page.locator("main");
   await input.fill("短い会話（架空）");
   await footer.getByRole("button", { name: "送る" }).click();
   await expect(page.getByText("返答の終わり")).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByRole("button", { name: "この会話を終える" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "会話を終える" })).toBeVisible({ timeout: 30_000 });
 
   // the spacer is the direct child of main that carries an inline height
   const spacerInfo = () => main.evaluate((m) => {
@@ -238,7 +238,7 @@ test("conversation anchor (round 3): the spacer is re-measured when the scroll a
   // not a stale-spacer height above it (or scrolled out of view entirely).
   await page.setViewportSize({ width: 1280, height: 540 });
   await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(10);
-  const endLink = page.getByRole("button", { name: "この会話を終える" });
+  const endLink = page.getByRole("button", { name: "会話を終える" });
   await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
   await page.waitForTimeout(300);
   const endBox = (await endLink.boundingBox())!;
