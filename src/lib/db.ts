@@ -3034,11 +3034,17 @@ export type SetNoteMemorizeResult =
  *
  * 削除マーカー・削除overlay・overlay破損・tombstone のあるメモでは
  * 切り替えない（削除意思の伝播を邪魔しない）。
+ *
+ * expectedContent を渡した場合は、保存済み本文がそれと一致するときだけ
+ * 切り替える（PR #128 Codex P1）。編集画面が古い本文を表示したまま切替結果を
+ * 保存基準に採用すると、閉じるときに古い本文で別タブの変更を競合なしに
+ * 上書きしてしまうため、版チェックはこのトランザクション内で行う。
  */
 export async function setNoteMemorize(
   sourceId: string,
   enabled: boolean,
   now: string = new Date().toISOString(),
+  expectedContent?: string,
 ): Promise<SetNoteMemorizeResult> {
   const db = await getDB();
   const tx = db.transaction(["sources", "vaultOutbox", "settings", "vaultIdentity"], "readwrite");
@@ -3054,6 +3060,8 @@ export async function setNoteMemorize(
     else if (gate.overlay === null) result = { outcome: "refused", reason: "overlay-corrupt" };
     else if (applicableOverlayEntry(gate.overlay, gate.vaultId, sourceId)?.kind === "deleted") {
       result = { outcome: "refused", reason: "deleted-overlay" };
+    } else if (expectedContent !== undefined && stored.content !== expectedContent) {
+      result = { outcome: "refused", reason: "version-conflict" };
     } else if (isNoteMemorizeEnabled(stored) === enabled) {
       result = { outcome: "unchanged", source: stored };
     } else {
@@ -3392,6 +3400,35 @@ export async function loadNoteCaptureAttemptsRaw(): Promise<string | undefined> 
 export async function saveNoteCaptureAttemptsRaw(json: string) {
   const db = await getDB();
   await db.put("settings", json, NOTE_CAPTURE_ATTEMPTS_KEY);
+}
+
+/**
+ * 試行記録の読み書きを1つのトランザクションで行う（PR #128 Codex P2）。
+ * 別メモ同士のCaptureが同時完了しても、後勝ちで一方の失敗記録が消えない。
+ * update が null を返した場合は書き込まない。記録形式は従来どおり
+ * （JSON文字列）で、解釈は noteCapture.ts が担う。
+ */
+let noteCaptureAttemptsChain: Promise<void> = Promise.resolve();
+export function updateNoteCaptureAttemptsRaw(
+  update: (raw: string | undefined) => string | null,
+): Promise<void> {
+  // 同一タブ内の同時完了は直列化し、別タブとはIndexedDBの
+  // readwriteトランザクション直列化に委ねる。
+  const run = async (): Promise<void> => {
+    const db = await getDB();
+    const tx = db.transaction(["settings"], "readwrite");
+    try {
+      const store = tx.objectStore("settings");
+      const next = update(await store.get(NOTE_CAPTURE_ATTEMPTS_KEY));
+      if (next !== null) await store.put(next, NOTE_CAPTURE_ATTEMPTS_KEY);
+    } catch (error) {
+      await abortAndSettleTransaction(tx, error);
+    }
+    await tx.done;
+  };
+  const result = noteCaptureAttemptsChain.then(run, run);
+  noteCaptureAttemptsChain = result.catch(() => undefined);
+  return result;
 }
 
 /**
