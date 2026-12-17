@@ -789,6 +789,11 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     if (normalizeNoteContent(contentRef.current).trim() === "") return;
     editorSourceRef.current = null;
     savedContentRef.current = "";
+    // 新しいメモとして扱うため、開いた時点の本文基準も捨てる。残すと、本文を
+    // 変えずに競合した（「記憶する」切替等）場合に新しいメモの本文が基準と
+    // 一致し、captureIfChangedがMemory化をスキップしてしまう（PR #128 Codex P2）。
+    openedContentRef.current = "";
+    firstDirtyAtRef.current = null;
     pendingMemorizeRef.current = memorizeRef.current;
     setEditor({ source: null });
     setSaveState("dirty");

@@ -1005,3 +1005,58 @@ test("note panel: toggling 記憶する after another tab edited the note does n
   expect(contents).toContain("競合メモ（架空）\n別タブで書き換えた本文");
   expect(contents).not.toContain("競合メモ（架空）\n最初の本文");
 });
+
+test("note panel: saving a conflicted note as a new note still captures it on close (PR #128 Codex P2)", async ({ page }) => {
+  await seed(page);
+  const captureBodies: any[] = [];
+  await fakeCaptureApi(page, captureBodies);
+  await openApp(page);
+  await page.waitForTimeout(500);
+
+  await openNotes(page);
+  const editor = page.getByTestId("note-editor");
+  await editor.fill("競合保存メモ（架空）\n最初の本文");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await expect.poll(() => captureBodies.length).toBe(1); // captured once on 保存
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  // reopen without editing, then another tab saves a newer body underneath
+  await openNoteFromHistory(page, "競合保存メモ");
+  await expect(editor).toHaveValue("競合保存メモ（架空）\n最初の本文");
+  await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    await new Promise<void>((res, rej) => {
+      const tx = db.transaction("sources", "readwrite");
+      const store = tx.objectStore("sources");
+      const get = store.getAll();
+      get.onsuccess = () => {
+        const note = get.result.find((s: any) => s.content?.includes("競合保存メモ"));
+        note.content = "競合保存メモ（架空）\n別タブで書き換えた本文";
+        note.updatedAt = new Date(Date.now() + 60_000).toISOString();
+        store.put(note);
+      };
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  });
+
+  // toggling 記憶する conflicts without changing the displayed body
+  await page.getByTestId("note-memorize-switch").click();
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存できていません");
+  await expect(editor).toHaveValue("競合保存メモ（架空）\n最初の本文");
+
+  // saving as a new note: the body equals the opened baseline, but it is a
+  // brand-new note, so closing must capture it (記憶する is still on)
+  await page.getByTestId("note-save-as-new").click();
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  await expect.poll(() => captureBodies.length).toBe(2);
+  const contents = await sourceContents(page);
+  expect(contents).toContain("競合保存メモ（架空）\n別タブで書き換えた本文");
+  expect(contents).toContain("競合保存メモ（架空）\n最初の本文");
+});
