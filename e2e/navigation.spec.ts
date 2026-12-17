@@ -187,6 +187,9 @@ for (const [name, size, phone] of VIEWPORTS) {
     await page.locator("footer").getByRole("button", { name: "送る" }).click();
     await expect(page.getByText("返答5の終わり")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => conversationsWith(page, "新しい会話（架空）")).toBe(1);
+    // the previous conversation's Capture failed (503 above), but its failure must not
+    // stay on the new conversation's screen as if this conversation had failed
+    await expect(page.getByText("記憶の保存に失敗しました。")).toHaveCount(0);
     expect(await page.evaluate(() => (window as any).__noReload)).toBe(true);
   });
 }
