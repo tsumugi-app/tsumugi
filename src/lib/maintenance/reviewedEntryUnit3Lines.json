@@ -2,7 +2,6 @@
  "note": "Reviewed (entry redesign unit 3, owner approval 2026-12-15): note Memory formation — Capture core origin generalisation (note origin: sourceId lineage, no profile/person/topic formation, no refusal/correction detection), usable-pool suspension of non-current note-derived Memories in capture related candidates and Connect, ChatScreen note-capture wiring (provider + Connect/Revisit/flush on landing, startup Connect pool), and the capture route note-origin handling (note body transcript, formation sections off). Exact added / removed lines of capture.ts, ChatScreen.tsx, connect.ts and the capture route only (never a pattern). Codex fix round on PR #125: Connect candidate self-exclusion for note-derived memories and origin re-check at landing (connect.ts lines). Codex P1 fix on PR #129: register note capture tasks with the Vault-switch drain (ChatScreen onTrackMemoryTask wiring line).",
  "lines": [
   "+",
-  "+            onTrackMemoryTask={trackMemoryTask}",
   "+): Promise<MemoryObject[]> {",
   "+): Promise<NoteCaptureResult> {",
   "+);",
@@ -134,6 +133,7 @@
   "+memoryDate: string;",
   "+memoryObjects: MemoryObject[];",
   "+onNoteMemoriesCaptured={(memories) => {",
+  "+onTrackMemoryTask={trackMemoryTask}",
   "+options?: { signal?: AbortSignal; onRequestSent?: () => void; profileWill?: ProfileWillRecord[]; profileWillUnavailable?: boolean } & AiRequestOptions",
   "+origin: CaptureOrigin;",
   "+origin: { kind: \"conversation\" },",
