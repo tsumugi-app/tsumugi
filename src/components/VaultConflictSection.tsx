@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ADOPT_VAULT_BLOCK_TEXT, BLOCK_REASON_TEXT, CHOICE_LABEL, choiceExplanation, conflictOutcomeText, HOLD_DONE_TEXT, STOPPED_TEXT, HOLD_LABEL, HOLD_NOTE, inspectConflict, keptVersionExportName, keptVersionExportText, listKeptVersions,
-  type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot, type ConflictView, type KeptVersion,
+  NOTE_DELETED_CHOICE_LABEL,
+  type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot, type ConflictView, type KeptVersion, type NoteDeletedChoice,
 } from "@/lib/vaultConflictResolution";
 import { RECORD_TYPE_TEXT } from "@/lib/vaultRecoveryUserView";
 
@@ -37,22 +38,24 @@ export { conflictOutcomeText };
 
 function ConflictItem({ root, target, activeConversationId, disabled, onResolve }: {
   root: FileSystemDirectoryHandle; target: ConflictRef; activeConversationId: string | null; disabled: boolean;
-  onResolve: (snapshot: ConflictSnapshot, choice: ConflictChoice) => Promise<ConflictOutcome>;
+  onResolve: (snapshot: ConflictSnapshot, choice: ConflictChoice | NoteDeletedChoice) => Promise<ConflictOutcome>;
 }) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ConflictView | null>(null);
   const [selected, setSelected] = useState<ConflictChoice | null>(null);
+  const [selectedNoteDeleted, setSelectedNoteDeleted] = useState<NoteDeletedChoice | null>(null);
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setSelected(null);
+    setSelectedNoteDeleted(null);
     setView(null);
     try { setView(await inspectConflict(root, target, activeConversationId)); }
     catch (error) { console.error("[Tsumugi] conflict: could not read the versions", error); setMessage("内容を読み取れませんでした。何も変更していません。"); }
   }, [root, target, activeConversationId]);
 
-  async function run(choice: ConflictChoice) {
+  async function run(choice: ConflictChoice | NoteDeletedChoice) {
     if (!view?.snapshot) return;
     setWorking(true);
     setMessage(null);
@@ -82,6 +85,45 @@ function ConflictItem({ root, target, activeConversationId, disabled, onResolve 
           {view.state === "blocked" && view.blockReason && <span data-testid="vault-conflict-blocked">{BLOCK_REASON_TEXT[view.blockReason]}</span>}
           {view.state === "same" && <span>端末と保存先の内容は今は同じです。止まっていた保存を再開できます。</span>}
           {view.state === "absent" && <span>保存先にこの記録のファイルがありません。端末の記録を保存し直せます。</span>}
+          {view.state === "note-deleted" && (
+            <div data-testid="vault-conflict-note-deleted" className="flex flex-col gap-2">
+              <span>別の端末で削除されたメモです。</span>
+              <span className="text-stone-500 dark:text-stone-400">
+                この端末には、まだ保存先へ反映されていない本文が残っています。決めるまでは本文を残し、記憶への反映と保存先への保存は止めています。本文で削除を上書きする選択肢はありません。
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {(view.noteDeletedChoices ?? []).map((choice) => (
+                  <button
+                    key={choice}
+                    data-testid={`vault-conflict-note-deleted-choice-${choice}`}
+                    className={button}
+                    disabled={disabled || working}
+                    onClick={() => {
+                      if (choice === "hold") { setSelectedNoteDeleted(null); setOpen(false); setMessage("今は決めないことにしました。何も変更していません。この端末の本文は残っていますが、記憶への反映と保存先への保存は止まったままです。"); }
+                      else setSelectedNoteDeleted(choice);
+                    }}
+                  >
+                    {NOTE_DELETED_CHOICE_LABEL[choice]}
+                  </button>
+                ))}
+              </div>
+              {selectedNoteDeleted && selectedNoteDeleted !== "hold" && (
+                <div data-testid="vault-conflict-note-deleted-confirmation" className="flex flex-col gap-1 rounded-lg bg-stone-100/70 p-2 dark:bg-black/20">
+                  <span className="font-medium">「{NOTE_DELETED_CHOICE_LABEL[selectedNoteDeleted]}」を実行すると</span>
+                  <span>
+                    {selectedNoteDeleted === "save-as-new-then-accept"
+                      ? "この端末の本文を新しいメモとして保存してから、元のメモの削除を受け入れます。新しいメモは通常のメモとして記憶に反映できます。元のメモから作られた記憶は戻りません。"
+                      : "この端末の本文と、元のメモから作られた記憶を削除します。元に戻すことはできません。"}
+                  </span>
+                  <span className="text-stone-500 dark:text-stone-400">確認している間に内容が変わっていれば、何も変更せず中止します。</span>
+                  <div className="flex gap-2">
+                    <button data-testid="vault-conflict-note-deleted-confirm" className={button} disabled={disabled || working} onClick={() => void run(selectedNoteDeleted)}>{working ? "実行しています…" : "実行する"}</button>
+                    <button className={button} disabled={working} onClick={() => setSelectedNoteDeleted(null)}>やめる</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           {view.state === "differs" && (
             <>
               <span>内容が2つに分かれています。残したい方を選んでください。</span>
@@ -206,7 +248,7 @@ export function VaultKeptVersions({ root, refreshKey, showEmptyState = false }: 
 
 export default function VaultConflictSection({ root, conflicts, activeConversationId, disabled, onResolve }: {
   root: FileSystemDirectoryHandle; conflicts: ConflictRef[]; activeConversationId: string | null; disabled: boolean;
-  onResolve: (snapshot: ConflictSnapshot, choice: ConflictChoice) => Promise<ConflictOutcome>;
+  onResolve: (snapshot: ConflictSnapshot, choice: ConflictChoice | NoteDeletedChoice) => Promise<ConflictOutcome>;
 }) {
   return (
     <div data-testid="vault-conflicts" className="flex flex-col gap-2">

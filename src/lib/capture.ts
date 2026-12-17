@@ -485,6 +485,12 @@ export interface ProfileWillRefusalInput {
 }
 
 export interface CaptureResult {
+  /**
+   * 着地前確認（単位4-5）：AIへ送った材料のうちメモ由来MemoryのID
+   * （関連候補＋既存Memory）。着地txで照合し、生成中に無効化されていたら
+   * 結果全体を着地させない（commitCaptureResult の relatedNoteCandidateIds）。
+   */
+  relatedNoteCandidateIds: string[];
   conversation: Conversation;
   /** 今回のCaptureで新規作成 or 更新されたMemoryのみ（既存Memoryのうち触れられなかったものは含まない）。 */
   memoryObjects: MemoryObject[];
@@ -531,6 +537,8 @@ interface CaptureCoreOptions {
 export interface NoteCaptureResult {
   memoryObjects: MemoryObject[];
   outcome: CaptureOutcome;
+  /** 着地前確認（単位4-5）：AIへ送った他メモ由来の関連候補ID。着地txで照合する */
+  relatedNoteCandidateIds: string[];
 }
 
 /**
@@ -574,7 +582,7 @@ export async function captureNote(
       detectCorrections: false,
     })
   );
-  return { memoryObjects: result.memoryObjects, outcome: result.outcome };
+  return { memoryObjects: result.memoryObjects, outcome: result.outcome, relatedNoteCandidateIds: result.relatedNoteCandidateIds };
 }
 
 /**
@@ -1138,7 +1146,13 @@ async function captureConversationImpl(
   }
 
   bindCaptureDebug(debugId, updatedConversation, memoryObjects);
-  return { conversation: updatedConversation, memoryObjects, outcome, ...(profileWillRefusals.length > 0 ? { profileWillRefusals } : {}) };
+  // 着地前確認（単位4-5）：AIへ実際に送ったメモ由来材料（既存Memory＋関連候補の
+  // 濾過ビュー）。訂正検出プールはメモ由来を除外済みで、意思グループ文脈は
+  // ローカル照合専用（AIへ送らない）ため、ここに含めない。
+  const relatedNoteCandidateIds = [...existingMemoryObjects, ...relatedMemoryObjects]
+    .filter(isNoteDerivedMemory)
+    .map((memory) => memory.id);
+  return { conversation: updatedConversation, memoryObjects, outcome, relatedNoteCandidateIds, ...(profileWillRefusals.length > 0 ? { profileWillRefusals } : {}) };
 }
 
 export interface PersistCaptureResult {
@@ -1368,11 +1382,12 @@ export async function persistCaptureAtomically(
   snapshotUpdatedAt: string,
   priority: VaultWritePriority = "interactive",
   awaitVaultSync: boolean = true,
-  onlyIfNoMemory: boolean = false
+  onlyIfNoMemory: boolean = false,
+  relatedNoteCandidateIds: readonly string[] = []
 ): Promise<{ commit: CaptureCommitResult; backgroundSyncPromise: Promise<void> | null }> {
   const debugId = captureDebugId(conversation);
   const { commit, start } = await withVaultWorldRead(async () => {
-    const commit = await commitCaptureResult(conversation, memoryObjects.map((memory) => ({ memory, recordType: isReflectionSummary(memory) ? "reflection" as const : "memory" as const })), snapshotUpdatedAt, undefined, { onlyIfNoMemory });
+    const commit = await commitCaptureResult(conversation, memoryObjects.map((memory) => ({ memory, recordType: isReflectionSummary(memory) ? "reflection" as const : "memory" as const })), snapshotUpdatedAt, undefined, { onlyIfNoMemory, relatedNoteCandidateIds });
     if (commit.outcome !== "committed") return { commit, start: null };
     observeCapture(debugId, e => { e.phase = "committed"; });
     if (!vaultHandle) return { commit, start: null };

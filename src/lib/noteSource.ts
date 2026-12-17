@@ -36,6 +36,10 @@ export const NOTE_FORMAT = "note/1" as const;
 export const NOTE_FORMAT_KEY = "format" as const;
 export const NOTE_CAPTURED_HASH_KEY = "capturedHash" as const;
 export const NOTE_CURRENT_MEMORY_IDS_KEY = "currentMemoryIds" as const;
+/** 削除マーカー（単位4-1）の削除時刻キー。マーカーの sourceDetail にだけ現れる。 */
+export const NOTE_DELETED_AT_KEY = "deletedAt" as const;
+/** 削除マーカーの固定 title（本文由来の見出しを残さない。オーナー判断 2026-12-15）。 */
+export const NOTE_DELETION_MARKER_TITLE = "削除済み" as const;
 
 /** title（一覧見出し）の上限（コードポイント数）。表示用派生値にだけ掛かる。 */
 export const NOTE_TITLE_MAX_LENGTH = 80;
@@ -214,6 +218,62 @@ export function updateNoteSource(source: Source, content: string, now?: string |
   };
 }
 
+
+/** 厳密な ISO-8601 instant か（実在する日付・時刻のみ。Date.parse の正規化に頼らない）。 */
+const ISO_INSTANT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+export function isValidNoteDeletedAt(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const m = ISO_INSTANT_PATTERN.exec(value);
+  if (!m) return false;
+  const [y, mo, d, h, mi, sec] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])];
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  if (mo < 1 || mo > 12 || day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d || h > 23 || mi > 59 || sec > 59) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+/**
+ * 削除マーカーか（入り口再編・単位4-1、設計 §2.2）。厳密判定：
+ * メモ識別（sourceType=note かつ format=note/1）＋妥当な deletedAt＋本文空＋
+ * 現行集合が明示的に空（currentMemoryIds="[]"）で、capturedHash・無関係キー・
+ * attachmentId を持たない形だけをマーカーとする。「deletedAt 付き本文あり」は
+ * マーカー扱いせず、競合として止める（呼び出し側の通常判定に委ねる）。
+ */
+export function isNoteDeletionMarker(source: Pick<Source, "sourceType" | "sourceDetail" | "content" | "attachmentId"> | null | undefined): boolean {
+  if (!source || !isNoteSource(source)) return false;
+  if (source.content !== "" || source.attachmentId !== undefined) return false;
+  const detail = source.sourceDetail!;
+  const keys = Object.keys(detail).sort();
+  if (keys.length !== 3 || keys[0] !== NOTE_CURRENT_MEMORY_IDS_KEY || keys[1] !== NOTE_DELETED_AT_KEY || keys[2] !== NOTE_FORMAT_KEY) return false;
+  if (!isValidNoteDeletedAt(detail[NOTE_DELETED_AT_KEY])) return false;
+  return detail[NOTE_CURRENT_MEMORY_IDS_KEY] === "[]";
+}
+
+/**
+ * メモの削除マーカーを作る（単位4-1 基盤。削除本体は 4-2）。
+ * id / createdAt / sourceType を保持し、updatedAt を厳密に進め、本文・元 title・
+ * 添付参照・Capture 状態・無関係キーを一切残さない。sourceDetail は
+ * { format:"note/1", deletedAt, currentMemoryIds:"[]" } のみで capturedHash を
+ * 持たないため、readNoteCaptureState は「未捕捉・現行集合空」と読み、由来
+ * Memory は正の集合判定で全て利用停止になる。
+ */
+export function makeNoteDeletionMarker(source: Source, deletedAt?: string | Date): Source {
+  const at = toIso(deletedAt);
+  if (!isValidNoteDeletedAt(at)) throw new TypeError("invalid deletedAt for note deletion marker");
+  return {
+    id: source.id,
+    sourceType: NOTE_SOURCE_TYPE,
+    title: NOTE_DELETION_MARKER_TITLE,
+    content: "",
+    sourceDetail: {
+      [NOTE_FORMAT_KEY]: NOTE_FORMAT,
+      [NOTE_DELETED_AT_KEY]: at,
+      [NOTE_CURRENT_MEMORY_IDS_KEY]: "[]",
+    },
+    createdAt: source.createdAt,
+    updatedAt: strictlyLaterIso(source.updatedAt, at),
+  };
+}
+
 /** 現在の本文が Capture 完了済みか。状態不明（null）は未捕捉として扱う。 */
 export function isNoteCaptured(source: Source): boolean {
   const state = readNoteCaptureState(source);
@@ -236,7 +296,10 @@ export function isSourceLegitimateSuccessor(onDisk: Source, canonical: Source): 
   if (onDisk.id !== canonical.id) return false;
   if (onDisk.createdAt !== canonical.createdAt) return false;
   if (onDisk.sourceType !== canonical.sourceType) return false;
-  if ((onDisk.attachmentId ?? null) !== (canonical.attachmentId ?? null)) return false;
+  // A deletion marker is never overwritten by a body version, however new.
+  if (isNoteDeletionMarker(onDisk) && !isNoteDeletionMarker(canonical)) return false;
+  // The marker strips attachmentId by design, so that one difference is allowed for it.
+  if (!isNoteDeletionMarker(canonical) && (onDisk.attachmentId ?? null) !== (canonical.attachmentId ?? null)) return false;
   const onDiskMs = Date.parse(onDisk.updatedAt);
   const canonicalMs = Date.parse(canonical.updatedAt);
   return Number.isFinite(onDiskMs) && Number.isFinite(canonicalMs) && canonicalMs > onDiskMs;

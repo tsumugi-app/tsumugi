@@ -17,9 +17,10 @@
  * 24時間上限（autoCapturePolicy）とは区別し、そちらへは数えない。
  */
 import { captureNote } from "./capture";
-import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, saveNoteCaptureAttemptsRaw } from "./db";
+import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, saveNoteCaptureAttemptsRaw } from "./db";
+import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
-import { isNoteCaptured, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
+import { isNoteCaptured, isNoteDeletionMarker, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { AIProviderName } from "./ai/types";
@@ -197,6 +198,10 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
       // 別タブの捕捉完了・編集を反映した状態で判定する。
       const source = await withVaultWorldRead(() => getSource(sourceId));
       if (!source || !isNoteSource(source)) return "skipped";
+      // Deletion marker / deleted overlay / corrupt overlay: never send to the AI.
+      if (isNoteDeletionMarker(source)) return "skipped";
+      const gate = await readNoteInvalidationSnapshot();
+      if (gate.overlay === null || applicableOverlayEntry(gate.overlay, gate.vaultId, sourceId)?.kind === "deleted") return "skipped";
       entry.targetHash = noteContentHash(source.content);
       if (normalizeNoteContent(source.content).trim() === "") return "skipped";
       if (isNoteCaptured(source)) {
@@ -226,12 +231,18 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
         await recordAttempt(sourceId, hash, requested, "all-dropped");
         return "failed";
       }
-      const commit = await withVaultWorldRead(() => commitNoteCaptureResult(source, result.memoryObjects));
+      const commit = await withVaultWorldRead(() => commitNoteCaptureResult(source, result.memoryObjects, undefined, { relatedNoteCandidateIds: result.relatedNoteCandidateIds }));
       if (commit.outcome === "already-captured") {
         await clearAttempt(sourceId);
         return "already";
       }
       if (commit.outcome === "source-changed") return "changed";
+      if (commit.outcome === "related-invalidated") {
+        // 関連候補メモが生成中に編集・削除された：結果全体を着地させず、
+        // 手動再試行の対象にする（自動再抽出で費用を増やさない。単位4-5）。
+        await recordAttempt(sourceId, hash, requested, "failed");
+        return "failed";
+      }
       if (commit.outcome !== "committed") return "skipped";
       await clearAttempt(sourceId);
       try {

@@ -19,7 +19,7 @@ const fakeProvider = {
 };
 const stubs: Record<string, unknown> = {
   "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
-  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getAllConversations: async () => [], getMemoryObject: async () => undefined },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getAllConversations: async () => [], getMemoryObject: async () => undefined , readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown; _resolveFilename: (request: string, ...rest: unknown[]) => string };

@@ -15,7 +15,21 @@ import type { AIProviderName } from "./ai/types";
 import { type VaultOutboxEntry, vaultOutboxIdFor, buildOutboxEntryForUpdate } from "./vaultOutbox";
 import { type VaultIdentityRecord, VAULT_IDENTITY_RECORD_ID } from "./vaultIdentity";
 import type { MigrationJournalEntry } from "./vaultMigrationJournal";
-import { isNoteSource, noteContentHash, readNoteCaptureState, withNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState } from "./noteSource";
+import { invalidatedNoteMaterialIds, isNoteDerivedMemory, usableNoteMemoryIds } from "./noteMemory";
+import {
+  appendNoteCleanupEntry, parseNoteCleanupWorklist, removeNoteCleanupEntry, serializeNoteCleanupWorklist,
+  type NoteCleanupWorklistEntry,
+} from "./noteCleanupWorklist";
+export type { NoteCleanupWorklistEntry } from "./noteCleanupWorklist";
+import {
+  applicableOverlayEntry, canReleaseNoteOverlay, deriveNoteOverlayEntry, isNoteSourceConfirmed, isNoteWriteBackHeldReason,
+  noteMemoryWriteBackBlock, parseNoteConfirmedSourcesState, parseNoteOverlayState, recordNoteOverlayEntry,
+  serializeNoteConfirmedSourcesState, serializeNoteOverlayState,
+  NOTE_CONFIRMED_SOURCES_KEY, NOTE_INVALIDATION_KEY, SOURCE_DELETED_OVERLAY_REASON,
+  type NoteConfirmedSourcesState, type NoteOverlayEntry, type NoteOverlayReleaseEvidence,
+  type NoteOverlayState, type NoteWriteBackBlockReason,
+} from "./noteInvalidation";
 
 interface TsumugiDB extends DBSchema {
   conversations: {
@@ -330,7 +344,7 @@ async function sanitizeIncoming<T>(tx: { objectStore(name: string): any }, store
 }
 async function restoreIfNotNewer<T extends { id: string; updatedAt: string }>(store: "conversations" | "memoryObjects" | "sources", record: T, check?: (stored: T | undefined) => void): Promise<RestoreWriteResult> {
   const db = await getDB();
-  const tx = db.transaction(store === "memoryObjects" || store === "conversations" ? [store, "settings", "vaultOutbox"] : [store, "settings"], "readwrite");
+  const tx = db.transaction(store === "memoryObjects" || store === "conversations" ? [store, "settings", "vaultOutbox"] : [store, "settings", "vaultIdentity"], "readwrite");
   let result: RestoreWriteResult = "written";
   try {
     const os = tx.objectStore(store) as unknown as { get(id: string): Promise<T | undefined>; put(v: T): Promise<unknown> };
@@ -338,7 +352,8 @@ async function restoreIfNotNewer<T extends { id: string; updatedAt: string }>(st
     check?.(stored);
     const kind: TombstoneKind = store === "conversations" ? "conversation" : store === "memoryObjects" ? "memory" : "source";
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (kind === "memory" ? memoryBlocked(tombs, record as unknown as { id: string; conversationId?: string }) : blockedByTombstone(tombs, kind, record.id)) result = "tombstoned";   // deleted by the user: not restored
+    if (kind === "source" ? (await sourceWriteBlockInTx(tx, record as unknown as Source, stored as unknown as Source | undefined)) !== null
+      : kind === "memory" ? memoryBlocked(tombs, record as unknown as MemoryObject) : blockedByTombstone(tombs, kind, record.id)) result = "tombstoned";   // deleted by the user: not restored (a strict deletion marker is the one exception)
     else if (stored === undefined) await os.put(await sanitizeIncoming(tx, store, record, tombs));
     else if (sameJson(stored, record)) result = "written";             // identical: nothing to do
     else if (isStrictlyNewerVersion(stored, record)) await os.put(await sanitizeIncoming(tx, store, record, tombs));
@@ -367,12 +382,12 @@ export async function getMemoryObject(id: string) {
  */
 export async function saveSource(source: Source) {
   const db = await getDB();
-  const tx = db.transaction(["sources", "settings"], "readwrite");
+  const tx = db.transaction(["sources", "settings", "vaultIdentity"], "readwrite");
   try {
     // 削除済み（tombstone）のSourceは、古い画面・遅延書き込みで復活させない。
-    // tombstone storeが読めない場合もfail-closed（blockedByTombstoneがtrueを返す）。
-    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+    // 厳密な削除マーカーだけが例外。tombstone store破損時はfail-closed（マーカー例外も開かない）。
+    const stored = (await tx.objectStore("sources").get(source.id)) as Source | undefined;
+    await assertSourceWriteAllowedInTx(tx, source, stored);
     await tx.objectStore("sources").put(source);
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
@@ -441,7 +456,7 @@ async function abortAndSettleTransaction(tx: { abort(): void; done: Promise<void
 // resync add, manual restore) may re-insert that record: a deleted record can not come back by itself. A corrupt tombstone store fails CLOSED
 // (every re-insertion is refused) instead of silently disabling the guard.
 // ===========================================================================================================
-// "source"は入り口再編・単位2で追加（書き込み側の復活防止のみ。削除UI・カスケード削除・削除マーカー本体は単位4）。
+// "source"は入り口再編・単位2で追加。単位4-1で削除マーカー例外・非マーカー上書き禁止の共通述語（下記 sourceWriteBlock）と sourceId/sourceType を追加。
 export type TombstoneKind = "memory" | "conversation" | "source";
 export type TombstoneVaultState = "unverified" | "absent" | "kept";
 export interface Tombstone {
@@ -457,8 +472,26 @@ export interface Tombstone {
   date?: string;
   startedAt?: string;
   conversationId?: string;
+  /** memory tombstones only: the Source this Memory was made from (cascade judgement and display; unit 4-1) */
+  sourceId?: string;
+  /** memory tombstones: the origin Source type for display ("note" shows as メモ); source tombstones: the Source's own type */
+  sourceType?: string;
   /** conversation tombstones only: the user deleted the conversation TOGETHER with its Memories, so a Memory of this conversation that is not on this device yet is not imported either */
   cascade?: boolean;
+  /** note Source cascade tombstones only (unit 4-2): the deletion marker's identity, so the Vault plan can rebuild the exact marker Markdown (ids/dates only, never text) */
+  markerCreatedAt?: string;
+  markerUpdatedAt?: string;
+  /** note Source cascade tombstones only: the version the user confirmed deleting; a Vault copy NEWER than this (edited elsewhere after the confirmation) stops the plan instead of being overwritten */
+  deletedSourceUpdatedAt?: string;
+  deletedSourceHash?: string;
+  /** note old-generation cleanup tombstones only (unit 4-3): this Memory was superseded by a newer Capture generation of the note and is being physically removed; never liftable back */
+  noteCleanup?: true;
+  /** note cleanup tombstones only: the note Source whose generation change superseded this Memory */
+  cleanupSourceId?: string;
+  /** note cleanup tombstones only: the capturedHash of the generation that superseded this Memory */
+  cleanupCapturedHash?: string;
+  /** the cleanup plan OWNER tombstone only: every superseded Memory id of that one generation change (the generation is one deletion plan, design §8.3) */
+  cleanupIds?: string[];
   /** "unverified": the Vault may still hold a copy; "absent": verified gone; "kept": the user chose to keep the Vault copy (it can not come back into the app) */
   vault: TombstoneVaultState;
   vaultCheckedAt?: string;
@@ -478,14 +511,28 @@ export async function beginPhysicalDeletion(expected: Tombstone, journal: string
     const s = tx.objectStore("settings");
     const map = parseTombstoneMap(await s.get(TOMBSTONES_KEY));
     if (!map || JSON.stringify(map[tombstoneId(expected.kind, expected.id)]) !== JSON.stringify(expected)) throw new Error("deletion-intent-changed");
-    if (discoveredMemoryIds.length && (expected.kind !== "conversation" || !expected.cascade)) throw new Error("unconfirmed-cascade");
+    // Unit 4-3: one superseded generation is one plan. The owner tombstone carries
+    // cleanupIds; only those ids may join the plan, and only while their origin is
+    // still the note that superseded them.
+    const cleanup = expected.kind === "memory" && expected.noteCleanup === true && !!expected.cleanupSourceId && !!expected.cleanupIds?.length;
+    if (discoveredMemoryIds.length && !cleanup && ((expected.kind !== "conversation" && expected.kind !== "source") || !expected.cascade)) throw new Error("unconfirmed-cascade");
+    if (cleanup && discoveredMemoryIds.some((id) => !expected.cleanupIds!.includes(id))) throw new Error("unconfirmed-cascade");
     for (const id of discoveredMemoryIds) {
       const m = await tx.objectStore("memoryObjects").get(id);
-      if (m && m.conversationId !== expected.id) throw new Error("cascade-child-owner-changed");
+      if (m && (cleanup ? memoryOriginSourceId(m) !== expected.cleanupSourceId : expected.kind === "source" ? memoryOriginSourceId(m) !== expected.id : m.conversationId !== expected.id)) throw new Error("cascade-child-owner-changed");
       const old = map[tombstoneId("memory", id)];
-      await removeMemoryInTx(tx, m ?? { id, conversationId: expected.id }, expected.deletedAt, map, { status: "deleted", countersUpdated: 0, conversationUpdated: false });
+      await removeMemoryInTx(tx, cleanup
+        ? (m ? { ...m, sourceId: expected.cleanupSourceId, metadata: { ...m.metadata, sourceType: m.metadata?.sourceType ?? "note" } } : { id, sourceId: expected.cleanupSourceId, metadata: { sourceType: "note" } })
+        : m
+        ? (expected.kind === "source" ? { ...m, sourceId: expected.id, metadata: { ...m.metadata, sourceType: m.metadata?.sourceType ?? expected.sourceType } } : m)
+        : (expected.kind === "source" ? { id, sourceId: expected.id, metadata: { sourceType: expected.sourceType } } : { id, conversationId: expected.id }), expected.deletedAt, map, { status: "deleted", countersUpdated: 0, conversationUpdated: false });
       if (old?.physicalDeletion === "pending" && !old.physicalDeletionParent) map[tombstoneId("memory", id)] = old;
-      else map[tombstoneId("memory", id)] = { ...map[tombstoneId("memory", id)], vaultId: expected.vaultId, physicalDeletion: "pending", physicalDeletionParent: expected.id };
+      else map[tombstoneId("memory", id)] = {
+        ...map[tombstoneId("memory", id)],
+        ...(map[tombstoneId("memory", id)].date === undefined && old?.date !== undefined ? { date: old.date } : {}),
+        ...(old?.noteCleanup ? { noteCleanup: true as const, cleanupSourceId: old.cleanupSourceId, cleanupCapturedHash: old.cleanupCapturedHash } : {}),
+        vaultId: expected.vaultId, physicalDeletion: "pending", physicalDeletionParent: expected.id,
+      };
     }
     map[tombstoneId(expected.kind, expected.id)] = { ...expected, physicalDeletion: "pending" };
     await s.put(JSON.stringify(map), TOMBSTONES_KEY);
@@ -501,7 +548,7 @@ export async function finishPhysicalDeletion(expected: Tombstone): Promise<void>
     const t = map?.[tombstoneId(expected.kind, expected.id)];
     if (!map || !t || t.deletedAt !== expected.deletedAt || t.physicalDeletion !== "pending") throw new Error("deletion-intent-changed");
     map[tombstoneId(t.kind, t.id)] = { ...t, physicalDeletion: "complete", vault: "absent" };
-    for (const child of Object.values(map)) if (t.kind === "conversation" && t.cascade && child.physicalDeletionParent === t.id && child.deletedAt === t.deletedAt && child.physicalDeletion === "pending") {
+    for (const child of Object.values(map)) if ((((t.kind === "conversation" || t.kind === "source") && t.cascade) || (t.kind === "memory" && t.noteCleanup === true && !!t.cleanupIds?.length)) && child.physicalDeletionParent === t.id && (child.deletedAt === t.deletedAt || (t.noteCleanup === true && child.noteCleanup === true && child.cleanupSourceId === t.cleanupSourceId)) && child.physicalDeletion === "pending") {
       child.physicalDeletion = "complete"; child.vault = "absent"; delete child.physicalDeletionParent;
     }
     await s.put(JSON.stringify(map), TOMBSTONES_KEY);
@@ -522,13 +569,17 @@ function parseTombstoneMap(raw: unknown): TombstoneMap | null {
 }
 export class TombstoneStoreCorruptError extends Error { constructor() { super("tombstone-store-corrupt"); this.name = "TombstoneStoreCorruptError"; } }
 const blockedByTombstone = (map: TombstoneMap | null, kind: TombstoneKind, id: string) => map === null || Object.prototype.hasOwnProperty.call(map, tombstoneId(kind, id));
+/** The Source a Memory came from: top-level sourceId, or the metadata.sourceDetail.sourceId copy (either alone is enough for the cascade guard). */
+export function memoryOriginSourceId(m: { sourceId?: string | null; metadata?: { sourceDetail?: Record<string, string> } | null }): string | undefined {
+  return m.sourceId ?? m.metadata?.sourceDetail?.sourceId ?? undefined;
+}
 /** a Memory is blocked by its own tombstone OR by a cascade deletion of the conversation / Source it belongs to */
-const memoryBlocked = (map: TombstoneMap | null, m: { id: string; conversationId?: string | null; sourceId?: string | null }) =>
+const memoryBlocked = (map: TombstoneMap | null, m: { id: string; conversationId?: string | null; sourceId?: string | null; metadata?: { sourceDetail?: Record<string, string> } | null }) =>
   blockedByTombstone(map, "memory", m.id)
   || (!!m.conversationId && map !== null && map[tombstoneId("conversation", m.conversationId)]?.cascade === true)
-  || (!!m.sourceId && map !== null && map[tombstoneId("source", m.sourceId)]?.cascade === true);
-/** true when the Memory must not be (re)inserted: tombstoned itself, deleted with its conversation, or the tombstone store is unreadable (fail closed) */
-export async function isMemoryBlockedByTombstone(m: { id: string; conversationId?: string | null }): Promise<boolean> {
+  || (!!memoryOriginSourceId(m) && map !== null && map[tombstoneId("source", memoryOriginSourceId(m)!)]?.cascade === true);
+/** true when the Memory must not be (re)inserted: tombstoned itself, deleted with its conversation/Source, or the tombstone store is unreadable (fail closed) */
+export async function isMemoryBlockedByTombstone(m: { id: string; conversationId?: string | null; sourceId?: string | null; metadata?: { sourceDetail?: Record<string, string> } | null }): Promise<boolean> {
   const db = await getDB();
   return memoryBlocked(parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY)), m);
 }
@@ -550,6 +601,372 @@ export async function isTombstoned(kind: TombstoneKind, id: string): Promise<boo
   const db = await getDB();
   return blockedByTombstone(parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY)), kind, id);
 }
+// ===========================================================================================================
+// 入り口再編・単位4-1：削除マーカー例外＋非マーカー版上書き禁止の共通述語と、
+// overlay / 確認済み集合（noteInvalidation.ts）の永続化・書き戻し遮断。
+//
+// マーカーは tombstone の Vault 表現であり復活ではない：厳密なマーカー形で
+// 同一 id/createdAt/sourceType のメモだけが tombstone の下でも保存・投影・
+// 取り込みできる。逆に既存 canonical がマーカーなら、非マーカー版の書き込みは
+// tombstone の有無によらず拒否する。tombstone store 破損時は fail-closed で、
+// マーカー例外も開かない。削除 overlay のあるメモへの非マーカー版取り込みも
+// 同じ述語で止める（§7.2：古い Source 読み込みで削除を解除しない）。
+// ===========================================================================================================
+
+/** Thrown when a non-marker version would overwrite a deletion-marker canonical (or a marker of another identity). Nothing is written. */
+export class SourceMarkerOverwriteError extends Error {
+  constructor(public readonly recordId: string) { super("source-deletion-marker-overwrite-refused"); this.name = "SourceMarkerOverwriteError"; }
+}
+/** Thrown when the note-invalidation overlay store is corrupt and a Capture landing must fail closed. Nothing is written. */
+export class NoteOverlayCorruptError extends Error {
+  constructor() { super("note-invalidation-overlay-corrupt"); this.name = "NoteOverlayCorruptError"; }
+}
+
+export type SourceWriteBlock = "tombstone-corrupt" | "tombstoned" | "marker-overwrite" | "deleted-overlay";
+
+/**
+ * The ONE predicate every Source write path applies (design §2.1). `stored` is the
+ * canonical record read inside the caller's transaction (undefined when absent).
+ * Returns the block reason, or null when the write may proceed.
+ */
+export function sourceWriteBlock(
+  tombs: TombstoneMap | null,
+  overlay: NoteOverlayState | null,
+  currentVaultId: string | null,
+  incoming: Source,
+  stored: Source | undefined,
+): SourceWriteBlock | null {
+  const incomingMarker = isNoteDeletionMarker(incoming);
+  const storedMarker = stored !== undefined && isNoteDeletionMarker(stored);
+  if (storedMarker && !incomingMarker) return "marker-overwrite";
+  if (incomingMarker && stored && (stored.createdAt !== incoming.createdAt || stored.sourceType !== incoming.sourceType)) return "marker-overwrite";
+  if (incomingMarker && storedMarker && Date.parse(incoming.updatedAt) < Date.parse(stored!.updatedAt)) return "marker-overwrite";
+  if (tombs === null) return "tombstone-corrupt";
+  if (tombs[tombstoneId("source", incoming.id)] && !incomingMarker) return "tombstoned";
+  if (!incomingMarker && overlay && applicableOverlayEntry(overlay, currentVaultId, incoming.id)?.kind === "deleted") return "deleted-overlay";
+  return null;
+}
+
+/** Throws the refusal for a blocked Source write (tombstone / marker overwrite / deleted overlay). */
+function throwSourceWriteBlock(block: SourceWriteBlock, id: string): never {
+  if (block === "marker-overwrite") throw new SourceMarkerOverwriteError(id);
+  throw new TombstonedRecordError("source", id);
+}
+
+/**
+ * このページ読み込み（セッション）の識別子。確認済み集合はセッション束縛：
+ * 前セッションで確認済みでも、閉じている間に他端末が削除・更新した可能性が
+ * あるため、再起動後は Source の再確認が済むまで由来Memoryの書き戻しを
+ * 保留する（起動時 flush の再投影窓を塞ぐ）。モジュール読み込み＝セッション
+ * 開始なので、起動処理の順序に依存せず最初から無効化されている。
+ */
+let noteGateSessionId: string = globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random()}`;
+
+/** 新しいセッションとして扱い直す（再起動の再現・テスト用）。前セッションの確認済みは無効になる。 */
+export function beginNewNoteGateSession(sessionId?: string): string {
+  noteGateSessionId = sessionId ?? globalThis.crypto?.randomUUID?.() ?? `session-${Date.now()}-${Math.random()}`;
+  return noteGateSessionId;
+}
+
+interface NoteGateState {
+  /** applicable overlay (vaultId-mismatched state reads as empty), or null when corrupt (fail-closed) */
+  overlay: NoteOverlayState | null;
+  confirmed: NoteConfirmedSourcesState | null;
+  vaultId: string | null;
+  epoch: number;
+}
+
+/** Reads overlay / confirmed set / pairing inside the caller's transaction (must include "settings" and "vaultIdentity"). */
+async function readNoteGateInTx(tx: { objectStore(name: string): any }): Promise<NoteGateState> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const settings = tx.objectStore("settings");
+  const [overlayRaw, confirmedRaw, epochRaw, identity] = await Promise.all([
+    settings.get(NOTE_INVALIDATION_KEY),
+    settings.get(NOTE_CONFIRMED_SOURCES_KEY),
+    settings.get(ACTIVE_VAULT_EPOCH_KEY),
+    tx.objectStore("vaultIdentity").get(VAULT_IDENTITY_RECORD_ID),
+  ]);
+  const vaultId = (identity as VaultIdentityRecord | undefined)?.vaultId ?? null;
+  const parsedOverlay = parseNoteOverlayState(overlayRaw);
+  const overlay = parsedOverlay === null ? null
+    : parsedOverlay.vaultId === vaultId ? parsedOverlay
+    : { vaultId, epoch: parsedOverlay.epoch, entries: {} };
+  const epochStatus = parseStoredEpoch(epochRaw);
+  const parsedConfirmed = parseNoteConfirmedSourcesState(confirmedRaw);
+  // 前セッションの確認は今回の確認ではない（再起動で無効化。overlay自体は保持される）
+  const confirmed = parsedConfirmed && parsedConfirmed.sessionId !== noteGateSessionId
+    ? { ...parsedConfirmed, sourceIds: [] }
+    : parsedConfirmed;
+  return {
+    overlay,
+    confirmed,
+    vaultId,
+    epoch: epochStatus.status === "valid" ? epochStatus.epoch : epochStatus.status === "missing" ? 0 : -1,
+  };
+}
+
+/** The source-write block for `incoming`, read inside the caller's transaction (must include "settings" and "vaultIdentity"). */
+async function sourceWriteBlockInTx(tx: { objectStore(name: string): any }, incoming: Source, stored: Source | undefined): Promise<SourceWriteBlock | null> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+  const gate = await readNoteGateInTx(tx);
+  return sourceWriteBlock(tombs, gate.overlay, gate.vaultId, incoming, stored);
+}
+
+/** Asserts a Source write may proceed; throws (writing nothing) when blocked. */
+async function assertSourceWriteAllowedInTx(tx: { objectStore(name: string): any }, incoming: Source, stored: Source | undefined): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const block = await sourceWriteBlockInTx(tx, incoming, stored);
+  if (block) throwSourceWriteBlock(block, incoming.id);
+}
+
+/**
+ * Why a note-derived Memory must not be written back to the Vault right now
+ * (design §2.5 suspended / §6.3 unconfirmed), or null when it may.
+ * Reads inside the caller's transaction (must include "settings", "sources", "vaultIdentity").
+ */
+async function noteWriteBackBlockInTx(tx: { objectStore(name: string): any }, memory: MemoryObject): Promise<NoteWriteBackBlockReason | null> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  if (!isNoteDerivedMemory(memory)) return null;
+  const gate = await readNoteGateInTx(tx);
+  const sources = (await tx.objectStore("sources").getAll()) as Source[];
+  const usable = usableNoteMemoryIds(sources, gate.overlay);
+  return noteMemoryWriteBackBlock(memory, usable, isNoteSourceConfirmed(gate.confirmed, gate.vaultId, gate.epoch, memory.sourceId!));
+}
+
+/**
+ * Thrown when a result that was generated from note-derived material must not land
+ * because that material was invalidated while the result was being produced
+ * (entry redesign unit 4-5, owner decision 5). Nothing is written; the caller
+ * keeps the user's own input and offers a retry instead of saving the result.
+ */
+export class NoteMaterialInvalidatedError extends Error {
+  constructor(public readonly invalidatedIds: string[]) { super("note-material-invalidated"); this.name = "NoteMaterialInvalidatedError"; }
+}
+
+/**
+ * Landing check inside the caller's transaction (must include "settings",
+ * "sources", "vaultIdentity"): which of `materialIds` (note-derived Memories the
+ * result was generated from) are no longer usable — edited / deleted /
+ * superseded / overlay-subtracted / individually tombstoned since they were
+ * read. Checking inside the landing transaction leaves no race window between
+ * the check and the write: a note edit is itself a write to "sources" /
+ * "settings", so it serialises either before this transaction (and is seen) or
+ * after it (and the result legitimately landed first).
+ */
+async function invalidatedNoteMaterialInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  materialIds: readonly string[],
+  tombs: TombstoneMap | null,
+): Promise<string[]> {
+  if (materialIds.length === 0) return [];
+  const gate = await readNoteGateInTx(tx);
+  const sources = (await tx.objectStore("sources").getAll()) as Source[];
+  const invalidated = invalidatedNoteMaterialIds(materialIds, usableNoteMemoryIds(sources, gate.overlay));
+  for (const id of materialIds) {
+    if (!invalidated.includes(id) && blockedByTombstone(tombs, "memory", id)) invalidated.push(id);
+  }
+  return invalidated;
+}
+
+/** Adjusts a freshly built outbox entry for the note write-back block: pending becomes held; a note-held entry that may write again becomes pending. */
+function adjustEntryForNoteBlock(entry: VaultOutboxEntry, block: NoteWriteBackBlockReason | null, now: string): VaultOutboxEntry {
+  if (block && entry.status === "pending") return { ...entry, status: "held", heldReason: block, updatedAt: now };
+  if (block && entry.status === "held" && isNoteWriteBackHeldReason(entry.heldReason) && entry.heldReason !== block) return { ...entry, heldReason: block, updatedAt: now };
+  if (!block && entry.status === "held" && isNoteWriteBackHeldReason(entry.heldReason)) return { ...entry, status: "pending", heldReason: null, updatedAt: now };
+  return entry;
+}
+
+/**
+ * Brings held/pending note-derived Memory outbox entries in line with the current
+ * gate state, inside the caller's transaction (must include "settings", "sources",
+ * "memoryObjects", "vaultOutbox", "vaultIdentity"): blocked pending entries become
+ * held (suspended / unconfirmed), note-held entries that may write again are
+ * re-queued as pending (automatic resume). Done entries and other holds are untouched.
+ */
+async function reconcileNoteMemoryOutboxInTx(tx: { objectStore(name: string): any }, now: string, onlySourceIds?: ReadonlySet<string>): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const gate = await readNoteGateInTx(tx);
+  const sources = (await tx.objectStore("sources").getAll()) as Source[];
+  const usable = usableNoteMemoryIds(sources, gate.overlay);
+  const outbox = tx.objectStore("vaultOutbox");
+  for (const entry of (await outbox.getAll()) as VaultOutboxEntry[]) {
+    if (entry.recordType !== "memory" && entry.recordType !== "reflection") continue;
+    if (entry.status === "done") continue;
+    if (entry.status === "held" && !isNoteWriteBackHeldReason(entry.heldReason)) continue;
+    const memory = (await tx.objectStore("memoryObjects").get(entry.recordId)) as MemoryObject | undefined;
+    if (!memory || !isNoteDerivedMemory(memory)) continue;
+    if (onlySourceIds && !onlySourceIds.has(memory.sourceId!)) continue;
+    const block = noteMemoryWriteBackBlock(memory, usable, isNoteSourceConfirmed(gate.confirmed, gate.vaultId, gate.epoch, memory.sourceId!));
+    const adjusted = adjustEntryForNoteBlock(entry, block, now);
+    if (adjusted !== entry) await outbox.put(adjusted);
+  }
+}
+
+export interface NoteInvalidationSnapshot {
+  overlay: NoteOverlayState | null;
+  confirmed: NoteConfirmedSourcesState | null;
+  vaultId: string | null;
+  epoch: number;
+}
+
+/** Read-only snapshot of the overlay / confirmed gate for the current pairing. */
+export async function readNoteInvalidationSnapshot(): Promise<NoteInvalidationSnapshot> {
+  const db = await getDB();
+  const tx = db.transaction(["settings", "vaultIdentity"], "readonly");
+  const gate = await readNoteGateInTx(tx);
+  await tx.done;
+  return gate;
+}
+
+const NOTE_GATE_STORES = ["settings", "sources", "memoryObjects", "vaultOutbox", "vaultIdentity"] as const;
+
+/** Marks Sources as Vault-state-confirmed inside the caller's transaction and re-queues held note Memories that may write again. */
+async function markNoteSourcesConfirmedInTx(tx: { objectStore(name: string): any }, sourceIds: readonly string[], now: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  if (sourceIds.length === 0) return;
+  const gate = await readNoteGateInTx(tx);
+  const base: NoteConfirmedSourcesState = gate.confirmed && gate.confirmed.vaultId === gate.vaultId && gate.confirmed.epoch === gate.epoch && gate.confirmed.sessionId === noteGateSessionId
+    ? gate.confirmed : { vaultId: gate.vaultId, epoch: gate.epoch, sessionId: noteGateSessionId, sourceIds: [] };
+  const merged = [...new Set([...base.sourceIds, ...sourceIds])];
+  await tx.objectStore("settings").put(serializeNoteConfirmedSourcesState({ ...base, sourceIds: merged }), NOTE_CONFIRMED_SOURCES_KEY);
+  await reconcileNoteMemoryOutboxInTx(tx, now, new Set(sourceIds));
+}
+
+/**
+ * Records Sources whose Vault-side state is now confirmed (design §6.3 (i)/(ii)/(iii)),
+ * and automatically re-queues their held note-derived Memories. When `expectedVaultId` /
+ * `expectedEpoch` are given (a classification that started before a Vault switch), a
+ * mismatch means the confirmation belongs to the old world and is ignored.
+ */
+export async function markNoteSourcesConfirmed(sourceIds: readonly string[], expected?: { vaultId: string | null; epoch: number }, now: string = new Date().toISOString()): Promise<void> {
+  if (sourceIds.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction([...NOTE_GATE_STORES], "readwrite");
+  try {
+    if (expected) {
+      const gate = await readNoteGateInTx(tx);
+      if (gate.vaultId !== expected.vaultId || gate.epoch !== expected.epoch) { await tx.done; return; }
+    }
+    await markNoteSourcesConfirmedInTx(tx, sourceIds, now);
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+}
+
+/**
+ * Session-mid invalidation (§6.3 confirmation follow-up): another device's update
+ * became known after confirmation, so the confirmed state is withdrawn and pending
+ * note-derived Memories of those Sources are held again until re-confirmation.
+ */
+export async function invalidateNoteSourcesConfirmed(sourceIds: readonly string[], now: string = new Date().toISOString()): Promise<void> {
+  if (sourceIds.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction([...NOTE_GATE_STORES], "readwrite");
+  try {
+    const gate = await readNoteGateInTx(tx);
+    if (gate.confirmed && gate.confirmed.vaultId === gate.vaultId && gate.confirmed.epoch === gate.epoch) {
+      const kept = gate.confirmed.sourceIds.filter((id) => !sourceIds.includes(id));
+      if (kept.length !== gate.confirmed.sourceIds.length) {
+        await tx.objectStore("settings").put(serializeNoteConfirmedSourcesState({ ...gate.confirmed, sourceIds: kept }), NOTE_CONFIRMED_SOURCES_KEY);
+      }
+    }
+    await reconcileNoteMemoryOutboxInTx(tx, now, new Set(sourceIds));
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+}
+
+/**
+ * Records an invalidation overlay entry (derivation from classification and marker
+ * auto-apply are unit 4-4; this is the storage part). The overlay itself is a
+ * confirmation (§6.3 (ii)): Memories still usable under it may write back, the
+ * subtracted ones are held. Returns false when the overlay store is corrupt
+ * (fail-closed is never opened by overwriting).
+ */
+export async function recordNoteOverlay(sourceId: string, entry: NoteOverlayEntry, now: string = new Date().toISOString()): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction([...NOTE_GATE_STORES], "readwrite");
+  let recorded = false;
+  try {
+    const settings = tx.objectStore("settings");
+    const gate = await readNoteGateInTx(tx);
+    const raw = parseNoteOverlayState(await settings.get(NOTE_INVALIDATION_KEY));
+    if (raw !== null) {
+      const merged = recordNoteOverlayEntry(raw, gate.vaultId, gate.epoch, sourceId, entry);
+      if (merged) {
+        await settings.put(serializeNoteOverlayState(merged), NOTE_INVALIDATION_KEY);
+        recorded = true;
+      }
+    }
+    if (recorded) {
+      await markNoteSourcesConfirmedInTx(tx, [sourceId], now);
+      await reconcileNoteMemoryOutboxInTx(tx, now, new Set([sourceId]));
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return recorded;
+}
+
+/**
+ * Releases an overlay entry only on the evidence design §7.2/§7.3 allows
+ * (deleted: marker applied / conflict accept-delete; superseded: body reflected
+ * with matching set / adopt-device + projection proof / re-edit Capture +
+ * projection proof). Re-editing, Capture landing alone, importing an old Source
+ * and timestamps never release. On release the Source counts as confirmed and
+ * held note Memories are re-queued.
+ */
+export async function releaseNoteOverlay(sourceId: string, evidence: NoteOverlayReleaseEvidence, now: string = new Date().toISOString()): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction([...NOTE_GATE_STORES], "readwrite");
+  let released = false;
+  try {
+    const settings = tx.objectStore("settings");
+    const gate = await readNoteGateInTx(tx);
+    const raw = parseNoteOverlayState(await settings.get(NOTE_INVALIDATION_KEY));
+    if (raw !== null && raw.vaultId === gate.vaultId) {
+      const entry = raw.entries[sourceId];
+      if (entry && canReleaseNoteOverlay(entry, evidence)) {
+        const entries = { ...raw.entries };
+        delete entries[sourceId];
+        await settings.put(serializeNoteOverlayState({ ...raw, epoch: gate.epoch, entries }), NOTE_INVALIDATION_KEY);
+        released = true;
+      }
+    }
+    if (released) {
+      await markNoteSourcesConfirmedInTx(tx, [sourceId], now);
+      await reconcileNoteMemoryOutboxInTx(tx, now, new Set([sourceId]));
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return released;
+}
+
+/** Clears overlay + confirmed state (Vault switch commit; same-Vault reconnect keeps them). */
+export async function clearNoteInvalidationState(): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  try {
+    await tx.objectStore("settings").delete(NOTE_INVALIDATION_KEY);
+    await tx.objectStore("settings").delete(NOTE_CONFIRMED_SOURCES_KEY);
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+}
+
+/** Tombstone state for a Source, distinguishing a corrupt store (fail-closed, marker exception closed) from a present tombstone. */
+export async function getSourceTombstoneState(id: string): Promise<"corrupt" | "tombstoned" | "none"> {
+  const db = await getDB();
+  const map = parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY));
+  if (map === null) return "corrupt";
+  return map[tombstoneId("source", id)] ? "tombstoned" : "none";
+}
+
+/**
+ * Why an incoming Source version must not be written/imported right now
+ * (the common predicate, read outside a transaction), or null when it may.
+ * Used by resync apply so a blocked version neither lands nor commits the Registry.
+ */
+export async function sourceWriteBlockReason(incoming: Source): Promise<SourceWriteBlock | null> {
+  const db = await getDB();
+  const tx = db.transaction(["sources", "settings", "vaultIdentity"], "readonly");
+  const stored = (await tx.objectStore("sources").get(incoming.id)) as Source | undefined;
+  const block = await sourceWriteBlockInTx(tx, incoming, stored);
+  await tx.done;
+  return block;
+}
+
 /** The Vault queue can hold an old snapshot after deletion cleaned the canonical references. */
 export async function hasDeletedMemoryReferences(ids: string[]): Promise<boolean> {
   const map = parseTombstoneMap(await (await getDB()).get("settings", TOMBSTONES_KEY));
@@ -567,6 +984,25 @@ async function mutateTombstones(fn: (map: TombstoneMap) => void): Promise<void> 
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
 }
+/**
+ * Binds a tombstone that was created while no Vault was paired (`vaultId: null`) to the Vault
+ * now paired, ONLY if it is still exactly the expected tombstone (unit 4-2: a note deleted
+ * while disconnected converges when a Vault is connected later; the cascade discovery then
+ * finds that Vault's derived Memories). A tombstone already bound to another Vault is never
+ * rebound. Returns the bound tombstone, or undefined when nothing was bound.
+ */
+export async function bindTombstoneVaultIdIfUnbound(expected: Tombstone, vaultId: string): Promise<Tombstone | undefined> {
+  let bound: Tombstone | undefined;
+  await mutateTombstones((map) => {
+    const key = tombstoneId(expected.kind, expected.id);
+    const cur = map[key];
+    if (cur && cur.vaultId == null && JSON.stringify(cur) === JSON.stringify(expected)) {
+      bound = { ...cur, vaultId };
+      map[key] = bound;
+    } else if (cur && cur.vaultId === vaultId) bound = cur;
+  });
+  return bound;
+}
 /** Records a verification verdict ONLY if the tombstone is still exactly the one that was scanned (a decision made meanwhile in another tab is never overwritten). */
 export async function setTombstoneVaultStateIfUnchanged(expected: Tombstone, vault: TombstoneVaultState, now: string = new Date().toISOString()): Promise<boolean> {
   let changed = false;
@@ -579,7 +1015,16 @@ export async function setTombstoneVaultStateIfUnchanged(expected: Tombstone, vau
 export const setTombstoneVaultState = (kind: TombstoneKind, id: string, vault: TombstoneVaultState, now: string = new Date().toISOString()) =>
   mutateTombstones((map) => { const t = map[tombstoneId(kind, id)]; if (t) map[tombstoneId(kind, id)] = { ...t, vault, vaultCheckedAt: now }; });
 /** Removes a tombstone: the record may then be restored from the Vault again ("undelete" - the record itself is NOT recreated here) or, after the purge conditions, forgotten. */
-export const clearTombstone = (kind: TombstoneKind, id: string) => mutateTombstones((map) => { if (map[tombstoneId(kind, id)]?.physicalDeletion !== "pending") delete map[tombstoneId(kind, id)]; });
+export const clearTombstone = (kind: TombstoneKind, id: string) => mutateTombstones((map) => {
+  const cur = map[tombstoneId(kind, id)];
+  // Source cascade tombstones and their child Memory tombstones are never lifted here (unit 4-1).
+  // Note old-generation cleanup tombstones are never lifted either (unit 4-3): the superseded
+  // summary must not return while the note's current generation stands.
+  if (cur?.noteCleanup === true) return;
+  if (cur?.kind === "source" && cur.cascade === true) return;
+  if (cur?.kind === "memory" && cur.sourceId && map[tombstoneId("source", cur.sourceId)]?.cascade === true) return;
+  if (cur?.physicalDeletion !== "pending") delete map[tombstoneId(kind, id)];
+});
 /** Purge: clears the tombstone ONLY if it is still exactly the one the eligibility decision was made on (another tab may have changed its Vault state meanwhile). */
 /**
  * "Allow it back" for the user. Same as clearTombstoneIfUnchanged, except that a Memory whose owning Conversation still has a CASCADE tombstone is refused
@@ -591,7 +1036,10 @@ export async function clearTombstoneForRestoreIfUnchanged(expected: Tombstone): 
   await mutateTombstones((map) => {
     const cur = map[tombstoneId(expected.kind, expected.id)];
     if (!cur || cur.physicalDeletion === "pending" || JSON.stringify(cur) !== JSON.stringify(expected)) return;
+    if (cur.noteCleanup === true) { result = "parent-guard"; return; }
+    if (cur.kind === "source" && cur.cascade === true) { result = "parent-guard"; return; }
     if (cur.kind === "memory" && cur.conversationId && map[tombstoneId("conversation", cur.conversationId)]?.cascade === true) { result = "parent-guard"; return; }
+    if (cur.kind === "memory" && cur.sourceId && map[tombstoneId("source", cur.sourceId)]?.cascade === true) { result = "parent-guard"; return; }
     delete map[tombstoneId(expected.kind, expected.id)]; result = true;
   });
   return result;
@@ -600,7 +1048,9 @@ export async function clearTombstoneIfUnchanged(expected: Tombstone): Promise<bo
   let cleared = false;
   await mutateTombstones((map) => {
     const cur = map[tombstoneId(expected.kind, expected.id)];
-    if (cur && cur.physicalDeletion !== "pending" && JSON.stringify(cur) === JSON.stringify(expected)) { delete map[tombstoneId(expected.kind, expected.id)]; cleared = true; }
+    const sourceCascade = cur?.noteCleanup === true || cur?.kind === "source" && cur.cascade === true
+      || cur?.kind === "memory" && !!cur.sourceId && map[tombstoneId("source", cur.sourceId)]?.cascade === true;
+    if (cur && !sourceCascade && cur.physicalDeletion !== "pending" && JSON.stringify(cur) === JSON.stringify(expected)) { delete map[tombstoneId(expected.kind, expected.id)]; cleared = true; }
   });
   return cleared;
 }
@@ -618,7 +1068,7 @@ export interface UserDeleteResult { status: "deleted" | "not-found"; countersUpd
  */
 async function removeMemoryInTx(
   tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
-  m: Pick<MemoryObject, "id" | "conversationId"> & { date?: string }, now: string, map: TombstoneMap, result: UserDeleteResult
+  m: Pick<MemoryObject, "id" | "conversationId" | "sourceId"> & { date?: string; metadata?: { sourceType?: string } }, now: string, map: TombstoneMap, result: UserDeleteResult
 ): Promise<void> {
   const memories = tx.objectStore("memoryObjects"), conversations = tx.objectStore("conversations"), outbox = tx.objectStore("vaultOutbox"), ledger = tx.objectStore("vaultSyncState");
   // every Memory that links to this one is corrected, whether or not this Memory holds the reciprocal copy of the link (imports can leave one-sided links)
@@ -630,7 +1080,8 @@ async function removeMemoryInTx(
     const next: MemoryObject = { ...other, links: kept, updatedAt: at, metadata: { ...other.metadata, updatedAt: at } };
     await memories.put(next);
     const type = next.metadata.source === "system-generated" ? "reflection" : "memory";
-    await outbox.put(buildOutboxEntryForUpdate(await outbox.get(vaultOutboxIdFor(type, next.id)), type, next.id, at, at));
+    const entry = buildOutboxEntryForUpdate(await outbox.get(vaultOutboxIdFor(type, next.id)), type, next.id, at, at);
+    await outbox.put(adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, next), at));
     result.countersUpdated += 1;
   }
   for (const c of (await conversations.getAll()) as Conversation[]) {
@@ -646,7 +1097,7 @@ async function removeMemoryInTx(
   await tx.objectStore("connectState").delete(m.id);                         // bookkeeping of the Connect step for this Memory (no content)
   for (const type of ["memory", "reflection"]) await outbox.delete(vaultOutboxIdFor(type, m.id));
   await ledger.delete(`memory:${m.id}`);
-  map[tombstoneId("memory", m.id)] = { v: 1, kind: "memory", id: m.id, deletedAt: now, date: m.date, conversationId: m.conversationId, vault: "unverified" };
+  map[tombstoneId("memory", m.id)] = { v: 1, kind: "memory", id: m.id, deletedAt: now, date: m.date, conversationId: m.conversationId, sourceId: m.sourceId, sourceType: m.metadata?.sourceType, vault: "unverified" };
   await deleteAcceptedDivergenceInTx(tx, `memory:${m.id}`);
   await deleteAcceptedDivergenceInTx(tx, `reflection:${m.id}`);
 }
@@ -760,7 +1211,7 @@ async function cleanReferencesToMissingMemoryInTx(tx: { objectStore(name: string
   }
 }
 
-const LIFECYCLE_STORES = ["memoryObjects", "conversations", "vaultOutbox", "vaultSyncState", "settings", "vaultIdentity", "connectState"] as const;
+const LIFECYCLE_STORES = ["memoryObjects", "conversations", "vaultOutbox", "vaultSyncState", "settings", "vaultIdentity", "connectState", "sources"] as const;
 
 /** Tombstones created in this transaction remember which Vault this device was paired with. */
 async function stampNewTombstonesInTx(tx: { objectStore(name: string): any }, map: TombstoneMap, now: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -852,14 +1303,658 @@ export async function deleteConversationWithMemoriesByUser(conversationId: strin
   return { conversation, memoriesDeleted };
 }
 
+/** メモ Capture の試行記録（端末だけの値。noteCapture.ts が解釈する）。 */
+export const NOTE_CAPTURE_ATTEMPTS_KEY = "noteCapture:attempts";
+/**
+ * 旧世代掃除の worklist（単位4-3）。値は `{sourceId, capturedHash, supersededIds,
+ * landedAt}` の配列で、本文は持たない（形式は noteCleanupWorklist.ts）。
+ * Capture 着地 tx 内で追記し、掃除完了（または対象が現行集合へ戻った）時点で
+ * 除去する。メモ削除時の該当分除去は 4-2 の配線のまま。
+ */
+export const NOTE_CLEANUP_WORKLIST_KEY = "noteCleanup:worklist:v1";
+
+/** settings 内の JSON 記録（試行記録・worklist）から対象メモ分だけを取り除く。読めない形は触らない（削除自体を止めない）。 */
+async function removeNoteBookkeepingInTx(tx: { objectStore(name: string): any }, sourceId: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const settings = tx.objectStore("settings");
+  const attemptsRaw = await settings.get(NOTE_CAPTURE_ATTEMPTS_KEY);
+  if (typeof attemptsRaw === "string") {
+    try {
+      const attempts = JSON.parse(attemptsRaw) as unknown;
+      if (attempts && typeof attempts === "object" && !Array.isArray(attempts) && sourceId in (attempts as Record<string, unknown>)) {
+        delete (attempts as Record<string, unknown>)[sourceId];
+        await settings.put(JSON.stringify(attempts), NOTE_CAPTURE_ATTEMPTS_KEY);
+      }
+    } catch { /* unreadable attempts are left as they are */ }
+  }
+  const worklistRaw = await settings.get(NOTE_CLEANUP_WORKLIST_KEY);
+  if (typeof worklistRaw === "string") {
+    try {
+      const worklist = JSON.parse(worklistRaw) as unknown;
+      if (Array.isArray(worklist)) {
+        const kept = worklist.filter((e) => !(e && typeof e === "object" && (e as { sourceId?: unknown }).sourceId === sourceId));
+        if (kept.length !== worklist.length) await settings.put(JSON.stringify(kept), NOTE_CLEANUP_WORKLIST_KEY);
+      } else if (worklist && typeof worklist === "object" && sourceId in (worklist as Record<string, unknown>)) {
+        delete (worklist as Record<string, unknown>)[sourceId];
+        await settings.put(JSON.stringify(worklist), NOTE_CLEANUP_WORKLIST_KEY);
+      }
+    } catch { /* unreadable worklist is left as it is */ }
+  }
+}
+
+export type NoteDeleteResult =
+  | { status: "deleted"; memoriesDeleted: number; marker: Source }
+  | { status: "not-found" | "version-changed" };
+
+/**
+ * メモ削除のローカル確定（入り口再編・単位4-2、設計 §3.3）。1トランザクションで：
+ * (a) 対象 Source の版（updatedAt＋本文ハッシュ）が確認時と一致するか再確認する
+ *     （別タブ編集があれば何も書かず version-changed。呼び出し側は再確認へ戻す）、
+ * (b) ローカル由来 Memory を全件削除する（現行世代・旧世代・未知世代、top-level
+ *     sourceId が無く metadata 複写だけの形も含む。Link 他端・会話参照の掃除は
+ *     removeMemoryInTx が担う。他記録由来 Memory・意思記録・他メモには触れない）、
+ * (c) Source を削除マーカー化して outbox へ登録する（通常同期で他端末へ伝わる）、
+ * (d) source tombstone（cascade:true）と Memory tombstone 群を書く
+ *     （Capture 実行中の着地は commitNoteCaptureResult の tombstone 拒否で止まる）、
+ * (e) Capture 試行記録と旧世代掃除 worklist の該当分を取り除く。
+ * Vault 側（マーカー置換＋由来 Memory の物理削除）は vaultDeletion の計画が担う。
+ */
+export async function deleteNoteByUser(
+  expected: { id: string; updatedAt: string; contentHash: string },
+  now: string = new Date().toISOString(),
+): Promise<NoteDeleteResult> {
+  const db = await getDB();
+  const tx = db.transaction([...LIFECYCLE_STORES], "readwrite");
+  let result: NoteDeleteResult = { status: "not-found" };
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const settings = tx.objectStore("settings");
+    const map = parseTombstoneMap(await settings.get(TOMBSTONES_KEY));
+    if (map === null) throw new TombstoneStoreCorruptError();
+    const stored = (await tx.objectStore("sources").get(expected.id)) as Source | undefined;
+    if (stored && isNoteSource(stored) && !isNoteDeletionMarker(stored)) {
+      if (stored.updatedAt !== expected.updatedAt || noteContentHash(stored.content) !== expected.contentHash) {
+        result = { status: "version-changed" };
+      } else {
+        const counters: UserDeleteResult = { status: "deleted", countersUpdated: 0, conversationUpdated: false };
+        const derived = ((await tx.objectStore("memoryObjects").getAll()) as MemoryObject[])
+          .filter((m) => memoryOriginSourceId(m) === expected.id);
+        let memoriesDeleted = 0;
+        for (const m of derived) {
+          const fresh = (await tx.objectStore("memoryObjects").get(m.id)) as MemoryObject | undefined;
+          if (!fresh || memoryOriginSourceId(fresh) !== expected.id) continue;
+          // tombstone には由来を必ず残す（metadata 複写だけの形でも sourceId/sourceType を付ける）
+          await removeMemoryInTx(tx, {
+            ...fresh, sourceId: expected.id,
+            metadata: { ...fresh.metadata, sourceType: fresh.metadata?.sourceType ?? "note" },
+          }, now, map, counters);
+          memoriesDeleted += 1;
+        }
+        const marker = makeNoteDeletionMarker(stored, now);
+        await tx.objectStore("sources").put(marker);
+        const outbox = tx.objectStore("vaultOutbox");
+        const entryId = vaultOutboxIdFor("source", marker.id);
+        await outbox.put(buildOutboxEntryForUpdate(await outbox.get(entryId), "source", marker.id, marker.updatedAt, now));
+        map[tombstoneId("source", stored.id)] = {
+          v: 1, kind: "source", id: stored.id, deletedAt: now, sourceType: "note", cascade: true,
+          markerCreatedAt: marker.createdAt, markerUpdatedAt: marker.updatedAt,
+          deletedSourceUpdatedAt: stored.updatedAt, deletedSourceHash: noteContentHash(stored.content),
+          vault: "unverified",
+        };
+        await removeNoteBookkeepingInTx(tx, stored.id);
+        // 削除overlay下のメモを本人が削除した場合は、そのoverlayもここで解消する
+        // （マーカーcanonical＋tombstoneが以後を守る。別Vaultのoverlayには触れない）。
+        const overlayRaw = await settings.get(NOTE_INVALIDATION_KEY);
+        const overlay = parseNoteOverlayState(overlayRaw);
+        const identity = (await tx.objectStore("vaultIdentity").get(VAULT_IDENTITY_RECORD_ID)) as VaultIdentityRecord | undefined;
+        if (overlay && overlay.vaultId === (identity?.vaultId ?? null) && overlay.entries[stored.id]) {
+          delete overlay.entries[stored.id];
+          await settings.put(serializeNoteOverlayState(overlay), NOTE_INVALIDATION_KEY);
+        }
+        await stampNewTombstonesInTx(tx, map, now);
+        await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+        result = { status: "deleted", memoriesDeleted, marker };
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return result;
+}
+
+/** 旧世代掃除 worklist を読む。破損時は null（掃除は実行せず保持側に倒す）。 */
+export async function loadNoteCleanupWorklist(): Promise<NoteCleanupWorklistEntry[] | null> {
+  const db = await getDB();
+  return parseNoteCleanupWorklist(await db.get("settings", NOTE_CLEANUP_WORKLIST_KEY));
+}
+
+/** 掃除が完了した（または対象が現行集合へ戻った）worklist エントリを取り除く。 */
+export async function removeNoteCleanupWorklistEntry(entry: NoteCleanupWorklistEntry): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  try {
+    const settings = tx.objectStore("settings");
+    const entries = parseNoteCleanupWorklist(await settings.get(NOTE_CLEANUP_WORKLIST_KEY));
+    if (entries) {
+      const kept = removeNoteCleanupEntry(entries, entry);
+      if (kept.length !== entries.length) await settings.put(serializeNoteCleanupWorklist(kept), NOTE_CLEANUP_WORKLIST_KEY);
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+}
+
+export type NoteCleanupLocalResult =
+  /** ローカル削除が確定した（または前回確定済み）。ownerId の tombstone が世代単位の Vault 計画を持つ */
+  | { status: "deleted"; ownerId: string; entry: NoteCleanupWorklistEntry; deletedIds: string[]; droppedIds: string[] }
+  /** 対象が全て現行集合（または overlay 現行集合）へ戻っていた／既に完全削除済み。worklist から落とした */
+  | { status: "dropped"; droppedIds: string[] }
+  /** ゲート前提が崩れている。何も消さず worklist に残す（次回トリガで再判定） */
+  | { status: "held"; reason: string };
+
+/**
+ * 旧世代掃除のローカル確定（入り口再編・単位4-3、設計 §2.3・§8.1）。
+ * 1トランザクションで現行集合を再確認してから旧世代を削除する：
+ * - Source がメモでマーカーでなく、現在本文が捕捉済みであること
+ * - 対象 ID が現行集合にも overlay 現行集合にも無いこと
+ *   （戻っていた ID は削除せず worklist から落とす。競合解決で旧本文へ
+ *   戻っても記憶を失わないための最終確認）
+ * - ローカルに実在する対象は由来がこのメモであること（他記録由来を巻き込まない）
+ * 削除した Memory には掃除由来の印（noteCleanup / cleanupSourceId /
+ * cleanupCapturedHash）付き tombstone を残し、世代の先頭 ID を計画 owner と
+ * して cleanupIds に世代全体を持たせる（世代単位1計画）。worklist エントリ
+ * 自体は Vault 計画完了まで残す（中断・再起動後の自動再開の材料）。
+ * 既に同じ掃除の tombstone がある ID は前回確定分として再利用する。
+ * 別の削除（個別削除・メモ削除 cascade）が所有する tombstone の ID は
+ * この計画へ取り込まず worklist から落とす。
+ */
+export async function deleteSupersededNoteMemories(
+  entry: NoteCleanupWorklistEntry,
+  now: string = new Date().toISOString(),
+): Promise<NoteCleanupLocalResult> {
+  const db = await getDB();
+  const tx = db.transaction([...LIFECYCLE_STORES], "readwrite");
+  let result: NoteCleanupLocalResult = { status: "held", reason: "source-missing" };
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const settings = tx.objectStore("settings");
+    const map = parseTombstoneMap(await settings.get(TOMBSTONES_KEY));
+    if (map === null) throw new TombstoneStoreCorruptError();
+    const gate = await readNoteGateInTx(tx);
+    const stored = (await tx.objectStore("sources").get(entry.sourceId)) as Source | undefined;
+    const overlayEntry = gate.overlay ? applicableOverlayEntry(gate.overlay, gate.vaultId, entry.sourceId) : undefined;
+    if (gate.overlay === null) result = { status: "held", reason: "overlay-corrupt" };
+    else if (!stored || !isNoteSource(stored)) result = { status: "held", reason: "source-missing" };
+    else if (isNoteDeletionMarker(stored)) result = { status: "held", reason: "source-marker" };
+    else if (map[tombstoneId("source", entry.sourceId)]) result = { status: "held", reason: "source-tombstoned" };
+    else if (overlayEntry?.kind === "deleted") result = { status: "held", reason: "deleted-overlay" };
+    else {
+      const state = readNoteCaptureState(stored);
+      if (!state?.capturedHash || state.capturedHash !== noteContentHash(stored.content)) {
+        result = { status: "held", reason: "source-not-captured" };
+      } else {
+        const currentIds = new Set(state.currentMemoryIds);
+        const overlayIds = new Set(overlayEntry?.kind === "superseded" ? overlayEntry.currentMemoryIds : []);
+        const droppedIds: string[] = [];
+        const targetIds: string[] = [];
+        for (const id of entry.supersededIds) {
+          if (currentIds.has(id) || overlayIds.has(id)) { droppedIds.push(id); continue; }
+          const existing = map[tombstoneId("memory", id)];
+          if (existing && existing.noteCleanup !== true) { droppedIds.push(id); continue; }
+          if (existing?.physicalDeletion === "complete") { droppedIds.push(id); continue; }
+          const local = (await tx.objectStore("memoryObjects").get(id)) as MemoryObject | undefined;
+          if (local && memoryOriginSourceId(local) !== entry.sourceId) { droppedIds.push(id); continue; }
+          targetIds.push(id);
+        }
+        if (targetIds.some((id) => map[tombstoneId("memory", id)]?.physicalDeletion === "pending")) {
+          // Vault 計画がジャーナル済みで進行中。ローカル側は触らず、計画の再開に委ねる
+          result = { status: "held", reason: "plan-pending" };
+          await tx.done;
+          return result;
+        }
+        // worklist を現在の対象集合へ揃える（落とした ID は二度と対象にしない）
+        const worklist = parseNoteCleanupWorklist(await settings.get(NOTE_CLEANUP_WORKLIST_KEY));
+        const nextEntry: NoteCleanupWorklistEntry = { ...entry, supersededIds: targetIds };
+        if (worklist) {
+          const kept = removeNoteCleanupEntry(worklist, entry);
+          const next = targetIds.length ? [...kept, nextEntry] : kept;
+          if (JSON.stringify(next) !== JSON.stringify(worklist)) {
+            await settings.put(serializeNoteCleanupWorklist(next), NOTE_CLEANUP_WORKLIST_KEY);
+          }
+        }
+        if (targetIds.length === 0) {
+          result = { status: "dropped", droppedIds };
+        } else {
+          const ownerId = targetIds[0];
+          const counters: UserDeleteResult = { status: "deleted", countersUpdated: 0, conversationUpdated: false };
+          const deletedIds: string[] = [];
+          for (const id of targetIds) {
+            const existing = map[tombstoneId("memory", id)];
+            const local = (await tx.objectStore("memoryObjects").get(id)) as MemoryObject | undefined;
+            if (local) {
+              await removeMemoryInTx(tx, {
+                ...local, sourceId: entry.sourceId,
+                metadata: { ...local.metadata, sourceType: local.metadata?.sourceType ?? "note" },
+              }, now, map, counters);
+              deletedIds.push(id);
+            } else if (!existing) {
+              // ローカルに無い旧世代（Vault のみに残る分）も tombstone で守り、計画の対象にする
+              await removeMemoryInTx(tx, { id, sourceId: entry.sourceId, metadata: { sourceType: "note" } }, now, map, counters);
+              deletedIds.push(id);
+            }
+            const tomb = map[tombstoneId("memory", id)];
+            map[tombstoneId("memory", id)] = {
+              ...tomb,
+              sourceId: entry.sourceId, sourceType: "note",
+              noteCleanup: true, cleanupSourceId: entry.sourceId, cleanupCapturedHash: entry.capturedHash,
+              ...(id === ownerId ? { cleanupIds: [...targetIds] } : { physicalDeletionParent: ownerId }),
+            };
+            if (id !== ownerId && map[tombstoneId("memory", id)].cleanupIds) delete map[tombstoneId("memory", id)].cleanupIds;
+            if (id === ownerId) delete map[tombstoneId("memory", id)].physicalDeletionParent;
+          }
+          await stampNewTombstonesInTx(tx, map, now);
+          await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+          result = { status: "deleted", ownerId, entry: nextEntry, deletedIds, droppedIds };
+        }
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return result;
+}
+
+// ===========================================================================================================
+// 入り口再編・単位4-4：端末間伝播のローカル確定。
+//
+// Vault側で確認できたメモSource状態（light-check分類 records[].parsed / resync
+// apply / 競合解決の専用経路）を、この端末へ安全に反映する唯一の入口。
+//   - 削除マーカー＋ローカル未同期編集なし → 確認なしで全面自動適用
+//     （マーカー化＋由来Memory全件削除＋tombstone群＋worklist除去を1tx）。
+//     Vault側に由来Memoryが残っていれば、ここで作るsource cascade tombstoneを
+//     材料に削除計画の自動再開（deleteFlow）が消す。
+//   - 削除マーカー＋未同期編集あり／判定不明 → 自動削除せず削除overlayだけを
+//     記録する（利用停止・書き戻し遮断・Capture抑止。本文は競合解決へ）。
+//   - 世代交代（捕捉済みハッシュがVault本文と一致する場合だけ）→ overlay記録。
+//     本文反映なしに旧世代の利用と書き戻しを止める（減算のみ・可逆）。
+//   - 状態不明・未捕捉 → overlayを作らない（呼び出し側が確認済みを取り消す）。
+// 古い分類結果で新しいoverlay・新しいローカル世代を上書きしない。
+// ===========================================================================================================
+
+export type NoteVaultPropagationStatus =
+  | "marker-applied"      // マーカー全面適用が完了した（由来Memoryもローカル削除済み）
+  | "deleted-overlay"     // 未同期編集があるため削除overlayだけを記録した
+  | "superseded-overlay"  // 世代交代overlayを記録した（既存の新しいoverlayを保持した場合を含む）
+  | "already-reflected"   // ローカルが既にその状態（overlay解除・確認済み化のみ）
+  | "no-overlay"          // 状態不明・未捕捉・古い世代のため何も記録しない
+  | "blocked";            // 破損・identity不一致・復活等で安全側に止めた
+
+export interface NoteVaultPropagationResult {
+  status: NoteVaultPropagationStatus;
+  sourceId: string;
+  memoriesDeleted: number;
+  overlayReleased: boolean;
+}
+
+const propagationResult = (
+  status: NoteVaultPropagationStatus, sourceId: string, memoriesDeleted = 0, overlayReleased = false,
+): NoteVaultPropagationResult => ({ status, sourceId, memoriesDeleted, overlayReleased });
+
+const sameIdSetLocal = (a: readonly string[], b: readonly string[]): boolean => {
+  const sa = new Set(a), sb = new Set(b);
+  return sa.size === sb.size && [...sa].every((id) => sb.has(id));
+};
+
+/** 由来Memory（metadata複写だけの形を含む）を全件削除し、tombstoneをmapへ書く。進行中の物理削除の印は保持する。 */
+async function deleteNoteDerivedMemoriesInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  sourceId: string, now: string, map: TombstoneMap, vaultId: string | null,
+): Promise<number> {
+  const derived = ((await tx.objectStore("memoryObjects").getAll()) as MemoryObject[])
+    .filter((m) => memoryOriginSourceId(m) === sourceId);
+  const counters: UserDeleteResult = { status: "deleted", countersUpdated: 0, conversationUpdated: false };
+  let deleted = 0;
+  for (const m of derived) {
+    const fresh = (await tx.objectStore("memoryObjects").get(m.id)) as MemoryObject | undefined;
+    if (!fresh || memoryOriginSourceId(fresh) !== sourceId) continue;
+    const old = map[tombstoneId("memory", m.id)];
+    await removeMemoryInTx(tx, {
+      ...fresh, sourceId,
+      metadata: { ...fresh.metadata, sourceType: fresh.metadata?.sourceType ?? "note" },
+    }, now, map, counters);
+    const tomb = map[tombstoneId("memory", m.id)];
+    map[tombstoneId("memory", m.id)] = {
+      ...tomb, sourceId, sourceType: "note", vaultId,
+      ...(old?.physicalDeletion ? { physicalDeletion: old.physicalDeletion } : {}),
+      ...(old?.physicalDeletionParent ? { physicalDeletionParent: old.physicalDeletionParent } : {}),
+    };
+    deleted += 1;
+  }
+  return deleted;
+}
+
+/** overlay entryを記録し、確認済み化＋保留outbox再キューまでを同じtxで行う。破損時はfalse。 */
+async function recordOverlayEntryInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  gate: NoteGateState, sourceId: string, entry: NoteOverlayEntry, now: string,
+): Promise<boolean> {
+  const settings = tx.objectStore("settings");
+  const raw = parseNoteOverlayState(await settings.get(NOTE_INVALIDATION_KEY));
+  if (raw === null) return false;
+  const merged = recordNoteOverlayEntry(raw, gate.vaultId, gate.epoch, sourceId, entry);
+  if (!merged) return false;
+  await settings.put(serializeNoteOverlayState(merged), NOTE_INVALIDATION_KEY);
+  await markNoteSourcesConfirmedInTx(tx, [sourceId], now);
+  await reconcileNoteMemoryOutboxInTx(tx, now, new Set([sourceId]));
+  return true;
+}
+
+/** overlay entryを証拠（§7.2/§7.3）で解除し、確認済み化＋再キューまでを同じtxで行う。 */
+async function releaseOverlayEntryInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  gate: NoteGateState, sourceId: string, evidence: NoteOverlayReleaseEvidence, now: string,
+): Promise<boolean> {
+  const settings = tx.objectStore("settings");
+  const raw = parseNoteOverlayState(await settings.get(NOTE_INVALIDATION_KEY));
+  if (raw === null || raw.vaultId !== gate.vaultId) return false;
+  const entry = raw.entries[sourceId];
+  if (!entry || !canReleaseNoteOverlay(entry, evidence)) return false;
+  const entries = { ...raw.entries };
+  delete entries[sourceId];
+  await settings.put(serializeNoteOverlayState({ ...raw, epoch: gate.epoch, entries }), NOTE_INVALIDATION_KEY);
+  await markNoteSourcesConfirmedInTx(tx, [sourceId], now);
+  await reconcileNoteMemoryOutboxInTx(tx, now, new Set([sourceId]));
+  return true;
+}
+
+/**
+ * 削除マーカーの全面適用（1tx内）。identity確認は呼び出し側。
+ * tombstoneのdeletedAtはマーカー自身のdeletedAtに揃える（Vault削除計画が
+ * 同じマーカーを再構築できるように）。由来Memoryのtombstoneも同じ時刻。
+ */
+async function applyNoteDeletionMarkerInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  marker: Source, stored: Source | undefined, now: string, map: TombstoneMap, gate: NoteGateState,
+): Promise<{ memoriesDeleted: number; overlayReleased: boolean }> {
+  const deletedAt = marker.sourceDetail!.deletedAt;
+  const memoriesDeleted = await deleteNoteDerivedMemoriesInTx(tx, marker.id, deletedAt, map, gate.vaultId);
+  await tx.objectStore("sources").put(marker);
+  await tx.objectStore("vaultSyncState").put(marker.updatedAt, `source:${marker.id}`);
+  const outbox = tx.objectStore("vaultOutbox");
+  const entryId = vaultOutboxIdFor("source", marker.id);
+  const base = buildOutboxEntryForUpdate(await outbox.get(entryId), "source", marker.id, marker.updatedAt, now);
+  await outbox.put({
+    ...base, status: "done" as const, heldReason: null, updatedAt: now,
+    steps: { markdown: "done", registry: "done", history: "not-needed", index: "done", ledger: "done" } as VaultOutboxEntry["steps"],
+  });
+  const existing = map[tombstoneId("source", marker.id)];
+  const storedBody = stored && !isNoteDeletionMarker(stored) ? stored : undefined;
+  map[tombstoneId("source", marker.id)] = {
+    ...(existing?.physicalDeletion ? { physicalDeletion: existing.physicalDeletion } : {}),
+    v: 1, kind: "source", id: marker.id, deletedAt, sourceType: "note", cascade: true,
+    markerCreatedAt: marker.createdAt, markerUpdatedAt: marker.updatedAt,
+    ...(storedBody
+      ? { deletedSourceUpdatedAt: storedBody.updatedAt, deletedSourceHash: noteContentHash(storedBody.content) }
+      : existing?.deletedSourceUpdatedAt
+        ? { deletedSourceUpdatedAt: existing.deletedSourceUpdatedAt, deletedSourceHash: existing.deletedSourceHash }
+        : {}),
+    vault: existing?.physicalDeletion === "complete" ? "absent" : "unverified",
+    vaultId: gate.vaultId,
+  };
+  await removeNoteBookkeepingInTx(tx, marker.id);
+  const overlayReleased = await releaseOverlayEntryInTx(tx, gate, marker.id, { kind: "marker-applied" }, now);
+  await markNoteSourcesConfirmedInTx(tx, [marker.id], now);
+  await reconcileNoteMemoryOutboxInTx(tx, now, new Set([marker.id]));
+  return { memoriesDeleted, overlayReleased };
+}
+
+/**
+ * 本文反映後の現行集合外ローカル由来Memoryの掃除（1tx内）。
+ * ローカル削除＋tombstoneのみで、Vault分は消さない：未知・負け世代のVault
+ * コピーは初版では残す（vault:"kept"で未完了削除にも出さない）。worklistに
+ * ある旧世代は、後段のdeleteSupersededNoteMemoriesがこのtombstoneを引き継いで
+ * 世代単位計画へ接続する。進行中の物理削除が所有するIDには触れない。
+ */
+async function sweepOutOfCurrentSetInTx(
+  tx: { objectStore(name: string): any },   // eslint-disable-line @typescript-eslint/no-explicit-any
+  source: Source, now: string, map: TombstoneMap, gate: NoteGateState,
+): Promise<number> {
+  const state = readNoteCaptureState(source);
+  if (!state?.capturedHash || state.capturedHash !== noteContentHash(source.content)) return 0;
+  const overlayEntry = gate.overlay ? applicableOverlayEntry(gate.overlay, gate.vaultId, source.id) : undefined;
+  if (overlayEntry?.kind === "deleted") return 0; // 削除の判断待ち。本文側の掃除で先回りしない
+  const keep = new Set([...state.currentMemoryIds, ...(overlayEntry?.kind === "superseded" ? overlayEntry.currentMemoryIds : [])]);
+  const derived = ((await tx.objectStore("memoryObjects").getAll()) as MemoryObject[])
+    .filter((m) => memoryOriginSourceId(m) === source.id && !keep.has(m.id));
+  const counters: UserDeleteResult = { status: "deleted", countersUpdated: 0, conversationUpdated: false };
+  let swept = 0;
+  for (const m of derived) {
+    const existing = map[tombstoneId("memory", m.id)];
+    if (existing?.physicalDeletion === "pending" || existing?.cleanupIds?.length || existing?.physicalDeletionParent) continue;
+    const fresh = (await tx.objectStore("memoryObjects").get(m.id)) as MemoryObject | undefined;
+    if (!fresh || memoryOriginSourceId(fresh) !== source.id || keep.has(fresh.id)) continue;
+    await removeMemoryInTx(tx, {
+      ...fresh, sourceId: source.id,
+      metadata: { ...fresh.metadata, sourceType: fresh.metadata?.sourceType ?? "note" },
+    }, now, map, counters);
+    const tomb = map[tombstoneId("memory", m.id)];
+    const next: Tombstone = {
+      ...tomb, sourceId: source.id, sourceType: "note",
+      noteCleanup: true, cleanupSourceId: source.id, cleanupCapturedHash: state.capturedHash,
+      vault: "kept", vaultId: null,
+    };
+    delete next.cleanupIds;
+    delete next.physicalDeletionParent;
+    delete next.physicalDeletion;
+    map[tombstoneId("memory", m.id)] = next;
+    swept += 1;
+  }
+  return swept;
+}
+
+/**
+ * Vault側メモSource状態の伝播（単位4-4）。分類・apply・競合専用経路から呼ぶ。
+ * `forceAcceptDelete`は競合解決で利用者が削除を受け入れた場合だけ（未同期編集の
+ * 有無によらずマーカーを全面適用する）。
+ */
+export async function propagateNoteVaultSource(
+  vaultSource: Source,
+  now: string = new Date().toISOString(),
+  options: { forceAcceptDelete?: boolean } = {},
+): Promise<NoteVaultPropagationResult> {
+  if (!isNoteSource(vaultSource)) return propagationResult("no-overlay", vaultSource.id);
+  const db = await getDB();
+  const tx = db.transaction([...LIFECYCLE_STORES], "readwrite");
+  let result = propagationResult("blocked", vaultSource.id);
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const settings = tx.objectStore("settings");
+    const map = parseTombstoneMap(await settings.get(TOMBSTONES_KEY));
+    const gate = await readNoteGateInTx(tx);
+    if (map === null || gate.overlay === null) {
+      result = propagationResult("blocked", vaultSource.id); // 破損時はfail-closed（何も書かない）
+    } else {
+      const stored = (await tx.objectStore("sources").get(vaultSource.id)) as Source | undefined;
+      const overlayEntry = applicableOverlayEntry(gate.overlay, gate.vaultId, vaultSource.id);
+      if (isNoteDeletionMarker(vaultSource)) {
+        if (stored && (stored.createdAt !== vaultSource.createdAt || stored.sourceType !== vaultSource.sourceType)) {
+          result = propagationResult("blocked", vaultSource.id);
+        } else if (stored && isNoteDeletionMarker(stored) && Date.parse(vaultSource.updatedAt) < Date.parse(stored.updatedAt)) {
+          // 古いマーカーのコピー。新しいマーカーcanonicalを降格しない（計画再開がVault側を戻す）。
+          await markNoteSourcesConfirmedInTx(tx, [vaultSource.id], now);
+          result = propagationResult("already-reflected", vaultSource.id);
+        } else {
+          const ledger = (await tx.objectStore("vaultSyncState").get(`source:${vaultSource.id}`)) as string | undefined;
+          const storedBody = stored && !isNoteDeletionMarker(stored) ? stored : undefined;
+          // 未同期編集の判定：台帳が現在のローカル版と一致するときだけ「無し」と言える。
+          // 台帳なし・不一致は判定不明として安全側（自動適用しない）。
+          const unsyncedOrUnknown = storedBody !== undefined && ledger !== storedBody.updatedAt;
+          if (unsyncedOrUnknown && !options.forceAcceptDelete) {
+            const entry = deriveNoteOverlayEntry(vaultSource)!;
+            const recorded = await recordOverlayEntryInTx(tx, gate, vaultSource.id, entry, now);
+            if (recorded && storedBody) {
+              // 本文の投影も止める（held理由は整合性確認で選択待ちとして競合経路へつなぐ）。
+              const outbox = tx.objectStore("vaultOutbox");
+              const entryId = vaultOutboxIdFor("source", vaultSource.id);
+              const base = buildOutboxEntryForUpdate(await outbox.get(entryId), "source", vaultSource.id, storedBody.updatedAt, now);
+              await outbox.put({ ...base, status: "held" as const, heldReason: SOURCE_DELETED_OVERLAY_REASON, updatedAt: now });
+            }
+            result = propagationResult(recorded ? "deleted-overlay" : "blocked", vaultSource.id);
+          } else {
+            const derivedRemain = ((await tx.objectStore("memoryObjects").getAll()) as MemoryObject[])
+              .some((m) => memoryOriginSourceId(m) === vaultSource.id);
+            const already = stored !== undefined && isNoteDeletionMarker(stored)
+              && stored.updatedAt === vaultSource.updatedAt
+              && map[tombstoneId("source", vaultSource.id)]?.cascade === true && !derivedRemain;
+            if (already) {
+              const released = await releaseOverlayEntryInTx(tx, gate, vaultSource.id, { kind: "marker-applied" }, now);
+              await markNoteSourcesConfirmedInTx(tx, [vaultSource.id], now);
+              result = propagationResult("already-reflected", vaultSource.id, 0, released);
+            } else {
+              const applied = await applyNoteDeletionMarkerInTx(tx, vaultSource, stored, now, map, gate);
+              await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+              result = propagationResult("marker-applied", vaultSource.id, applied.memoriesDeleted, applied.overlayReleased);
+            }
+          }
+        }
+      } else if (stored && isNoteDeletionMarker(stored)) {
+        result = propagationResult("blocked", vaultSource.id); // 外部復活・古いコピー。削除計画再開がマーカーへ戻す
+      } else if (map[tombstoneId("source", vaultSource.id)]) {
+        result = propagationResult("blocked", vaultSource.id);
+      } else {
+        const entry = deriveNoteOverlayEntry(vaultSource);
+        if (!entry || entry.kind !== "superseded") {
+          result = propagationResult("no-overlay", vaultSource.id); // 状態不明・未捕捉では作らない
+        } else if (overlayEntry?.kind === "deleted") {
+          result = propagationResult("blocked", vaultSource.id); // 削除overlayは本文の再出現で解除しない
+        } else {
+          const localState = stored ? readNoteCaptureState(stored) : null;
+          const reflected = !!stored && !!localState?.capturedHash
+            && localState.capturedHash === entry.capturedHash
+            && sameIdSetLocal(localState.currentMemoryIds, entry.currentMemoryIds)
+            && noteContentHash(stored.content) === entry.capturedHash;
+          if (reflected) {
+            const released = overlayEntry
+              ? await releaseOverlayEntryInTx(tx, gate, vaultSource.id, { kind: "body-reflected", localCurrentMemoryIds: localState!.currentMemoryIds }, now)
+              : false;
+            const swept = overlayEntry ? await sweepOutOfCurrentSetInTx(tx, stored!, now, map, gate) : 0;
+            if (swept > 0) await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+            await markNoteSourcesConfirmedInTx(tx, [vaultSource.id], now);
+            await reconcileNoteMemoryOutboxInTx(tx, now, new Set([vaultSource.id]));
+            result = propagationResult("already-reflected", vaultSource.id, swept, released);
+          } else if (overlayEntry?.kind === "superseded"
+            && (Date.parse(entry.vaultUpdatedAt) < Date.parse(overlayEntry.vaultUpdatedAt)
+              || (Date.parse(entry.vaultUpdatedAt) === Date.parse(overlayEntry.vaultUpdatedAt) && entry.capturedHash !== overlayEntry.capturedHash))) {
+            // 古い分類結果。新しいoverlayを保持し、確認済みのままにする。
+            await markNoteSourcesConfirmedInTx(tx, [vaultSource.id], now);
+            result = propagationResult("superseded-overlay", vaultSource.id);
+          } else if (stored && localState?.capturedHash && localState.capturedHash === noteContentHash(stored.content)
+            && localState.capturedHash !== entry.capturedHash
+            && Date.parse(entry.vaultUpdatedAt) <= Date.parse(stored.updatedAt)) {
+            result = propagationResult("no-overlay", vaultSource.id); // ローカルの方が新しい世代。古いVault状態で減算しない
+          } else {
+            const ledger = (await tx.objectStore("vaultSyncState").get(`source:${vaultSource.id}`)) as string | undefined;
+            const staleAgainstLedger = !!stored && !!ledger
+              && Date.parse(entry.vaultUpdatedAt) <= Date.parse(ledger)
+              && localState?.capturedHash !== entry.capturedHash;
+            if (staleAgainstLedger) {
+              result = propagationResult("no-overlay", vaultSource.id);
+            } else {
+              const recorded = await recordOverlayEntryInTx(tx, gate, vaultSource.id, entry, now);
+              result = propagationResult(recorded ? "superseded-overlay" : "blocked", vaultSource.id);
+            }
+          }
+        }
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return result;
+}
+
+/**
+ * 本文反映完了後の後始末（単位4-4）：overlay解除（集合一致時）＋現行集合外の
+ * ローカル由来Memory掃除＋確認済み化。マーカーcanonicalなら由来全件を消して
+ * cascade tombstoneを揃える。掃除した件数を返す。
+ */
+export async function sweepNoteDerivedMemoriesAfterReflection(
+  sourceId: string, now: string = new Date().toISOString(),
+): Promise<number> {
+  const db = await getDB();
+  const tx = db.transaction([...LIFECYCLE_STORES], "readwrite");
+  let swept = 0;
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const settings = tx.objectStore("settings");
+    const map = parseTombstoneMap(await settings.get(TOMBSTONES_KEY));
+    const gate = await readNoteGateInTx(tx);
+    const stored = (await tx.objectStore("sources").get(sourceId)) as Source | undefined;
+    if (map !== null && gate.overlay !== null && stored && isNoteSource(stored)) {
+      if (isNoteDeletionMarker(stored)) {
+        const applied = await applyNoteDeletionMarkerInTx(tx, stored, stored, now, map, gate);
+        swept = applied.memoriesDeleted;
+        await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+      } else {
+        const state = readNoteCaptureState(stored);
+        if (state?.capturedHash && state.capturedHash === noteContentHash(stored.content)) {
+          await releaseOverlayEntryInTx(tx, gate, sourceId, { kind: "body-reflected", localCurrentMemoryIds: state.currentMemoryIds }, now);
+          swept = await sweepOutOfCurrentSetInTx(tx, stored, now, map, gate);
+          if (swept > 0) await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+          await markNoteSourcesConfirmedInTx(tx, [sourceId], now);
+          await reconcileNoteMemoryOutboxInTx(tx, now, new Set([sourceId]));
+        }
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return swept;
+}
+
+/**
+ * 復元・端末移行後のinvalidation走査（単位4-4）。復元は明示操作のため自動整理可：
+ * マーカー由来・現行集合外のローカルMemoryを削除＋tombstoneし、マーカーと
+ * 新世代状態は通常Sourceとして復元されたまま確認済みにする。状態不明・未捕捉の
+ * メモには触れない（利用停止のまま保持する）。
+ */
+export async function sweepRestoredNoteInvalidations(now: string = new Date().toISOString()): Promise<number> {
+  const db = await getDB();
+  const tx = db.transaction([...LIFECYCLE_STORES], "readwrite");
+  let swept = 0;
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const settings = tx.objectStore("settings");
+    const map = parseTombstoneMap(await settings.get(TOMBSTONES_KEY));
+    const gate = await readNoteGateInTx(tx);
+    if (map !== null && gate.overlay !== null) {
+      const notes = ((await tx.objectStore("sources").getAll()) as Source[]).filter(isNoteSource);
+      for (const note of notes) {
+        if (isNoteDeletionMarker(note)) {
+          const applied = await applyNoteDeletionMarkerInTx(tx, note, note, now, map, gate);
+          swept += applied.memoriesDeleted;
+        } else {
+          const state = readNoteCaptureState(note);
+          if (state?.capturedHash && state.capturedHash === noteContentHash(note.content)) {
+            await releaseOverlayEntryInTx(tx, gate, note.id, { kind: "body-reflected", localCurrentMemoryIds: state.currentMemoryIds }, now);
+            swept += await sweepOutOfCurrentSetInTx(tx, note, now, map, gate);
+            await markNoteSourcesConfirmedInTx(tx, [note.id], now);
+            await reconcileNoteMemoryOutboxInTx(tx, now, new Set([note.id]));
+          }
+        }
+      }
+      await settings.put(JSON.stringify(map), TOMBSTONES_KEY);
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return swept;
+}
+
 export interface AttentionEntry {
   id: string; recordType: string; recordId: string; status: "pending" | "held"; heldReason: string | null;
   attempts: number; lastError: string | null; recordExists: boolean; tombstoned: boolean; updatedAt: string;
+  /** source entries only: the canonical Source type, for the display label （メモ/素材） */
+  sourceType?: string;
 }
 /** Outbox entries that will not resolve by themselves: held (conflict / mismatch / missing record) or pending after many failed attempts. */
 export async function listOutboxNeedingAttention(minAttempts: number = 10): Promise<AttentionEntry[]> {
   const db = await getDB();
-  const entries = (await db.getAll("vaultOutbox")).filter((e) => e.status === "held" || (e.status === "pending" && e.attempt.count >= minAttempts));
+  // Note write-back holds (suspended / unconfirmed) are normal waiting, not problems.
+  const entries = (await db.getAll("vaultOutbox")).filter((e) => (e.status === "held" && !isNoteWriteBackHeldReason(e.heldReason)) || (e.status === "pending" && e.attempt.count >= minAttempts));
   const tombstones = parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY));
   const out: AttentionEntry[] = [];
   for (const e of entries) {
@@ -868,22 +1963,41 @@ export async function listOutboxNeedingAttention(minAttempts: number = 10): Prom
       : e.recordType === "conversation" ? (await db.get("conversations", e.recordId)) !== undefined
       : e.recordType === "source" ? (await db.get("sources", e.recordId)) !== undefined : false;
     const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : e.recordType === "source" ? "source" : null;
+    const sourceType = e.recordType === "source" ? ((await db.get("sources", e.recordId)) as Source | undefined)?.sourceType : undefined;
     out.push({ id: e.id, recordType: e.recordType, recordId: e.recordId, status: e.status as "pending" | "held", heldReason: e.heldReason, attempts: e.attempt.count, lastError: e.attempt.lastError,
-      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt });
+      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt, sourceType });
   }
   return out.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
 }
 
 /** "Try again": the entry becomes pending with a fresh attempt counter (the normal projection retries it). Nothing else changes. */
-export async function retryOutboxEntry(id: string, now: string = new Date().toISOString()): Promise<"retried" | "not-found"> {
+export async function retryOutboxEntry(id: string, now: string = new Date().toISOString()): Promise<"retried" | "held" | "not-found"> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "settings"], "readwrite");
-  let result: "retried" | "not-found" = "not-found";
+  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
+  let result: "retried" | "held" | "not-found" = "not-found";
   try {
     await assertNoPendingRecoveryInTx(tx);
     const store = tx.objectStore("vaultOutbox");
     const e = await store.get(id);
-    if (e && e.status !== "done") { await deleteAcceptedDivergenceInTx(tx, id); await store.put({ ...e, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
+    if (e && e.status !== "done") {
+      let noteBlock: NoteWriteBackBlockReason | null = null;
+      if (e.recordType === "memory" || e.recordType === "reflection") {
+        const memory = (await tx.objectStore("memoryObjects").get(e.recordId)) as MemoryObject | undefined;
+        if (memory) noteBlock = await noteWriteBackBlockInTx(tx, memory);
+      }
+      // A body under a deleted overlay (or a tombstoned/marker Source) is never
+      // re-queued by a manual retry: the deletion decision / plan owns it.
+      let sourceBlock: SourceWriteBlock | null = null;
+      if (e.recordType === "source") {
+        const canonical = (await tx.objectStore("sources").get(e.recordId)) as Source | undefined;
+        if (canonical) sourceBlock = await sourceWriteBlockInTx(tx, canonical, canonical);
+      }
+      if (sourceBlock) {
+        await store.put({ ...e, status: "held", heldReason: sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "source-tombstoned", updatedAt: now });
+        result = "held";
+      } else if (noteBlock) { await store.put(adjustEntryForNoteBlock({ ...e, status: "pending", heldReason: null }, noteBlock, now)); result = "held"; }
+      else { await deleteAcceptedDivergenceInTx(tx, id); await store.put({ ...e, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
+    }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
   return result;
@@ -897,7 +2011,7 @@ export async function retryOutboxEntry(id: string, now: string = new Date().toIS
 export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVerified: true; seenOutboxUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"accepted" | "not-found" | "record-missing" | "changed"> {
   if (evidence?.vaultCopyVerified !== true || typeof evidence.seenOutboxUpdatedAt !== "string") throw new Error("vault-copy-not-verified");
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "vaultSyncState", "settings"], "readwrite");
+  const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "vaultSyncState", "settings", "vaultIdentity"], "readwrite");
   let result: "accepted" | "not-found" | "record-missing" | "changed" = "not-found";
   try {
     await assertNoPendingRecoveryInTx(tx);
@@ -909,7 +2023,13 @@ export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVe
       const rec = memoryLike ? await tx.objectStore("memoryObjects").get(e.recordId)
         : e.recordType === "conversation" ? await tx.objectStore("conversations").get(e.recordId)
         : e.recordType === "source" ? await tx.objectStore("sources").get(e.recordId) : undefined;
+      const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+      const blocked = !rec ? false
+        : e.recordType === "source" ? (await sourceWriteBlockInTx(tx, rec as Source, rec as Source)) !== null
+        : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
+        : blockedByTombstone(tombs, "conversation", e.recordId);
       if (!rec) result = "record-missing";
+      else if (blocked) result = "changed";   // deleted / marker / suspended note Memory: never closed as accepted divergence
       else {
         const steps = { ...e.steps }; for (const k of Object.keys(steps) as (keyof typeof steps)[]) steps[k] = "not-needed";
         await store.put({ ...e, recordUpdatedAt: rec.updatedAt, status: "done", heldReason: null, steps, updatedAt: now });
@@ -943,13 +2063,13 @@ export async function removeOrphanOutboxEntry(id: string, options: { tombstone?:
       else {
         await store.delete(id);
         await tx.objectStore("vaultSyncState").delete(`${memoryLike ? "memory" : e.recordType}:${e.recordId}`);
-        const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : null;
-        if (options.tombstone && !tombKind) throw new Error("tombstone-unsupported-for-this-record-type");   // a deletion guard is not available for Sources: nothing is changed
+        const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : e.recordType === "source" ? "source" : null;
+        if (options.tombstone && !tombKind) throw new Error("tombstone-unsupported-for-this-record-type");
         if (options.tombstone && tombKind) {
           const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
           if (map === null) throw new TombstoneStoreCorruptError();
           if (tombKind === "memory") await cleanReferencesToMissingMemoryInTx(tx, e.recordId, now);   // same reference consistency as an ordinary deletion; any failure rolls everything back
-          if (!map[tombstoneId(tombKind, e.recordId)]) map[tombstoneId(tombKind, e.recordId)] = { v: 1, kind: tombKind, id: e.recordId, deletedAt: now, vault: "unverified" };
+          if (!map[tombstoneId(tombKind, e.recordId)]) map[tombstoneId(tombKind, e.recordId)] = { v: 1, kind: tombKind, id: e.recordId, deletedAt: now, vault: "unverified", ...(tombKind === "source" ? { cascade: true } : {}) };
           await stampNewTombstonesInTx(tx, map, now);
           await tx.objectStore("settings").put(JSON.stringify(map), TOMBSTONES_KEY);
         }
@@ -1040,12 +2160,13 @@ export async function importMissingRecordsIfAbsent(
   let insertedSources = 0;
   let skippedSources = 0;
   if (candidates.sources.length > 0) {
-    const tx = db.transaction(["sources", "settings"], "readwrite");
+    const tx = db.transaction(["sources", "settings", "vaultIdentity"], "readwrite");
     try {
       const tombstones = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+      const gate = await readNoteGateInTx(tx);
       for (const source of candidates.sources) {
         const existing = await tx.objectStore("sources").get(source.id);
-        if (blockedByTombstone(tombstones, "source", source.id)) {
+        if (sourceWriteBlock(tombstones, gate.overlay, gate.vaultId, source, existing as Source | undefined)) {
           skippedSources += 1;                      // the user deleted it: it does not come back from the Vault
         } else if (existing === undefined) {
           await tx.objectStore("sources").add(source);
@@ -1089,6 +2210,9 @@ export async function clearMemoryData() {
     db.clear("connectState"),
     db.clear("vaultSyncState"),
   ]);
+  // Vault switch commit: overlay / confirmed state belong to the old pairing
+  // (same-Vault reconnect never calls this and keeps them).
+  await clearNoteInvalidationState();
 }
 
 /**
@@ -1103,11 +2227,17 @@ export async function getVaultSyncState(key: string): Promise<string | undefined
 
 export async function setVaultSyncState(key: string, updatedAt: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["vaultSyncState", "settings"], "readwrite");
+  const tx = db.transaction(["vaultSyncState", "settings", "sources", "vaultIdentity"], "readwrite");
   try {
     const colon = key.indexOf(":"); const kind = key.slice(0, colon); const id = key.slice(colon + 1);
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (!(kind === "memory" || kind === "conversation" || kind === "source") || !blockedByTombstone(map, kind, id)) await tx.objectStore("vaultSyncState").put(updatedAt, key);
+    let blocked = (kind === "memory" || kind === "conversation" || kind === "source") && blockedByTombstone(map, kind, id);
+    if (blocked && kind === "source" && map !== null) {
+      // the deletion marker's own ledger entry is allowed (it IS the Vault form of the tombstone)
+      const canonical = (await tx.objectStore("sources").get(id)) as Source | undefined;
+      if (canonical && isNoteDeletionMarker(canonical) && canonical.updatedAt === updatedAt) blocked = false;
+    }
+    if (!blocked) await tx.objectStore("vaultSyncState").put(updatedAt, key);
   } catch (e) { await abortAndSettleTransaction(tx, e); }
   await tx.done;
 }
@@ -1161,10 +2291,10 @@ export async function putMemoryObjectAndMarkSynced(memoryObject: MemoryObject, s
 
 export async function saveSourceAndMarkSynced(source: Source, syncKey: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["sources", "vaultSyncState", "settings"], "readwrite");
+  const tx = db.transaction(["sources", "vaultSyncState", "settings", "vaultIdentity"], "readwrite");
   try {
-    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+    const stored = (await tx.objectStore("sources").get(source.id)) as Source | undefined;
+    await assertSourceWriteAllowedInTx(tx, source, stored);
     await tx.objectStore("sources").put(source);
     await tx.objectStore("vaultSyncState").put(source.updatedAt, syncKey);
   } catch (error) {
@@ -1235,13 +2365,14 @@ export async function addMemoryObjectIfAbsentAndMarkSynced(
 
 export async function addSourceIfAbsentAndMarkSynced(source: Source, syncKey: string): Promise<boolean> {
   const db = await getDB();
-  const tx = db.transaction(["sources", "vaultSyncState", "settings"], "readwrite");
+  const tx = db.transaction(["sources", "vaultSyncState", "settings", "vaultIdentity"], "readwrite");
   let inserted = false;
   try {
     const store = tx.objectStore("sources");
     const existing = await store.get(source.id);
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (blockedByTombstone(tombs, "source", source.id)) {
+    const gate = await readNoteGateInTx(tx);
+    if (sourceWriteBlock(tombs, gate.overlay, gate.vaultId, source, existing as Source | undefined)) {
       // deleted by the user: never re-inserted from the Vault
     } else if (existing === undefined) {
       await store.add(source);
@@ -1270,11 +2401,30 @@ export async function getVaultOutboxEntry(id: string): Promise<VaultOutboxEntry 
 
 export async function putVaultOutboxEntry(entry: VaultOutboxEntry): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "settings"], "readwrite");
+  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
   try {
-    const kind: TombstoneKind | null = entry.recordType === "reflection" || entry.recordType === "memory" ? "memory" : entry.recordType === "conversation" ? "conversation" : entry.recordType === "source" ? "source" : null;
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (!kind || !blockedByTombstone(map, kind, entry.recordId)) await tx.objectStore("vaultOutbox").put(entry);
+    let next: VaultOutboxEntry | null = entry;
+    if (entry.recordType === "source") {
+      const canonical = (await tx.objectStore("sources").get(entry.recordId)) as Source | undefined;
+      if (!canonical) { if (blockedByTombstone(map, "source", entry.recordId)) next = null; }
+      else {
+        const gate = await readNoteGateInTx(tx);
+        const block = sourceWriteBlock(map, gate.overlay, gate.vaultId, canonical, canonical);
+        // A body preserved under a deleted overlay keeps its held entry (the
+        // deletion decision owns it); other blocked writes drop the entry.
+        if (block === "deleted-overlay") next = { ...entry, status: "held", heldReason: SOURCE_DELETED_OVERLAY_REASON };
+        else if (block) next = null;
+      }
+    } else if (entry.recordType === "memory" || entry.recordType === "reflection") {
+      const memory = (await tx.objectStore("memoryObjects").get(entry.recordId)) as MemoryObject | undefined;
+      if (memoryBlocked(map, memory ?? { id: entry.recordId })) next = null;
+      else if (memory && entry.status === "pending") {
+        const block = await noteWriteBackBlockInTx(tx, memory);
+        if (block) next = adjustEntryForNoteBlock(entry, block, entry.updatedAt);
+      }
+    } else if (entry.recordType === "conversation" && blockedByTombstone(map, "conversation", entry.recordId)) next = null;
+    if (next) await tx.objectStore("vaultOutbox").put(next);
   } catch (e) { await abortAndSettleTransaction(tx, e); }
   await tx.done;
 }
@@ -1341,23 +2491,29 @@ export async function setDoneIntegrityMarker(marker: { build: string; at: string
  */
 export async function requeueRecordForVault(
   recordType: "conversation" | "memory" | "reflection" | "source", recordId: string, expectedUpdatedAt: string, now: string = new Date().toISOString()
-): Promise<"queued" | "already-pending" | "record-missing" | "tombstoned" | "changed"> {
+): Promise<"queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held"> {
   const db = await getDB();
   const store = recordType === "conversation" ? "conversations" : recordType === "source" ? "sources" : "memoryObjects";
-  const tx = db.transaction([store, "vaultOutbox", "settings"], "readwrite");
-  let result: "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" = "record-missing";
+  const tx = db.transaction([store, "vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
+  let result: "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held" = "record-missing";
   try {
     await assertNoPendingRecoveryInTx(tx);
     const rec = (await tx.objectStore(store).get(recordId)) as { id: string; updatedAt: string; conversationId?: string | null } | undefined;
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    const sourceBlock = rec && recordType === "source" ? await sourceWriteBlockInTx(tx, rec as unknown as Source, rec as unknown as Source) : null;
+    const noteBlock = rec && (recordType === "memory" || recordType === "reflection") ? await noteWriteBackBlockInTx(tx, rec as unknown as MemoryObject) : null;
     if (!rec) result = "record-missing";
-    else if (recordType === "conversation" ? blockedByTombstone(tombs, "conversation", recordId) : recordType === "source" ? blockedByTombstone(tombs, "source", recordId) : memoryBlocked(tombs, rec)) result = "tombstoned";
+    else if (recordType === "conversation" ? blockedByTombstone(tombs, "conversation", recordId) : recordType === "source" ? sourceBlock !== null : memoryBlocked(tombs, rec as unknown as MemoryObject)) result = "tombstoned";
     else if (rec.updatedAt !== expectedUpdatedAt) result = "changed";
     else {
       const outbox = tx.objectStore("vaultOutbox");
       const id = vaultOutboxIdFor(recordType, recordId);
       const existing = (await outbox.get(id)) as VaultOutboxEntry | undefined;
-      if (existing && existing.status === "pending" && existing.recordUpdatedAt === rec.updatedAt) {
+      if (noteBlock) {
+        const base = existing && existing.recordUpdatedAt === rec.updatedAt ? existing : buildOutboxEntryForUpdate(undefined, recordType, recordId, rec.updatedAt, now);
+        await outbox.put(adjustEntryForNoteBlock({ ...base, status: "pending", heldReason: null }, noteBlock, now));
+        result = "held";
+      } else if (existing && existing.status === "pending" && existing.recordUpdatedAt === rec.updatedAt) {
         result = "already-pending";
       } else {
         const fresh = buildOutboxEntryForUpdate(undefined, recordType, recordId, rec.updatedAt, now);
@@ -1500,7 +2656,7 @@ async function putCanonicalRecordWithOutboxInternal<S extends keyof CanonicalSto
 ): Promise<VaultOutboxEntry> {
   const db = await getDB();
   const outboxId = vaultOutboxIdFor(recordType, record.id);
-  const tx = db.transaction(guard ? [storeName, "vaultOutbox", "settings"] : [storeName, "vaultOutbox"], "readwrite");
+  const tx = db.transaction(guard ? [storeName, "vaultOutbox", "settings", "sources", "vaultIdentity"] : [storeName, "vaultOutbox"], "readwrite");
   let entry: VaultOutboxEntry;
   try {
     const replaced = guard ? await guard(tx) : undefined;
@@ -1508,11 +2664,25 @@ async function putCanonicalRecordWithOutboxInternal<S extends keyof CanonicalSto
     const outboxStore = tx.objectStore("vaultOutbox");
     const existing = await outboxStore.get(outboxId);
     if (storeName === "memoryObjects") assertMemoryLineage(await tx.objectStore(storeName).get(record.id) as MemoryObject | undefined, record as unknown as MemoryObject);
-    if (skipIfUnchanged && existing && existing.recordUpdatedAt === record.updatedAt) {
+    if (skipIfUnchanged && existing && existing.recordUpdatedAt === record.updatedAt
+      && !(existing.status === "held" && (isNoteWriteBackHeldReason(existing.heldReason) || existing.heldReason === "source-tombstoned"))) {
       const stored = await tx.objectStore(storeName).get(record.id);
       if (stored !== undefined && JSON.stringify(stored) === JSON.stringify(record)) { entry = existing; await tx.done; return entry; }
     }
     entry = buildOutboxEntryForUpdate(existing, recordType, record.id, record.updatedAt, now);
+    if (storeName === "memoryObjects") {
+      // canonical saving is never stopped; only the Vault write-back is held
+      // while the note-derived Memory is suspended / its Source unconfirmed.
+      entry = adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, record as unknown as MemoryObject), now);
+    }
+    if (storeName === "sources" && guard && !isNoteDeletionMarker(record as unknown as Source)) {
+      // A body kept on this device under a deleted overlay (unit 4-4) is saved
+      // locally only: its projection stays held until the deletion decision.
+      const gate = await readNoteGateInTx(tx);
+      if (gate.overlay && applicableOverlayEntry(gate.overlay, gate.vaultId, record.id)?.kind === "deleted") {
+        entry = { ...entry, status: "held", heldReason: SOURCE_DELETED_OVERLAY_REASON, updatedAt: now };
+      }
+    }
     await Promise.all([tx.objectStore(storeName).put(record), outboxStore.put(entry)]);
   } catch (error) {
     await abortAndSettleTransaction(tx, error);
@@ -1521,11 +2691,22 @@ async function putCanonicalRecordWithOutboxInternal<S extends keyof CanonicalSto
   return entry!;
 }
 
-export async function putConversationWithOutbox(conversation: Conversation, now: string = new Date().toISOString(), skipIfUnchanged = false): Promise<VaultOutboxEntry> {
+export async function putConversationWithOutbox(
+  conversation: Conversation,
+  now: string = new Date().toISOString(),
+  skipIfUnchanged = false,
+  options: { noteMaterialIds?: readonly string[] } = {},
+): Promise<VaultOutboxEntry> {
   // a conversation the user deleted is never recreated by a stale chat tab / an in-flight request (the check runs inside the same transaction)
   return putCanonicalRecordWithOutboxInternal("conversations", "conversation", conversation, now, async (tx) => {
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     if (blockedByTombstone(tombs, "conversation", conversation.id)) throw new TombstonedRecordError("conversation", conversation.id);
+    // Unit 4-5: an AI reply generated from note-derived material that was
+    // invalidated while it was being produced is never saved as a formal
+    // record. The check runs inside this save transaction (sources + settings
+    // are already in scope), so no race window remains between check and write.
+    const invalidated = await invalidatedNoteMaterialInTx(tx, options.noteMaterialIds ?? [], tombs);
+    if (invalidated.length > 0) throw new NoteMaterialInvalidatedError(invalidated);
     if (conversation.realtimeDiary && !conversation.endedAt) assertOpenRealtimeDiarySave((await tx.objectStore("conversations").get(conversation.id)) as Conversation | undefined, conversation);
     return withoutDeletedMemoryRefs(conversation, tombs);
   }, skipIfUnchanged);
@@ -1613,7 +2794,9 @@ export async function adoptVaultVersionWithOutbox<T extends Conversation | Memor
       if (blockedByTombstone(tombs, "conversation", record.id)) throw new TombstonedRecordError("conversation", record.id);
       stored = ((withoutDeletedMemoryRefs(record as Conversation, tombs) as T | undefined) ?? record);
     } else if (recordType === "source") {
-      if (blockedByTombstone(tombs, "source", record.id)) throw new TombstonedRecordError("source", record.id);
+      const gate = await readNoteGateInTx(tx);
+      const block = sourceWriteBlock(tombs, gate.overlay, gate.vaultId, record as Source, current as unknown as Source);
+      if (block) throwSourceWriteBlock(block, record.id);
     } else {
       if (memoryBlocked(tombs, record as MemoryObject)) throw new TombstonedRecordError("memory", record.id);
       stored = ((await withoutDeletedLinksInTx(tx, record as MemoryObject, tombs, now)) as T | undefined) ?? record;
@@ -1650,7 +2833,7 @@ export async function putCapturedMemoryWithOutbox(
 
 export type CaptureCommitResult =
   | { outcome: "committed"; conversation: Conversation; memories: MemoryObject[] }
-  | { outcome: "already-captured" | "conversation-changed" };
+  | { outcome: "already-captured" | "conversation-changed" | "related-invalidated" };
 
 /**
  * The result of a Capture is saved whole or not at all: the conversation's status, its Memories and their Outbox entries, in one transaction. A stop or a failed write leaves
@@ -1663,10 +2846,12 @@ export async function commitCaptureResult(
   memories: { memory: MemoryObject; recordType: "memory" | "reflection" }[],
   snapshotUpdatedAt: string,
   now: string = new Date().toISOString(),
-  options: { onlyIfNoMemory?: boolean } = {},
+  options: { onlyIfNoMemory?: boolean; relatedNoteCandidateIds?: readonly string[] } = {},
 ): Promise<CaptureCommitResult> {
   const db = await getDB();
-  const tx = db.transaction(["conversations", "memoryObjects", "vaultOutbox", "settings"], "readwrite");
+  // "sources" + "vaultIdentity" join the transaction for the unit 4-5 related-
+  // candidate landing check (overlay included), so the check and the write are atomic.
+  const tx = db.transaction(["conversations", "memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
   let result: CaptureCommitResult;
   try {
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
@@ -1681,6 +2866,12 @@ export async function commitCaptureResult(
     )) result = { outcome: "conversation-changed" };
     // the automatic run started from a conversation with no Memory: one, or a reference to one, that came back during the AI call (a Vault restore or sync) means the result would be a duplicate
     else if (options.onlyIfNoMemory && ((stored?.memoryObjectIds?.length ?? 0) > 0 || (await tx.objectStore("memoryObjects").getAll()).some((m) => m.conversationId === conversation.id))) result = { outcome: "conversation-changed" };
+    // Unit 4-5 (owner decision 6): a note-derived related candidate sent to the
+    // AI was invalidated while Capture was running. The whole result does not
+    // land (no partial removal: the old summary may have shaped new Memories,
+    // topic inheritance and premise/person/topic formation). The conversation
+    // stays uncaptured, so it is a retry target under the existing policy.
+    else if ((await invalidatedNoteMaterialInTx(tx, options.relatedNoteCandidateIds ?? [], tombs)).length > 0) result = { outcome: "related-invalidated" };
     else {
       const outbox = tx.objectStore("vaultOutbox");
       const store = tx.objectStore("memoryObjects");
@@ -1713,7 +2904,7 @@ export async function commitCaptureResult(
 
 export type NoteCaptureCommitResult =
   | { outcome: "committed"; source: Source; memories: MemoryObject[] }
-  | { outcome: "already-captured" | "source-changed" | "source-missing" };
+  | { outcome: "already-captured" | "source-changed" | "source-missing" | "related-invalidated" };
 
 /**
  * The result of a note Capture （書き留める, entry redesign unit 3) is saved whole or not at all:
@@ -1725,47 +2916,89 @@ export type NoteCaptureCommitResult =
  * suspended by the positive set until a Capture of the current body lands). A tombstoned
  * Source throws, so a Capture in flight during deletion never resurrects it.
  * The previous generation is NOT physically deleted here: it falls out of the positive set
- * and is suspended from every use path; physical cleanup is unit 4.
+ * and is suspended from every use path, and the superseded ids are recorded in the cleanup
+ * worklist in this same transaction (unit 4-3; noteCleanup.ts removes them only after the
+ * new generation is safely projected).
  * `snapshot` is the Source version Capture read; only its id and content are compared.
  */
 export async function commitNoteCaptureResult(
   snapshot: Source,
   memories: MemoryObject[],
   now: string = new Date().toISOString(),
+  options: { relatedNoteCandidateIds?: readonly string[] } = {},
 ): Promise<NoteCaptureCommitResult> {
   const db = await getDB();
-  const tx = db.transaction(["sources", "memoryObjects", "vaultOutbox", "settings"], "readwrite");
+  const tx = db.transaction(["sources", "memoryObjects", "vaultOutbox", "settings", "vaultIdentity"], "readwrite");
   let result: NoteCaptureCommitResult;
   try {
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     if (blockedByTombstone(tombs, "source", snapshot.id)) throw new TombstonedRecordError("source", snapshot.id);
     const sources = tx.objectStore("sources");
     const stored = (await sources.get(snapshot.id)) as Source | undefined;
+    const gate = await readNoteGateInTx(tx);
+    if (stored && isNoteDeletionMarker(stored)) throw new TombstonedRecordError("source", snapshot.id);
+    if (gate.overlay === null) throw new NoteOverlayCorruptError();
+    if (applicableOverlayEntry(gate.overlay, gate.vaultId, snapshot.id)?.kind === "deleted") throw new TombstonedRecordError("source", snapshot.id);
     if (!stored || !isNoteSource(stored)) result = { outcome: "source-missing" };
     else if (stored.content !== snapshot.content) result = { outcome: "source-changed" };
     else {
       const state = readNoteCaptureState(stored);
       const hash = noteContentHash(stored.content);
       if (state?.capturedHash === hash) result = { outcome: "already-captured" };
+      // Unit 4-5 (owner decision 6): same related-candidate landing check as the
+      // conversation Capture. The note itself is unchanged and stays uncaptured,
+      // so the existing manual-retry path applies (no automatic re-extraction).
+      else if ((await invalidatedNoteMaterialInTx(tx, options.relatedNoteCandidateIds ?? [], tombs)).length > 0) result = { outcome: "related-invalidated" };
       else {
         const outbox = tx.objectStore("vaultOutbox");
         const store = tx.objectStore("memoryObjects");
         const saved: MemoryObject[] = [];
+        const records: MemoryObject[] = [];
         for (const memory of memories) {
           // lineage: a note Capture may only save Memories of this note, explicitly marked as note-derived
           if (memory.sourceId !== snapshot.id || memory.conversationId || memory.metadata?.sourceType !== "note") throw new MemoryLineageViolationError(memory.id);
           if (memoryBlocked(tombs, memory)) continue;
           const existing = (await store.get(memory.id)) as MemoryObject | undefined;
           if (existing && existing.sourceId !== memory.sourceId) throw new MemoryLineageViolationError(memory.id);
-          const record = (await withoutDeletedLinksInTx(tx, memory, tombs, now)) ?? memory;
-          const id = vaultOutboxIdFor("memory", record.id);
-          await Promise.all([store.put(record), outbox.put(buildOutboxEntryForUpdate(await outbox.get(id), "memory", record.id, record.updatedAt, now))]);
-          saved.push(record);
+          records.push((await withoutDeletedLinksInTx(tx, memory, tombs, now)) ?? memory);
         }
         // the Capture state is a new version of the Source (successor judgement needs a strictly later updatedAt)
-        const next = { ...withNoteCaptureState(stored, { capturedHash: hash, currentMemoryIds: saved.map((m) => m.id) }), updatedAt: strictlyLaterInstant(stored.updatedAt, now) };
+        const next = { ...withNoteCaptureState(stored, { capturedHash: hash, currentMemoryIds: records.map((m) => m.id) }), updatedAt: strictlyLaterInstant(stored.updatedAt, now) };
+        // write-back gate for the new generation: held while the Source state is
+        // unconfirmed or a superseded overlay subtracts these ids (Capture landing
+        // alone never releases the overlay).
+        const usable = usableNoteMemoryIds([next], gate.overlay);
+        const confirmed = isNoteSourceConfirmed(gate.confirmed, gate.vaultId, gate.epoch, next.id);
+        for (const record of records) {
+          const id = vaultOutboxIdFor("memory", record.id);
+          const entry = adjustEntryForNoteBlock(
+            buildOutboxEntryForUpdate(await outbox.get(id), "memory", record.id, record.updatedAt, now),
+            noteMemoryWriteBackBlock(record, usable, confirmed), now);
+          await Promise.all([store.put(record), outbox.put(entry)]);
+          saved.push(record);
+        }
         const id = vaultOutboxIdFor("source", next.id);
         await Promise.all([sources.put(next), outbox.put(buildOutboxEntryForUpdate(await outbox.get(id), "source", next.id, next.updatedAt, now))]);
+        // Unit 4-3: record the superseded generation for physical cleanup in the
+        // SAME transaction (a normal zero-Memory Capture counts too; all-dropped /
+        // failed Captures never land, so they never add an entry). Only ids that
+        // were the previous current set are recorded — unknown generations are
+        // never cleanup targets. A corrupt worklist is left untouched: landing
+        // still succeeds and the old generation stays suspended (retention first).
+        const newIds = new Set(records.map((m) => m.id));
+        const supersededIds = (state?.currentMemoryIds ?? []).filter((oldId) => !newIds.has(oldId));
+        if (supersededIds.length > 0) {
+          const settings = tx.objectStore("settings");
+          const worklist = parseNoteCleanupWorklist(await settings.get(NOTE_CLEANUP_WORKLIST_KEY));
+          if (worklist) {
+            const nextWorklist = appendNoteCleanupEntry(worklist, {
+              sourceId: next.id, capturedHash: hash, supersededIds, landedAt: now,
+            });
+            if (nextWorklist.length !== worklist.length) {
+              await settings.put(serializeNoteCleanupWorklist(nextWorklist), NOTE_CLEANUP_WORKLIST_KEY);
+            }
+          }
+        }
         result = { outcome: "committed", source: next, memories: saved };
       }
     }
@@ -1819,8 +3052,9 @@ export async function findUnchangedRegistrations(kind: "conversation" | "memory"
   if (records.length === 0) return new Set();
   const storeName = kind === "conversation" ? "conversations" : kind === "source" ? "sources" : "memoryObjects";
   const db = await getDB();
-  const tx = db.transaction([storeName, "vaultOutbox", "settings"], "readonly");
+  const tx = db.transaction([storeName, "vaultOutbox", "settings", "vaultIdentity"], "readonly");
   const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+  const gate = await readNoteGateInTx(tx);
   const [storedAll, outboxAll] = await Promise.all([
     tx.objectStore(storeName).getAll() as Promise<Array<{ id: string }>>,
     tx.objectStore("vaultOutbox").getAll() as Promise<VaultOutboxEntry[]>,
@@ -1833,11 +3067,13 @@ export async function findUnchangedRegistrations(kind: "conversation" | "memory"
       const entry = outbox.get(vaultOutboxIdFor(kind, record.id));
       const current = stored.get(record.id);
       if (!entry || !current || entry.recordUpdatedAt !== record.updatedAt) continue;
+      // a note-held / source-tombstoned held entry may have become writable: re-register through the normal path
+      if (entry.status === "held" && (isNoteWriteBackHeldReason(entry.heldReason) || entry.heldReason === "source-tombstoned")) continue;
       if (kind === "conversation") {
         if (blockedByTombstone(tombs, "conversation", record.id)) continue;
         if (withoutDeletedMemoryRefs(record as Conversation, tombs) !== record) continue;
       } else if (kind === "source") {
-        if (blockedByTombstone(tombs, "source", record.id)) continue;
+        if (sourceWriteBlock(tombs, gate.overlay, gate.vaultId, record as Source, current as Source)) continue;
       } else if (kind === "memory" || kind === "reflection") {
         if (memoryBlocked(tombs, record as MemoryObject)) continue;
         // the link guard returns the record itself ("nothing to remove") only when none of its links points at a deleted Memory
@@ -1856,8 +3092,8 @@ export async function findUnchangedRegistrations(kind: "conversation" | "memory"
 export async function putSourceWithOutbox(source: Source, now: string = new Date().toISOString(), skipIfUnchanged = false): Promise<VaultOutboxEntry> {
   // a Source the user deleted is never recreated by a stale screen / a delayed autosave (the check runs inside the same transaction)
   return putCanonicalRecordWithOutboxInternal("sources", "source", source, now, async (tx) => {
-    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
+    const stored = (await tx.objectStore("sources").get(source.id)) as Source | undefined;
+    await assertSourceWriteAllowedInTx(tx, source, stored);
   }, skipIfUnchanged);
 }
 
@@ -1878,11 +3114,21 @@ export class SourceVersionConflictError extends Error {
  */
 export async function putSourceWithOutboxIfCurrent(source: Source, expected: Source | null, now: string = new Date().toISOString()): Promise<VaultOutboxEntry> {
   return putCanonicalRecordWithOutboxInternal("sources", "source", source, now, async (tx) => {
-    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    if (blockedByTombstone(tombs, "source", source.id)) throw new TombstonedRecordError("source", source.id);
     const stored = (await tx.objectStore("sources").get(source.id)) as Source | undefined;
     const unchanged = expected === null ? stored === undefined : stored !== undefined && JSON.stringify(stored) === JSON.stringify(expected);
     if (!unchanged) throw new SourceVersionConflictError(source.id);
+    const block = await sourceWriteBlockInTx(tx, source, stored);
+    if (block === "deleted-overlay" && stored && expected
+      && isNoteSource(stored) && isNoteSource(source)
+      && !isNoteDeletionMarker(stored) && !isNoteDeletionMarker(source)
+      && stored.createdAt === source.createdAt) {
+      // Unit 4-4: the body of a note deleted on another device is preserved on
+      // this device until the user decides. Local editing may continue; the
+      // outbox entry is held (source-deleted-overlay) and Capture stays
+      // suppressed, so nothing is written back and the overlay never releases.
+      return;
+    }
+    if (block) throwSourceWriteBlock(block, source.id);
   });
 }
 
@@ -2048,8 +3294,6 @@ export async function saveAutoCaptureStateRaw(json: string) {
   const db = await getDB();
   await db.put("settings", json, AUTO_CAPTURE_STATE_KEY);
 }
-
-const NOTE_CAPTURE_ATTEMPTS_KEY = "noteCapture:attempts";
 
 /** メモ Capture の試行記録（端末だけの値で Vault には書かない）。値の解釈は noteCapture.ts。 */
 export async function loadNoteCaptureAttemptsRaw(): Promise<string | undefined> {
@@ -2661,16 +3905,28 @@ export async function getConnectStateRecords(): Promise<Record<string, ConnectSt
   return result;
 }
 
-/** Auxiliary updates must never replace a Memory snapshot captured before an API call. */
+/**
+ * Auxiliary updates must never replace a Memory snapshot captured before an API call.
+ * Unit 4-5: the write-back transaction also re-checks note suspension
+ * (sources + settings tombstone/overlay in scope). A prompt generated from a
+ * note-derived Memory that was edited/deleted meanwhile is not written and
+ * `undefined` (still ungenerated) is returned, so a later generation from the
+ * current generation remains possible.
+ */
 export async function updateMemoryRevisitPrompt(id: string, prompt: string): Promise<MemoryObject | undefined> {
   const db = await getDB();
-  const tx = db.transaction(["memoryObjects"], "readwrite");
+  const tx = db.transaction(["memoryObjects", "sources", "settings", "vaultIdentity"], "readwrite");
   let result: MemoryObject | undefined;
   try {
     const current = await tx.objectStore("memoryObjects").get(id);
     if (current) {
-      result = current.revisitPrompt ? current : { ...current, revisitPrompt: prompt };
-      if (!current.revisitPrompt) await tx.objectStore("memoryObjects").put(result);
+      const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+      const suspended = isNoteDerivedMemory(current)
+        && (await invalidatedNoteMaterialInTx(tx, [current.id], tombs)).length > 0;
+      if (!suspended) {
+        result = current.revisitPrompt ? current : { ...current, revisitPrompt: prompt };
+        if (!current.revisitPrompt) await tx.objectStore("memoryObjects").put(result);
+      }
     }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
@@ -2680,14 +3936,21 @@ export async function updateMemoryRevisitPrompt(id: string, prompt: string): Pro
 /** Both endpoints and their outboxes commit atomically; no stale whole-record writes. */
 export async function addMemoryLinkDurably(link: Link): Promise<MemoryObject[]> {
   const db = await getDB();
-  const tx = db.transaction(["memoryObjects", "vaultOutbox"], "readwrite");
+  const tx = db.transaction(["memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
   const result: MemoryObject[] = [];
   try {
     const memories = tx.objectStore("memoryObjects"), outbox = tx.objectStore("vaultOutbox");
     const a = await memories.get(link.sourceId), b = await memories.get(link.targetId);
+    // Unit 4-5: both endpoints are re-checked inside the Link transaction
+    // (sources + settings tombstone/overlay already in scope). A note-derived
+    // endpoint invalidated during the AI judgment gets no Link, even in the
+    // narrow window after the caller's pool re-read.
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    const noteEndpointIds = [a, b].filter((m) => m && isNoteDerivedMemory(m)).map((m) => m!.id);
+    const suspended = (await invalidatedNoteMaterialInTx(tx, noteEndpointIds, tombs)).length > 0;
     // Revalidate pair existence after the AI call, including partial-retry cases.
     // Do not create a second edge for an already connected pair in either direction.
-    if (a && b && a.id !== b.id && [a, b].every(m => !m.links.some(l =>
+    if (!suspended && a && b && a.id !== b.id && [a, b].every(m => !m.links.some(l =>
       l.sourceId === a.id && l.targetId === b.id || l.sourceId === b.id && l.targetId === a.id))) {
       for (const current of [a, b]) {
         const sameId = current.links.filter(l => l.id === link.id);
@@ -2699,7 +3962,8 @@ export async function addMemoryLinkDurably(link: Link): Promise<MemoryObject[]> 
         const type = current.metadata.source === "system-generated" ? "reflection" : "memory";
         const old = await outbox.get(vaultOutboxIdFor(type, current.id));
         await memories.put(updated);
-        await outbox.put(buildOutboxEntryForUpdate(old, type, current.id, updated.updatedAt, link.createdAt));
+        const entry = buildOutboxEntryForUpdate(old, type, current.id, updated.updatedAt, link.createdAt);
+        await outbox.put(adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, updated), link.createdAt));
         result.push(updated);
       }
     }
@@ -2736,13 +4000,17 @@ export function memoryRepairExpectation(before: MemoryObject, after: MemoryObjec
 /** Do not let an older in-flight Memory projection erase a newer pending task. */
 export async function putMemoryProjectionOutcome(entry: VaultOutboxEntry): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["memoryObjects", "vaultOutbox", "settings"], "readwrite");
+  const tx = db.transaction(["memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
   try {
     const current = await tx.objectStore("memoryObjects").get(entry.recordId);
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     const existing = await tx.objectStore("vaultOutbox").get(entry.id);
     if (!memoryBlocked(tombs, current ?? { id: entry.recordId }) && (!current || current.updatedAt === entry.recordUpdatedAt) &&
-      (!existing || existing.recordUpdatedAt === entry.recordUpdatedAt)) await tx.objectStore("vaultOutbox").put(entry);
+      (!existing || existing.recordUpdatedAt === entry.recordUpdatedAt)) {
+      let next = entry;
+      if (current && entry.status === "pending") next = adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, current), entry.updatedAt);
+      await tx.objectStore("vaultOutbox").put(next);
+    }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
 }

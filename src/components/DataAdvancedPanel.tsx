@@ -6,7 +6,7 @@ import {
   listOutboxNeedingAttention, listTombstones, loadVaultHandle, removeOrphanOutboxEntry, retryOutboxEntry,
   type AttentionEntry, type Tombstone,
 } from "@/lib/db";
-import { allowBack, findRecordInVault, keepVaultCopy, purgeDecision, purgeEligibleTombstones, verifyTombstone } from "@/lib/dataLifecycle";
+import { allowBack, checkNoteDeletionMarkerInVault, findRecordInVault, isSourceCascadeTombstone, keepVaultCopy, purgeDecision, purgeEligibleTombstones, recordKindLabel, tombstoneKindLabel, verifyTombstone } from "@/lib/dataLifecycle";
 import { getVaultBackend } from "@/lib/vault";
 import { isRecoveryBlockingNormalWrites } from "@/lib/vaultRecoveryJournal";
 import { previewVaultDeletion, previewVaultDeletionRepair, confirmVaultDeletion, retryVaultDeletion, type VaultDeletionPlan } from "@/lib/vaultDeletion";
@@ -23,7 +23,6 @@ const REASONS: Record<string, string> = {
 };
 const reasonText = (e: AttentionEntry) =>
   e.status === "pending" ? `同期を${e.attempts}回試しましたが、完了していません` : (e.heldReason && REASONS[e.heldReason]) || "保存先のファイルと内容が食い違っているなどの理由で、同期を止めています";
-const kindLabel = (t: string) => (t === "conversation" ? "会話" : t === "reflection" ? "ふりかえり" : t === "source" ? "素材" : "記憶");
 const tail = (id: string) => id.slice(-6);
 
 // Presentation only (no behaviour): one tap-sized button style, one card style, one section style. One column on phones, wider from `sm`.
@@ -104,7 +103,7 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
         <ul className="flex flex-col gap-3">
           {attention.map((e) => (
             <li key={e.id} className={CARD}>
-              <p>{kindLabel(e.recordType)} …{tail(e.recordId)}：{reasonText(e)}</p>
+              <p>{recordKindLabel(e.recordType, e.sourceType)} …{tail(e.recordId)}：{reasonText(e)}</p>
               <p className="text-xs text-stone-500">{e.recordExists ? "この端末には記録があります。" : "この端末に記録がありません。"}{e.tombstoned ? " 削除済みとして記録されています。" : ""}</p>
               <div className={ACTIONS}>
                 {e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await retryOutboxEntry(e.id)) === "retried" ? "もう一度同期を試す状態にしました。" : "項目が見つかりませんでした。"))}>再試行</button>}
@@ -124,7 +123,7 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
                   })}>削除する</button>
                   <button className={BTN} onClick={() => setConfirming(null)}>やめる</button>
                 </>)}
-                {!e.recordExists && e.recordType !== "source" && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await removeOrphanOutboxEntry(e.id, { tombstone: true })) === "removed" ? "削除済みとして整理しました。保存先に残っていても、この端末には戻りません。" : "できませんでした。"))}>削除済みとして整理</button>}
+                {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await removeOrphanOutboxEntry(e.id, { tombstone: true })) === "removed" ? "削除済みとして整理しました。保存先に残っていても、この端末には戻りません。" : "できませんでした。"))}>削除済みとして整理</button>}
                 {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await removeOrphanOutboxEntry(e.id)) === "removed" ? "この項目だけを整理しました。" : "できませんでした。"))}>この項目だけ整理</button>}
               </div>
             </li>
@@ -137,17 +136,19 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
         <p className="text-xs text-stone-500">削除した記録は、保存先に残っていても、勝手にこの端末へ戻りません。保存先も削除した場合、この復活防止の記録は自動では整理しません。</p>
         <ul className="flex flex-col gap-2">
           {tombstones.map((t) => {
-            const d = purgeDecision(t, now);
+            const d = purgeDecision(t, now, undefined, tombstones);
+            const sourceCascade = isSourceCascadeTombstone(t, tombstones);
+            const parent = t.physicalDeletionParent ? tombstones.find((x) => x.id === t.physicalDeletionParent && (x.kind === "conversation" || x.kind === "source")) : undefined;
             return (
               <li key={`${t.kind}:${t.id}`} className={CARD}>
-                <p>{kindLabel(t.kind)} …{tail(t.id)}（{t.deletedAt.slice(0, 10)}に削除）：{t.vault === "absent" ? "保存先にも見つかりません" : t.vault === "kept" ? "保存先のコピーを残す設定です" : "保存先にコピーが残っている可能性があります"}</p>
+                <p>{tombstoneKindLabel(t)} …{tail(t.id)}（{t.deletedAt.slice(0, 10)}に削除）：{t.vault === "absent" ? "保存先にも見つかりません" : t.vault === "kept" ? "保存先のコピーを残す設定です" : "保存先にコピーが残っている可能性があります"}</p>
                 <div className={ACTIONS}>
                   <button disabled={busy || blocked || !!t.physicalDeletionParent} className={BTN} onClick={() => void act(async () => {
                     const root = await vaultRoot(); if (!root) return "保存先の読み取りの許可が必要です。";
                     const plan = await previewVaultDeletion(root, t); setEditorsStopped(false); setDeletionPlan(plan);
                     return "削除対象を確認してください。まだ保存先のファイルは変更していません。";
                   })}>保存先の削除対象を確認…</button>
-                  {t.physicalDeletionParent && <p className="col-span-2 text-xs">会話 …{tail(t.physicalDeletionParent)} の削除と一緒に処理します。会話の項目から再試行してください。</p>}
+                  {t.physicalDeletionParent && <p className="col-span-2 text-xs">{parent ? tombstoneKindLabel(parent) : "親の記録"} …{tail(t.physicalDeletionParent)} の削除と一緒に処理します。その項目から再試行してください。</p>}
                   {t.physicalDeletion === "pending" && !t.physicalDeletionParent && <>
                     <span role="alert" className="col-span-2 text-red-700 dark:text-red-300">保存先の削除は未完了です。復活防止の記録を保持しています。</span>
                     <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => {
@@ -163,15 +164,22 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
                   <button disabled={busy} className={BTN} onClick={() => void act(async () => {
                     const root = await vaultRoot();
                     if (!root) return "保存先を確認できませんでした（接続と読み取りの許可が必要です）。";
+                    if (t.kind === "source" && t.cascade === true) {
+                      const marker = await checkNoteDeletionMarkerInVault(root, t.id);
+                      return marker === "marker" ? "削除マーカーが残っています（本文はありません）"
+                        : marker === "body" ? "保存先に本文が残っています。「削除を続ける」で削除マーカーへ戻せます。"
+                        : marker === "absent" ? "保存先にも見つかりませんでした。"
+                        : "保存先を確認できませんでした。";
+                    }
                     const p = await verifyTombstone(root, t.kind, t.id);
                     return p === "absent" ? "保存先にも見つかりませんでした。" : p === "present" ? "保存先にファイルが残っています。「保存先の削除対象を確認…」で確認できます。" : "保存先を確認できませんでした。";
                   })}>保存先を確認</button>
-                  {t.vault !== "kept" && <button disabled={busy || t.physicalDeletion === "pending"} className={BTN} onClick={() => void act(async () => ((await keepVaultCopy(t)) ? "保存先のコピーを残す設定にしました。" : "別の画面で状態が変わりました。もう一度確認してください。"))}>保存先のコピーは残す</button>}
-                  <button disabled={busy || t.physicalDeletion === "pending"} className={BTN} onClick={() => void act(async () => {
+                  {!sourceCascade && t.vault !== "kept" && <button disabled={busy || t.physicalDeletion === "pending"} className={BTN} onClick={() => void act(async () => ((await keepVaultCopy(t, undefined, tombstones)) ? "保存先のコピーを残す設定にしました。" : "別の画面で状態が変わりました。もう一度確認してください。"))}>保存先のコピーは残す</button>}
+                  {!sourceCascade && <button disabled={busy || t.physicalDeletion === "pending"} className={BTN} onClick={() => void act(async () => {
                     const r = await allowBack(t);
-                    return r === "parent-guard" ? "この記憶は、会話と一緒に削除されたため、先にその会話の削除保護を解除する必要があります。「削除済みの記録」の会話の項目で「戻せるようにする」を押してください。まだ何も変更していません。"
+                    return r === "parent-guard" ? "この記憶は、親の記録と一緒に削除されたため、先にその記録の削除保護を解除する必要があります。「削除済みの記録」の親の項目で「戻せるようにする」を押してください。まだ何も変更していません。"
                       : r ? "この記録を、保存先から戻せるようにしました（記録そのものは、戻すまで復元されません）。" : "別の画面で状態が変わりました。もう一度確認してください。";
-                  })}>戻せるようにする</button>
+                  })}>戻せるようにする</button>}
                   {d.purgeable && <button disabled={busy} className={BTN} onClick={() => void act(async () => {
                     const root = await vaultRoot();
                     if (!root) return "保存先を確認できないため、整理できません（接続と読み取りの許可が必要です）。";

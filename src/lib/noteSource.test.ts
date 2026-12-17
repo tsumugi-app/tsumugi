@@ -311,3 +311,60 @@ test("isSourceLegitimateSuccessor: 同一記録の新しい版だけtrue", () =>
   const imported: Source = { id: "imp", sourceType: "markdown", title: "t", content: "a", createdAt: T, updatedAt: T };
   assert.equal(note.isSourceLegitimateSuccessor(imported, { ...imported, content: "b", updatedAt: T2 }), true);
 });
+
+// ===========================================================================
+// 削除マーカー（単位4-1 §2.2）
+// ===========================================================================
+
+test("makeNoteDeletionMarker: 形式どおり（id/createdAt保持・本文空・title固定・detailは3キーのみ・updatedAt厳密進行）", () => {
+  const captured = note.withNoteCaptureState(
+    { ...note.createNoteSource("秘密の本文", T, "note-del"), attachmentId: "att-1" } as Source,
+    { capturedHash: note.noteContentHash("秘密の本文"), currentMemoryIds: ["m1"] },
+  );
+  const marker = note.makeNoteDeletionMarker(captured, T2);
+  assert.equal(note.isNoteDeletionMarker(marker), true);
+  assert.equal(marker.id, "note-del");
+  assert.equal(marker.createdAt, T);
+  assert.equal(marker.updatedAt, T2);
+  assert.equal(marker.title, "削除済み");
+  assert.equal(marker.content, "");
+  assert.equal(marker.attachmentId, undefined);
+  assert.deepEqual(marker.sourceDetail, { format: "note/1", deletedAt: T2, currentMemoryIds: "[]" });
+  assert.deepEqual(note.readNoteCaptureState(marker), { currentMemoryIds: [] }, "未捕捉・現行集合空として読める（派生Memoryは利用停止）");
+  // deletedAt が古くても updatedAt は厳密に進む
+  const stale = note.makeNoteDeletionMarker({ ...captured, updatedAt: T2 }, T);
+  assert.ok(Date.parse(stale.updatedAt) > Date.parse(T2));
+  assert.throws(() => note.makeNoteDeletionMarker(captured, "not-a-date"), TypeError);
+  assert.throws(() => note.makeNoteDeletionMarker(captured, "2026-02-30T00:00:00.000Z"), TypeError);
+});
+
+test("isNoteDeletionMarker: 厳密判定（deletedAt付き本文あり・現行集合あり・余分キー・不正日時はマーカーでない）", () => {
+  const base = note.makeNoteDeletionMarker(note.createNoteSource("本文", T, "note-strict"), T2);
+  assert.equal(note.isNoteDeletionMarker({ ...base, content: "残っている本文" }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceDetail: { ...base.sourceDetail, currentMemoryIds: '["m1"]' } }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceDetail: { ...base.sourceDetail, capturedHash: note.noteContentHash("") } }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceDetail: { ...base.sourceDetail, extra: "x" } }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceDetail: { format: "note/1", deletedAt: "2026-13-01T00:00:00.000Z", currentMemoryIds: "[]" } }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceDetail: { format: "note/1", deletedAt: "2026-12-15", currentMemoryIds: "[]" } }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, attachmentId: "att-1" }), false);
+  assert.equal(note.isNoteDeletionMarker({ ...base, sourceType: "markdown" }), false);
+  assert.equal(note.isNoteDeletionMarker(note.createNoteSource("", T, "note-empty")), false, "空メモはマーカーではない");
+  assert.equal(note.isNoteDeletionMarker(null), false);
+});
+
+test("削除マーカー: Markdown往復で厳密判定を保ち、本文は残らない", () => {
+  const marker = note.makeNoteDeletionMarker(note.createNoteSource("消える本文", T, "note-roundtrip"), T2);
+  const text = markdown.sourceToMarkdown(marker);
+  assert.ok(!text.includes("消える本文"));
+  const parsed = markdown.parseSourceMarkdown(text);
+  assert.equal(note.isNoteDeletionMarker(parsed), true);
+  assert.deepEqual({ ...parsed, attachmentId: undefined }, { ...marker, attachmentId: undefined });
+});
+
+test("isSourceLegitimateSuccessor: マーカーは後継になれるが、本文版はマーカーを上書きできない", () => {
+  const body = { ...note.createNoteSource("本文", T, "note-succ-del"), attachmentId: "att-1" } as Source;
+  const marker = note.makeNoteDeletionMarker(body, T2);
+  assert.equal(note.isSourceLegitimateSuccessor(body, marker), true, "attachmentId除去はマーカーの設計どおり許す");
+  const resurrected = { ...note.createNoteSource("復活", T, "note-succ-del"), updatedAt: "2026-12-15T02:00:00.000Z" };
+  assert.equal(note.isSourceLegitimateSuccessor(marker, resurrected), false);
+});

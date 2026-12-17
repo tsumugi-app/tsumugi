@@ -25,9 +25,8 @@
  */
 "use client";
 
-import { getAllSources, getMemoryObject } from "./db";
-import { isUsableMemory } from "./noteMemory";
-import { loadUsableMemoryPool } from "./noteMemoryPool";
+import { getMemoryObject } from "./db";
+import { isUsableMemoryNow, loadUsableMemoryPool } from "./noteMemoryPool";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { MemoryObject, Persona, RetrievedMemory } from "./types";
 import { limitMemoryQuotes, memoryContextOf } from "./memoryContext";
@@ -1352,7 +1351,7 @@ async function ensureOriginMemoryIncluded(
   const originMemory = await getMemoryObject(promptedMemoryId);
   if (!originMemory) return results;
   // 起点Memoryの直接読みが利用停止の裏口にならないようにする（noteMemory.ts）
-  if (!isUsableMemory(originMemory, await getAllSources())) return results;
+  if (!(await isUsableMemoryNow(originMemory))) return results;
 
   return [...results, { ...toRetrievedMemory(originMemory, undefined, undefined, context), isOriginMemory: true }];
 }

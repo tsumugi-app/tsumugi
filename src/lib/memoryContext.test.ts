@@ -21,7 +21,7 @@ type RetrievedMemory = import("./types").RetrievedMemory;
 let POOL: MemoryObject[] = [];
 const stubs: Record<string, unknown> = {
   "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
-  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => POOL, getAllConversations: async () => [], getMemoryObject: async (id: string) => POOL.find((m) => m.id === id) },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => POOL, getAllConversations: async () => [], getMemoryObject: async (id: string) => POOL.find((m) => m.id === id) , readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown; _resolveFilename: (request: string, ...rest: unknown[]) => string };

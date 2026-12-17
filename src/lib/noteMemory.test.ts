@@ -122,3 +122,43 @@ test("no note-derived memories: pool passes through untouched (sources not consu
   assert.equal(isUsableMemory(pool[0], []), true);
   assert.equal(isUsableMemory(pool[1], []), true);
 });
+
+test("overlay減算（単位4-1）: 削除は全停止、世代交代は交集合のみ、破損はメモ由来だけ停止", () => {
+  const source = capturedNote("n1", "本文", ["m1", "m2"]);
+  const deleted = { vaultId: "v1", epoch: 0, entries: { n1: { kind: "deleted" as const, deletedAt: T, vaultUpdatedAt: T } } };
+  assert.equal(usableNoteMemoryIds([source], deleted).size, 0);
+  const superseded = { vaultId: "v1", epoch: 0, entries: { n1: { kind: "superseded" as const, vaultUpdatedAt: T, currentMemoryIds: ["m2", "m-new"], capturedHash: noteContentHash("別本文") } } };
+  assert.deepEqual([...usableNoteMemoryIds([source], superseded)], ["m2"], "新世代 m-new は本文反映まで有効化されない");
+  assert.equal(usableNoteMemoryIds([source], null).size, 0, "破損 overlay は fail-closed");
+  const filtered = filterUsableMemories([noteMem("m1", "n1"), mem("m-conv", { conversationId: "c1" })], [source], null);
+  assert.deepEqual(filtered.map((m) => m.id), ["m-conv"], "通常Memoryは止めない");
+  // overlay なし（省略）は従来どおり
+  assert.deepEqual([...usableNoteMemoryIds([source])].sort(), ["m1", "m2"]);
+});
+
+test("unit4-5 landing helpers: invalidated material and set-version change", async () => {
+  const { invalidatedNoteMaterialIds, noteIdSetChanged, suspendedNoteMemoryIds } = await import("./noteMemory");
+  assert.deepEqual(invalidatedNoteMaterialIds(["m1", "m2"], new Set(["m2"])), ["m1"]);
+  assert.deepEqual(invalidatedNoteMaterialIds([], new Set()), []);
+  assert.equal(noteIdSetChanged(new Set(["m1"]), new Set(["m1"])), false);
+  assert.equal(noteIdSetChanged(new Set(["m1"]), new Set(["m1", "m2"])), true, "有効化も版変化（再組み立て対象）");
+  assert.equal(noteIdSetChanged(new Set(["m1", "m2"]), new Set(["m2"])), true, "無効化も版変化");
+});
+
+test("unit4-5 suspended ids for display: old generation, edited note current set, overlay subtraction; normal memories excluded", async () => {
+  const { suspendedNoteMemoryIds } = await import("./noteMemory");
+  const current = capturedNote("n1", "現在の本文", ["m-cur"]);
+  const edited = { ...capturedNote("n2", "編集前の本文", ["m-edited"]), content: "編集後の本文" } as Source;
+  const suspended = suspendedNoteMemoryIds(
+    [noteMem("m-cur", "n1"), noteMem("m-old", "n1"), mem("m-conv", { conversationId: "c1" })],
+    [current, edited],
+  );
+  assert.deepEqual([...suspended].sort(), ["m-edited", "m-old"], "現行と通常Memoryは表示から消さない");
+  // Memory本体がこの端末に無くても、未捕捉Sourceの現行集合IDは除外対象になる
+  assert.deepEqual([...suspendedNoteMemoryIds([], [edited])], ["m-edited"]);
+  // 世代交代overlayで減算されたIDも除外対象
+  const overlay = { vaultId: null, epoch: 0, entries: { n1: { kind: "superseded" as const, vaultUpdatedAt: T, currentMemoryIds: ["m-other"], capturedHash: noteContentHash("現在の本文") } } };
+  assert.deepEqual([...suspendedNoteMemoryIds([noteMem("m-cur", "n1")], [current], overlay)], ["m-cur"]);
+  // overlay破損はfail-closed
+  assert.deepEqual([...suspendedNoteMemoryIds([noteMem("m-cur", "n1")], [current], null)], ["m-cur"]);
+});
