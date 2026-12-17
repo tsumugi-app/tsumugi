@@ -516,11 +516,11 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const handleChange = (value: string) => {
     if (initialLoadingRef.current) return; // 初期読み込み中は入力を受け付けない（上書き防止）
     if (savedConfirmationRef.current) {
-      // 「保存しました。」表示中に書き始めたら、表示を即座に終えて
-      // 入力分だけを新しいメモの本文にする（IMEの変換中入力も同じ経路）。
-      const saved = savedContentRef.current;
-      const initial = value.startsWith(saved) ? value.slice(saved.length) : saved.startsWith(value) ? "" : value;
-      startNewNoteWithInput(initial);
+      // 「保存しました。」表示中は入力欄の値を空に分離してある（saveAndStartNew）。
+      // そのためカーソル位置・選択範囲・貼り付け・IME変換のいずれでも、
+      // valueは新しい入力分だけであり、保存済み本文が混入・改変されることはない。
+      // 表示を即座に終えて、その入力を新しいメモの本文にする。
+      startNewNoteWithInput(value);
       return;
     }
     contentRef.current = value;
@@ -621,8 +621,13 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     await result;
   };
 
-  /** 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。 */
+  /**
+   * 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。
+   * 「保存しました。」表示中は入力欄を空に分離しているだけなので対象外
+   * （表示中に閉じても削除確認を出さず、保存済みの記録はそのまま残る）。
+   */
   const emptiedExistingNow = () =>
+    !savedConfirmationRef.current &&
     !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
 
   /**
@@ -658,6 +663,12 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
         resetToNewNote(); // 空保存では記録を作っていないため表示しない
         return;
       }
+      // 表示中に入力欄へ保存済み本文を残すと、本文途中への入力・貼り付け・
+      // 選択範囲の置換で保存済み本文まで新しいメモへ混入する（PR #128 Codex P2）。
+      // 保存は確定済みのため、表示の間は入力欄の値を空に分離し、書き始めたら
+      // その入力だけを新しいメモの本文として引き継ぐ。
+      contentRef.current = "";
+      setContent("");
       savedConfirmationRef.current = true;
       setSavedConfirmation(true);
       // 表示中も入力を受け付けられるよう、フォーカスをエディタへ戻す
@@ -754,7 +765,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
 
   const stale = saveBlocked === "stale";
   const editingSource = editor.source;
-  const emptiedExisting = !!editingSource && normalizeNoteContent(content).trim() === "" && editingSource.content.trim() !== "";
+  const emptiedExisting = !savedConfirmation && !!editingSource && normalizeNoteContent(content).trim() === "" && editingSource.content.trim() !== "";
   const editingDeletedOverlay = !!editingSource && deletedOverlayIds.has(editingSource.id);
 
   const saveStatusText = (() => {

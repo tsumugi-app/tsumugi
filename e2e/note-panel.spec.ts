@@ -174,6 +174,44 @@ test("note panel: an empty new note creates no record, and emptying an existing 
   expect(await sourceContents(page)).not.toContain("消さないでほしいメモ（架空）");
 });
 
+test("note panel: typing during the saved confirmation carries only the new input, regardless of cursor position", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  await openNotes(page);
+
+  const editor = page.getByTestId("note-editor");
+  await editor.fill("前半後半（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  // edit in the middle of the body, then save: the cursor sits inside the saved text
+  await editor.evaluate((el: HTMLTextAreaElement) => { el.focus(); el.setSelectionRange(2, 2); });
+  await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-saved-confirmation")).toBeVisible();
+  // typing during the confirmation must start the next note with only the new input,
+  // never mixing in the saved body around the old cursor position
+  await page.keyboard.type("次");
+  await expect(editor).toHaveValue("次");
+  await expect.poll(() => sourceContents(page)).toContain("次");
+  expect(await sourceContents(page)).toContain("前半後半（架空）");
+  expect(await sourceContents(page)).not.toContain("前半次後半（架空）");
+
+  // pasting (insertText) during the confirmation is likewise only the pasted text
+  await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-saved-confirmation")).toBeVisible();
+  await page.keyboard.insertText("貼り付け分");
+  await expect(editor).toHaveValue("貼り付け分");
+  await expect.poll(() => sourceContents(page)).toContain("貼り付け分");
+
+  // deletion keys during the confirmation do not modify the saved note
+  await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-saved-confirmation")).toBeVisible();
+  await page.keyboard.press("Backspace");
+  await expect(editor).toHaveValue("");
+  await expect(page.getByTestId("note-saved-confirmation")).toHaveCount(0);
+  await expect(editor).toHaveValue("");
+  expect(await sourceContents(page)).toContain("貼り付け分");
+});
+
 test("note panel: delete from the calendar detail and from the editor removes the note", async ({ page }) => {
   await seed(page);
   await fakeApi(page);
