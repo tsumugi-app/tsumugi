@@ -31,7 +31,7 @@ async function fakeApi(page: Page) {
 async function openApp(page: Page) {
   await page.goto(BASE);
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
 for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { width: 360, height: 780 }]] as const) {
@@ -69,7 +69,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
 
     // closing Settings from here returns to the chat entry screen
     await page.getByRole("button", { name: "閉じる" }).first().click();
-    await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible();
     await expect(entry).toHaveCount(0);
   });
 }

@@ -11,7 +11,7 @@ const said = (name: string) => `架空の話題${name}です`;
 const MEMORY = { topicDecision: "newTopic", summary: "架空の要約", content: "架空の記憶", keywords: ["架空"], types: ["conversation"], confidence: 0.9 };
 
 type Past = { id: string; ago: number; status?: "active" | "captured"; turns?: [string, string][]; chatProviders?: string[]; memoryIds?: string[] };
-type CaptureReply = { status?: number; hold?: Promise<void>; abort?: boolean };
+type CaptureReply = { status?: number; hold?: Promise<void>; abort?: boolean; types?: string[] };
 /** on, with permission for conversations of any AI, and a fictional key; each test takes away what it is about */
 type Device = { enabled?: boolean; allowOtherProviders?: boolean; key?: boolean; recentRuns?: number; revisit?: string; fullStartDelay?: boolean; openaiKey?: boolean; chosen?: "gemini" | "openai" };
 
@@ -85,7 +85,7 @@ async function fakeApi(page: Page, reply: (words: string) => CaptureReply = () =
       const r = reply(words);
       if (r.hold) await r.hold;
       if (r.abort) { await route.abort("failed").catch(() => undefined); return; }
-      await route.fulfill({ status: r.status ?? 200, contentType: "application/json", body: JSON.stringify(r.status ? { error: "fictional" } : { memories: [MEMORY] }) }).catch(() => undefined);
+      await route.fulfill({ status: r.status ?? 200, contentType: "application/json", body: JSON.stringify(r.status ? { error: "fictional" } : { memories: [{ ...MEMORY, ...(r.types ? { types: r.types } : {}) }] }) }).catch(() => undefined);
     } else if (url.includes("/api/reflect")) {
       calls.reflect++;
       await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ title: "架空の題", reflection: "架空の振り返りです。" }) });
@@ -103,7 +103,7 @@ const aiCalls = (c: { capture: string[]; connect: number; prompt: number }) => c
 async function startApp(page: Page) {
   await page.goto(BASE);
   await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function talk(page: Page, words: string, replies = 1) {
   await page.locator("footer textarea").fill(words);
@@ -131,7 +131,7 @@ const captureSeen = (calls: { capture: string[] }, n: number, timeout = 30_000) 
 
 const notice = (title: string, value: unknown) => process.stdout.write(`\n::notice title=${title}::${JSON.stringify(value)}\n`);
 const nav = (page: Page) => page.getByRole("navigation", { name: "メインナビゲーション" });
-const talkFromHome = async (page: Page, words: string) => { await page.getByRole("button", { name: "会話", exact: true }).click(); await talk(page, words); };
+const talkFromHome = async (page: Page, words: string) => { await page.getByRole("button", { name: "話す", exact: true }).click(); await talk(page, words); };
 const goHome = (page: Page) => page.getByRole("button", { name: /ホームへ戻る|トップ画面へ戻る/ }).first().click();
 const withWords = async (page: Page, words: string) => (await rows(page, "conversations")).find((c) => c.turns.some((t: any) => t.content === words));
 /** as if the conversation had been left for two hours: a conversation already saved to the Vault stays saved */
@@ -1448,11 +1448,12 @@ const allTo = (list: AiCall[], ai: "gemini" | "openai") => {
 };
 
 test.describe("the AI the user chose is where everything goes", () => {
-  test("OpenAI key only, OpenAI chosen: the startup run, the chat, the end of a conversation, Connect, the question and the day's reflection all go to OpenAI with its key; a Gemini conversation waits", async ({ page }) => {
+  test("OpenAI key only, OpenAI chosen: the startup run, the chat, the end of a conversation, Connect, the question and the automatic reflection all go to OpenAI with its key; a Gemini conversation waits", async ({ page }) => {
     test.setTimeout(300_000);
     await seed(page, [{ id: "oa-old", ago: 240 * MIN, chatProviders: ["openai"] }, { id: "gm-old", ago: 300 * MIN, chatProviders: ["gemini"] }], undefined,
       { key: false, openaiKey: true, chosen: "openai", allowOtherProviders: false });
-    const calls = await fakeApi(page);
+    // entry redesign unit 1: the automatic 振り返り needs a diary-typed Capture Memory
+    const calls = await fakeApi(page, (words) => (words.includes(said("OpenAI日記")) ? { types: ["diary"] } : {}));
     calls.connectAnswers = true;
     await startApp(page);
     await captureSeen(calls, 1);
@@ -1466,10 +1467,10 @@ test.describe("the AI the user chose is where everything goes", () => {
     await captureSeen(calls, 2);
     const c = await withWords(page, said("OpenAI会話"));
     await expect.poll(() => statusOf(page, c.id), { timeout: 40_000 }).toBe("captured");
-    // the diary and the day's reflection
-    await page.getByRole("button", { name: "日記", exact: true }).click();
+    // 話す with diary-like content: ending it generates the 振り返り automatically
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await talk(page, said("OpenAI日記"));
-    await page.getByRole("button", { name: "本日はここまで" }).click();
+    await page.getByRole("button", { name: "会話を終える" }).click();
     await expect(page.getByText("架空の振り返りです。")).toBeVisible({ timeout: 60_000 });
     await expect.poll(() => calls.connect, { timeout: 30_000 }).toBeGreaterThan(0);
     const reflection = (await rows(page, "memoryObjects")).find((m) => m.types?.includes("insight"));
@@ -1509,7 +1510,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     await startApp(page);
     await page.waitForTimeout(SETTLE);
     expect(requests.filter((r) => r.api === "capture"), "the startup run sends nothing without the chosen AI's key").toEqual([]);
-    await page.getByRole("button", { name: "会話", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await page.locator("footer textarea").fill(said("キーなしOpenAI"));
     await page.locator("footer").getByRole("button", { name: "送る" }).click();
     await expect.poll(() => statuses.find((s) => s.api === "chat")?.status, { timeout: 30_000 }).toBe(401);
@@ -1531,7 +1532,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     expect(c.chatProviders).toEqual(["gemini"]);
     await choose(page, "openai");
     const afterSwitch = calls.ai.length;
-    await page.getByRole("button", { name: "この会話を終える" }).click();
+    await page.getByRole("button", { name: "会話を終える" }).click();
     await expect(page.getByText(/いま選んでいるAI以外で話した部分があるため/)).toBeVisible({ timeout: 30_000 });
     await page.waitForTimeout(SETTLE);
     expect(calls.capture.length, "nothing went to OpenAI").toBe(0);

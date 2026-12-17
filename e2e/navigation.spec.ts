@@ -46,7 +46,7 @@ async function fakeApi(page: Page): Promise<string[]> {
 async function openApp(page: Page) {
   await page.goto(BASE);
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
-  await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
 const conversationsWith = (page: Page, text: string) => page.evaluate(async (text) => {
@@ -97,7 +97,7 @@ for (const [name, size, phone] of VIEWPORTS) {
 
     // a conversation starts: phones swap the big logo for a home button in the bottom bar (first position); PCs keep the logo (home appears only when it is out of view)
     const logoTop = (await logo.boundingBox())!.y;
-    await page.getByRole("button", { name: "会話", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     const footer = page.locator("footer");
     const input = footer.locator("textarea");
     const main = page.locator("main");
@@ -173,14 +173,14 @@ for (const [name, size, phone] of VIEWPORTS) {
     await page.evaluate(() => { (window as any).__noReload = true; });
     await main.evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
     await home.click();
-    await expect(page.getByText("今日は、どう話そう？")).toBeVisible();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible();
     await expect(logo).toBeVisible();
     expect(await page.evaluate(() => (window as any).__noReload)).toBe(true);
     await expect.poll(() => captures.length).toBe(1);
     expect(captures[0]).toContain("メッセージ4（架空）");
     await expect.poll(() => conversationsWith(page, "メッセージ1（架空）")).toBe(1);
     // the next talk is a new conversation with an empty input
-    await page.getByRole("button", { name: "会話", exact: true }).click();
+    await page.getByRole("button", { name: "話す", exact: true }).click();
     await expect(page.locator("footer textarea")).toHaveValue("");
     await expect(page.getByText("返答4の終わり")).toHaveCount(0);
     await page.locator("footer textarea").fill("新しい会話（架空）");

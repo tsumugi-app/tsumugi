@@ -4,6 +4,7 @@
  */
 const openName = (id: string) => `tsumugi-conversation-open-${id}`;
 const captureName = (id: string) => `tsumugi-conversation-capture-${id}`;
+const reflectionName = (id: string) => `tsumugi-conversation-reflection-${id}`;
 export const AUTO_CAPTURE_RUN_LOCK = "tsumugi-auto-capture-run";
 
 export const conversationLocksSupported = () => typeof navigator !== "undefined" && typeof navigator.locks !== "undefined";
@@ -42,4 +43,32 @@ export async function ifRealtimeDiaryFree<T>(id: string, fn: () => Promise<T>): 
 export async function withConversationCapture<T>(id: string, fn: () => Promise<T>): Promise<T> {
   if (!conversationLocksSupported()) return fn();
   return navigator.locks.request(captureName(id), fn) as Promise<T>;
+}
+
+/**
+ * 終了時の振り返り生成と、結果カード／履歴詳細からの再試行が、同じ会話に対して
+ * 同時に走らないための排他（Codex P2 on PR #123）。生成中は reflectionPending が
+ * 立ったままなので再試行の導線が見えており、排他が無いと二重生成・二重保存になり、
+ * 古い memoryObjectIds の書き戻しで一方の振り返りIDが関連付けから落ちる。
+ * 後から来た側は待ち、ロック取得後に保存済み状態を読み直して判定する。
+ * Web Locks が無い環境では同一タブ内のキューで代替する（タブ間は排他できない）。
+ */
+const reflectionQueues = new Map<string, Promise<void>>();
+
+export async function withConversationReflection<T>(id: string, fn: () => Promise<T>): Promise<T> {
+  if (conversationLocksSupported()) {
+    return navigator.locks.request(reflectionName(id), fn) as Promise<T>;
+  }
+  const previous = reflectionQueues.get(id) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const queued = previous.catch(() => undefined).then(() => current);
+  reflectionQueues.set(id, queued);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (reflectionQueues.get(id) === queued) reflectionQueues.delete(id);
+  }
 }

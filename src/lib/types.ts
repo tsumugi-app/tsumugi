@@ -194,6 +194,18 @@ export interface Conversation extends Identifiable, Timestamped {
    * ファイルにキーが無い会話では undefined（キー自体を書かない）。
    */
   preservedRecordDrafts?: string;
+  /**
+   * 入り口再編・単位1（2026-12-15）：「会話を終える」で終了したが、振り返り
+   * （Reflection）の要否判定・生成がまだ完了していない状態。終了確定（endedAt）と
+   * 同時に立て、生成成功・生成不要・既存振り返り確認のいずれかで下ろす。生成失敗・
+   * Capture失敗・処理中の中断では立ったまま残り、結果カード／履歴詳細から再試行
+   * できる（終了・本文保存・Capture済みMemoryには影響しない）。Markdownには
+   * `reflectionPending: true` として書く（立っていない会話にはキー自体を書かない）。
+   * 旧バージョンはこのキーを読まず、書き戻し時に落とすことがあるが、その場合も
+   * 失われるのは再試行の導線だけで、終了状態とMemoryは無事。既存Conversationとの
+   * 後方互換のためoptional（未設定＝未完了ではない）。
+   */
+  reflectionPending?: boolean;
   metadata: Metadata;
 }
 
