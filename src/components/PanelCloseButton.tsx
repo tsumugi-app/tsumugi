@@ -13,8 +13,8 @@
  *   記号の中心が画面下端から22pxの同じラインに来る）、PC（sm以上）は
  *   下部ナビと同じ pb-4
  * - ボタン：h-11 w-11（タップ領域44px）、rounded-full、石色。
- *   ×は直径36pxの丸囲みの中に text-lg（下部ナビの＋／⚙と同じ
- *   サイズ感。丸囲みで目立たせる分、字形は一段下げて釣り合わせる）
+ *   ×は直径28pxの丸囲みの中に text-base（ホームアイコン20pxと釣り合う
+ *   大きさ。タップ領域44pxとは分ける）
  *
  * 配置は2形式（見た目は共通）：
  * - 通常（footer）：パネル下端のバーとして置く。スクロール領域はその上で
@@ -73,7 +73,7 @@ export function PanelCloseButton({
       >
         <span
           aria-hidden="true"
-          className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/70 text-lg leading-none dark:border-stone-500/70"
+          className="flex h-7 w-7 items-center justify-center rounded-full border border-stone-500/80 text-base leading-none dark:border-stone-400/80"
         >
           ×
         </span>
