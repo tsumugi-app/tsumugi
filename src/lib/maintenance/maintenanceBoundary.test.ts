@@ -368,7 +368,10 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit3(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit3-reviewed lines are pre-approved (note-capture wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit4(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit4-reviewed lines are pre-approved (visibleHoldCount status exclusion)
   // Reviewed (entry redesign unit 5, owner approval 2026-12-16): calendar/history note integration —
-  // HistoryPanel note detail edit導線 wiring in ChatScreen only. Exact added / removed lines only (never a pattern)
+  // HistoryPanel note detail edit導線 wiring in ChatScreen only. Plus (owner observation 2026-12-17) the
+  // Capture status display fix: capture status and boundary outcome are keyed by conversation so a
+  // previous conversation's failure notice never stays on the current screen; display state only.
+  // Exact added / removed lines only (never a pattern)
   const entryUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit5Lines.json"), "utf8")).lines);
   const entryUnit5 = (l: string) => entryUnit5Lines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit5(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit5-reviewed lines are pre-approved (history note edit wiring)

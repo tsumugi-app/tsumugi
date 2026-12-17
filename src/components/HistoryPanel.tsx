@@ -3,7 +3,7 @@
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { isSupersededTurn } from "@/lib/aiReplyOutcome";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { decodeTime } from "ulid";
 import { formatDiaryStarted, formatDiaryTime } from "@/lib/realtimeDiary";
 import DeleteConversationDialog, { type DeleteRequest } from "@/components/DeleteConversationDialog";
@@ -33,7 +33,7 @@ import { getAllConversations, getAllSources, readNoteInvalidationSnapshot, setNo
 import DeleteNoteDialog from "@/components/DeleteNoteDialog";
 import { HISTORY_SEARCH_KINDS, HISTORY_SEARCH_KIND_LABEL, searchHistory, type HistorySearchKind, type HistorySearchResult } from "@/lib/historySearch";
 import { isNoteCaptured, isNoteMemorizeEnabled, noteContentHash } from "@/lib/noteSource";
-import { loadNoteCaptureAttempts, requestNoteCapture, type NoteCaptureAttempts } from "@/lib/noteCapture";
+import { loadNoteCaptureAttempts, noteCaptureActivityVersion, requestNoteCapture, subscribeNoteCaptureActivity, type NoteCaptureAttempts } from "@/lib/noteCapture";
 import { autoResumeNoteCleanupDeletions } from "@/lib/noteCleanup";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import type { AIProviderName } from "@/lib/ai/types";
@@ -505,10 +505,14 @@ export default function HistoryPanel({
       setNoteRows([]);
     }
   };
+  // メモCaptureの開始・終了を購読する（PR #128 Codex P2）。メモを閉じた後の
+  // Capture進行中に履歴を開くと、失敗しても試行記録が再取得されず、履歴を
+  // 開き直すまで「記憶に反映できていません」と再試行ボタンが出なかった。
+  const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
   useEffect(() => {
     void reloadNoteRows();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vaultHandle, refreshToken]);
+  }, [vaultHandle, refreshToken, captureActivityVersion]);
 
   const searchActive = searchKeyword.trim() !== "" || searchKinds.size > 0;
   useEffect(() => {
@@ -1422,7 +1426,7 @@ export default function HistoryPanel({
   }
 
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
         {/*
           レイアウト安定化（案B）：外枠の高さを固定（h-[85dvh]）＋overflow-hiddenにした
@@ -1902,8 +1906,9 @@ export default function HistoryPanel({
             </div>
           </div>
         )}
-        <PanelCloseButton onClick={onClose} />
       </div>
+      {/* 閉じる×は中央寄せボックスの下端ではなく、下部ナビと同じライン（画面下端）に置く */}
+      <PanelCloseButton floating onClick={onClose} />
       {noteDeleteOpen && selectedNote && (
         <DeleteNoteDialog
           noteId={selectedNote.id}
