@@ -28,6 +28,42 @@
  * onHome が渡されない画面（ホームへ戻る意味がない場合）ではホーム
  * ボタンを出さず、×だけを右下に置く。
  */
+/**
+ * 丸囲みの×（一つ戻る／閉じる）ボタン単体。パネル下部バーと
+ * 話す画面の下部ナビで共用し、見た目（直径28px・text-base・枠線）を
+ * 一箇所で決める。タップ領域は44px。
+ */
+export function CircledBackButton({
+  onClick,
+  testId,
+  className = "",
+}: {
+  onClick: () => void;
+  testId?: string;
+  /** 配置用の追加クラス（absolute配置など） */
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label="戻る"
+      data-testid={testId ?? "panel-close"}
+      onClick={onClick}
+      className={
+        "flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 " +
+        className
+      }
+    >
+      <span
+        aria-hidden="true"
+        className="flex h-7 w-7 items-center justify-center rounded-full border border-stone-500/80 text-base leading-none dark:border-stone-400/80"
+      >
+        ×
+      </span>
+    </button>
+  );
+}
+
 export function PanelCloseButton({
   onClick,
   onHome,
@@ -64,20 +100,7 @@ export function PanelCloseButton({
       ) : (
         <span aria-hidden="true" className="h-11 w-11 shrink-0" />
       )}
-      <button
-        type="button"
-        aria-label="戻る"
-        data-testid={testId ?? "panel-close"}
-        onClick={onClick}
-        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200"
-      >
-        <span
-          aria-hidden="true"
-          className="flex h-7 w-7 items-center justify-center rounded-full border border-stone-500/80 text-base leading-none dark:border-stone-400/80"
-        >
-          ×
-        </span>
-      </button>
+      <CircledBackButton onClick={onClick} testId={testId} />
     </div>
   );
 }

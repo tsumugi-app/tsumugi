@@ -379,6 +379,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // previous conversation's failure notice never stays on the current screen; display state only.
   // Plus (owner decision 2026-12-17) navigation unification: panels gain a home button beside the
   // circled × (one step back), and the conversation bottom bar gains the same ×; wiring only.
+  // The conversation × then shares the panel CircledBackButton (28px circle, owner feedback
+  // 2026-12-17 that the chat-screen circle was still large); display only.
   // Exact added / removed lines only (never a pattern)
   const entryUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit5Lines.json"), "utf8")).lines);
   const entryUnit5 = (l: string) => entryUnit5Lines.has(l[0] + l.slice(1).trim());

@@ -164,6 +164,21 @@
     "+onHome={goHomeFromPanels}",
     "+onHome={goHomeFromPanels}",
     "-<ProfileWillPanel onClose={() => setProfileWillOpen(false)} />",
-    "+<ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />"
+    "+<ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />",
+    "+import { CircledBackButton } from \"@/components/PanelCloseButton\";",
+    "-<button",
+    "-type=\"button\"",
+    "+<CircledBackButton",
+    "-aria-label=\"戻る\"",
+    "-data-testid=\"conversation-close\"",
+    "-className=\"absolute top-1/2 right-0 flex h-11 w-11 shrink-0 -translate-y-1/2 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200\"",
+    "->",
+    "-<span aria-hidden=\"true\" className=\"flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/70 text-lg leading-none dark:border-stone-500/70\">",
+    "-×",
+    "-</span>",
+    "-</button>",
+    "+testId=\"conversation-close\"",
+    "+className=\"absolute top-1/2 right-0 -translate-y-1/2\"",
+    "+/>"
   ]
 }
