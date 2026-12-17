@@ -78,7 +78,12 @@ async function openHistory(page: Page) {
 }
 
 async function closeHistory(page: Page) {
-  await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+  // × goes one step back (detail -> list -> closed), so click until the panel is gone
+  for (let i = 0; i < 3; i++) {
+    if ((await page.getByText("これまでの記憶", { exact: true }).count()) === 0) break;
+    await page.getByTestId("panel-close").first().click();
+    await page.waitForTimeout(200);
+  }
   await expect(page.getByText("これまでの記憶", { exact: true })).toHaveCount(0);
 }
 
@@ -595,7 +600,7 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
   });
 
   // the saved note is a normal note on the calendar; the deleted original is not
-  // (panel close is the bottom-right ×; the conflict section toggle is also named 閉じる)
+  // (panel back is the bottom-right ×)
   await page.getByTestId("panel-close").last().click();
   await page.getByRole("button", { name: "ホームへ戻る" }).click();
   await openHistory(page);

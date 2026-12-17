@@ -23,6 +23,7 @@ import { VaultKeptVersions } from "./VaultConflictSection";
  */
 export function VaultManagementPanel({
   onClose,
+  onHome,
   vaultStatus,
   vaultHandle,
   vaultBackend,
@@ -38,6 +39,7 @@ export function VaultManagementPanel({
   conflictResult = null,
 }: {
   onClose: () => void;
+  onHome?: () => void;
   vaultStatus: VaultStatus;
   vaultHandle: FileSystemDirectoryHandle | null;
   vaultBackend: VaultBackend | null;
@@ -350,7 +352,7 @@ export function VaultManagementPanel({
           )}
         </div>
       </div>
-      <PanelCloseButton testId="vault-management-close" onClick={onClose} />
+      <PanelCloseButton testId="vault-management-close" onClick={onClose} onHome={onHome} />
     </div>
   );
 }

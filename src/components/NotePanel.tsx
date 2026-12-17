@@ -63,6 +63,8 @@ const SAVE_CONFIRMATION_MS = 1_000;
 
 export interface NotePanelProps {
   onClose: () => void;
+  /** ホームへ直接戻る（下部バー左下）。閉じるときと同じ保存完了待ち・Captureを経てから呼ぶ */
+  onHome?: () => void;
   /**
    * カレンダー・履歴のメモ詳細「編集する」から開かれた場合のみ渡される
    * （入り口再編・単位5）。読み込み完了後にそのメモのエディタを開く。
@@ -110,7 +112,7 @@ function formatNoteDate(iso: string): string {
   return `${year}${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
 }
 
-export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onRequestVaultFlush }: NotePanelProps) {
   /** { source: null }＝新規（未保存）、{ source }＝既存メモの編集。常にエディタを表示する。 */
   const [editor, setEditor] = useState<{ source: Source | null }>({ source: null });
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
@@ -131,7 +133,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
   const [deletedOverlayIds, setDeletedOverlayIds] = useState<ReadonlySet<string>>(new Set());
   const deletedOverlayIdsRef = useRef<ReadonlySet<string>>(new Set());
   /** 削除確認ダイアログ。after は削除確定後に進む先（new=空白の新しいメモ／panel=パネルを閉じる）。 */
-  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" } | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" | "home" } | null>(null);
   // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
   const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
@@ -712,10 +714,10 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     }
   };
 
-  /** パネル自体を閉じる。最新本文のIDB保存完了を待つ。 */
-  const closePanel = async () => {
+  /** パネル自体を閉じる（×）／ホームへ戻る（ホームボタン）。どちらも最新本文のIDB保存完了を待ち、Captureしてから離れる。 */
+  const closePanel = async (destination: "close" | "home" = "close") => {
     if (emptiedExistingNow()) {
-      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "panel" });
+      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: destination === "home" ? "home" : "panel" });
       return;
     }
     const ok = await flushSave();
@@ -735,7 +737,8 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     }
     savedConfirmationRef.current = false;
     setSavedConfirmation(false);
-    onClose();
+    if (destination === "home" && onHome) onHome();
+    else onClose();
   };
 
   /** この画面からの削除。未保存分を先に保存し、確認対象の版を確定させる。空にした場合は空メモ確認と同じ1段確認。 */
@@ -766,6 +769,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
     if (editorSourceRef.current?.id === dialog.noteId) resetToNewNote();
     void reload();
     if (dialog.after === "panel") onClose();
+    else if (dialog.after === "home" && onHome) onHome();
   };
 
   const discardAndClose = () => {
@@ -933,7 +937,7 @@ export default function NotePanel({ onClose, initialNoteId, saveBlocked = null, 
           )}
         </div>
       </div>
-      <PanelCloseButton testId="note-close" onClick={() => void closePanel()} />
+      <PanelCloseButton testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}

@@ -31,9 +31,11 @@ import { computeTreeStage, TREE_STAGE_IMAGE_PATH, TREE_STAGE_MESSAGE, type TreeS
  */
 export default function TreePanel({
   onClose,
+  onHome,
   vaultHandle,
 }: {
   onClose: () => void;
+  onHome?: () => void;
   vaultHandle: FileSystemDirectoryHandle | null;
 }) {
   const [loading, setLoading] = useState(true);
@@ -94,7 +96,7 @@ export default function TreePanel({
           </>
         )}
       </div>
-      <PanelCloseButton floating onClick={onClose} />
+      <PanelCloseButton floating onClick={onClose} onHome={onHome} />
     </div>
   );
 }

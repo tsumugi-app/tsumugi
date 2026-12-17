@@ -1,17 +1,20 @@
 /**
- * パネルを閉じる「×」ボタン（オーナー決定 2026-12-17、スマホ実機確認）。
+ * パネル下部の統一ナビゲーションバー（オーナー決定 2026-12-17、スマホ実機確認）。
  *
- * 閉じる操作は全パネルで右下の「×」記号に統一する。下部ナビ（左ホーム、
- * 中央に履歴・＋・設定）と同じ並び・同じサイズ感のバーとして置き、×は
- * その並びの右端（下部ナビで空いている右側）に置く。寸法は下部ナビ
- * （ChatScreenのbottom navigation）に揃える：
+ * 全画面で下部の並びを統一する：
+ * - 左下：ホームボタン（どこからでもホームへ直接戻る）。下部ナビの
+ *   ホームアイコンと同じ見た目・サイズ感。
+ * - 右下：「×」ボタン（一つ戻る／閉じる）。丸で囲んで目立たせ、
+ *   他のアイコンと同じサイズ感にする。
+ *
+ * 寸法は下部ナビ（ChatScreenのbottom navigation）に揃える：
  * - バー：px-5、下端の余白はスマホで safe-area のみ（下部ナビは
  *   ラッパー pb-2 と行の -mb-2 でボタン下端が画面下端に揃うため、
  *   記号の中心が画面下端から22pxの同じラインに来る）、PC（sm以上）は
  *   下部ナビと同じ pb-4
- * - ボタン：h-11 min-w-11（PCは h-10）、rounded-full、石色。
- *   記号は text-xl（下部ナビのアイコン20px・＋／⚙のtext-lgと
- *   同じサイズ感。×の字形は小さいため一段上げる）
+ * - ボタン：h-11 w-11（タップ領域44px）、rounded-full、石色。
+ *   ×は直径36pxの丸囲みの中に text-lg（下部ナビの＋／⚙と同じ
+ *   サイズ感。丸囲みで目立たせる分、字形は一段下げて釣り合わせる）
  *
  * 配置は2形式（見た目は共通）：
  * - 通常（footer）：パネル下端のバーとして置く。スクロール領域はその上で
@@ -21,13 +24,20 @@
  *   画面下端へ絶対配置する。親要素に relative が必要。中央寄せの内容
  *   ボックス下の余白に収まる高さ（44px＋safe-area）で、下部ナビの
  *   ラインに揃える。
+ *
+ * onHome が渡されない画面（ホームへ戻る意味がない場合）ではホーム
+ * ボタンを出さず、×だけを右下に置く。
  */
 export function PanelCloseButton({
   onClick,
+  onHome,
   testId,
   floating = false,
 }: {
+  /** ×（一つ戻る／閉じる） */
   onClick: () => void;
+  /** ホームへ直接戻る。渡されなければホームボタンは出さない */
+  onHome?: () => void;
   testId?: string;
   floating?: boolean;
 }) {
@@ -35,17 +45,36 @@ export function PanelCloseButton({
     <div
       className={
         (floating ? "absolute inset-x-0 bottom-0 " : "") +
-        "mx-auto flex w-full max-w-md shrink-0 items-center justify-end px-5 pb-[env(safe-area-inset-bottom)] sm:pb-4"
+        "mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pb-[env(safe-area-inset-bottom)] sm:pb-4"
       }
     >
+      {onHome ? (
+        <button
+          type="button"
+          aria-label="ホームへ戻る"
+          data-testid="panel-home"
+          onClick={onHome}
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300"
+        >
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M3.5 11 12 4l8.5 7" />
+            <path d="M5.5 9.5V20h4.5v-5.5h4V20h4.5V9.5" />
+          </svg>
+        </button>
+      ) : (
+        <span aria-hidden="true" className="h-11 w-11 shrink-0" />
+      )}
       <button
         type="button"
-        aria-label="閉じる"
+        aria-label="戻る"
         data-testid={testId ?? "panel-close"}
         onClick={onClick}
-        className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200"
       >
-        <span aria-hidden="true" className="text-xl leading-none">
+        <span
+          aria-hidden="true"
+          className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/70 text-lg leading-none dark:border-stone-500/70"
+        >
           ×
         </span>
       </button>

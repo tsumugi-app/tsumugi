@@ -5342,6 +5342,25 @@ export default function ChatScreen() {
   }
 
   /**
+   * パネル下部バーのホームボタン（ナビゲーション統一 2026-12-17）：開いている
+   * パネルをすべて閉じてホームへ直接戻る。会話中ならhandleGoToTopと同じく
+   * 会話を区切って保存する（「会話を終える」とは別操作）。入口画面で開いた
+   * パネルからは閉じるだけ（既にホームのため、区切り処理は走らせない）。
+   */
+  function goHomeFromPanels() {
+    setSettingsOpen(false);
+    setVaultManagementOpen(false);
+    setImportOpen(false);
+    setHistoryOpen(false);
+    setHistoryInitialMemoryId(undefined);
+    setNoteOpen(false);
+    setNoteInitialId(undefined);
+    setApiKeySetupProvider(null);
+    setProfileWillOpen(false);
+    if (!showEntryScreen) handleGoToTop();
+  }
+
+  /**
    * overrideTextが渡された場合はinput stateではなくそちらを送信する（過去からの問いかけ用）。
    * overridePersonaも同様。personaは closure変数のため、呼び出し元がsetPersona()した直後に
    * 再レンダーを挟まず本関数を呼ぶケース（過去からの問いかけ）では、closure変数のpersonaは
@@ -7071,6 +7090,19 @@ export default function ChatScreen() {
             <span aria-hidden="true" className="text-lg leading-none">⚙</span>
             <span className="hidden text-xs sm:inline">設定</span>
           </button>
+          {!showEntryScreen && (
+            <button
+              type="button"
+              onClick={handleGoToTop}
+              aria-label="戻る"
+              data-testid="conversation-close"
+              className="absolute top-1/2 right-0 flex h-11 w-11 shrink-0 -translate-y-1/2 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200"
+            >
+              <span aria-hidden="true" className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/70 text-lg leading-none dark:border-stone-500/70">
+                ×
+              </span>
+            </button>
+          )}
         </div>
         <p className="mt-1 hidden items-center gap-1.5 sm:flex">
           <span>{PROVIDER_LABEL[chatProvider]}</span>
@@ -7094,6 +7126,7 @@ export default function ChatScreen() {
             onClose={() => {
               setSettingsOpen(false);
             }}
+            onHome={goHomeFromPanels}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
             onOpenProfileWill={() => setProfileWillOpen(true)}
@@ -7160,6 +7193,7 @@ export default function ChatScreen() {
         <div className="fixed inset-0 z-50">
           <VaultManagementPanel
             onClose={() => setVaultManagementOpen(false)}
+            onHome={goHomeFromPanels}
             vaultStatus={vaultStatus}
             vaultHandle={vaultHandle}
             vaultBackend={vaultBackend}
@@ -7188,6 +7222,7 @@ export default function ChatScreen() {
           <ImportPanel
             vaultHandle={vaultHandle}
             onClose={() => setImportOpen(false)}
+            onHome={goHomeFromPanels}
             disabled={isVaultSwitching || crossTabStale}
             trackTask={trackMemoryTask}
           />
@@ -7228,6 +7263,7 @@ export default function ChatScreen() {
               setHistoryOpen(false);
               setHistoryInitialMemoryId(undefined);
             }}
+            onHome={goHomeFromPanels}
           />
         </div>
       )}
@@ -7240,6 +7276,7 @@ export default function ChatScreen() {
               setNoteOpen(false);
               setNoteInitialId(undefined);
             }}
+            onHome={goHomeFromPanels}
             saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
             aiLabel={PROVIDER_LABEL[chatProvider]}
             provider={chatProvider}
@@ -7267,6 +7304,7 @@ export default function ChatScreen() {
           <ApiKeySetup
             provider={apiKeySetupProvider}
             onClose={() => setApiKeySetupProvider(null)}
+            onHome={goHomeFromPanels}
             onSaved={(savedProvider) => {
               setApiKeySetupProvider(null);
               refreshKeyStatus();
@@ -7278,7 +7316,7 @@ export default function ChatScreen() {
 
       {profileWillOpen && (
         <div className="fixed inset-0 z-50">
-          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} />
+          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />
         </div>
       )}
       <DebugTimingPanel />

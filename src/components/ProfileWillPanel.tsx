@@ -28,7 +28,7 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-delivery": "過去の記録の配送を止める",
 };
 
-export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
+export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
   const [willState, setWillState] = useState<WillReadState | null>(null);
@@ -135,7 +135,7 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
           )}
         </div>
       </div>
-      <PanelCloseButton onClick={onClose} />
+      <PanelCloseButton onClick={onClose} onHome={onHome} />
     </div>
   );
 }

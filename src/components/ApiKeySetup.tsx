@@ -45,12 +45,14 @@ export default function ApiKeySetup({
   provider,
   onSaved,
   onClose,
+  onHome,
 }: {
   /** 最初に選択されているタブ（＝どのproviderのキーを登録しようとしているか）。 */
   provider: SupportedProvider;
   onSaved: (provider: SupportedProvider) => void;
   /** Beta：常に設定画面（任意）からのみ開かれるため、基本的に閉じるボタンは常に渡される。 */
   onClose?: () => void;
+  onHome?: () => void;
 }) {
   const [activeProvider, setActiveProvider] = useState<SupportedProvider>(provider);
   const [apiKeyInput, setApiKeyInput] = useState("");
@@ -389,7 +391,7 @@ export default function ApiKeySetup({
         </div>
       </div>
 
-      {onClose && <PanelCloseButton floating onClick={onClose} />}
+      {onClose && <PanelCloseButton floating onClick={onClose} onHome={onHome} />}
       {helpOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-5"
