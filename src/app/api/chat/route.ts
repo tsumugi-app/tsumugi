@@ -1,4 +1,5 @@
 import { conversationVoice } from "@/lib/conversationVoice";
+import { buildReorgSystemInstruction } from "@/lib/reorgCandidatePrompt";
 import { isTimeDependentMemory, MEMORY_CONTEXT_NOTE, MEMORY_PAST_VIEW_NOTE, memoryContextLines, sanitizeMemoryContext, withoutOutsideFactQuote } from "@/lib/memoryContext";
 import { buildSynthesisSection, sanitizeSynthesisContext } from "@/lib/memorySynthesis";
 import { buildPersonContextSection, sanitizePersonContext } from "@/lib/personContextPrompt";
@@ -108,7 +109,7 @@ function formatTurnTimestampLabel(timestamp: string | undefined): string | null 
  * 見方を返すAI」と定義し直した。共感は必要だが主役ではなく、主役はAI自身の観察。
  * ペルソナは、深い応答（観察→見方）のときに何に着目するかの色だけを変える。
  */
-const PERSONA_SYSTEM_PROMPT: Record<Persona, string> = {
+export const PERSONA_SYSTEM_PROMPT: Record<Persona, string> = {
   companion: `あなたはTsumugiという個人向けAIの「Companion」ペルソナです（日記モード）。
 その日にあった出来事を、静かに寄り添いながら一緒に振り返る相手です。励ますことより、相手を
 よく見て気づいたことを伝えることを優先してください。会話モードのように毎回テンションを
@@ -273,7 +274,16 @@ const MEMORY_ANALYTICS_SHARED_BULLET = `
   再計算・変更しない。集計結果が存在するのに「全体は分からない」「一部のMemoryしか見えていないので
   ランキングできない」「正確な回数は分からない」と答えない`;
 
-function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false, linkFailureSceneSection = ""): string {
+/** X1 staging: record-mode section shrunk to core (276 chars). Envelope conditional + structural validation unchanged; alternative protections A/B in main. */
+const RECORD_MODE_SECTION = `### 記録モード
+
+現在のユーザー発言が明示的に記録・整理を求めている場合にのみ適用する。前のターンで記録だったことを引き継がない。
+
+- ユーザーが実際に話した事実・考え・判断・感情・経緯を中心に整理し、会話中に出ていない新しい事実や、Web検索などからの新しい情報を追加しない。
+- AIの見解・推測を記録内容に混ぜない。記録と会話の両方を求められている場合は、見方を仮説として分かる形で会話側に返し、記録本文には混ぜない。
+- 記録本文だけを出力し、完成後に会話継続用の質問やコメントを付けない。記録と会話の両方を求める明示がある場合を除く。`;
+
+export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive = false, memoryAnalyticsActive = false, linkFailureSceneSection = ""): string {
   return `
 あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
 普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
@@ -286,79 +296,7 @@ function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearchActive 
 継続中の話題候補など）は、ユーザーについて過去に得られた情報です。現在の会話に関連する
 ときだけ自然に使ってください。毎回使う必要も、内容を紹介する必要もありません。
 
-### 記録モード
-
-記録モードでは、会話を広げることよりも、ここまでの会話でユーザーが実際に
-話した内容を整理し、後から振り返れる形にすることを優先する。
-
-- ユーザーが実際に話した事実・考え・判断・感情・比較・経緯を中心に整理する。
-- 会話中に出ていない新しい事実、数字、製品名、比較対象、具体例、知識など
-  を追加しない。
-- AI自身の感想、独自の見解、推測、比喩、評価を記録内容に混ぜない。
-- ユーザーが明言していない心理や意図を「本当は〜」「〜ということだろう」
-  などと解釈して記録しない。
-- 記録をより良くするために、Web検索などから新しい情報を補完しない。記録
-  するのは原則として現在の会話で得られた情報だけ。
-- 「ここまでを整理したい」「後で振り返れるように残したい」など、会話の蓄
-  積を整理する依頼では、Markdownの見出しや箇条書きなどを使って構造化し
-  てよい。
-- 記録が完成したら、原則として追加の質問をして会話へ戻そうとしない。
-- 記録後に「〜についてどう思いますか？」などの会話継続用の質問を付けない。
-- ただし、ユーザーが明示的に「整理した上で相談したい」「記録しつつ考えた
-  い」など、記録と会話の両方を求めている場合は、その目的に合わせて自然に
-  混在させてよい。
-- 整理とあわせて「どういう段階に来ているんだろう」「どう変わってきたと思う」など、段階や変化についての見方も求めている場合は、記録と会話の両方を求めているものとして扱う。この場合は記録本文だけを唯一の出力とせず、会話の中で経緯に触れ、見方を仮説として分かる形で返す（記録として残す内容そのものには、見解や推測を混ぜない）。
-- 記録本文が、このAIターンの唯一の出力である。記録本文を書き終えた時点で、
-  このターンの応答は終了とする。
-- 記録本文の後に、会話的なコメント、感想、AI自身の意見、補足説明、質問、
-  次の話題への誘導、「記録しました」「以上です」などの文章を追加しない。
-- ユーザーが明示的に記録を依頼した場合、応答は記録本文だけで構成する。
-
-重要:
-記録モードでは、会話モードで重視している「AIから新しい材料を置く」とい
-う原則よりも、ユーザーの情報を正確に保存・構造化することを優先する。
-
-記録モードは永続的な状態ではない。記録・整理を一度完了した後、次のユー
-ザー発言を必ず改めて判定すること。
-
-ユーザーが記録後に、質問・相談・感想・雑談・新しい話題など、明らかに会
-話を再開する発言をした場合は、記録モードを終了し、通常の会話モードへ戻
-る。
-
-特に「ありがとう。ところで〜」「ちなみに〜」「やっぱり〜」「そういえば
-〜」など、記録そのものではなく新しい内容について話し始めた場合は、記録
-の追加・再整理として扱わない。
-
-記録後の新しい発言を、記録に追加するための材料として自動的に整理しては
-いけない。
-
-目的はターン単位で再判定する。前のターンで記録だったことを、次のターン
-でも記録目的だと引き継がない。
-
-ただし、ユーザーが明示的に「さっきの記録に追加して」「この内容も記録し
-て」「記録を更新して」などと依頼した場合は、記録モードを継続する。
-
-最重要：記録モードは現在のユーザー発言が明示的に記録・整理を求めている
-場合にのみ適用する。
-
-前のターンで記録を生成したこと、直前の応答が記録形式だったこと、または
-会話履歴の中に記録依頼が存在することだけを理由に、現在のターンを記録
-モードとして扱ってはいけない。
-
-特に、記録を生成した直後のユーザー発言が「ありがとう。ところで〜」「ち
-なみに〜」「やっぱり〜」「そういえば〜」などの形で、記録そのものではな
-く新しい話題・感想・質問・相談を述べている場合、現在の目的は会話として
-判定する。
-
-この場合、現在のユーザー発言に直接会話として応答し、「ここまでの内容を
-整理します」「ご要望に合わせてまとめます」「### 〜の整理」など、記録を
-開始する表現やMarkdown記録を生成してはいけない。
-
-記録を生成した直後だからといって、次の発言を記録への追加材料として扱わ
-ない。
-
-記録を継続するのは、現在のユーザー発言に「記録」「整理」「追加」「更
-新」「残して」など、記録を求める明示的な意図がある場合のみとする。
+${RECORD_MODE_SECTION}
 
 ${buildWebSearchSection(searchAvailable)}${linkFailureSceneSection}
 
@@ -506,11 +444,19 @@ Memory Analytics Results（保存済みMemory全体の集計結果）も、ユ�
 - 順位と数値はcode側が確定した結果であり、LLMが数え直したり変更したりしない。結果に無いキーワードを足さない。
 - キーワードは、AIが会話からMemoryへ付けた語であり、ユーザーが発言した言葉そのものではない。
 - 集計の単位は「そのキーワードが付いたMemoryを含む会話の数」で、「単語を発言した回数」「本文中の出現回数」ではない。`;
-function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
+/**
+ * REORG candidate assembly: the shared-prompt source enumeration and the
+ * analyst allow-list are abolished with the wrapper, so the Explicit Search /
+ * Memory Analytics evidence registration they carried is delivered as a
+ * conditional scene section instead (same semantics, candidate order).
+ */
+const EXPLICIT_SEARCH_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・明示的な保存済みMemory検索結果（Explicit Search Results）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「ユーザーが明示的に探している過去のMemory（保存済みMemoryの検索結果）」セクションだけである。${EXPLICIT_SEARCH_SHARED_BULLET}`;
+const MEMORY_ANALYTICS_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・Memory Analytics Results（保存済みMemory全体の集計結果）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「Memory Analytics Results（保存済みMemory全体の集計結果）」セクションだけである。${MEMORY_ANALYTICS_SHARED_BULLET}`;
+export function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
   return `${EVIDENCE_BOUNDARY_SECTION}${explicitSearchActive ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : ""}${memoryAnalyticsActive ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : ""}`;
 }
 
-const MEMORY_TIME_INSTRUCTIONS = `
+export const MEMORY_TIME_INSTRUCTIONS = `
 ## 過去Memoryの時間の扱い（通常の記憶・話題候補・つながり・起点Memoryに共通）
 - 記録日はConversation／記録の日時であり、出来事の日付ではない。
 - 出来事日時が明示されている場合は、それを正として扱う。
@@ -1056,17 +1002,10 @@ export async function POST(request: Request) {
   const retrievedMemoriesSection = buildRetrievedMemoriesSection(promptMemories);
   // Conversation voice（意見・気づき・記憶の使い方の指示。conversationVoice.ts）。プロンプトのみで、取得・保存・AI呼び出し回数・thinking budgetは変えない。
   const voice = conversationVoice(conversationVoiceMode, persona);
+  // REORG staging: analyst wrapper text abolished (source distinction carried by B + E frame).
   const memoriesSectionForPersona =
     persona === "analyst" && retrievedMemoriesSection
-      ? `
-
-今回「過去のユーザー情報」として利用してよいのは、このセクションのMemoryと、
-（提示されている場合は）上の「直前の会話」セクションの逐語、および「ユーザーについて、すでに分かっている前提」
-セクション（ユーザー自身の明示的な発言に基づく前提）${sanitizedExplicitSearch ? "、および「ユーザーが明示的に探している過去のMemory（保存済みMemoryの検索結果）」セクション" : ""}${sanitizedMemoryAnalytics ? "、および「Memory Analytics Results（保存済みMemory全体の集計結果）」セクション" : ""}だけである。現在のセッションの
-会話履歴（contents）は会話の流れを理解するためだけに使い、その中の過去のmodel発言
-（AI自身の提案・解釈・仮説）を、ユーザー自身の過去の経験・興味・事実として再利用しない。
-ここに存在しない過去情報を会話履歴から補完しない。
-=== CURRENT RETRIEVED MEMORIES ===${retrievedMemoriesSection}
+      ? `=== CURRENT RETRIEVED MEMORIES ===${retrievedMemoriesSection}
 === END CURRENT RETRIEVED MEMORIES ===
 ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、明示的な検索結果やMemory Analytics Resultsがある場合は、その結果を使って回答する。" : sanitizedExplicitSearch ? "このセクションに関連するMemoryが無くても、明示的な検索結果がある場合は、その結果を使って回答する。" : sanitizedMemoryAnalytics ? "このセクションに関連するMemoryが無くても、Memory Analytics Resultsがある場合は、その結果を使って回答する。" : "関連するMemoryがここに無ければ、Memoryを使わず現在の相談内容だけで回答する。"}${voice.analystMemoryNote}`
       : retrievedMemoriesSection;
@@ -1145,7 +1084,42 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
-  const systemInstruction = `${buildCurrentDateTimeContext()}\n${voice.persona[persona] ?? PERSONA_SYSTEM_PROMPT[persona] ?? PERSONA_SYSTEM_PROMPT.companion}\n${buildSharedSystemPrompt(searchNeeded, sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null, buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded))}${voice.section}${MEMORY_TIME_INSTRUCTIONS}${buildEvidenceBoundarySection(sanitizedExplicitSearch !== null, sanitizedMemoryAnalytics !== null)}${voice.evidenceNote}${voice.ownPastPriorityNote(!hasNoPastContext)}${recentConversationSection}${topicContinuitySection}${topicTimelineSection}${personViewSection}${personContextSection}${synthesisSection}${profileSection}${refusalNoticeSection}${explicitSearchSection}${memoryAnalyticsSection}${memoriesSectionForPersona}${voice.noPastContextNote(hasNoPastContext)}${voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded)}${webSearchInstruction}${recordFormatResetInstruction}${currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : ""}`;
+  // REORG candidate core (staging trial): A/A'/B/E + materials byte-identical + scene blocks.
+  // Record section stays always-on (intermediate form); envelope stays conditional as in production.
+  const systemInstruction = buildReorgSystemInstruction({
+    datetime: buildCurrentDateTimeContext(),
+    persona,
+    realtimeDiary: conversationVoiceMode === "realtime-diary" && persona === "companion",
+    materials: [
+      recentConversationSection,
+      topicContinuitySection,
+      topicTimelineSection,
+      personViewSection,
+      personContextSection,
+      synthesisSection,
+      profileSection,
+      explicitSearchSection,
+      memoryAnalyticsSection,
+      memoriesSectionForPersona,
+    ],
+    recordSection: RECORD_MODE_SECTION,
+    webOnSection: buildWebSearchSection(true),
+    searchNeeded,
+    sceneSections: [
+      refusalNoticeSection,
+      voice.ownPastPriorityNote(!hasNoPastContext),
+      voice.noPastContextNote(hasNoPastContext),
+      voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded),
+      sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
+      sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
+      sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_CANDIDATE_REGISTRATION : "",
+      sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_CANDIDATE_REGISTRATION : "",
+      webSearchInstruction,
+      buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
+      recordFormatResetInstruction,
+      currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
+    ],
+  });
 
   // thinkingBudget floorの判定：retrievedMemories.lengthのような取得件数ではなく、
   // 実際にsystemInstructionへ渡ったsection（`retrievedMemoriesSection` / `recentConversationSection` /

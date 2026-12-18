@@ -375,6 +375,44 @@ export function carryWebSearchActivityOnMerge(
 export const SEARCH_CITATIONS_LABEL = "検索で参照した出典";
 
 /**
+ * ターン末尾の出典一覧を出すかどうか。本文中に引用リンク（出典URL）が
+ * 既にある場合は、それ自体が出典表示であり、一覧は重複になるため出さない
+ * （オーナー判断 2026-12-15）。本文にリンクが無いのに検索出典だけがある
+ * 場合（モデルが引用を付けなかった等）は、一覧が唯一の出典表示になるため出す。
+ * URLの照合は完全なリンク先同士で行い、既知のトラッキングパラメータ
+ * （utm_*）だけを無視する。前方一致では別ページのリンクで一覧が消えてしまう。
+ */
+export function shouldShowSearchCitationList(
+  content: string,
+  activity: WebSearchActivity | undefined
+): WebSearchCitation[] | null {
+  const citations = searchCitationsForDisplay(activity);
+  if (!citations) return null;
+  const normalize = (raw: string): string | null => {
+    try {
+      const url = new URL(raw);
+      for (const key of [...url.searchParams.keys()]) {
+        if (key.startsWith("utm_")) url.searchParams.delete(key);
+      }
+      url.hash = "";
+      return url.toString();
+    } catch {
+      return null;
+    }
+  };
+  const bodyUrls = new Set<string>();
+  for (const match of content.matchAll(/\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s)\]]+)/g)) {
+    const normalized = normalize(match[1] ?? match[2]);
+    if (normalized) bodyUrls.add(normalized);
+  }
+  const bodyHasCitationLink = citations.some((citation) => {
+    const normalized = normalize(citation.url);
+    return normalized !== null && bodyUrls.has(normalized);
+  });
+  return bodyHasCitationLink ? null : citations;
+}
+
+/**
  * 検索観測Dの状態分類（決定的）。入力は保存済みの観測値だけであり、会話本文や
  * クエリは読まない。表示には使わず、診断・回帰確認のための分類に限定する
  * （通常UIに出すと「検索していない」等の誤読を招くため。出典表示は従来どおり）。

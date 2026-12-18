@@ -272,6 +272,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of the chat route only (never a pattern)
   const searchFixLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSearchFixLines.json"), "utf8")).lines);
   const searchFix = (l: string) => searchFixLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (conversation candidate adoption, owner approval 2026-12-18): prompt reorganisation
+  // (X1 record-section core, X2 symmetric stance, trust-core scope clarification) in the chat route
+  // via lib/reorgCandidatePrompt.ts, and citation-list display only when the body has no citation
+  // link in ChatScreen. Exact added / removed lines of the chat route and ChatScreen.tsx only
+  // (never a pattern); no storage format, memory selection, or will-control change.
+  const conversationCandidateLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedConversationCandidateLines.json"), "utf8")).lines);
+  const conversationCandidate = (l: string) => conversationCandidateLines.has(l[0] + l.slice(1).trim());
   // Reviewed (entry redesign unit 2, owner approval 2026-12-15): the 書き留める note entry wiring in
   // ChatScreen, Source legitimate-successor landing (registry-hash proof required; external edits stay
   // conflict/held), Memory sourceId semantic comparison, and Source tombstone write-side refusal.
@@ -280,7 +287,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -385,6 +392,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit5Lines.json"), "utf8")).lines);
   const entryUnit5 = (l: string) => entryUnit5Lines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit5(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit5-reviewed lines are pre-approved (history note edit wiring)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (conversationCandidate(chatDiff[i])) chatDiff.splice(i, 1); // conversationCandidate-reviewed lines are pre-approved (citation-list display)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));

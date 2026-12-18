@@ -13,6 +13,7 @@ import {
   encodeWebSearchActivityEnvelope,
   sanitizeWebSearchActivity,
   searchCitationsForDisplay,
+  shouldShowSearchCitationList,
   splitStreamEnvelopes,
   streamEnvelopeStart,
   SEARCH_CITATIONS_LABEL,
@@ -192,6 +193,24 @@ test("表示: プロバイダー出典だけを出し、保証を主張する文
   const citations = [{ url: "https://example.com/a", origin: "provider" as const }];
   assert.deepEqual(searchCitationsForDisplay({ execution: "executed", executionCount: 1, citations }), citations);
   assert.ok(!/確認済み|正しい|保証|検証済み/.test(SEARCH_CITATIONS_LABEL));
+});
+
+test("表示: 本文に引用リンクがあれば末尾一覧は出さず、無ければ出す", () => {
+  const citations = [{ url: "https://example.com/a", origin: "provider" as const, title: "A" }];
+  const activity = { execution: "executed" as const, executionCount: 1, citations };
+  // 本文にリンクあり（utm付きでも）→ 一覧なし
+  assert.equal(shouldShowSearchCitationList("おすすめです。([example.com](https://example.com/a?utm_source=openai))", activity), null);
+  assert.equal(shouldShowSearchCitationList("https://example.com/a を見て", activity), null);
+  // 本文にリンクなし → 一覧が唯一の出典表示として出る
+  assert.deepEqual(shouldShowSearchCitationList("おすすめです。営業時間は7時からです。", activity), citations);
+  // 出典自体が無い → 出さない
+  assert.equal(shouldShowSearchCitationList("おすすめです。", undefined), null);
+  // 前方一致の別ページ・別クエリでは一覧を消さない（Codex P2, PR #132）
+  const queryCitations = [{ url: "https://example.com/article?id=123", origin: "provider" as const, title: "A" }];
+  const queryActivity = { execution: "executed" as const, executionCount: 1, citations: queryCitations };
+  assert.deepEqual(shouldShowSearchCitationList("[x](https://example.com/article?id=456)", queryActivity), queryCitations);
+  assert.deepEqual(shouldShowSearchCitationList("[x](https://example.com/article-other)", queryActivity), queryCitations);
+  assert.equal(shouldShowSearchCitationList("[x](https://example.com/article?id=123&utm_source=openai)", queryActivity), null);
 });
 
 test("envelope: チャンク境界が区切りの途中でも断片は表示に混ざらない", () => {

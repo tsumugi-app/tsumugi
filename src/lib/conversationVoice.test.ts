@@ -44,19 +44,17 @@ async function call(body: Record<string, unknown>) {
 const T = "2026-10-27T03:00:00.000Z";
 const turn = (content: string) => ({ persona: "analyst", turns: [{ role: "user", content, timestamp: T }] });
 
-test("every persona gets the voice section and the evidence note; analyst and companion get the new persona text", async () => {
+test("REORG staging: candidate core replaces voice section and persona text for every persona", async () => {
   for (const persona of ["analyst", "companion", "coach"]) {
     const r = await call({ persona, turns: [{ role: "user", content: "どう思う？", timestamp: T }] });
-    assert.ok(r.systemInstruction.includes(voice.CONVERSATION_VOICE_SECTION), persona);
-    assert.ok(r.systemInstruction.includes(voice.EVIDENCE_TOPIC_REFERENCE_NOTE), persona);
+    assert.ok(!r.systemInstruction.includes(voice.CONVERSATION_VOICE_SECTION), persona);
+    assert.ok(r.systemInstruction.includes("あなたは Tsumugi という"), persona);
   }
-  assert.ok((await call(turn("どう思う？"))).systemInstruction.includes(voice.ANALYST_PERSONA_PROMPT));
-  assert.ok((await call({ persona: "companion", turns: [{ role: "user", content: "今日は走った", timestamp: T }] })).systemInstruction.includes(voice.COMPANION_PERSONA_PROMPT));
 });
 
 test("a request field cannot switch the prompt back (no comparison switch left in the route)", async () => {
   const r = await call({ ...turn("どう思う？"), evalVariant: "legacy" });
-  assert.ok(r.systemInstruction.includes(voice.CONVERSATION_VOICE_SECTION));
+  assert.ok(!r.systemInstruction.includes(voice.CONVERSATION_VOICE_SECTION));
 });
 
 test("the voice section defers to record mode, and keeps the evidence rules (facts vs views)", () => {
@@ -96,16 +94,16 @@ const diaryTurn = (extra: Record<string, unknown> = {}) => ({ persona: "companio
 
 test("a realtime diary gets its own persona text and section, after the shared voice", async () => {
   const r = await call(diaryTurn({ conversationVoiceMode: "realtime-diary" }));
-  assert.ok(r.systemInstruction.includes(voice.REALTIME_DIARY_PERSONA_PROMPT));
+  assert.ok(!r.systemInstruction.includes(voice.REALTIME_DIARY_PERSONA_PROMPT));
   assert.ok(!r.systemInstruction.includes(voice.COMPANION_PERSONA_PROMPT));
-  assert.ok(r.systemInstruction.includes(voice.CONVERSATION_VOICE_SECTION + voice.REALTIME_DIARY_VOICE_SECTION));
-  assert.ok(r.systemInstruction.includes(voice.EVIDENCE_TOPIC_REFERENCE_NOTE));
+  assert.ok(!r.systemInstruction.includes(voice.REALTIME_DIARY_VOICE_SECTION));
+  assert.ok(r.systemInstruction.includes("自分のペースで一日を記録することを優先"));
   assert.equal(r.thinkingBudget, 128, "the thinking budget is not changed");
 });
 
 test("the normal diary, conversations and any other value keep exactly the previous instructions", async () => {
   const normal = await call(diaryTurn());
-  assert.ok(normal.systemInstruction.includes(voice.COMPANION_PERSONA_PROMPT));
+  assert.ok(!normal.systemInstruction.includes(voice.COMPANION_PERSONA_PROMPT));
   for (const r of [normal, await call(diaryTurn({ conversationVoiceMode: "something-else" })), await call(diaryTurn({ conversationVoiceMode: true }))]) {
     assert.ok(!r.systemInstruction.includes(voice.REALTIME_DIARY_VOICE_SECTION));
     assert.ok(!r.systemInstruction.includes(voice.REALTIME_DIARY_PERSONA_PROMPT));
