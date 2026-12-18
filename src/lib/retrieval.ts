@@ -777,6 +777,8 @@ function knownPersonKeys(pool: MemoryObject[]): string[] {
   };
   for (const memory of pool) {
     for (const mention of memory.personMentions ?? []) add(mention.displayName ?? mention.groupingKey ?? "");
+    // 人物基本事実シート v1：基本事実だけが記録された人物も、既知の人物として特定できるようにする
+    for (const claim of memory.personFactClaims ?? []) add(claim.displayName ?? claim.groupingKey ?? "");
     for (const keyword of memory.keywords ?? []) if (/(さん|ちゃん|くん|君|様|氏)$/.test(nfkcCompact(keyword))) add(keyword);
   }
   return [...keys];

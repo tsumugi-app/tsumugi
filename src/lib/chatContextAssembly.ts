@@ -9,7 +9,8 @@
  *   この関数の外のモジュールが自分で読む時刻は、ここでは固定しない（テストは Date を固定して揃える）。
  * - AI は呼ばない。保存もしない（合成の仮説を見せた記録だけは、切り出す前と同じ位置で sources.recordSynthesisShown を呼ぶ）。
  */
-import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
@@ -124,6 +125,31 @@ export interface AssembledChatContext {
    * fail-closed では現在の発言のみ（過去文脈を止め、現在の会話は続ける）。
    */
   deliveryTurns?: ConversationTurn[];
+}
+
+/**
+ * 人物基本事実シート v1：このターンの人物が特定でき（resolveTurnPerson）、その人物に
+ * 基本事実がある場合は、検索で選ばれた記録にメンションが無くても基本事実を渡す
+ * （「次男が熱を出して…」で年齢を踏まえられるように）。基本事実が無い人物については
+ * 従来どおり（relation表示の配信範囲は変えない）。意思遮断は呼び出し側の
+ * プール濾過と最終検査が担う（ここでは遮断を迂回しない）。
+ */
+function withResolvedPersonBasicFacts(
+  views: PersonView[] | null,
+  allViews: PersonView[],
+  pool: MemoryObject[],
+  text: string,
+  recentUserTurnsTexts: string[],
+  aliases: string[][]
+): PersonView[] | null {
+  const resolution = resolveTurnPerson(pool, text, recentUserTurnsTexts, aliases);
+  if (!resolution) return views;
+  const targets = allViews.filter(
+    (view) => view.basicFacts && view.basicFacts.length > 0 && resolution.targetKeys.includes(personNameKey(view.displayName))
+  );
+  if (targets.length === 0) return views;
+  const merged = [...targets, ...(views ?? []).filter((view) => !targets.some((t) => t.groupingKey === view.groupingKey))];
+  return merged.slice(0, PERSON_VIEW_CONTEXT_LIMIT);
 }
 
 function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
@@ -304,10 +330,17 @@ async function assembleChatContextWithWill(
     const relevantGroupingKeys = new Set(
       relevantMemories.flatMap((memory) => (memory.personMentions ?? []).map((mention) => mention.groupingKey))
     );
-    if (relevantGroupingKeys.size > 0) {
-      const views = computePersonViews(pool).filter((view) => relevantGroupingKeys.has(view.groupingKey));
-      if (views.length > 0) personViewContext = finalCheckPersonViews(views.slice(0, PERSON_VIEW_CONTEXT_LIMIT), plan);
-    }
+    const allViews = computePersonViews(pool);
+    const views = allViews.filter((view) => relevantGroupingKeys.has(view.groupingKey));
+    const withFacts = withResolvedPersonBasicFacts(
+      views.length > 0 ? views.slice(0, PERSON_VIEW_CONTEXT_LIMIT) : null,
+      allViews,
+      pool,
+      text,
+      recentUserTurnsTexts,
+      personAliases
+    );
+    if (withFacts && withFacts.length > 0) personViewContext = finalCheckPersonViews(withFacts, plan);
     const relevantTopicIds = [
       ...new Set(relevantMemories.map((memory) => memory.topicId).filter((id): id is string => Boolean(id))),
     ].slice(0, TOPIC_TIMELINE_BUDGET.maxTopics);
@@ -530,10 +563,16 @@ async function assembleChatContextLegacy(
       const relevantGroupingKeys = new Set(
         relevantMemories.flatMap((memory) => (memory.personMentions ?? []).map((mention) => mention.groupingKey))
       );
-      if (relevantGroupingKeys.size > 0) {
-        const views = computePersonViews(allMemoriesForTopicContinuity).filter((view) => relevantGroupingKeys.has(view.groupingKey));
-        if (views.length > 0) personViewContext = views.slice(0, PERSON_VIEW_CONTEXT_LIMIT);
-      }
+      const allViews = computePersonViews(allMemoriesForTopicContinuity);
+      const views = allViews.filter((view) => relevantGroupingKeys.has(view.groupingKey));
+      personViewContext = withResolvedPersonBasicFacts(
+        views.length > 0 ? views.slice(0, PERSON_VIEW_CONTEXT_LIMIT) : null,
+        allViews,
+        allMemoriesForTopicContinuity,
+        text,
+        recentUserTurnsTexts,
+        personAliases
+      );
       const relevantTopicIds = [
         ...new Set(relevantMemories.map((memory) => memory.topicId).filter((id): id is string => Boolean(id))),
       ].slice(0, TOPIC_TIMELINE_BUDGET.maxTopics);

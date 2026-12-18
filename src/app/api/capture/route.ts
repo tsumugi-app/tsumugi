@@ -16,6 +16,12 @@ import {
   type PersonMentionDropReason,
 } from "@/lib/person";
 import {
+  PERSON_FACT_LIMITS,
+  draftsToPersonFactCandidates,
+  validatePersonFactCandidates,
+  type PersonFactDropReason,
+} from "@/lib/personBasicFacts";
+import {
   TOPIC_EVENT_LIMITS,
   draftsToTopicEventQuotes,
   validateTopicEventQuotes,
@@ -649,6 +655,57 @@ const PERSON_MENTION_ITEM_SCHEMA: AISchema = {
 };
 
 /**
+ * 人物基本事実シート v1（optional出力）。既存のCapture呼び出しに、第三者の基本事実候補
+ * （personFactClaims：年齢・生年月・学年・所属）を任意で出させる。Person Mentions
+ * （誰が登場したか）とは別軸——ここで扱うのは、その人物についてUserが明示した属性だけ。
+ * 既存のMemory抽出・Profile・Person Memoryを悪化させないことが最優先のため、無い会話では
+ * 出力しない（0件が正常）。環境変数`PERSON_FACTS_ENABLED=false`（または0）で、プロンプト・
+ * schema・出力の全てを従来と同一に戻せる（品質が悪化した場合のキルスイッチ、同じ仕組み）。
+ */
+function personFactsEnabled(): boolean {
+  const v = (process.env.PERSON_FACTS_ENABLED ?? "").trim().toLowerCase();
+  return v !== "false" && v !== "0" && v !== "off";
+}
+
+const PERSON_FACTS_PROMPT_SECTION = `
+
+Person Basic Facts候補（任意。ほとんどの会話では出力しない。0件が正常）:
+- Memory候補ごとに、第三者についてUserが明示した基本事実がある場合だけ、personFactClaimsに
+  候補を入れてよい。kindはこの4つだけ。age（年齢。「次男は0歳」「生後6か月」）／
+  birth（生年月。「2026年5月生まれ」。birthYearMonthは"2026-05"、年だけなら"2026"）／
+  grade（学年。「小学3年」「年長」）／affiliation（所属の短い名前。保育園・学校・勤務先等）。
+- displayNameはUserが実際に使った呼び方をそのまま使う。quoteはUSER'S ACTUAL STATEMENTSからの
+  逐語の抜粋で、対象人物の呼び方と、値そのもの（「0歳」「2026年5月」「小学3年」所属名）の
+  両方を含むこと。根拠はUser本人の発言だけ。AIの発言・要約・推測を根拠にしない。
+- 推測しない。性格・感情・人物像・関係の良し悪し・健康・宗教・詳細住所は出さない。
+  過去の値（「1歳のとき」）・未来の値（「来月1歳になる」）・迷い（「〜かも」）も出さない。
+  迷ったら出さない。
+- 1つの候補には1つの事実だけを書く。年齢と学年など複数の事実は別々の候補に分ける。
+  relationは分かる範囲でのみ設定する（Person Mentionsと同じカテゴリ）。`;
+
+const PERSON_FACT_ITEM_SCHEMA: AISchema = {
+  type: "array",
+  description:
+    "任意。第三者についてUserが明示した基本事実（年齢・生年月・学年・所属）の候補。" +
+    "無い会話では省略する（0件が正常）。推測・性格・感情・健康などの機微情報は出さない",
+  items: {
+    type: "object",
+    properties: {
+      displayName: { type: "string", description: "Userが実際に使った呼び方（例：次男／さきさん／上司）" },
+      relation: { type: "string", enum: [...PERSON_RELATIONS], description: "Userとの関係。分かる範囲でのみ" },
+      kind: { type: "string", enum: ["age", "birth", "grade", "affiliation"] },
+      ageYears: { type: "number", description: "kind=ageのみ。言われた時点の満年齢（0〜120）" },
+      ageMonths: { type: "number", description: "kind=ageのみ。月齢部分（0〜11。明示された場合のみ）" },
+      birthYearMonth: { type: "string", description: "kind=birthのみ。生年月（YYYY-MM、年だけならYYYY）" },
+      grade: { type: "string", description: "kind=gradeのみ。学年（例：小学3年／年長）" },
+      affiliation: { type: "string", description: "kind=affiliationのみ。所属の短い名前（quoteに逐語で現れるもの）" },
+      quote: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋（呼び方と値の両方を含む）" },
+    },
+    required: ["displayName", "kind", "quote"],
+  },
+};
+
+/**
  * Topic / Current State v1（optional出力）。既存のCapture呼び出しに、既存の継続的テーマ
  * （topicId）についての出来事・状態のgrounded evidence候補（topicEvents）を任意で出させる。
  * Person Memoryとは明確に別軸——ここで扱うのはUser逐語の`quote`だけで、AI生成の要約・
@@ -681,14 +738,15 @@ const TOPIC_EVENT_ITEM_SCHEMA: AISchema = {
   items: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋" },
 };
 
-function buildMemoriesSchema(includeProfile: boolean, includePersonMemory: boolean, includeTopicEvents: boolean): AISchema {
-  if (!includeProfile && !includePersonMemory && !includeTopicEvents) return MEMORIES_SCHEMA_BASE;
+function buildMemoriesSchema(includeProfile: boolean, includePersonMemory: boolean, includeTopicEvents: boolean, includePersonFacts: boolean): AISchema {
+  if (!includeProfile && !includePersonMemory && !includeTopicEvents && !includePersonFacts) return MEMORIES_SCHEMA_BASE;
   const clone = JSON.parse(JSON.stringify(MEMORIES_SCHEMA_BASE)) as {
     properties: { memories: { items: { properties: Record<string, unknown> } } };
   };
   if (includeProfile) clone.properties.memories.items.properties.profileClaims = PROFILE_CLAIMS_ITEM_SCHEMA;
   if (includePersonMemory) clone.properties.memories.items.properties.personMentions = PERSON_MENTION_ITEM_SCHEMA;
   if (includeTopicEvents) clone.properties.memories.items.properties.topicEvents = TOPIC_EVENT_ITEM_SCHEMA;
+  if (includePersonFacts) clone.properties.memories.items.properties.personFactClaims = PERSON_FACT_ITEM_SCHEMA;
   return clone as unknown as AISchema;
 }
 
@@ -778,6 +836,34 @@ function finalizeTopicEventsForMemory(
   return result.drafts.length > 0 ? { ...rest, topicEvents: draftsToTopicEventQuotes(result.drafts) } : rest;
 }
 
+/**
+ * Person Basic Facts候補を、決定的に検証する（LLMの出力は候補にすぎない）。クライアントは
+ * 同じ検証を再度行う。検証を通らなかった候補だけを破棄し、Memory自体には影響しない。
+ * 破棄の内訳は件数のみを返す（personBasicFacts.ts参照）。
+ */
+function finalizePersonFactClaimsForMemory(
+  memory: Record<string, unknown>,
+  turns: ConversationTurn[],
+  budget: { remaining: number },
+  stats: { proposed: number; accepted: number; dropped: Partial<Record<PersonFactDropReason, number>>; stripped: number }
+): Record<string, unknown> {
+  const { personFactClaims, ...rest } = memory;
+  if (personFactClaims === undefined) return rest;
+  const result = validatePersonFactCandidates(personFactClaims, {
+    turns,
+    maxItems: Math.min(PERSON_FACT_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
+    fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
+  });
+  stats.proposed += result.proposed;
+  stats.accepted += result.drafts.length;
+  for (const [reason, count] of Object.entries(result.dropped)) {
+    stats.dropped[reason as PersonFactDropReason] = (stats.dropped[reason as PersonFactDropReason] ?? 0) + (count ?? 0);
+  }
+  stats.stripped += result.stripped;
+  budget.remaining -= result.drafts.length;
+  return result.drafts.length > 0 ? { ...rest, personFactClaims: draftsToPersonFactCandidates(result.drafts) } : rest;
+}
+
 export async function POST(request: Request) {
   // 送り先は、利用者が選んで要求が名指ししたAIだけ。名指しが無ければ何も送らない（既定のAIは無い）。
   const requestedProvider = resolveRequestedProvider(request);
@@ -834,13 +920,15 @@ export async function POST(request: Request) {
   const profileEnabled = !isNoteOrigin && profileClaimsEnabled();
   const personEnabled = !isNoteOrigin && personMemoryEnabled();
   const topicEnabled = !isNoteOrigin && topicStateEnabled();
+  const personFactsOn = !isNoteOrigin && personFactsEnabled();
 
   const systemInstruction =
     SYSTEM_PROMPT +
     (profileEnabled ? PROFILE_PROMPT_SECTION : "") +
     (personEnabled ? PERSON_MENTIONS_PROMPT_SECTION : "") +
-    (topicEnabled ? TOPIC_EVENTS_PROMPT_SECTION : "");
-  const schema = buildMemoriesSchema(profileEnabled, personEnabled, topicEnabled);
+    (topicEnabled ? TOPIC_EVENTS_PROMPT_SECTION : "") +
+    (personFactsOn ? PERSON_FACTS_PROMPT_SECTION : "");
+  const schema = buildMemoriesSchema(profileEnabled, personEnabled, topicEnabled, personFactsOn);
 
   // Each attempt uses the same canonical User array and strict index validator.
   const debugAttempts: CaptureDebugAttempt[] = [];
@@ -1002,6 +1090,8 @@ ${JSON.stringify(invalidCandidates)}
     const personBudget = { remaining: PERSON_MEMORY_LIMITS.perCapture };
     const personStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<PersonMentionDropReason, number>>, relationStripped: 0 };
     const topicBudget = { remaining: TOPIC_EVENT_LIMITS.perCapture };
+    const personFactBudget = { remaining: PERSON_FACT_LIMITS.perCapture };
+    const personFactStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<PersonFactDropReason, number>>, stripped: 0 };
     const topicStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<TopicEventDropReason, number>> };
     const finalizedMemories = memories.map((memory) => {
       if (!isRecord(memory)) return memory;
@@ -1028,6 +1118,15 @@ ${JSON.stringify(invalidCandidates)}
         // 無効時は、personMentionsを一切返さない（従来と同一の出力）
         const { personMentions: _ignoredPerson, ...rest } = withTopic;
         void _ignoredPerson;
+        withPerson = rest;
+      }
+
+      if (personFactsOn) {
+        withPerson = finalizePersonFactClaimsForMemory(withPerson, turns, personFactBudget, personFactStats);
+      } else {
+        // 無効時は、personFactClaimsを一切返さない（従来と同一の出力）
+        const { personFactClaims: _ignoredFacts, ...rest } = withPerson;
+        void _ignoredFacts;
         withPerson = rest;
       }
 
@@ -1087,6 +1186,21 @@ ${JSON.stringify(invalidCandidates)}
         (topicDropReasonsPart ? `;dropReasons=${topicDropReasonsPart}` : "");
     } else {
       headers["X-Tsumugi-Topic-Events"] = "enabled=0";
+    }
+    // 観測性のみ（Person Mentionsと同じ設計）：kill switchの実際の状態（enabled=0/1）を
+    // 含め、常にヘッダを返す。有効時はproposed/accepted/dropped・drop理由ごとの内訳
+    // （PersonFactDropReasonの値ごとの件数のみ、内容は含めない）を必ず付ける。
+    if (personFactsOn) {
+      const personFactDroppedTotal = Object.values(personFactStats.dropped).reduce((n, v) => n + (v ?? 0), 0);
+      const personFactDropReasonsPart = Object.entries(personFactStats.dropped)
+        .map(([reason, count]) => `${reason}:${count}`)
+        .join(",");
+      headers["X-Tsumugi-Person-Facts"] =
+        `enabled=1;proposed=${personFactStats.proposed};accepted=${personFactStats.accepted};dropped=${personFactDroppedTotal}` +
+        (personFactDropReasonsPart ? `;dropReasons=${personFactDropReasonsPart}` : "") +
+        (personFactStats.stripped > 0 ? `;stripped=${personFactStats.stripped}` : "");
+    } else {
+      headers["X-Tsumugi-Person-Facts"] = "enabled=0";
     }
     // Capture結果の区別用（件数のみ。会話・quote・Memory本文は含めない）。クライアントは
     // 「正常に0件」「候補は出たがvalidationで全drop」「一部drop」を、この値で区別する

@@ -604,3 +604,60 @@ test("settings copy: the will panel states the same deletion scope as the refusa
   assert.ok(panel.includes("そこから作られた記憶・前提は消えます"), "the panel states what deleting the record removes");
   assert.ok(panel.includes("別の会話で触れた同じ話題"), "the panel states what deleting the record does not remove");
 });
+
+test("person basic facts: a resolved person delivers age with as-of even when no retrieved memory mentions them", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    const factMemory = {
+      ...world()[0],
+      id: "mem-jinan",
+      summary: "次男の夜泣きの話",
+      content: "次男の夜泣きの話",
+      keywords: ["夜泣き"],
+      personMentions: [{
+        id: "pm-jinan", groupingKey: "次男", displayName: "次男", relation: "child", assertion: "mention", stated: "explicit",
+        quote: "次男はまだ0歳で", statedAt: "2026-10-20T12:00:00.000Z", sourceConversationId: "conv-old",
+        recordedAt: "2026-10-20T12:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+      }],
+      personFactClaims: [{
+        id: "pf-jinan", groupingKey: "次男", displayName: "次男", kind: "age", ageYears: 0, relation: "child", stated: "explicit",
+        quote: "次男はまだ0歳で", statedAt: "2026-10-20T12:00:00.000Z", sourceConversationId: "conv-old",
+        recordedAt: "2026-10-20T12:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+      }],
+    } as unknown as MemoryObject;
+    pool = [factMemory];
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    // Retrieval selects nothing: delivery must come from person resolution, not from a retrieved mention
+    const sources = {
+      retrieve: async () => [],
+      loadConfirmedAliasLists: base.loadConfirmedAliasLists,
+      loadConversations: base.getAllConversations,
+      loadMemories: base.getAllMemoryObjects,
+      synthesisContextForTurn: base.synthesisContextForTurn,
+      recordSynthesisShown: base.recordSynthesisShown,
+    };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [{ role: "user", content: "次男が熱を出して泣き叫んでいる", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const ctx = await asm.assembleChatContext(
+      { text: "次男が熱を出して泣き叫んでいる", turns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.equal(ctx.personViewContext?.length, 1);
+    assert.deepEqual(ctx.personViewContext?.[0].basicFacts, ["0歳（2026年10月時点）"]);
+    const p = await prompt(bodyOf("companion", turns, asm.chatContextRequestFields(ctx, { contextDedupe: false })));
+    assert.ok(p.systemInstruction.includes("- 次男：子、0歳（2026年10月時点）"), "the prompt carries the age with its as-of month");
+
+    // a turn about nobody known delivers no person view (unchanged behaviour)
+    const plainTurns: ConversationTurn[] = [{ role: "user", content: "今日はいい天気だね", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const plain = await asm.assembleChatContext(
+      { text: "今日はいい天気だね", turns: plainTurns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.equal(plain.personViewContext, null);
+  } finally {
+    mock.timers.reset();
+  }
+});

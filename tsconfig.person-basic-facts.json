@@ -1,0 +1,1 @@
+{"compilerOptions":{"incremental":false,"isolatedModules":false,"module":"commonjs","moduleResolution":"node","noEmit":false,"outDir":".test-out","plugins":[],"rootDir":"src"},"extends":"./tsconfig.json","files":["src/lib/personBasicFacts.test.ts","src/lib/personBasicFacts.ts","src/lib/person.ts","src/lib/markdown.ts","src/lib/willDelivery.ts"],"include":[]}

@@ -1109,7 +1109,7 @@ export interface ProfileContext {
 }
 
 const TRIGGERS: { pattern: RegExp; categories: string[] }[] = [
-  { pattern: /妻|夫|配偶者|パートナー|恋人|彼氏|彼女|結婚|子ども|子供|息子|娘|育児|子育て|家族|両親|父|母|兄|弟|姉|妹|ペット|犬|猫|実家|恋愛|デート|夫婦|家庭/, categories: ["household"] },
+  { pattern: /妻|夫|配偶者|パートナー|恋人|彼氏|彼女|結婚|子ども|子供|息子|娘|長男|次男|三男|長女|次女|三女|長子|末っ子|赤ちゃん|乳児|幼児|保育園|幼稚園|育児|子育て|家族|両親|父|母|兄|弟|姉|妹|ペット|犬|猫|実家|恋愛|デート|夫婦|家庭/, categories: ["household"] },
   { pattern: /仕事|職場|会社|上司|部下|同僚|転職|キャリア|残業|出勤|会議|業務|就職|退職|昇進|クライアント|取引先|独立|副業|プロジェクト|事業/, categories: ["occupation", "project", "goal"] },
   { pattern: /旅行|旅|出張|天気|引っ越|近所|通勤|通学|地元|観光|ホテル|電車|駅|地域|家賃|ドライブ|生活/, categories: ["residence", "household"] },
   { pattern: /食事|ご飯|ランチ|ディナー|買い物|買う|おすすめ|プレゼント|趣味|飲み物|コーヒー|お茶|レストラン|カフェ|服|好み|映画|音楽/, categories: ["preference"] },
