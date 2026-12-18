@@ -360,6 +360,28 @@ test("formation: future or past baby-month expressions do not ground a current a
   assert.equal(result.dropped.value, 2);
 });
 
+test("formation: the month component must belong to the affirmed age expression", () => {
+  const turns = [
+    turn("次男は2歳で、保育園に通い始めて3か月です"),
+    turn("次男は2歳3か月です"),
+    turn("次男は2歳半です"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      // 無関係な期間を月齢として流用しない（月齢だけ外して年齢は採用）
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 3, quote: "次男は2歳で、保育園に通い始めて3か月です" },
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 3, quote: "次男は2歳3か月です" },
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 6, quote: "次男は2歳半です" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 3);
+  assert.equal(result.drafts[0].ageMonths, undefined);
+  assert.equal(result.drafts[1].ageMonths, 3);
+  assert.equal(result.drafts[2].ageMonths, 6);
+  assert.equal(result.stripped, 1);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });

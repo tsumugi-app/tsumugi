@@ -124,14 +124,6 @@ const ones = n % 10;
 return `${tens > 1? digits[tens]: ""}十${ones > 0? digits[ones]: ""}`;
 }
 
-/** 年齢の表記ゆれ（quote本文で確認する形）。 */
-function ageForms(ageYears: number): string[] {
-const forms = [`${ageYears}歳`, `${ageYears}才`];
-if (ageYears <= 99) forms.push(`${kanjiNumber(ageYears)}歳`, `${kanjiNumber(ageYears)}才`);
-return forms;
-}
-
-const MONTH_FORM = (months: number) => new RegExp(`(?<!\\d)${months}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`);
 const FUTURE_PREFIX = /(?:もうすぐ|来月|来週|来年|明日|今度|あと\d+日).{0,8}$/;
 
 function escapeRegExp(s: string): string {
@@ -196,8 +188,6 @@ statedAt: string
 if (kind === "age") {
 const ageYears = c.ageYears;
 if (typeof ageYears!== "number" ||!Number.isInteger(ageYears) || ageYears < 0 || ageYears > 120) return null;
-const forms = ageForms(ageYears);
-const formPattern = forms.map(escapeRegExp).join("|");
 // 完全な数値トークンで照合する（「10歳」から0歳を通さない。漢数字も同様に
 // 「十一歳」から一歳を通さない）。否定された出現（「1歳じゃなくて0歳」の1歳）・
 // 過去の年齢（「1歳のとき」）・未来の年齢（「来月1歳」「1歳になる」）は根拠にしない。
@@ -213,7 +203,14 @@ let ageMonths: number | undefined;
 let monthsStripped = false;
 if (c.ageMonths!== undefined) {
 if (typeof c.ageMonths!== "number" ||!Number.isInteger(c.ageMonths) || c.ageMonths < 0 || c.ageMonths > 11) return null;
-if (MONTH_FORM(c.ageMonths).test(nq) || (c.ageMonths === 6 && new RegExp(`(?:${formPattern})半`).test(nq))) {
+// 月齢部分は、肯定された年齢表現に隣接する場合だけ認める（「2歳3か月」
+// 「2歳と3か月」「2歳半」）。quote内の無関係な期間（「保育園に通い始めて
+// 3か月」）を年齢の月齢として流用しない。確認できなければ月齢だけ外す。
+const afterAge = affirmedAge ? nq.slice(affirmedAge.end) : "";
+const monthAdjacent =
+new RegExp(`^\\s*(?:と\\s*)?${c.ageMonths}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`).test(afterAge) ||
+(c.ageMonths === 6 && /^半/.test(afterAge));
+if (monthAdjacent) {
 ageMonths = c.ageMonths;
 } else {
 monthsStripped = true;
