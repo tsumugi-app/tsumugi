@@ -327,7 +327,7 @@ if (occurrences.length === 0) return null;
 const affirmedAffiliation = occurrences.find(
 (occ) =>
 hasAffiliationCue(affiliation, nq, occ) &&
-affirmedOccurrence(nq, [occ], /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/) !== undefined
+affirmedOccurrence(nq, [occ], /^(?:を辞め|を卒業|に通っていた|に勤めていた|で働いていた|に在籍していた|に所属していた|で勤務していた|に勤務していた|に務めていた|で務めていた|にいた|だった|でした)/) !== undefined
 );
 if (!affirmedAffiliation) return null;
 return { fields: { affiliation}, monthsStripped: false, valueIndex: affirmedAffiliation.index};
@@ -417,7 +417,7 @@ return true;
 function sourceQualifierBlocks(source: string, quoteStart: number, quoteEnd: number): boolean {
 const suffix = source.slice(quoteEnd, quoteEnd + 32);
 if (
-/^(?:\s*(?:と\s*)?\d{1,2}\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)|\s*半)?\s*(?:じゃない|ではない|じゃありません|ではありません|じゃなくて|ではなくて|とは言えない|になる|のとき|の時|の頃|だった|かも|だろう|らしい|みたい|くらい|ぐらい|なら|を辞め|を卒業|に通っていた|に勤めていた)/.test(suffix)
+/^(?:\s*(?:と\s*)?\d{1,2}\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)|\s*半)?\s*(?:じゃない|ではない|じゃありません|ではありません|じゃなくて|ではなくて|とは言えない|になる|のとき|の時|の頃|だった|かも|だろう|らしい|みたい|くらい|ぐらい|なら|を辞め|を卒業|に通っていた|に勤めていた|で働いていた|に在籍していた|に所属していた|で勤務していた|に勤務していた|に務めていた|で務めていた)/.test(suffix)
 ) {
 return true;
 }
