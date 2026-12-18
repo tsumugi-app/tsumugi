@@ -373,6 +373,18 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit2(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit2-reviewed lines are pre-approved (書き留める entry wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit3(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit3-reviewed lines are pre-approved (note-capture wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit4(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit4-reviewed lines are pre-approved (visibleHoldCount status exclusion)
+  // Reviewed (entry redesign unit 5, owner approval 2026-12-16): calendar/history note integration —
+  // HistoryPanel note detail edit導線 wiring in ChatScreen only. Plus (owner observation 2026-12-17) the
+  // Capture status display fix: capture status and boundary outcome are keyed by conversation so a
+  // previous conversation's failure notice never stays on the current screen; display state only.
+  // Plus (owner decision 2026-12-17) navigation unification: panels gain a home button beside the
+  // circled × (one step back), and the conversation bottom bar gains the same ×; wiring only.
+  // The conversation × then shares the panel CircledBackButton (28px circle, owner feedback
+  // 2026-12-17 that the chat-screen circle was still large); display only.
+  // Exact added / removed lines only (never a pattern)
+  const entryUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedEntryUnit5Lines.json"), "utf8")).lines);
+  const entryUnit5 = (l: string) => entryUnit5Lines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit5(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit5-reviewed lines are pre-approved (history note edit wiring)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));

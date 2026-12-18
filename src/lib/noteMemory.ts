@@ -25,7 +25,7 @@
  * 利用停止は意思（will）の濾過とは独立した無条件の基礎プール濾過として、
  * プール取得の各箇所で適用する（意思が無い通常ケースでも効くため）。
  */
-import { isNoteDeletionMarker, isNoteSource, noteContentHash, readNoteCaptureState, NOTE_SOURCE_TYPE } from "./noteSource";
+import { isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, noteContentHash, readNoteCaptureState, NOTE_SOURCE_TYPE } from "./noteSource";
 import type { NoteOverlayState } from "./noteInvalidation";
 import type { MemoryObject, Source } from "./types";
 
@@ -54,6 +54,8 @@ export function usableNoteMemoryIds(sources: readonly Source[], overlay?: NoteOv
   for (const source of sources) {
     if (!isNoteSource(source)) continue;
     if (isNoteDeletionMarker(source)) continue;
+    // 「記憶する」オフ：由来Memoryは即座に利用停止（物理掃除は旧世代掃除が担う）
+    if (!isNoteMemorizeEnabled(source)) continue;
     const entry = overlay?.entries[source.id];
     if (entry?.kind === "deleted") continue;
     const state = readNoteCaptureState(source);

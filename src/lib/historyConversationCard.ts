@@ -4,7 +4,7 @@
  * 分離し、`node --test`で検証できるようにする）。
  */
 import { isHistoryDayIndexV2, isReflectionSummary, truncateHistoryPreview, type HistoryDayIndex } from "./vault";
-import { jstDateOf, jstDateOfUlid } from "./dateModel";
+import { addDaysToDateKey, jstDateOf, jstDateOfUlid, monthKeyOfDateKey, previousDateKey } from "./dateModel";
 import { isDiaryDate } from "./realtimeDiary";
 import type { Conversation, MemoryObject } from "./types";
 
@@ -159,4 +159,33 @@ export function conversationLogicalDay(id: string, startedAt: string | undefined
 export function indexEntryHasConversationOnDay(entry: HistoryDayIndex, bucketDay: string, day: string): boolean {
   if (isHistoryDayIndexV2(entry)) return entry.conversations.some((c) => conversationLogicalDay(c.id, undefined, bucketDay, c.diaryDate) === day);
   return entry.conversationIds.some((id) => conversationLogicalDay(id, undefined, bucketDay) === day);
+}
+
+/**
+ * 論理日 `logicalDay` の日付詳細解決に必要なStorage Bucket（翌日・当日・前日）が
+ * 属する月（YYYY-MM）の集合。月初日は前月、月末日は翌月の月Indexも必要になる。
+ */
+export function historyDayBucketMonths(logicalDay: string): string[] {
+  return [...new Set([addDaysToDateKey(logicalDay, 1), logicalDay, previousDateKey(logicalDay)].map(monthKeyOfDateKey))];
+}
+
+/**
+ * 取得済みの月Index（`loadedMonths`、未取得はnull/undefined）が、論理日
+ * `logicalDay` の解決に必要な全bucket月をカバーしているか。
+ *
+ * falseの間は日付詳細の読み込みを開始してはいけない（PR #128 Codex P2）：
+ * 対象月の索引が無い状態で解決すると、その日のv1索引（conversationIds /
+ * reflectionIds）を「未登録」と誤認してIDを空として読み、通常Memoryだけの
+ * 不完全な結果でlazy upgrade（v2化）まで実行され、既存の会話・日記が索引から
+ * 失われうる（v2化後は再upgradeでも修復されない）。検索結果を開いて選択日と
+ * 表示月が同時に変わる経路では、月読み込みeffectのsetMonthLoading(true)は
+ * 同じコミットのmonthLoading=falseを変えないため、monthLoadingだけでは
+ * この競合を防げない。
+ */
+export function historyMonthIndexesCoverDay(
+  logicalDay: string,
+  loadedMonths: Iterable<string | null | undefined>
+): boolean {
+  const loaded = new Set([...loadedMonths].filter((month): month is string => !!month));
+  return historyDayBucketMonths(logicalDay).every((month) => loaded.has(month));
 }

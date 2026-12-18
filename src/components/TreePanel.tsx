@@ -1,5 +1,6 @@
 "use client";
 
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useEffect, useState } from "react";
 import { readHistoryMeta } from "@/lib/vault";
 import { computeTreeStage, TREE_STAGE_IMAGE_PATH, TREE_STAGE_MESSAGE, type TreeStage } from "@/lib/tree";
@@ -30,9 +31,11 @@ import { computeTreeStage, TREE_STAGE_IMAGE_PATH, TREE_STAGE_MESSAGE, type TreeS
  */
 export default function TreePanel({
   onClose,
+  onHome,
   vaultHandle,
 }: {
   onClose: () => void;
+  onHome?: () => void;
   vaultHandle: FileSystemDirectoryHandle | null;
 }) {
   const [loading, setLoading] = useState(true);
@@ -74,17 +77,10 @@ export default function TreePanel({
   const imagePath = TREE_STAGE_IMAGE_PATH[stage === 0 ? 1 : stage];
 
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex w-full max-w-sm flex-col items-center gap-6">
         <div className="flex w-full items-center justify-between">
           <p className="text-lg text-stone-800 dark:text-stone-100">つむぎの木</p>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-          >
-            閉じる
-          </button>
         </div>
 
         {loading ? (
@@ -100,6 +96,7 @@ export default function TreePanel({
           </>
         )}
       </div>
+      <PanelCloseButton floating onClick={onClose} onHome={onHome} />
     </div>
   );
 }

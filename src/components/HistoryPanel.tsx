@@ -1,8 +1,9 @@
 "use client";
 
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { isSupersededTurn } from "@/lib/aiReplyOutcome";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { decodeTime } from "ulid";
 import { formatDiaryStarted, formatDiaryTime } from "@/lib/realtimeDiary";
 import DeleteConversationDialog, { type DeleteRequest } from "@/components/DeleteConversationDialog";
@@ -26,9 +27,20 @@ import {
   CONVERSATION_ENTRY_KIND_LABEL,
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { getConversation, getMemoryObject } from "@/lib/db";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
+import { getAllConversations, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
+import DeleteNoteDialog from "@/components/DeleteNoteDialog";
+import { HISTORY_SEARCH_KINDS, HISTORY_SEARCH_KIND_LABEL, searchHistory, type HistorySearchKind, type HistorySearchResult } from "@/lib/historySearch";
+import { isNoteCaptured, isNoteMemorizeEnabled, noteContentHash } from "@/lib/noteSource";
+import { loadNoteCaptureAttempts, noteCaptureActivityVersion, requestNoteCapture, subscribeNoteCaptureActivity, type NoteCaptureAttempts } from "@/lib/noteCapture";
+import { autoResumeNoteCleanupDeletions } from "@/lib/noteCleanup";
+import { withVaultWorldRead } from "@/lib/vaultWorldLock";
+import type { AIProviderName } from "@/lib/ai/types";
+import { applicableOverlayEntry } from "@/lib/noteInvalidation";
+import { noteHistoryDays, noteHistoryRowsForDay, selectNoteHistoryRows, type NoteHistoryRow } from "@/lib/noteHistory";
+import type { Source } from "@/lib/types";
 
 /** MemoryType（英語の列挙値）をUI表示用の日本語ラベルへ変換する。既存のtypes.tsの語彙のみを使う。 */
 const MEMORY_TYPE_LABEL: Record<MemoryType, string> = {
@@ -279,14 +291,22 @@ interface DayCacheEntry {
  */
 export default function HistoryPanel({
   onClose,
+  onHome,
   vaultHandle,
   initialMemoryId,
   refreshToken,
   sessionCapturedMemories = [],
   onRetryReflection,
   onConversationDeleted,
+  onOpenNote,
+  provider,
+  onNoteMemoriesCaptured,
+  onTrackMemoryTask,
+  onRequestVaultFlush,
 }: {
   onClose: () => void;
+  /** ホームへ直接戻る（下部バー左下）。×は一つ戻る（詳細→一覧、一覧→閉じる） */
+  onHome?: () => void;
   /**
    * ChatScreen.tsx側の既存Vault state（変更なし）をそのまま渡してもらうだけ。
    * このコンポーネント自身はVault切替ロジックを一切持たない——propが変わった
@@ -318,6 +338,20 @@ export default function HistoryPanel({
   onRetryReflection?: (conversationId: string) => Promise<boolean>;
   /** 会話の削除が完了した（または途中まで進んだ）とき。ChatScreen側が、保持している表示用の状態を整理し、一覧を読み直させる。 */
   onConversationDeleted?: (conversationId: string | undefined) => void;
+  /**
+   * メモ詳細の「編集する」導線（入り口再編・単位5）。編集自体は既存の
+   * NotePanel経路へつなぐため、ChatScreen側で履歴を閉じてNotePanelを
+   * そのメモのエディタで開く。渡されなければ編集ボタンは出さない。
+   */
+  onOpenNote?: (noteId: string) => void;
+  /** メモ詳細の「記憶する」切替・Memory形成再試行の送り先AI（NotePanelと同じ条件）。 */
+  provider?: AIProviderName;
+  /** Memory化が着地したときの後処理（Vault flush・Connect・Revisit生成）。 */
+  onNoteMemoriesCaptured?: (memories: MemoryObject[]) => void;
+  /** ノートCaptureをVault切替drainへ登録する（単位3 P1修正と同じ理由）。 */
+  onTrackMemoryTask?: <T>(promise: Promise<T>) => Promise<T>;
+  /** Vault projectionの駆動依頼（メモ詳細の削除・スイッチ切替後）。 */
+  onRequestVaultFlush?: () => void;
 }) {
   const [viewYear, setViewYear] = useState(() => getJstYearMonth().year);
   const [viewMonth, setViewMonth] = useState(() => getJstYearMonth().month);
@@ -376,8 +410,43 @@ export default function HistoryPanel({
   /** 翌月の月Index：月末日のリアルタイム日記は、端末の時間帯によって翌月1日のStorage Bucketにある（対象日は月末日） */
   const [nextMonthIndex, setNextMonthIndex] = useState<HistoryMonthIndex | null>(null);
   const [monthLoading, setMonthLoading] = useState(true);
+  /**
+   * 現在保持している月Index一式が「どのVault・表示月・refreshTokenに対して
+   * 取得済みか」。月IndexのsetStateと同じタイミングでのみ更新する。
+   * 日付詳細effectは、選択日と表示月が同時に変わる経路（検索結果を開く、
+   * 日付跨ぎで今日へ進む等）やVault切替・refreshToken変化の直後のコミットでも
+   * 古い月IndexとmonthLoading=falseのまま走りうるため、monthLoadingだけでは
+   * 「対象月の索引が揃った」ことを判定できない（PR #128 Codex P2）。
+   * このキーと表示状態が一致し、かつ選択日の全bucket月が取得済みになるまで
+   * 日付詳細の読み込みを開始しない。
+   */
+  const [loadedMonthKey, setLoadedMonthKey] = useState<{
+    handle: FileSystemDirectoryHandle;
+    year: number;
+    month: number;
+    refreshToken: number | undefined;
+  } | null>(null);
   const [conversationRows, setConversationRows] = useState<ConversationRow[]>([]);
   const [memoryRows, setMemoryRows] = useState<MemoryRow[]>([]);
+  /**
+   * 「書き留める」メモの表示行（入り口再編・単位5）。メモは端末内
+   * （IndexedDB）が正であり、Vault projectionの完了を待たずに表示する。
+   * 保存先が未接続でもメモだけはカレンダー・履歴に出る（書き留める自体が
+   * 保存先なしで成立するため）。削除マーカー・削除overlay下のメモは
+   * selectNoteHistoryRows が除外する。
+   */
+  const [noteRows, setNoteRows] = useState<NoteHistoryRow[]>([]);
+  /** メモ詳細（原文全体の閲覧）。開いている間だけ保持する。 */
+  const [selectedNote, setSelectedNote] = useState<Source | null>(null);
+  /** メモ詳細の削除確認ダイアログ（件数つき、DeleteNoteDialog共用）。 */
+  const [noteDeleteOpen, setNoteDeleteOpen] = useState(false);
+  /** Memory化の試行記録（メモ詳細の失敗表示・手動再試行の判定用）。 */
+  const [noteCaptureAttempts, setNoteCaptureAttempts] = useState<NoteCaptureAttempts>({});
+  /** 検索（2026-12-16決定）：キーワードと種類チップ。どちらか有効なら検索結果一覧を表示する。 */
+  const [searchKeyword, setSearchKeyword] = useState("");
+  const [searchKinds, setSearchKinds] = useState<ReadonlySet<HistorySearchKind>>(new Set());
+  /** 検索用に読み込んだ全期間の会話（端末内）。検索が有効な間だけ保持する。 */
+  const [searchConversations, setSearchConversations] = useState<Conversation[] | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
   /** 一覧行タップ時のオンデマンド詳細読み込み中だけtrue（v2の日、または本体未読の行）。 */
   const [detailLoading, setDetailLoading] = useState(false);
@@ -411,8 +480,152 @@ export default function HistoryPanel({
     setDetailUnavailable(false);
     setSelectedConversation(null);
     setSelectedMemory(null);
+    setSelectedNote(null);
     setRawConversationView(false);
   }, [refreshToken]);
+
+  /**
+   * メモ行の読み込み（単位5）。マウント時・refreshToken変化時・保存先切替時に
+   * 端末内のSourceと削除overlayを読み直す。読み込み失敗時はメモ行を空にする
+   * （会話・日記の表示は止めない）。
+   */
+  // reloadNoteRowsの競合対策：後から始めた読み直しだけを反映する。切替・削除の
+  // 前に始めた読み直しが後から解決して、古い本文・古い「記憶する」状態で
+  // 詳細表示を上書きしないようにする。
+  const noteReloadRequestRef = useRef(0);
+  const reloadNoteRows = async () => {
+    const requestId = ++noteReloadRequestRef.current;
+    try {
+      const [sources, gate, attempts] = await Promise.all([
+        getAllSources(),
+        readNoteInvalidationSnapshot(),
+        loadNoteCaptureAttempts(),
+      ]);
+      if (noteReloadRequestRef.current !== requestId) return; // 後発の読み直しが優先
+      const deletedIds = new Set(
+        sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id)
+      );
+      setNoteRows(selectNoteHistoryRows(sources, deletedIds));
+      setNoteCaptureAttempts(attempts);
+      // 開いているメモ詳細が削除伝播・外部変更で通常表示から外れたら閉じる
+      // （PR #128 Codex P2：背景の削除伝播後に古い本文を表示し続けない）。
+      // ただし切替・編集の確定結果より古い版（updatedAtが前）では上書きしない
+      // （読み直しの開始が確定前で、解決だけが後になった場合の巻き戻し防止）。
+      setSelectedNote((current) => {
+        if (!current) return current;
+        const fresh = sources.find((source) => source.id === current.id);
+        if (!fresh || deletedIds.has(current.id)) return null;
+        return fresh.updatedAt >= current.updatedAt ? fresh : current;
+      });
+    } catch (error) {
+      if (noteReloadRequestRef.current !== requestId) return;
+      console.error("Failed to load notes for history", error);
+      setNoteRows([]);
+    }
+  };
+  // メモCaptureの開始・終了を購読する（PR #128 Codex P2）。メモを閉じた後の
+  // Capture進行中に履歴を開くと、失敗しても試行記録が再取得されず、履歴を
+  // 開き直すまで「記憶に反映できていません」と再試行ボタンが出なかった。
+  const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
+  useEffect(() => {
+    void reloadNoteRows();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultHandle, refreshToken, captureActivityVersion]);
+
+  const searchActive = searchKeyword.trim() !== "" || searchKinds.size > 0;
+  useEffect(() => {
+    if (!searchActive) {
+      setSearchConversations(null);
+      return;
+    }
+    let cancelled = false;
+    void getAllConversations()
+      .then((conversations) => {
+        if (!cancelled) setSearchConversations(conversations);
+      })
+      .catch((error) => {
+        console.error("Failed to load conversations for history search", error);
+        if (!cancelled) setSearchConversations([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [searchActive, refreshToken]);
+
+  const searchResults = useMemo(() => {
+    if (!searchActive) return null;
+    return searchHistory({
+      // 削除マーカー・削除overlay下のメモは noteRows の時点で除外済み
+      notes: noteRows.map((row) => row.source),
+      conversations: searchConversations ?? [],
+      kinds: searchKinds,
+      keyword: searchKeyword,
+    });
+  }, [searchActive, noteRows, searchConversations, searchKinds, searchKeyword]);
+
+  const toggleSearchKind = (kind: HistorySearchKind) => {
+    setSearchKinds((prev) => {
+      const next = new Set(prev);
+      if (next.has(kind)) next.delete(kind);
+      else next.add(kind);
+      return next;
+    });
+  };
+
+  const openSearchResult = (result: HistorySearchResult) => {
+    setDetailUnavailable(false);
+    setRawConversationView(false);
+    if (result.kind === "note" && result.note) {
+      setSelectedConversation(null);
+      setSelectedMemory(null);
+      setSelectedNote(result.note);
+      const day = jstDateOf(result.note.createdAt);
+      if (day) {
+        setSelectedDay(day);
+        setViewYear(Number(day.slice(0, 4)));
+        setViewMonth(Number(day.slice(5, 7)));
+      }
+      return;
+    }
+    if (result.conversation) {
+      const conversation = result.conversation;
+      setSelectedNote(null);
+      setSelectedMemory(null);
+      const day = conversationLogicalDay(conversation.id, conversation.startedAt, jstDateOf(conversation.startedAt) ?? todayKey(), conversation.realtimeDiary?.date);
+      setSelectedDay(day);
+      setViewYear(Number(day.slice(0, 4)));
+      setViewMonth(Number(day.slice(5, 7)));
+      setSelectedConversation(conversation);
+    }
+  };
+
+  /** メモ詳細の「記憶する」スイッチ（NotePanelと同じ意味・同じ永続化経路）。 */
+  const toggleNoteMemorize = async (note: Source, enabled: boolean) => {
+    try {
+      const result = await withVaultWorldRead(() => setNoteMemorize(note.id, enabled));
+      if (result.outcome === "refused") return;
+      setSelectedNote(result.source);
+      onRequestVaultFlush?.();
+      if (!enabled) {
+        void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
+      } else {
+        const capture = requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+        void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
+          void reloadNoteRows();
+        });
+      }
+      void reloadNoteRows();
+    } catch (error) {
+      console.error("Failed to toggle note memorize", error);
+    }
+  };
+
+  /** メモ詳細からのMemory形成手動再試行（失敗時のみ表示）。 */
+  const retryNoteCapture = async (note: Source) => {
+    const capture = requestNoteCapture(note.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    await (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture);
+    void reloadNoteRows();
+  };
 
   // race対策：月Index読み込み・日付詳細読み込み・詳細（Conversation/Memory本体）読み込み
   // それぞれについて、呼び出しごとにインクリメントするリクエストID。resolve/reject時に
@@ -474,6 +687,7 @@ export default function HistoryPanel({
       setMonthIndex(null);
       setPrevMonthIndex(null);
       setNextMonthIndex(null);
+      setLoadedMonthKey(null);
       setMonthLoading(false);
       return;
     }
@@ -496,11 +710,13 @@ export default function HistoryPanel({
       setSelectedDay(todayKey());
       setSelectedMemory(null);
       setSelectedConversation(null);
+      setSelectedNote(null);
       setRawConversationView(false);
       setDetailUnavailable(false);
       setMonthIndex(null);
       setPrevMonthIndex(null);
       setNextMonthIndex(null);
+      setLoadedMonthKey(null);
       pendingInitialMemoryIdRef.current = initialMemoryId;
       if (targetYear !== viewYear || targetMonth !== viewMonth) {
         setViewYear(targetYear);
@@ -531,6 +747,9 @@ export default function HistoryPanel({
         setMonthIndex(index);
         setPrevMonthIndex(prevIndex);
         setNextMonthIndex(nextIndex);
+        // 索引一式と「取得済み」キーを同じコミットで揃える。日付詳細effectは
+        // このキーが現在の表示状態と一致するまで開始しない（loadedMonthKey参照）。
+        setLoadedMonthKey({ handle, year: targetYear, month: targetMonth, refreshToken });
         setMonthLoading(false);
       })
       .catch((error) => {
@@ -539,6 +758,11 @@ export default function HistoryPanel({
         setMonthIndex(null);
         setPrevMonthIndex(null);
         setNextMonthIndex(null);
+        // 取得失敗時は「取得済み」にしない。索引なしで日付詳細を解決すると
+        // v1索引のIDを空と誤認して不完全なv2化を招くため、読み込み中表示の
+        // まま止める（readHistoryMonthIndex自体は失敗を空索引へfallbackする
+        // ため、通常この経路には入らない）。
+        setLoadedMonthKey(null);
         setMonthLoading(false);
       });
     // initialMemoryIdは「vaultHandleが変わった時にリセットする」という目的だけで
@@ -650,9 +874,31 @@ export default function HistoryPanel({
    * monthLoading完了を待つ（月Index・前月Indexが無いとv1/v2の判定自体ができないため）。
    * `skipDayFetchRef`がtrue（キャッシュヒット、またはvaultHandle/selectedDayが無い）
    * の場合は何もしない。
+   *
+   * さらに、保持中の月Index一式が現在のVault・表示月・refreshTokenに対して
+   * 取得済みであり（`loadedMonthKey`一致）、選択日の全bucket月をカバーして
+   * いることを開始条件にする（PR #128 Codex P2）。検索結果（メモ・会話）を
+   * 開いて選択日と表示月が同時に変わる経路では、このeffectが古い月Indexと
+   * monthLoading=falseのまま走り、対象日のv1索引を未登録と誤認して
+   * 会話・ReflectionのIDを空として読み、通常Memoryだけの不完全な結果で
+   * lazy upgrade（v2化）まで実行して既存の会話・日記を索引から失いうる。
+   * 同種経路（カレンダーの月移動は選択日をnullにするため対象外、日付跨ぎで
+   * 今日へ進む経路・Vault切替・refreshToken変化）も同じ条件で塞ぐ。
+   * 条件を満たさない間は開始せず、月Index取得完了時の再実行に委ねる
+   * （依存配列にloadedMonthKey・viewYear・viewMonth・各月Indexを含む）。
    */
   useEffect(() => {
     if (!vaultHandle || !selectedDay || monthLoading || skipDayFetchRef.current) return;
+    if (
+      !loadedMonthKey ||
+      loadedMonthKey.handle !== vaultHandle ||
+      loadedMonthKey.year !== viewYear ||
+      loadedMonthKey.month !== viewMonth ||
+      loadedMonthKey.refreshToken !== refreshToken
+    ) {
+      return;
+    }
+    if (!historyMonthIndexesCoverDay(selectedDay, [monthIndex?.month, prevMonthIndex?.month, nextMonthIndex?.month])) return;
     const requestId = dayRequestRef.current;
     const handle = vaultHandle;
     const logicalDay = selectedDay;
@@ -778,7 +1024,11 @@ export default function HistoryPanel({
       // 見つかった日だけを対象にする——完全に空の日を新規に書き込む必要は無いため。
       const hadExistingEntry = !!dayEntry;
       const hasAnyData = conversationsFull.length > 0 || normalMemoriesFull.length > 0 || reflectionsFull.length > 0;
-      if (hadExistingEntry || hasAnyData) {
+      // 防御：bucket月の索引スナップショットが無い状態では絶対にv2化しない。
+      // 索引未取得を「未登録」と誤認した不完全な結果（会話・ReflectionのIDが
+      // 空）でupgradeすると、既存v1索引の会話・日記が失われ修復できない
+      // （PR #128 Codex P2。開始条件のゲートで通常は到達しない）。
+      if (snapshot !== null && (hadExistingEntry || hasAnyData)) {
         const v2Entry: HistoryDayIndexV2 = {
           conversations: conversationsFull.map((c) => ({
             id: c.id,
@@ -837,6 +1087,9 @@ export default function HistoryPanel({
         // 旧世代・削除済みメモ由来等）は、Vault day-fileや履歴索引に残っていても
         // 通常の記録として表示しない。マーカー自体はSourceであり履歴に出ない。
         const suspendedNoteIds = await loadSuspendedNoteMemoryIds();
+        // 追加の非同期読み取りの間にも日付が変わりうる。state・キャッシュを
+        // 更新する前にリクエストの有効性を再確認する（PR #128 Codex P2）。
+        if (dayRequestRef.current !== requestId) return;
         const memoryRowsNext = perBucket
           .flatMap((r) => r.memories)
           .filter((row) => !suspendedNoteIds.has(row.id))
@@ -855,7 +1108,7 @@ export default function HistoryPanel({
         setDayLoading(false);
       }
     })();
-  }, [vaultHandle, selectedDay, monthIndex, prevMonthIndex, nextMonthIndex, monthLoading, refreshToken]);
+  }, [vaultHandle, selectedDay, monthIndex, prevMonthIndex, nextMonthIndex, monthLoading, refreshToken, loadedMonthKey, viewYear, viewMonth]);
 
   // Conversation History（STEP 3）：v1 fallback由来の行は`row.full`に本体が既に
   // 入っているため、追加readなしで即座に使える（seed）。純粋な導出値（setStateしない）。
@@ -1059,6 +1312,13 @@ export default function HistoryPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dayLoading, memoryRows]);
 
+  /** メモがある日の集合（丸印用）と、選択日のメモ行（単位5）。 */
+  const noteDays = useMemo(() => noteHistoryDays(noteRows), [noteRows]);
+  const selectedDayNoteRows = useMemo(
+    () => (selectedDay ? noteHistoryRowsForDay(noteRows, selectedDay) : []),
+    [noteRows, selectedDay]
+  );
+
   /**
    * カレンダーのマス目1日分（Logical Date）に記録があるかどうか（丸印の表示用）。
    * JST日付モデル Phase 1：Logical Date `day`自身のStorage Bucketに加え、前日の
@@ -1072,6 +1332,9 @@ export default function HistoryPanel({
    * Phase 1の制約——最終報告のリスク欄参照）。
    */
   function dayHasRecord(day: string): boolean {
+    // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
+    // メモだけの日も見つけられるようにする）。
+    if (noteDays.has(day)) return true;
     // Conversation History v2：ドット ＝ その日にHistoryで表示するConversationが1件以上ある。
     // 日付一覧がConversationの行を絞り込むのと同じ論理日の判定（`conversationLogicalDay`）を使い、
     // 通常Memory・Reflectionだけを理由にはドットを付けない。
@@ -1157,6 +1420,7 @@ export default function HistoryPanel({
     setSelectedDay(null);
     setSelectedMemory(null);
     setSelectedConversation(null);
+    setSelectedNote(null);
     setRawConversationView(false);
     setDetailUnavailable(false);
   }
@@ -1165,6 +1429,7 @@ export default function HistoryPanel({
     setSelectedDay(day);
     setSelectedMemory(null);
     setSelectedConversation(null);
+    setSelectedNote(null);
     setRawConversationView(false);
     setDetailUnavailable(false);
     // 前の日付の表示が一瞬でも残らないよう、ここで即座に更新する（実際の
@@ -1183,7 +1448,7 @@ export default function HistoryPanel({
   }
 
   return (
-    <div className="flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
         {/*
           レイアウト安定化（案B）：外枠の高さを固定（h-[85dvh]）＋overflow-hiddenにした
@@ -1196,19 +1461,14 @@ export default function HistoryPanel({
         <div className="flex shrink-0 flex-col gap-2">
           <div className="flex items-center justify-between">
             <p className="text-lg text-stone-800 dark:text-stone-100">これまでの記憶</p>
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-            >
-              閉じる
-            </button>
           </div>
 
-          {!vaultHandle ? (
-            <p className="text-sm text-stone-400 dark:text-stone-500">保存先が接続されていません。</p>
-          ) : (
-            <>
+          {!vaultHandle && (
+            <p className="text-sm text-stone-400 dark:text-stone-500">
+              保存先が接続されていません。書き留めたメモだけを表示しています。
+            </p>
+          )}
+          <>
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -1268,11 +1528,83 @@ export default function HistoryPanel({
                   </div>
                 ))}
               </div>
-            </>
-          )}
+          </>
         </div>
 
-        {vaultHandle && selectedDay && (
+        <div className="mt-3 flex shrink-0 flex-col gap-2">
+          <input
+            type="search"
+            data-testid="history-search-input"
+            aria-label="記録を検索"
+            value={searchKeyword}
+            onChange={(event) => setSearchKeyword(event.target.value)}
+            placeholder="キーワードで検索"
+            className="w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
+          />
+          <div className="flex flex-wrap gap-1.5">
+            {HISTORY_SEARCH_KINDS.map((kind) => {
+              const active = searchKinds.has(kind);
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  data-testid={`history-search-kind-${kind}`}
+                  aria-pressed={active}
+                  onClick={() => toggleSearchKind(kind)}
+                  className={`rounded-full border px-3 py-1 text-xs transition ${
+                    active
+                      ? "border-stone-800 bg-stone-800 text-stone-50 dark:border-stone-200 dark:bg-stone-200 dark:text-stone-900"
+                      : "border-stone-300/70 text-stone-500 hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                  }`}
+                >
+                  {HISTORY_SEARCH_KIND_LABEL[kind]}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {searchActive && !selectedNote && !selectedConversation && !selectedMemory ? (
+          <div className="mt-3 min-h-0 flex-1 overflow-y-auto" data-testid="history-search-results">
+            <div className="flex flex-col gap-2 border-t border-black/5 pt-3 dark:border-white/10">
+              {searchConversations === null ? (
+                <p className="text-sm text-stone-400 dark:text-stone-500">読み込んでいます…</p>
+              ) : !searchResults || searchResults.results.length === 0 ? (
+                <p className="text-sm text-stone-400 dark:text-stone-500">見つかりませんでした。</p>
+              ) : (
+                <>
+                  {searchResults.results.map((result) => (
+                    <button
+                      key={`${result.kind}-${result.id}`}
+                      type="button"
+                      data-testid="history-search-result"
+                      onClick={() => openSearchResult(result)}
+                      className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                    >
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">
+                          {HISTORY_SEARCH_KIND_LABEL[result.kind]}
+                        </span>
+                        <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">
+                          {jstDateOf(result.at) ?? result.at.slice(0, 10)}
+                          {jstTimeOf(result.at) ? `・${jstTimeOf(result.at)}` : ""}
+                        </span>
+                      </span>
+                      <span className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+                        {result.excerpt || "（本文なし）"}
+                      </span>
+                    </button>
+                  ))}
+                  {searchResults.truncated && (
+                    <p className="text-xs text-stone-400 dark:text-stone-500">
+                      多いため新しい順に一部だけ表示しています。キーワードを絞ってください。
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        ) : selectedDay && (
           <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
             <div className="flex flex-col gap-3 border-t border-black/5 pt-3 dark:border-white/10">
               <p className="text-xs text-stone-400 dark:text-stone-500">{selectedDay}</p>
@@ -1281,13 +1613,6 @@ export default function HistoryPanel({
                 <p className="text-sm text-stone-400 dark:text-stone-500">読み込んでいます…</p>
               ) : detailUnavailable ? (
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setDetailUnavailable(false)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-col gap-2 rounded-xl bg-amber-50/60 px-4 py-3 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
                     <p>この記録は現在開けません。</p>
                   </div>
@@ -1295,15 +1620,8 @@ export default function HistoryPanel({
               ) : selectedConversation && rawConversationView ? (
                 // Conversation History（STEP 3、要件10）：raw Conversation（Layer 3）。
                 // 既存のturns＋HistoryTurnBubble表示をそのまま再利用し、新しいレンダラーは
-                // 作らない。「戻る」はConversation detailへ戻る（一覧へは戻らない）。
+                // 作らない。下部バーの×はConversation detailへ戻る（一覧へは戻らない）。
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setRawConversationView(false)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <p className="text-xs text-stone-400 dark:text-stone-500">
                     {jstDateOf(selectedConversation.startedAt) ?? selectedConversation.startedAt.slice(0, 10)}・
                     {conversationEntryTypeLabel(selectedConversation)}
@@ -1322,16 +1640,6 @@ export default function HistoryPanel({
                 // ReflectionがないConversationは、titleだけで完結した記録として扱う
                 // （「振り返りがありません」のような強い表示はしない。要件19）。
                 <div className="flex flex-col gap-4">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedConversation(null);
-                      setRawConversationView(false);
-                    }}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2 text-xs">
                       {selectedConversationEntryKind && (
@@ -1487,13 +1795,6 @@ export default function HistoryPanel({
                 </div>
               ) : selectedMemory ? (
                 <div className="flex flex-col gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMemory(null)}
-                    className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-                  >
-                    戻る
-                  </button>
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-stone-400 dark:text-stone-500">
                     <span>{jstDateOf(selectedMemory.date) ?? selectedMemory.date.slice(0, 10)}</span>
                     {selectedMemory.types.map((type) => (
@@ -1540,7 +1841,85 @@ export default function HistoryPanel({
                     削除
                   </button>
                 </div>
-              ) : conversationRows.length === 0 ? (
+              ) : selectedNote ? (
+                // メモ詳細（単位5）：記録日時と保存された本文全体。表示用の省略は
+                // 一覧側だけであり、ここでは原文をそのまま出す。編集は既存の
+                // NotePanel経路へつなぐ（重複実装を避ける）。
+                <div className="flex flex-col gap-3" data-testid="history-note-detail">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-medium text-stone-500 dark:text-stone-400">書き留める</span>
+                    <span className="text-stone-400 dark:text-stone-500">
+                      {jstDateOf(selectedNote.createdAt) ?? selectedNote.createdAt.slice(0, 10)}
+                      {jstTimeOf(selectedNote.createdAt) ? `・${jstTimeOf(selectedNote.createdAt)}` : ""}
+                    </span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+                    {selectedNote.content}
+                  </p>
+                  {(() => {
+                    const memorizeEnabled = isNoteMemorizeEnabled(selectedNote);
+                    const attempt = noteCaptureAttempts[selectedNote.id];
+                    const captureFailed =
+                      memorizeEnabled &&
+                      !isNoteCaptured(selectedNote) &&
+                      !!attempt &&
+                      attempt.hash === noteContentHash(selectedNote.content);
+                    return (
+                      <>
+                        {captureFailed && (
+                          <p data-testid="history-note-capture-failed" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
+                            記憶に反映できていません
+                            <button
+                              type="button"
+                              data-testid="history-note-capture-retry"
+                              onClick={() => void retryNoteCapture(selectedNote)}
+                              className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100"
+                            >
+                              もう一度反映する
+                            </button>
+                          </p>
+                        )}
+                        <label className="flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={memorizeEnabled}
+                            aria-label="記憶する"
+                            data-testid="history-note-memorize-switch"
+                            onClick={() => void toggleNoteMemorize(selectedNote, !memorizeEnabled)}
+                            className={`relative h-6 w-11 shrink-0 rounded-full transition ${memorizeEnabled ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
+                          >
+                            <span
+                              className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${memorizeEnabled ? "left-[22px]" : "left-0.5"}`}
+                            />
+                          </button>
+                          記憶する
+                        </label>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {onOpenNote && (
+                            <button
+                              type="button"
+                              data-testid="history-note-edit"
+                              onClick={() => onOpenNote(selectedNote.id)}
+                              className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                            >
+                              編集する
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="history-note-delete"
+                            onClick={() => setNoteDeleteOpen(true)}
+                            className="self-start rounded-full border border-stone-300/60 px-4 py-1.5 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                          >
+                            削除
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              ) : conversationRows.length === 0 && selectedDayNoteRows.length === 0 ? (
                 <p className="text-sm text-stone-400 dark:text-stone-500">この日の記録はありません。</p>
               ) : (
                 <div className="flex flex-col gap-4">
@@ -1558,12 +1937,49 @@ export default function HistoryPanel({
                       ))}
                     </div>
                   )}
+                  {selectedDayNoteRows.length > 0 && (
+                    <div className="flex flex-col gap-2">
+                      <p className="text-xs text-stone-400 dark:text-stone-500">書き留める</p>
+                      {selectedDayNoteRows.map((row) => (
+                        <NoteCard key={row.id} row={row} onClick={() => setSelectedNote(row.source)} />
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           </div>
         )}
       </div>
+      {/* 下部バーは中央寄せボックスの下端ではなく、下部ナビと同じライン（画面下端）に置く。
+          ×は一つ戻る：全文→詳細→一覧の順に一段ずつ戻り、一覧では閉じる。ホームは直接ホームへ */}
+      <PanelCloseButton
+        floating
+        onHome={onHome}
+        onClick={() => {
+          if (rawConversationView) setRawConversationView(false);
+          else if (detailUnavailable) setDetailUnavailable(false);
+          else if (selectedConversation) {
+            setSelectedConversation(null);
+            setRawConversationView(false);
+          } else if (selectedMemory) setSelectedMemory(null);
+          else if (selectedNote) setSelectedNote(null);
+          else onClose();
+        }}
+      />
+      {noteDeleteOpen && selectedNote && (
+        <DeleteNoteDialog
+          noteId={selectedNote.id}
+          onClose={(result) => {
+            setNoteDeleteOpen(false);
+            if (result.changed) {
+              setSelectedNote(null);
+              onRequestVaultFlush?.();
+              void reloadNoteRows();
+            }
+          }}
+        />
+      )}
       {deleteRequest && (
         <DeleteConversationDialog
           request={deleteRequest}
@@ -1573,6 +1989,7 @@ export default function HistoryPanel({
               // 詳細画面は閉じる（削除した会話・記憶を表示し続けない）。一覧の読み直しは、ChatScreen側のrefreshTokenで行う。
               setSelectedMemory(null);
               setSelectedConversation(null);
+              setSelectedNote(null);
               setRawConversationView(false);
               onConversationDeleted?.(result.conversationId);
             }
@@ -1632,6 +2049,30 @@ function ConversationCard({
       */}
       <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
         {displayTitle ?? (loading ? "読み込んでいます…" : "詳細を読み込めませんでした")}
+      </p>
+    </button>
+  );
+}
+
+/**
+ * メモのカード（入り口再編・単位5）。既存の日記・会話カードと同じ形で、
+ * 種類（書き留める）・記録時刻・本文の書き出しだけを出す。書き出しは
+ * 表示用の省略であり、保存原文は詳細でそのまま確認できる。
+ */
+function NoteCard({ row, onClick }: { row: NoteHistoryRow; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      data-testid="history-note-card"
+      onClick={onClick}
+      className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">書き留める</span>
+        <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">{jstTimeOf(row.createdAt) ?? ""}</span>
+      </div>
+      <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+        {row.excerpt || "（本文なし）"}
       </p>
     </button>
   );
