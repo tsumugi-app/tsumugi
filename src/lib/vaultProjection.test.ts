@@ -3366,3 +3366,179 @@ test("Issue69 Round6 ReconcileWriteBound: reconcileの書き込みが止まっ�
     restoreNavigator();
   }
 });
+
+// ===========================================================================
+// 入り口再編・単位4-1：書き戻し遮断・保留ゲート・マーカー投影
+// ===========================================================================
+
+const noteSrcMod = require(path.join(OUT, "lib/noteSource.js")) as typeof import("./noteSource");
+const U4_DAY = "2026-12-15";
+const u4NoteSource = (id: string, content: string, currentMemoryIds: string[] = [], updatedAt: string = T): Source =>
+  noteSrcMod.withNoteCaptureState(
+    { id, sourceType: "note", title: "メモ", content, sourceDetail: { format: "note/1", currentMemoryIds: "[]" }, createdAt: T, updatedAt } as Source,
+    { capturedHash: noteSrcMod.noteContentHash(content), currentMemoryIds },
+  );
+const u4NoteMemory = (id: string, sourceId: string): MemoryObject => ({
+  ...memory(id, U4_DAY), conversationId: undefined, sourceId,
+  metadata: { ...memMeta, sourceType: "note", sourceDetail: { sourceId } },
+} as unknown as MemoryObject);
+
+test("unit4-1 projection: suspended note Memory is held at dispatch, Vault untouched, repeat does not increment attempt", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const src = u4NoteSource("u4-p-note-1", "本文", ["u4-p-mem-1"]);
+  await dbMod.putSourceWithOutbox(src);
+  await dbMod.markNoteSourcesConfirmed(["u4-p-note-1"], undefined, T);
+  const entry = await dbMod.putMemoryObjectWithOutbox(u4NoteMemory("u4-p-mem-1", "u4-p-note-1"));
+  assert.equal(entry.status, "pending");
+  // 編集で利用停止（entryはpendingのまま残る状況をdispatchで止める）
+  await dbMod.putSourceWithOutbox({ ...src, content: "編集後", updatedAt: "2026-12-15T01:00:00.000Z" } as Source);
+  const writesBefore = vault.writeCount;
+  const result = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry("memory:u4-p-mem-1"))!);
+  assert.deepEqual(result, { status: "held", reason: "note-memory-suspended" });
+  assert.equal(vault.writeCount, writesBefore, "Vaultへ書かない");
+  const held = (await dbMod.getVaultOutboxEntry("memory:u4-p-mem-1"))!;
+  assert.equal(held.status, "held");
+  const again = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), held);
+  assert.deepEqual(again, { status: "held", reason: "note-memory-suspended" });
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-p-mem-1"))!.attempt.count, held.attempt.count, "繰り返しでattemptを増やさない");
+  assert.equal(vault.writeCount, writesBefore);
+});
+
+test("unit4-1 projection: unconfirmed note Memory held; Source projection confirms and requeues, then Memory projects", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const src = u4NoteSource("u4-p-note-2", "本文", ["u4-p-mem-2"]);
+  const srcEntry = await dbMod.putSourceWithOutbox(src);
+  const memEntry = await dbMod.putMemoryObjectWithOutbox(u4NoteMemory("u4-p-mem-2", "u4-p-note-2"));
+  assert.equal(memEntry.status, "held");
+  assert.equal(memEntry.heldReason, "note-source-unconfirmed");
+  const srcResult = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), srcEntry);
+  assert.equal(srcResult.status, "done");
+  assert.equal((await dbMod.getVaultOutboxEntry("memory:u4-p-mem-2"))!.status, "pending", "Source投影成功で自動再開");
+  const memResult = await projectionMod.reconcileMemoryOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry("memory:u4-p-mem-2"))!);
+  assert.equal(memResult.status, "done");
+  assert.ok(vault.get(memoryDayPath(U4_DAY))?.includes("u4-p-mem-2"));
+});
+
+test("unit4-1 projection: marker canonical under tombstone projects as successor; external edit still conflicts; deleted-overlay body held", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const body = u4NoteSource("u4-p-note-3", "消える本文");
+  const bodyEntry = await dbMod.putSourceWithOutbox(body);
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), bodyEntry)).status, "done");
+  const path3 = sourcePath(body);
+  assert.ok(vault.get(path3)?.includes("消える本文"));
+  // tombstone + マーカーcanonical：heldにせず通常successorとして投影
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:u4-p-note-3"] = { v: 1, kind: "source", id: "u4-p-note-3", deletedAt: "2026-12-15T02:00:00.000Z", vault: "unverified", cascade: true, sourceType: "note", deletedSourceUpdatedAt: body.updatedAt, deletedSourceHash: noteSrcMod.noteContentHash(body.content) };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  const marker = noteSrcMod.makeNoteDeletionMarker(body, "2026-12-15T02:00:00.000Z");
+  const markerEntry = await dbMod.putSourceWithOutbox(marker);
+  assert.equal(markerEntry.status, "pending");
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), markerEntry)).status, "done");
+  assert.ok(!vault.get(path3)?.includes("消える本文"), "本文はVaultから消える");
+  assert.ok(vault.get(path3)?.includes("削除済み"));
+  // 外部編集がある場合はマーカーでも上書きしない
+  const external = vault.get(path3)!.replace("削除済み", "外部編集");
+  vault.put(path3, external);
+  const marker2 = noteSrcMod.makeNoteDeletionMarker(body, "2026-12-15T03:00:00.000Z");
+  const marker2Entry = await dbMod.putSourceWithOutbox(marker2);
+  const conflictResult = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), marker2Entry);
+  assert.equal(conflictResult.status, "held");
+  assert.equal(vault.get(path3), external, "外部編集を上書きしない");
+  // 削除overlay下の本文canonicalは held（source-deleted-overlay）
+  await dbMod.clearNoteInvalidationState();
+  const overlayBody = u4NoteSource("u4-p-note-4", "本文");
+  const overlayEntry = await dbMod.putSourceWithOutbox(overlayBody);
+  await dbMod.recordNoteOverlay("u4-p-note-4", { kind: "deleted", deletedAt: T, vaultUpdatedAt: T }, T);
+  const writesBefore = vault.writeCount;
+  const overlayResult = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), overlayEntry);
+  assert.deepEqual(overlayResult, { status: "held", reason: "source-deleted-overlay" });
+  assert.equal(vault.writeCount, writesBefore);
+  await dbMod.clearNoteInvalidationState();
+});
+
+test("unit4-2 projection marker guard: registered Vault revision newer than the confirmed version is held, never overwritten; converges after the plan writes the marker", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  // Confirmed version (this device) projected normally first.
+  const body = u4NoteSource("u4-p-note-6", "確認した本文");
+  const bodyEntry = await dbMod.putSourceWithOutbox(body);
+  assert.equal((await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), bodyEntry)).status, "done");
+  const path6 = sourcePath(body);
+  // Another device saved a newer revision and registered it (Registry hash proof
+  // matches), still older than the deletion marker below: successor + Registry
+  // proof alone would overwrite it.
+  const newer = { ...body, content: "別端末で編集した本文", title: "別端末", updatedAt: "2026-12-15T01:00:00.000Z" } as Source;
+  const newerText = markdownMod.sourceToMarkdown(newer);
+  vault.put(path6, newerText);
+  const shard = JSON.parse(vault.get(shardPath(body.id))!);
+  shard.files[path6].contentHash = vaultMod.hashVaultText(newerText);
+  shard.files[path6].size = newerText.length;
+  vault.put(shardPath(body.id), JSON.stringify(shard));
+  // Local deletion confirmed against `body` only (guard on the tombstone).
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.TOMBSTONES_KEY]))[dbMod.TOMBSTONES_KEY] ?? null;
+  const map = cur ? JSON.parse(cur) : {};
+  map["source:u4-p-note-6"] = {
+    v: 1, kind: "source", id: "u4-p-note-6", deletedAt: "2026-12-15T02:00:00.000Z", vault: "unverified",
+    cascade: true, sourceType: "note",
+    deletedSourceUpdatedAt: body.updatedAt, deletedSourceHash: noteSrcMod.noteContentHash(body.content),
+  };
+  await dbMod.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbMod.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
+  const marker = noteSrcMod.makeNoteDeletionMarker(body, "2026-12-15T02:00:00.000Z");
+  const markerEntry = await dbMod.putSourceWithOutbox(marker);
+  const held = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), markerEntry);
+  assert.deepEqual(held, { status: "held", reason: "source-markdown-conflict" });
+  assert.equal(vault.get(path6), newerText, "unconfirmed Vault revision is not overwritten");
+  assert.equal((await dbMod.getVaultOutboxEntry(markerEntry.id))!.status, "held");
+  // Explicit re-confirmation runs the deletion plan, which writes the marker and
+  // its Registry hash; the held projection then converges as a no-op.
+  const markerText = markdownMod.sourceToMarkdown(marker);
+  vault.put(path6, markerText);
+  const shard2 = JSON.parse(vault.get(shardPath(body.id))!);
+  shard2.files[path6].contentHash = vaultMod.hashVaultText(markerText);
+  shard2.files[path6].size = markerText.length;
+  vault.put(shardPath(body.id), JSON.stringify(shard2));
+  const done = await projectionMod.reconcileSourceOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(markerEntry.id))!);
+  assert.equal(done.status, "done");
+  assert.equal(vault.get(path6), markerText);
+});
+
+test("unit4-1 bootstrap integrity: accepted-divergence entry with absent Vault copy is dispatch-held when suspended (no write-back)", async () => {
+  await dbMod.clearMemoryData();
+  await dbMod.putVaultIdentityRecord(identity());
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  // Source不在＝利用停止のメモ由来Memory。done entry + accepted marker、Vaultコピー不在。
+  const mem = u4NoteMemory("u4-p-mem-5", "u4-p-missing");
+  await dbMod.putMemoryObject(mem);
+  const doneEntry = {
+    id: "memory:u4-p-mem-5", recordType: "memory", recordId: "u4-p-mem-5", recordUpdatedAt: mem.updatedAt,
+    steps: { markdown: "done", registry: "done", history: "done", index: "done", ledger: "done" },
+    attempt: { count: 0, lastError: null, lastAttemptAt: null }, status: "done", heldReason: null,
+    createdAt: T, updatedAt: T,
+  } as never;
+  await dbMod.putVaultOutboxEntry(doneEntry);
+  const cur = (await dbMod.readMemoryRepairSettings([dbMod.ACCEPTED_DIVERGENCE_KEY]))[dbMod.ACCEPTED_DIVERGENCE_KEY] ?? null;
+  await dbMod.commitMaintenanceRestore({
+    memories: [], conversations: [], outbox: [], syncLedger: [],
+    settings: [{ key: dbMod.ACCEPTED_DIVERGENCE_KEY, expectCurrent: cur, target: JSON.stringify({ "memory:u4-p-mem-5": mem.updatedAt }) }],
+  });
+  const writesBefore = vault.writeCount;
+  await projectionMod.reconcileDoneVaultOutboxIntegrity(makeEnv(vault));
+  const after = (await dbMod.getVaultOutboxEntry("memory:u4-p-mem-5"))!;
+  assert.equal(after.status, "held", "accepted divergence経路でもdispatch遮断でheld");
+  assert.equal(after.heldReason, "note-memory-suspended");
+  assert.equal(vault.writeCount, writesBefore, "Vaultへ書き戻さない");
+  assert.equal(vault.get(memoryDayPath(U4_DAY)), undefined);
+});

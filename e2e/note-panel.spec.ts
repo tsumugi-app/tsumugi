@@ -4,6 +4,8 @@
 // note keeps the original (deletion is unit 4), and saving works with the AI API unreachable.
 // Unit 3: closing a created/edited note captures it into Memories (mocked /api/capture);
 // an unchanged open/close calls no API; failure shows 記憶に反映できていません with manual retry.
+// Unit 4-2: deleting from the list/editor (with derived-Memory count), and emptying an
+// existing note asks once (削除する／編集を続ける) before closing.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -44,6 +46,14 @@ async function openNotes(page: Page) {
   await page.getByRole("button", { name: "書き留める", exact: true }).click();
   await expect(page.getByTestId("note-panel")).toBeVisible();
   await expect(page.getByTestId("note-new")).toBeVisible();
+}
+
+/** confirm deletion, ticking the "other editors stopped" checkbox when the dialog shows it */
+async function confirmNoteDelete(page: Page) {
+  await expect(page.getByTestId("note-delete-confirm")).toBeVisible();
+  const checkbox = page.getByTestId("note-delete-dialog").locator('input[type="checkbox"]');
+  if (await checkbox.count()) await checkbox.check();
+  await page.getByTestId("note-delete-confirm").click();
 }
 
 /** note bodies currently in IndexedDB (the sources store), newest content match first */
@@ -101,7 +111,7 @@ test("note panel: create -> autosave -> list -> reopen keeps body -> edit saves;
   expect(apiRequests.filter((u) => u.includes("/api/capture"))).toHaveLength(captureCalls);
 });
 
-test("note panel: an empty new note creates no record, and emptying an existing note keeps the original", async ({ page }) => {
+test("note panel: an empty new note creates no record, and emptying an existing note asks once before closing", async ({ page }) => {
   await seed(page);
   await fakeApi(page);
   await openApp(page);
@@ -120,10 +130,61 @@ test("note panel: an empty new note creates no record, and emptying an existing 
   await page.getByTestId("note-back").click();
   await page.getByTestId("note-list-item").click();
   await page.getByTestId("note-editor").fill("");
-  await expect(page.getByTestId("note-save-status")).toContainText("元の記録はそのまま残ります");
+  await expect(page.getByTestId("note-save-status")).toContainText("削除するか確認します");
+  // closing asks once, with the derived-Memory count; 編集を続ける keeps the original
   await page.getByTestId("note-back").click();
-  await expect(page.getByTestId("note-list-item")).toContainText("消さないでほしいメモ（架空）");
+  const dialog = page.getByTestId("note-delete-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("本文を空にしました");
+  await expect(dialog).toContainText("ここから生まれた記憶");
+  await expect(dialog).toContainText("ほかの記録から生まれた記憶は削除されません");
+  await page.getByTestId("note-delete-cancel").click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("note-editor")).toBeVisible();
   await expect.poll(() => sourceContents(page)).toContain("消さないでほしいメモ（架空）");
+  // asking again and choosing 削除する deletes it; it leaves the list
+  await page.getByTestId("note-back").click();
+  await expect(dialog).toBeVisible();
+  await confirmNoteDelete(page);
+  await expect(dialog).toContainText("削除しました");
+  await page.getByTestId("note-delete-close").click();
+  await expect(page.getByText("まだメモはありません。")).toBeVisible();
+  await expect(page.getByTestId("note-list-item")).toHaveCount(0);
+  expect(await sourceContents(page)).not.toContain("消さないでほしいメモ（架空）");
+});
+
+test("note panel: delete from the list and from the editor removes the note from the list", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  await openNotes(page);
+
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("一覧から消すメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-back").click();
+  await expect(page.getByTestId("note-list-item")).toHaveCount(1);
+  await page.getByTestId("note-delete").click();
+  const dialog = page.getByTestId("note-delete-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("このメモを削除しますか？");
+  await expect(dialog).toContainText("ほかの記録から生まれた記憶は削除されません");
+  await confirmNoteDelete(page);
+  await expect(dialog).toContainText("削除しました");
+  await page.getByTestId("note-delete-close").click();
+  await expect(page.getByText("まだメモはありません。")).toBeVisible();
+  expect(await sourceContents(page)).not.toContain("一覧から消すメモ（架空）");
+
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("編集画面から消すメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-editor-delete").click();
+  await expect(dialog).toBeVisible();
+  await confirmNoteDelete(page);
+  await expect(dialog).toContainText("削除しました");
+  await page.getByTestId("note-delete-close").click();
+  await expect(page.getByText("まだメモはありません。")).toBeVisible();
+  expect(await sourceContents(page)).not.toContain("編集画面から消すメモ（架空）");
 });
 
 test("note panel: saving works while every AI API request is blocked", async ({ page }) => {
@@ -372,4 +433,137 @@ test("note panel: editing to a new body and closing during Capture queues the ne
   await page.getByTestId("note-list-item").click();
   await expect(page.getByTestId("note-editor")).toHaveValue("書き換えた本文（架空）");
   await expect(page.getByTestId("note-memory-status")).toContainText("記憶に反映済み");
+});
+
+/** every text file in the OPFS Vault, concatenated (for old-generation disappearance checks) */
+const vaultText = (page: Page) => page.evaluate(async () => {
+  const root = await navigator.storage.getDirectory();
+  const texts: string[] = [];
+  async function walk(dir: any, prefix: string): Promise<void> {
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind === "directory") await walk(handle, `${prefix}${name}/`);
+      else texts.push(`${prefix}${name}\n${await (await handle.getFile()).text()}`);
+    }
+  }
+  await walk(root, "");
+  return texts.join("\n");
+});
+
+test("note panel: editing and recapturing physically removes the old generation from the Vault (unit 4-3)", async ({ page }) => {
+  await seed(page);
+  const bodies: any[] = [];
+  await page.route("**/api/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/api/capture")) {
+      const body = JSON.parse(route.request().postData() ?? "{}");
+      bodies.push(body);
+      const isNew = JSON.stringify(body).includes("書き換えた本文");
+      await route.fulfill({
+        status: 200, contentType: "application/json",
+        body: JSON.stringify({ memories: [{ types: ["event"], confidence: 0.9, eventTimeSource: "none", content: isNew ? "新しい内容を書いた" : "古い内容を書いた", summary: isNew ? "新世代の要約" : "旧世代の要約", keywords: ["メモ"], evidenceUserMessageIndexes: [0] }] }),
+      });
+      return;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("最初の本文（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-back").click();
+  await expect.poll(async () => (await noteMemoryState(page)).memories.map((m) => m.summary)).toEqual(["旧世代の要約"]);
+  const oldId = (await noteMemoryState(page)).memories[0].id;
+  // the first generation reaches the Vault
+  await expect.poll(async () => (await vaultText(page)).includes(oldId), { timeout: 30_000 }).toBe(true);
+
+  // edit -> close -> recapture: the new generation lands and the old one is
+  // physically removed from the device and the Vault by the cleanup trigger
+  await page.getByTestId("note-list-item").click();
+  await page.getByTestId("note-editor").fill("書き換えた本文（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-back").click();
+  await expect.poll(async () => (await noteMemoryState(page)).memories.map((m) => m.summary), { timeout: 30_000 }).toEqual(["新世代の要約"]);
+  await expect.poll(async () => (await vaultText(page)).includes("新しい内容を書いた"), { timeout: 30_000 }).toBe(true);
+  await expect.poll(async () => (await vaultText(page)).includes(oldId), { timeout: 30_000 }).toBe(false);
+  expect(await vaultText(page)).not.toContain("古い内容を書いた");
+  expect(bodies).toHaveLength(2);
+});
+
+test("unit 4-5: editing the note while a reply is generating discards the reply, keeps the user turn, and offers retry", async ({ page }) => {
+  await seed(page);
+  let releaseChat!: () => void;
+  const chatGate = new Promise<void>((resolve) => { releaseChat = resolve; });
+  const chats: any[] = [];
+  await page.route("**/api/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/api/capture")) {
+      await route.fulfill({
+        status: 200, contentType: "application/json",
+        body: JSON.stringify({ memories: [{ types: ["event"], confidence: 0.9, eventTimeSource: "none", content: "登山の計画を立てたと書いた", summary: "登山の計画", keywords: ["登山"], evidenceUserMessageIndexes: [0] }] }),
+      });
+      return;
+    }
+    if (url.includes("/api/chat")) {
+      chats.push(JSON.parse(route.request().postData() ?? "{}"));
+      if (chats.length === 1) await chatGate;
+      await route.fulfill({
+        status: 200, contentType: "text/plain; charset=utf-8",
+        body: chats.length === 1 ? "無効化材料の応答です。" : "再試行の応答です。",
+      });
+      return;
+    }
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-new").click();
+  await page.getByTestId("note-editor").fill("登山の計画を立てた（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-back").click();
+  await expect.poll(async () => (await noteMemoryState(page)).memories.length).toBe(1);
+  await page.getByTestId("note-list-item").click();
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+
+  // start a conversation; the reply is held in flight
+  await page.getByRole("button", { name: "会話", exact: true }).click();
+  await page.locator("footer textarea").fill("登山の話をしよう（架空）");
+  await page.locator("footer").getByRole("button", { name: "送る" }).click();
+  await expect.poll(() => chats.length).toBe(1);
+
+  // the note is edited (another tab / autosave) while the reply generates:
+  // the note-derived Memory becomes suspended before the reply lands
+  await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    const note = all.find((s) => s.sourceType === "note");
+    await new Promise<void>((res, rej) => {
+      const tx = db.transaction("sources", "readwrite");
+      tx.objectStore("sources").put({ ...note, content: "登山はやめた（架空）", updatedAt: new Date().toISOString() });
+      tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error);
+    });
+    db.close();
+  });
+  releaseChat();
+
+  // the reply is discarded with a brief notice; the user turn stays; retry is offered
+  await expect(page.getByText("応答の材料にしたメモが途中で変わったため、この応答は保存しませんでした。")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("登山の話をしよう（架空）")).toBeVisible();
+  await expect(page.getByText("無効化材料の応答です。")).toHaveCount(0);
+  const retry = page.getByRole("button", { name: "もう一度試す" });
+  await expect(retry).toBeVisible();
+  const turnsAfterDiscard = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("conversations", "readonly").objectStore("conversations").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.flatMap((c) => c.turns.map((t: any) => `${t.role}:${t.content}`));
+  });
+  expect(turnsAfterDiscard).toContain("user:登山の話をしよう（架空）");
+  expect(turnsAfterDiscard.join("\n")).not.toContain("無効化材料の応答です。");
+
+  // retrying (manual, once) generates from current material and lands normally
+  await retry.click();
+  await expect(page.getByText("再試行の応答です。")).toBeVisible({ timeout: 30_000 });
+  expect(chats).toHaveLength(2);
 });

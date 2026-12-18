@@ -28,6 +28,7 @@ import {
 } from "@/lib/conversationEntryKind";
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { getConversation, getMemoryObject } from "@/lib/db";
+import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
 
 /** MemoryType（英語の列挙値）をUI表示用の日本語ラベルへ変換する。既存のtypes.tsの語彙のみを使う。 */
 const MEMORY_TYPE_LABEL: Record<MemoryType, string> = {
@@ -832,8 +833,13 @@ export default function HistoryPanel({
           // Conversation History（STEP 3）：card一覧を時系列順にする（idのULIDは
           // 生成時刻で辞書順ソート可能。既存のmemoryRowsNextのcreatedAtソートと同じ考え方）。
           .sort((a, b) => a.id.localeCompare(b.id));
+        // 表示漏れ最終確認（単位4-5）：利用停止中のメモ由来Memory（編集で置き換わった
+        // 旧世代・削除済みメモ由来等）は、Vault day-fileや履歴索引に残っていても
+        // 通常の記録として表示しない。マーカー自体はSourceであり履歴に出ない。
+        const suspendedNoteIds = await loadSuspendedNoteMemoryIds();
         const memoryRowsNext = perBucket
           .flatMap((r) => r.memories)
+          .filter((row) => !suspendedNoteIds.has(row.id))
           .filter((row) => logicalDateOfMemoryRow(row) === logicalDay)
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 

@@ -10,8 +10,8 @@ import {
   classifyConsistency, hasPendingSaves, heldReasonKind, runConsistencyCheck, saveProgressFingerprint, STALLED_SAVE_ATTEMPTS, ConsistencyCheckCancelledError,
   type ConsistencyPlanLike, type SaveProgress, type SaveProgressEntry,
 } from "./vaultConsistency";
-import { deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
-import { isAppOutdated } from "./recoveryBackgroundCheck";
+import { conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
+import { heldSaveNeedsRecheck, isAppOutdated } from "./recoveryBackgroundCheck";
 import { doneIntegrityIsDue } from "./vaultStartupState";
 
 type Rec = ConsistencyPlanLike["plan"]["records"][number];
@@ -426,6 +426,50 @@ test("保存が保留された記録は、走査で差分として見えなく�
   assert.deepEqual(r.repairTargets, [{ action: "resave", reason: "save-held", recordType: "memory", recordId: "m2" }]);
   const again = classifyConsistency(plan({ records: [rec("memory", "m2", "conflict")], held: [{ recordType: "memory", recordId: "m2", reason: "conflict" }] }), p, p);
   assert.equal(again.findings.filter((f) => f.recordId === "m2").length, 1, "counted once when the scan also saw it");
+});
+
+test("削除overlay下のメモ本文は選択待ちとして出す（競合セクションへ到達できる）。由来Memoryの利用停止・未確認保留は通常の待ちのまま出さない", () => {
+  const p = progress([
+    entry("source:n1", "held", { heldReason: "source-deleted-overlay" }),
+    entry("memory:m1", "held", { heldReason: "note-memory-suspended" }),
+    entry("memory:m2", "held", { heldReason: "note-source-unconfirmed" }),
+  ]);
+  // 走査側でも同じ記録が差分として見えていても、修復対象にはせず1件だけ数える
+  const r = classifyConsistency(plan({
+    records: [rec("source", "n1", "conflict"), rec("memory", "m1", "conflict")],
+    held: [{ recordType: "source", recordId: "n1", reason: "conflict" }, { recordType: "memory", recordId: "m1", reason: "conflict" }],
+    ops: [{ kind: "repair", members: [{ id: "n1", recordType: "source" }, { id: "m1", recordType: "memory" }] }],
+  }), p, p);
+  assert.equal(r.state, "attention");
+  assert.deepEqual(r.findings, [{ category: "needsChoice", reason: "note-deleted", recordType: "source", recordId: "n1" }]);
+  assert.deepEqual(r.repairTargets, [], "never an auto-repair target: writing the body back would undo the deletion");
+  assert.deepEqual(r.repairableIds, []);
+  assert.deepEqual(conflictRefsOf(r), [{ recordType: "source", recordId: "n1" }], "the conflict section gets the note as its target");
+  const view = deriveRecoveryUserView({ kind: "plan" }, r);
+  assert.equal(view.kind, "attention");
+  if (view.kind === "attention") {
+    assert.deepEqual(view.sections.map((s) => [s.category, s.lines]), [["needsChoice", ["資料 1件：別の端末で削除されたメモです"]]]);
+    assert.match(view.sections[0].action ?? "", /削除を受け入れるか、別のメモとして保存/);
+  }
+});
+
+test("世代交代overlay（由来Memoryの利用停止・未確認保留だけ）は選択待ちにしない", () => {
+  const p = progress([
+    entry("memory:m1", "held", { heldReason: "note-memory-suspended" }),
+    entry("memory:m2", "held", { heldReason: "note-source-unconfirmed" }),
+  ]);
+  const r = classifyConsistency(plan(), p, p);
+  assert.equal(r.state, "clean");
+  assert.deepEqual(r.findings, []);
+  assert.deepEqual(conflictRefsOf(r), []);
+});
+
+test("記録済みの「正常」を信じない保留：削除overlay下のメモ本文は含め、利用停止・未確認の由来Memoryは含めない", () => {
+  assert.equal(heldSaveNeedsRecheck({ heldReason: "source-deleted-overlay", recordType: "source" }), true);
+  assert.equal(heldSaveNeedsRecheck({ heldReason: "note-memory-suspended", recordType: "memory" }), false);
+  assert.equal(heldSaveNeedsRecheck({ heldReason: "note-source-unconfirmed", recordType: "memory" }), false);
+  assert.equal(heldSaveNeedsRecheck({ heldReason: "markdown-conflict", recordType: "conversation" }), true);
+  assert.equal(heldSaveNeedsRecheck({ heldReason: null, recordType: "memory" }), true);
 });
 
 test("isAppOutdated：配信中のビルドと違うときだけ。確かめられない・開発用のビルドでは言わない", () => {

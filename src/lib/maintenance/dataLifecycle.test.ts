@@ -1158,3 +1158,788 @@ test("Issue69 Round5 RemovalTailGate: a timed-out index-key removal registers a 
     await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
   }
 });
+
+test("unit4-1 labels: 会話/記憶/ふりかえり/メモ/素材 are shared by record and tombstone display", () => {
+  assert.equal(life.recordKindLabel("conversation"), "会話");
+  assert.equal(life.recordKindLabel("memory"), "記憶");
+  assert.equal(life.recordKindLabel("reflection"), "ふりかえり");
+  assert.equal(life.recordKindLabel("source", "note"), "メモ");
+  assert.equal(life.recordKindLabel("source", "document"), "素材");
+  assert.equal(life.recordKindLabel("source"), "素材");
+  assert.equal(life.tombstoneKindLabel(tomb("conversation", "a")), "会話");
+  assert.equal(life.tombstoneKindLabel({ ...tomb("memory", "a"), sourceType: "note" }), "記憶");
+  assert.equal(life.tombstoneKindLabel({ v: 1, kind: "source", id: "n", deletedAt: T, vault: "absent", sourceType: "note" } as never), "メモ");
+  assert.equal(life.tombstoneKindLabel({ v: 1, kind: "source", id: "d", deletedAt: T, vault: "absent" } as never), "素材");
+});
+
+test("unit4-1 purge/keep exclusion: Source cascade and its child Memory tombstones are never purgeable or keepable", async () => {
+  const parent = { v: 1, kind: "source", id: "u4-note", deletedAt: "2020-01-01T00:00:00.000Z", vault: "absent", cascade: true, sourceType: "note" } as never;
+  const child = { ...tomb("memory", "u4-child", { vault: "absent", deletedAt: "2020-01-01T00:00:00.000Z" }), sourceId: "u4-note", sourceType: "note" };
+  const all = [parent, child] as never[];
+  assert.equal(life.isSourceCascadeTombstone(parent, all), true);
+  assert.equal(life.isSourceCascadeTombstone(child, all), true);
+  assert.equal(life.isSourceCascadeTombstone(child, []), false, "親が無ければ通常のMemory tombstone");
+  assert.deepEqual(life.purgeDecision(parent, "2030-01-01T00:00:00.000Z", 90, all), { purgeable: false, reason: "source-cascade" });
+  assert.deepEqual(life.purgeDecision(child, "2030-01-01T00:00:00.000Z", 90, all), { purgeable: false, reason: "source-cascade" });
+  assert.equal(await life.keepVaultCopy(parent, "2030-01-01T00:00:00.000Z", all), false);
+  assert.equal(await life.keepVaultCopy(child, "2030-01-01T00:00:00.000Z", all), false);
+});
+
+// ---- Note deletion (entry redesign unit 4-2): marker replacement + cascade plan + auto resume ----
+const noteSrc = require(path.join(OUT, "lib/noteSource.js")) as typeof import("../noteSource");
+const vaultMod = require(path.join(OUT, "lib/vault.js")) as typeof import("../vault");
+const noteMem = (id: string, sourceId: string | undefined, over: any = {}): any => ({
+  ...memory(id), conversationId: undefined, sourceId,
+  metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } }, ...over,
+});
+async function noteWorld(tag: string) {
+  testSupport.installFakeLocks();
+  const vaultId = `${tag}-vault`;
+  const v = new testSupport.FakeVault(); const root = v.root(); root.isSameEntry = async () => true;
+  const epoch = await dbm.getActiveVaultEpoch();
+  await dbm.markVaultEpochCommitted(epoch); await dbm.markVaultWorldJournalMigrated();
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId, activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  await dbm.saveVaultHandle(root);
+  const noteId = `${tag}-note`;
+  const note: any = {
+    id: noteId, sourceType: "note", title: "秘密の見出し", content: "秘密の本文です",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("秘密の本文です"), currentMemoryIds: JSON.stringify([`${tag}-cur`]) },
+    createdAt: T, updatedAt: T,
+  };
+  await dbm.putSourceWithOutbox(note);
+  const cur = noteMem(`${tag}-cur`, noteId);
+  const vaultOnly = noteMem(`${tag}-vault-only`, noteId);
+  const copyOnly = noteMem(`${tag}-copy-only`, undefined, {
+    sourceId: undefined, metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId: noteId } },
+  });
+  const other = { ...memory(`${tag}-other`), conversationId: `${tag}-conv` };
+  await dbm.putMemoryObject(cur); await dbm.putMemoryObject(other);
+  const sourcePath = `Sources/${vaultMod.fileNameFor(noteId, T)}`;
+  const dayPath = "Memories/2026-08-20.md";
+  const sourceText = md.sourceToMarkdown(note);
+  const dayText = md.serializeMemoryDayFile([cur, vaultOnly, copyOnly, other]);
+  v.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId }));
+  v.put(".tsumugi/index.json", JSON.stringify({ [noteId]: sourcePath, [`${tag}-cur`]: dayPath, [`${tag}-vault-only`]: dayPath, [`${tag}-other`]: dayPath }));
+  v.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, registryGeneration: "g", dirtyOwnerInstanceId: null }));
+  v.put(sourcePath, sourceText);
+  v.put(dayPath, dayText);
+  const shards = new Map<string, any>();
+  const shardFor = (key: string) => {
+    const bucket = vaultMod.vaultRegistryBucketOf(key);
+    const path = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+    if (!shards.has(path)) shards.set(path, { schemaVersion: 1, bucket, records: {}, files: {} });
+    return shards.get(path);
+  };
+  const srcShard = shardFor(noteId);
+  srcShard.records[noteId] = sourcePath;
+  srcShard.files[sourcePath] = { recordType: "source", contentHash: vaultMod.hashVaultText(sourceText), size: sourceText.length, mtime: 1, memberIds: [noteId], status: "ok" };
+  const dayKey = vaultMod.dayFileRegistryKey("2026-08-20");
+  const dayShard = shardFor(dayKey);
+  dayShard.records[dayKey] = dayPath;
+  dayShard.files[dayPath] = {
+    recordType: "memory-day", contentHash: vaultMod.hashVaultText(dayText), size: dayText.length, mtime: 1,
+    memberIds: [`${tag}-cur`, `${tag}-vault-only`, `${tag}-copy-only`, `${tag}-other`], status: "ok",
+  };
+  for (const [path, shard] of shards) v.put(path, JSON.stringify(shard));
+  v.put(".tsumugi/history/2026-08.json", JSON.stringify({
+    version: 2, month: "2026-08",
+    days: { "2026-08-20": { conversations: [], normalMemories: [{ id: `${tag}-cur` }, { id: `${tag}-other` }], reflections: [] } },
+  }));
+  v.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, months: { "2026-08": { conversations: 0, memories: 2 } }, totalConversations: 0, totalMemories: 2 }));
+  return { v, root, access: { kind: "ready" as const, root }, vaultId, note, noteId, sourcePath, dayPath, tag };
+}
+const noteTombstoneOf = async (noteId: string) => (await dbm.getTombstone("source", noteId))!;
+
+test("unit4-2 plan: Source file becomes the marker, derived Memories (Vault-only / copy-only) are removed, Source index/Registry rows are retained with the marker hash", async () => {
+  const w = await noteWorld("np1");
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  assert.equal(review.blocker, null);
+  assert.equal(review.memoryCount, 3, "local + Vault-only + copy-only");
+  assert.ok(review.plan);
+  const before = w.v.snapshot();
+  assert.deepEqual(w.v.snapshot(), before, "prepare is read-only");
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.deepEqual(out, { status: "done", vault: "deleted" });
+  const final = w.v.snapshot();
+  const markerText = final[w.sourcePath];
+  assert.ok(markerText, "Source file is not removed");
+  assert.ok(!markerText.includes("秘密の本文") && !markerText.includes("秘密の見出し"), "no body or original title in the marker file");
+  const marker = md.parseSourceMarkdown(markerText);
+  assert.equal(noteSrc.isNoteDeletionMarker(marker), true);
+  const day = final[w.dayPath];
+  for (const id of ["np1-cur", "np1-vault-only", "np1-copy-only"]) assert.ok(!hasId(day, id), `${id} removed from the day file`);
+  assert.ok(hasId(day, "np1-other"), "other record's Memory kept");
+  const index = JSON.parse(final[".tsumugi/index.json"]);
+  assert.equal(index[w.noteId], w.sourcePath, "Source index row retained");
+  assert.equal(index["np1-cur"], undefined, "Memory index rows removed");
+  const bucket = vaultMod.vaultRegistryBucketOf(w.noteId);
+  const shard = JSON.parse(final[`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`]);
+  assert.equal(shard.records[w.noteId], w.sourcePath, "Source Registry row retained");
+  assert.equal(shard.files[w.sourcePath].contentHash, vaultMod.hashVaultText(markerText), "Registry hash is the marker hash");
+  assert.deepEqual(shard.files[w.sourcePath].memberIds, [w.noteId]);
+  const history = JSON.parse(final[".tsumugi/history/2026-08.json"]);
+  assert.deepEqual(history.days["2026-08-20"].normalMemories.map((r: any) => r.id), ["np1-other"], "history Memory rows removed only");
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "complete");
+  assert.equal((await dbm.getTombstone("memory", "np1-vault-only"))?.physicalDeletion, "complete", "Vault-only child tombstone completed");
+  assert.equal((await dbm.getTombstone("memory", "np1-copy-only"))?.sourceId, w.noteId);
+  assert.ok(await dbm.getMemoryObject("np1-other"));
+});
+
+test("unit4-2 plan: a Vault copy newer than the confirmed version stops the plan (source-changed); explicit continue may include it", async () => {
+  const w = await noteWorld("np2");
+  const newer = { ...w.note, content: "別端末で編集した本文", title: "別端末", updatedAt: "2026-12-16T04:00:00.000Z" };
+  w.v.put(w.sourcePath, md.sourceToMarkdown(newer));
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  assert.equal(review.plan, null, "dry run does not confirm a changed Vault copy");
+  assert.equal(review.memoryCount, null, "no inaccurate count");
+  assert.ok(review.vaultBlocker && /新しい内容/.test(review.vaultBlocker));
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.equal(out.status, "incomplete", "local deletion proceeds, Vault untouched");
+  assert.ok(w.v.snapshot()[w.sourcePath].includes("別端末で編集した本文"), "Vault copy not overwritten");
+  // automatic resume stops as well
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.stopped >= 1);
+  assert.ok(w.v.snapshot()[w.sourcePath].includes("別端末で編集した本文"));
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === w.noteId), "left to the incomplete-deletion UI");
+  // explicit continue re-confirms with the current state and completes
+  const cont = await flow.continueDelete(await noteTombstoneOf(w.noteId), w.access);
+  assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+});
+
+test("unit4-2 marker guard: a registered Vault revision newer than the confirmed version but older than the deletion is not overwritten by background flush; explicit continue still completes", async () => {
+  const w = await noteWorld("np7");
+  // Another device saved (and registered) a newer revision before the deletion:
+  // local confirmed version is T, Vault copy is 02:00, deletion is 03:00, so the
+  // local marker (03:00) looks like a legitimate successor of the Vault copy.
+  const newer = { ...w.note, content: "別端末で編集した本文", title: "別端末", updatedAt: "2026-12-16T02:00:00.000Z" };
+  const newerText = md.sourceToMarkdown(newer);
+  w.v.put(w.sourcePath, newerText);
+  const bucket = vaultMod.vaultRegistryBucketOf(w.noteId);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(w.v.snapshot()[shardPath]);
+  shard.files[w.sourcePath].contentHash = vaultMod.hashVaultText(newerText);
+  shard.files[w.sourcePath].size = newerText.length;
+  w.v.put(shardPath, JSON.stringify(shard));
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  assert.equal(review.plan, null, "dry run refuses the changed Vault copy (source-changed)");
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.equal(out.status, "incomplete", "local marker created, Vault part left to review");
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText, "Vault copy untouched by execute");
+  // Closing the dialog requests a background flush: the marker must not overwrite
+  // the unseen revision as a legitimate successor.
+  const flush = await vaultMod.flushPendingToVault(w.root);
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText, "background flush does not overwrite the unconfirmed revision");
+  assert.ok(flush.heldByReason.conflict >= 1, `marker write held as conflict: ${JSON.stringify(flush.heldByReason)}`);
+  // The direct legacy writer refuses the same way.
+  const marker = (await dbm.getSource(w.noteId))!;
+  assert.equal(noteSrc.isNoteDeletionMarker(marker), true);
+  await assert.rejects(
+    () => vaultMod.writeSourceMarkdown(w.root, marker),
+    (e: unknown) => e instanceof vaultMod.VaultRecordNeedsResyncError,
+  );
+  assert.equal(w.v.snapshot()[w.sourcePath], newerText);
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === w.noteId), "left to the incomplete-deletion UI");
+  // Explicit re-confirmation includes the changed copy and completes.
+  const cont = await flow.continueDelete(await noteTombstoneOf(w.noteId), w.access);
+  assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+  // After re-confirmation the background flush converges (marker over marker).
+  await vaultMod.flushPendingToVault(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+});
+
+test("unit4-2 marker guard: the confirmed Vault version itself is replaced by the marker on background flush (normal deletion still converges)", async () => {
+  const w = await noteWorld("np8");
+  const review = await flow.prepareNoteDelete(w.noteId, { kind: "none" }, "2026-12-16T03:00:00.000Z");
+  assert.deepEqual(await flow.executeNoteDelete(review, { kind: "none" }), { status: "done", vault: "not-connected" });
+  assert.ok(w.v.snapshot()[w.sourcePath].includes("秘密の本文"), "Vault copy is the confirmed version");
+  await vaultMod.flushPendingToVault(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true, "marker replaces the confirmed version");
+});
+
+test("unit4-2: local-only deletion converges by automatic resume after connecting (marker + derived Memories)", async () => {
+  const w = await noteWorld("np3");
+  const review = await flow.prepareNoteDelete(w.noteId, { kind: "none" }, "2026-12-16T03:00:00.000Z");
+  assert.equal(review.memoryCount, null, "count unknown without a Vault plan");
+  assert.deepEqual(await flow.executeNoteDelete(review, { kind: "none" }), { status: "done", vault: "not-connected" });
+  assert.ok(w.v.snapshot()[w.sourcePath].includes("秘密の本文"), "Vault not touched yet");
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.resumed >= 1);
+  const final = w.v.snapshot();
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(final[w.sourcePath])), true);
+  assert.ok(!hasId(final[w.dayPath], "np3-vault-only"), "unknown-generation Vault copy discovered and removed");
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "complete");
+});
+
+test("unit4-2: a note deleted while unpaired binds to the Vault connected later and converges", async () => {
+  const w = await noteWorld("np4");
+  const epoch = await dbm.getActiveVaultEpoch();
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  const review = await flow.prepareNoteDelete(w.noteId, { kind: "none" }, "2026-12-16T03:00:00.000Z");
+  assert.deepEqual(await flow.executeNoteDelete(review, { kind: "none" }), { status: "done", vault: "not-connected" });
+  assert.equal((await noteTombstoneOf(w.noteId)).vaultId, null, "created while unpaired");
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: w.vaultId, activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.resumed >= 1);
+  assert.equal((await noteTombstoneOf(w.noteId)).vaultId, w.vaultId, "bound to the connected Vault");
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "complete");
+});
+
+test("unit4-2: partial landing resumes from the journal; an unknown reappearance after the journal stops automatic resume", async () => {
+  const w = await noteWorld("np5");
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  w.v.writeShouldFail.add(".tsumugi/index.json");
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.equal(out.status, "incomplete");
+  w.v.writeShouldFail.clear();
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "pending", "journaled plan remains");
+  // an unknown derived Memory appears in the Vault after the plan was confirmed
+  const dayNow = w.v.snapshot()[w.dayPath];
+  w.v.put(w.dayPath, dayNow + "\n<!-- tsumugi:entry -->\n\n" + md.memoryObjectToMarkdown(noteMem("np5-late", w.noteId)));
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.stopped >= 1, "automatic resume does not exceed the confirmed plan");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "np5-late"), "the unknown copy is not silently deleted by auto resume");
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === w.noteId));
+  // explicit continue rebuilds with the current state and completes
+  const cont = await flow.continueDelete(await noteTombstoneOf(w.noteId), w.access);
+  assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
+  assert.ok(!hasId(w.v.snapshot()[w.dayPath], "np5-late"));
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+});
+
+test("unit4-2: version change after confirmation refuses and deletes nothing", async () => {
+  const w = await noteWorld("np6");
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  await dbm.putSourceWithOutbox({ ...w.note, content: "別タブで追記", updatedAt: "2026-12-16T05:00:00.000Z" });
+  const out = await flow.executeNoteDelete(review, w.access);
+  assert.equal(out.status, "refused");
+  assert.equal((await dbm.getSource(w.noteId))?.content, "別タブで追記", "the newer edit is kept");
+  assert.ok(await dbm.getMemoryObject("np6-cur"));
+  assert.equal(await dbm.getTombstone("source", w.noteId), undefined);
+});
+
+// ---- Note old-generation cleanup (entry redesign unit 4-3): worklist gate + generation plan + auto resume ----
+const cleanup = require(path.join(OUT, "lib/noteCleanup.js")) as typeof import("../noteCleanup");
+
+async function cleanupWorld(tag: string, generations: string[][] = [[`${tag}-old1`, `${tag}-old2`]]) {
+  testSupport.installFakeLocks();
+  const vaultId = `${tag}-vault`;
+  const v = new testSupport.FakeVault(); const root = v.root(); root.isSameEntry = async () => true;
+  const epoch = await dbm.getActiveVaultEpoch();
+  await dbm.markVaultEpochCommitted(epoch); await dbm.markVaultWorldJournalMigrated();
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId, activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  await dbm.saveVaultHandle(root);
+  await dbm.clearNoteInvalidationState();
+  const noteId = `${tag}-note`;
+  const content = "現在の本文";
+  const note: any = {
+    id: noteId, sourceType: "note", title: "現在の本文", content,
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash(content), currentMemoryIds: JSON.stringify([`${tag}-cur`]) },
+    createdAt: T, updatedAt: T,
+  };
+  await dbm.putSourceWithOutbox(note);
+  const cur = noteMem(`${tag}-cur`, noteId);
+  const olds = generations.flat().map((id) => noteMem(id, noteId));
+  const unknown = noteMem(`${tag}-unknown`, noteId);
+  const other = { ...memory(`${tag}-other`), conversationId: `${tag}-conv` };
+  await dbm.putMemoryObjectWithOutbox(cur);
+  for (const m of [...olds, unknown, other]) await dbm.putMemoryObject(m);
+  const markDone = async (id: string) => {
+    const e = await dbm.getVaultOutboxEntry(id);
+    if (e) await dbm.putVaultOutboxEntry({ ...e, status: "done", heldReason: null } as never);
+  };
+  await markDone(`source:${noteId}`);
+  await markDone(`memory:${tag}-cur`);
+  await dbm.markNoteSourcesConfirmed([noteId]);
+  const sourcePath = `Sources/${vaultMod.fileNameFor(noteId, T)}`;
+  const dayPath = "Memories/2026-08-20.md";
+  const sourceText = md.sourceToMarkdown(note);
+  const dayMembers = [cur, ...olds, unknown, other];
+  const dayText = md.serializeMemoryDayFile(dayMembers);
+  v.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId }));
+  v.put(".tsumugi/index.json", JSON.stringify(Object.fromEntries([
+    [noteId, sourcePath], ...dayMembers.map((m: any) => [m.id, dayPath]),
+  ])));
+  v.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, registryGeneration: "g", dirtyOwnerInstanceId: null }));
+  v.put(sourcePath, sourceText);
+  v.put(dayPath, dayText);
+  const shards = new Map<string, any>();
+  const shardFor = (key: string) => {
+    const bucket = vaultMod.vaultRegistryBucketOf(key);
+    const path = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+    if (!shards.has(path)) shards.set(path, { schemaVersion: 1, bucket, records: {}, files: {} });
+    return shards.get(path);
+  };
+  const srcShard = shardFor(noteId);
+  srcShard.records[noteId] = sourcePath;
+  srcShard.files[sourcePath] = { recordType: "source", contentHash: vaultMod.hashVaultText(sourceText), size: sourceText.length, mtime: 1, memberIds: [noteId], status: "ok" };
+  const dayKey = vaultMod.dayFileRegistryKey("2026-08-20");
+  const dayShard = shardFor(dayKey);
+  dayShard.records[dayKey] = dayPath;
+  dayShard.files[dayPath] = {
+    recordType: "memory-day", contentHash: vaultMod.hashVaultText(dayText), size: dayText.length, mtime: 1,
+    memberIds: dayMembers.map((m: any) => m.id), status: "ok",
+  };
+  for (const [path, shard] of shards) v.put(path, JSON.stringify(shard));
+  v.put(".tsumugi/history/2026-08.json", JSON.stringify({
+    version: 2, month: "2026-08",
+    days: { "2026-08-20": { conversations: [], normalMemories: dayMembers.map((m: any) => ({ id: m.id })), reflections: [] } },
+  }));
+  v.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, months: { "2026-08": { conversations: 0, memories: dayMembers.length } }, totalConversations: 0, totalMemories: dayMembers.length }));
+  const entries = generations.map((ids) => ({
+    sourceId: noteId, capturedHash: noteSrc.noteContentHash(content), supersededIds: ids, landedAt: T,
+  }));
+  const setWorklist = async (value: string) => {
+    const curRaw = (await dbm.readMemoryRepairSettings([dbm.NOTE_CLEANUP_WORKLIST_KEY]))[dbm.NOTE_CLEANUP_WORKLIST_KEY] ?? null;
+    await dbm.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: dbm.NOTE_CLEANUP_WORKLIST_KEY, expectCurrent: curRaw, target: value }] });
+  };
+  await setWorklist(JSON.stringify(entries));
+  cleanup.resetNoteCleanupSessionForTests();
+  return { v, root, access: { kind: "ready" as const, root }, vaultId, note, noteId, sourcePath, dayPath, tag, entries, setWorklist, markDone };
+}
+
+test("unit4-3 cleanup: one generation is one plan; old ids vanish from day-file, Registry, index and history; unknown generation stays", async () => {
+  const w = await cleanupWorld("nc1");
+  const result = await cleanup.runNoteCleanup(w.access);
+  assert.deepEqual(result, { cleaned: 1, localOnly: 0, held: 0, stopped: 0, deferred: 0, dropped: 0 });
+  const final = w.v.snapshot();
+  for (const id of ["nc1-old1", "nc1-old2"]) {
+    assert.ok(!hasId(final[w.dayPath], id), `${id} removed from the day file`);
+    assert.equal(JSON.parse(final[".tsumugi/index.json"])[id], undefined, `${id} removed from index`);
+    assert.equal(await dbm.getMemoryObject(id), undefined, `${id} removed locally`);
+    const tomb = await dbm.getTombstone("memory", id);
+    assert.equal(tomb?.noteCleanup, true);
+    assert.equal(tomb?.physicalDeletion, "complete");
+  }
+  for (const id of ["nc1-cur", "nc1-unknown", "nc1-other"]) {
+    assert.ok(hasId(final[w.dayPath], id), `${id} kept in the Vault (unknown generation is not a cleanup target)`);
+    assert.ok(await dbm.getMemoryObject(id), `${id} kept locally`);
+  }
+  const dayKey = vaultMod.dayFileRegistryKey("2026-08-20");
+  const dayShardPath = `.tsumugi/registry/${vaultMod.vaultRegistryBucketOf(dayKey).toString(16).padStart(2, "0")}.json`;
+  const dayRow = JSON.parse(final[dayShardPath]).files[w.dayPath];
+  assert.deepEqual(dayRow.memberIds.sort(), ["nc1-cur", "nc1-other", "nc1-unknown"]);
+  const history = JSON.parse(final[".tsumugi/history/2026-08.json"]);
+  assert.deepEqual(history.days["2026-08-20"].normalMemories.map((r: any) => r.id).sort(), ["nc1-cur", "nc1-other", "nc1-unknown"]);
+  assert.equal(final[w.sourcePath], md.sourceToMarkdown(w.note), "the note Source file itself is untouched");
+  assert.deepEqual(await dbm.loadNoteCleanupWorklist(), [], "worklist entry removed after completion");
+});
+
+test("unit4-3 gate: registry proof, new-generation projection, projection-held and uncaptured source each hold the old generation", async () => {
+  // (b) Registry row not ok
+  const w1 = await cleanupWorld("nc2");
+  const bucket = vaultMod.vaultRegistryBucketOf(w1.noteId);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(w1.v.snapshot()[shardPath]);
+  shard.files[w1.sourcePath].status = "needs-resync";
+  w1.v.put(shardPath, JSON.stringify(shard));
+  assert.equal((await cleanup.checkNoteCleanupGate(w1.entries[0] as never, w1.access)).ok, false);
+  let result = await cleanup.runNoteCleanup(w1.access);
+  assert.equal(result.held, 1); assert.equal(result.cleaned, 0);
+  assert.ok(await dbm.getMemoryObject("nc2-old1"), "held: old generation retained");
+  assert.ok(hasId(w1.v.snapshot()[w1.dayPath], "nc2-old1"));
+
+  // (c) new generation not yet projected (outbox pending)
+  const w2 = await cleanupWorld("nc3");
+  const curEntry = await dbm.getVaultOutboxEntry("memory:nc3-cur");
+  await dbm.putVaultOutboxEntry({ ...curEntry!, status: "pending", heldReason: null } as never);
+  result = await cleanup.runNoteCleanup(w2.access);
+  assert.equal(result.held, 1); assert.equal(result.cleaned, 0);
+  assert.ok(await dbm.getMemoryObject("nc3-old1"));
+
+  // projection held (conflict): Source outbox held
+  const w3 = await cleanupWorld("nc4");
+  const srcEntry = await dbm.getVaultOutboxEntry(`source:${w3.noteId}`);
+  await dbm.putVaultOutboxEntry({ ...srcEntry!, status: "held", heldReason: "conflict" } as never);
+  result = await cleanup.runNoteCleanup(w3.access);
+  assert.equal(result.held, 1); assert.equal(result.cleaned, 0);
+  assert.ok(await dbm.getMemoryObject("nc4-old1"), "held during projection conflict");
+
+  // (a) current body not captured (edited after Capture)
+  const w4 = await cleanupWorld("nc5");
+  await dbm.putSourceWithOutbox({ ...w4.note, content: "編集直後の本文", updatedAt: "2026-12-16T01:00:00.000Z" });
+  result = await cleanup.runNoteCleanup(w4.access);
+  assert.equal(result.held, 1); assert.equal(result.cleaned, 0);
+  assert.ok(await dbm.getMemoryObject("nc5-old1"));
+});
+
+test("unit4-3 gate: overlay current set protects its ids; deleted overlay holds everything", async () => {
+  const w = await cleanupWorld("nc6");
+  await dbm.recordNoteOverlay(w.noteId, {
+    kind: "superseded", vaultUpdatedAt: "2026-12-16T01:00:00.000Z",
+    currentMemoryIds: ["nc6-old1"], capturedHash: noteSrc.noteContentHash("現在の本文"),
+  });
+  const result = await cleanup.runNoteCleanup(w.access);
+  assert.equal(result.cleaned, 1);
+  assert.ok(await dbm.getMemoryObject("nc6-old1"), "id in the overlay current set is not deleted");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "nc6-old1"));
+  assert.equal(await dbm.getMemoryObject("nc6-old2"), undefined, "the rest of the generation is cleaned");
+
+  const w2 = await cleanupWorld("nc7");
+  await dbm.recordNoteOverlay(w2.noteId, {
+    kind: "deleted", deletedAt: "2026-12-16T01:00:00.000Z", vaultUpdatedAt: "2026-12-16T01:00:00.000Z",
+  });
+  const held = await cleanup.runNoteCleanup(w2.access);
+  assert.equal(held.held, 1); assert.equal(held.cleaned, 0);
+  assert.ok(await dbm.getMemoryObject("nc7-old1"));
+});
+
+test("unit4-3 reread: Vault Source changed after local deletion stops the plan; incomplete UI owns it", async () => {
+  const w = await cleanupWorld("nc8");
+  // Local deletion first (as a previous trigger would), then another device
+  // advances the Vault Source to a newer captured generation.
+  const local = await dbm.deleteSupersededNoteMemories(w.entries[0] as never, "2026-12-16T01:00:00.000Z");
+  assert.equal(local.status, "deleted");
+  const newer = {
+    ...w.note, content: "別端末の新しい本文", title: "別端末の新しい本文", updatedAt: "2026-12-16T02:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("別端末の新しい本文"), currentMemoryIds: JSON.stringify(["nc8-cur2"]) },
+  };
+  const newerText = md.sourceToMarkdown(newer);
+  w.v.put(w.sourcePath, newerText);
+  const bucket = vaultMod.vaultRegistryBucketOf(w.noteId);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(w.v.snapshot()[shardPath]);
+  shard.files[w.sourcePath].contentHash = vaultMod.hashVaultText(newerText);
+  w.v.put(shardPath, JSON.stringify(shard));
+  const result = await cleanup.runNoteCleanup(w.access);
+  assert.equal(result.cleaned, 0, "plan not executed against a changed Vault Source");
+  assert.ok(result.held + result.stopped >= 1);
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "nc8-old1"), "Vault copy remains for re-judgement");
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === "nc8-old1"), "left to the incomplete-deletion UI");
+});
+
+test("unit4-3 session limit: at most a few generations per session, the rest wait for the next trigger", async () => {
+  const w = await cleanupWorld("nc9", [["nc9-g1"], ["nc9-g2"], ["nc9-g3"], ["nc9-g4"]]);
+  const first = await cleanup.runNoteCleanup(w.access);
+  assert.equal(first.cleaned, cleanup.NOTE_CLEANUP_SESSION_LIMIT);
+  assert.equal(first.deferred, 1);
+  assert.equal((await dbm.loadNoteCleanupWorklist())?.length, 1);
+  cleanup.resetNoteCleanupSessionForTests();
+  const second = await cleanup.runNoteCleanup(w.access);
+  assert.equal(second.cleaned, 1);
+  assert.deepEqual(await dbm.loadNoteCleanupWorklist(), []);
+  for (const id of ["nc9-g1", "nc9-g2", "nc9-g3", "nc9-g4"]) {
+    assert.ok(!hasId(w.v.snapshot()[w.dayPath], id), id);
+  }
+});
+
+test("unit4-3 auto resume: a journaled plan stops when the Vault changed beyond the confirmed range", async () => {
+  const w = await cleanupWorld("nc10");
+  w.v.writeShouldFail.add(".tsumugi/index.json");
+  const first = await cleanup.runNoteCleanup(w.access);
+  assert.equal(first.stopped, 1);
+  w.v.writeShouldFail.clear();
+  assert.equal((await dbm.getTombstone("memory", "nc10-old1"))?.physicalDeletion, "pending", "journaled plan remains");
+  // An unknown copy appears after the plan was confirmed: auto resume must stop.
+  const dayNow = w.v.snapshot()[w.dayPath];
+  w.v.put(w.dayPath, dayNow + "\n<!-- tsumugi:entry -->\n\n" + md.memoryObjectToMarkdown(noteMem("nc10-late", w.noteId)));
+  for (const e of await dbm.getPendingVaultOutboxEntries()) {
+    await dbm.putVaultOutboxEntry({ ...e, status: "done", heldReason: null } as never);
+  }
+  cleanup.resetNoteCleanupSessionForTests();
+  const resumed = await cleanup.autoResumeNoteCleanupDeletions(w.access);
+  assert.equal(resumed.cleaned, 0);
+  assert.ok(resumed.stopped + resumed.held >= 1, "automatic resume does not exceed the confirmed plan");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "nc10-late"), "unknown copy not silently deleted");
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === "nc10-old1"));
+  // Explicit continue re-reviews and completes.
+  const cont = await flow.continueDelete((await dbm.getTombstone("memory", "nc10-old1"))!, w.access);
+  assert.deepEqual(await flow.finishContinuedDelete(w.access, cont), { status: "done", vault: "deleted" });
+  assert.equal((await dbm.getTombstone("memory", "nc10-old1"))?.physicalDeletion, "complete");
+});
+
+test("unit4-3 no Vault: local deletion only with tombstone kept, converges after connecting", async () => {
+  const w = await cleanupWorld("nc11");
+  const epoch = await dbm.getActiveVaultEpoch();
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: null, activeVaultEpoch: null, registryGeneration: null, pairedAt: null } as never);
+  const local = await cleanup.runNoteCleanup({ kind: "none" });
+  assert.ok(local.localOnly >= 1, "this note's generation is cleaned locally (earlier worlds may add jobs)");
+  assert.equal(await dbm.getMemoryObject("nc11-old1"), undefined, "deleted locally");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "nc11-old1"), "Vault untouched while disconnected");
+  assert.deepEqual(await dbm.loadNoteCleanupWorklist(), [], "worklist entry consumed; tombstone owns convergence");
+  const owner = await dbm.getTombstone("memory", "nc11-old1");
+  assert.equal(owner?.noteCleanup, true);
+  assert.equal(owner?.vaultId, null, "created while unpaired");
+  assert.ok((await flow.listIncompleteDeletions()).some((t) => t.id === "nc11-old1") === false, "not incomplete before pairing");
+  // Connect later: automatic resume binds and removes the Vault copies.
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: w.vaultId, activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  for (const e of await dbm.getPendingVaultOutboxEntries()) {
+    await dbm.putVaultOutboxEntry({ ...e, status: "done", heldReason: null } as never);
+  }
+  await dbm.markNoteSourcesConfirmed([w.noteId]);
+  cleanup.resetNoteCleanupSessionForTests();
+  const resumed = await cleanup.autoResumeNoteCleanupDeletions(w.access);
+  assert.ok(resumed.cleaned >= 1);
+  assert.ok(!hasId(w.v.snapshot()[w.dayPath], "nc11-old1"), "Vault copy removed after connecting");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "nc11-unknown"), "unknown generation still kept");
+  assert.equal((await dbm.getTombstone("memory", "nc11-old1"))?.physicalDeletion, "complete");
+});
+
+// ---- Cross-device propagation (entry redesign unit 4-4) ----
+const fakeIdb = require(path.join(OUT, "lib/fakeIdb.js")) as typeof import("../fakeIdb");
+const noteMemoryMod = require(path.join(OUT, "lib/noteMemory.js")) as typeof import("../noteMemory");
+const vaultRestoreMod = require(path.join(OUT, "lib/vaultRestore.js")) as typeof import("../vaultRestore");
+const usableNoteIds = async () => {
+  const snap = await dbm.readNoteInvalidationSnapshot();
+  return noteMemoryMod.usableNoteMemoryIds(await dbm.getAllSources(), snap.overlay);
+};
+const overlayEntryOf = async (id: string) => (await dbm.readNoteInvalidationSnapshot()).overlay?.entries[id];
+const confirmedIds = async () => (await dbm.readNoteInvalidationSnapshot()).confirmed?.sourceIds ?? [];
+const classify = async (root: any) =>
+  vaultMod.classifyVaultLightCheckCandidates(root, await vaultMod.performVaultLightCheckDiscovery(root));
+const putVaultSource = (w: any, source: any) => {
+  const text = md.sourceToMarkdown(source);
+  w.v.put(w.sourcePath, text);
+  const bucket = vaultMod.vaultRegistryBucketOf(w.noteId);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(w.v.snapshot()[shardPath]);
+  shard.files[w.sourcePath].contentHash = vaultMod.hashVaultText(text);
+  shard.files[w.sourcePath].size = text.length;
+  w.v.put(shardPath, JSON.stringify(shard));
+  return text;
+};
+const markerOf = (w: any, deletedAt = "2026-12-16T03:00:00.000Z") => noteSrc.makeNoteDeletionMarker(w.note, deletedAt);
+
+test("unit4-4 two devices: deletion on A propagates to synced B by classify (marker auto-apply, derived removed, other kept); A state intact", async () => {
+  const w = await noteWorld("u44a");
+  await dbm.clearNoteInvalidationState();
+  await dbm.setVaultSyncState(`source:${w.noteId}`, w.note.updatedAt);
+  const deviceB = fakeIdb.__captureFakeIdbDeviceState("tsumugi");
+  // Device A: same starting state, deletes the note through the delete flow.
+  const review = await flow.prepareNoteDelete(w.noteId, w.access, "2026-12-16T03:00:00.000Z");
+  assert.deepEqual(await flow.executeNoteDelete(review, w.access), { status: "done", vault: "deleted" });
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+  const deviceA = fakeIdb.__captureFakeIdbDeviceState("tsumugi");
+  // Device B: still holds the synced body; classify auto-applies the marker.
+  fakeIdb.__applyFakeIdbDeviceState("tsumugi", deviceB);
+  assert.equal((await dbm.getSource(w.noteId))?.content, "秘密の本文です");
+  await classify(w.root);
+  const local = await dbm.getSource(w.noteId);
+  assert.equal(noteSrc.isNoteDeletionMarker(local), true, "marker auto-applied without confirmation");
+  assert.equal(local?.title, "削除済み");
+  assert.equal(await dbm.getMemoryObject("u44a-cur"), undefined, "derived Memory deleted locally");
+  assert.ok(await dbm.getMemoryObject("u44a-other"), "other record's Memory kept");
+  assert.equal((await noteTombstoneOf(w.noteId)).cascade, true);
+  assert.ok((await dbm.getTombstone("memory", "u44a-cur"))?.sourceId === w.noteId);
+  assert.ok((await confirmedIds()).includes(w.noteId), "marker application confirms the Source state");
+  assert.equal(await overlayEntryOf(w.noteId), undefined, "no overlay left after full application");
+  // Device A state is untouched by B's propagation (two IDB systems).
+  fakeIdb.__applyFakeIdbDeviceState("tsumugi", deviceA);
+  assert.equal(noteSrc.isNoteDeletionMarker(await dbm.getSource(w.noteId)), true);
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "complete");
+});
+
+test("unit4-4 marker auto-apply: Vault-side derived leftovers are removed by deletion-plan resume on the applying device", async () => {
+  const w = await noteWorld("u44b");
+  await dbm.clearNoteInvalidationState();
+  await dbm.setVaultSyncState(`source:${w.noteId}`, w.note.updatedAt);
+  // Applying device left the Vault day file with derived Memories behind.
+  putVaultSource(w, markerOf(w));
+  await classify(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(await dbm.getSource(w.noteId)), true);
+  assert.equal(await dbm.getMemoryObject("u44b-cur"), undefined);
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.resumed >= 1, "incomplete deletion resumed");
+  const day = w.v.snapshot()[w.dayPath];
+  for (const id of ["u44b-cur", "u44b-vault-only", "u44b-copy-only"]) assert.ok(!hasId(day, id), `${id} removed from Vault`);
+  assert.ok(hasId(day, "u44b-other"));
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(w.v.snapshot()[w.sourcePath])), true);
+  assert.equal((await noteTombstoneOf(w.noteId)).physicalDeletion, "complete");
+});
+
+test("unit4-4 marker with unsynced edit: deleted overlay only, body kept, use/write-back/Capture stopped, local edit still possible", async () => {
+  const w = await noteWorld("u44c");
+  await dbm.clearNoteInvalidationState();
+  await dbm.setVaultSyncState(`source:${w.noteId}`, "2026-08-19T00:00:00.000Z"); // ledger older than local version
+  putVaultSource(w, markerOf(w));
+  await classify(w.root);
+  assert.equal((await dbm.getSource(w.noteId))?.content, "秘密の本文です", "body not auto-deleted");
+  assert.ok(await dbm.getMemoryObject("u44c-cur"), "derived Memory retained");
+  assert.equal((await overlayEntryOf(w.noteId))?.kind, "deleted");
+  assert.equal((await usableNoteIds()).has("u44c-cur"), false, "use suspended");
+  const srcEntry = await dbm.getVaultOutboxEntry(`source:${w.noteId}`);
+  assert.equal(srcEntry?.status, "held");
+  assert.equal(srcEntry?.heldReason, "source-deleted-overlay", "write-back blocked as a normal wait");
+  assert.ok((await confirmedIds()).includes(w.noteId), "overlay recording confirms the Source state");
+  // Local editing remains possible and does not release the overlay.
+  const stored = (await dbm.getSource(w.noteId))!;
+  const edited = { ...stored, content: "未同期の追記", title: "未同期の追記", updatedAt: "2026-12-16T04:00:00.000Z" };
+  await dbm.putSourceWithOutboxIfCurrent(edited as never, stored as never);
+  assert.equal((await dbm.getSource(w.noteId))?.content, "未同期の追記");
+  assert.equal((await overlayEntryOf(w.noteId))?.kind, "deleted", "re-edit never releases the deleted overlay");
+  assert.equal((await dbm.getVaultOutboxEntry(`source:${w.noteId}`))?.status, "held");
+});
+
+test("unit4-4 marker with unknown unsynced determination: safe side, no auto-apply", async () => {
+  const w = await noteWorld("u44d");
+  await dbm.clearNoteInvalidationState();
+  // noteWorld leaves no sync ledger: determination is unknown.
+  putVaultSource(w, markerOf(w));
+  const result = await dbm.propagateNoteVaultSource(markerOf(w) as never);
+  assert.equal(result.status, "deleted-overlay");
+  assert.equal((await dbm.getSource(w.noteId))?.content, "秘密の本文です");
+  assert.ok(await dbm.getMemoryObject("u44d-cur"));
+});
+
+test("unit4-4 generation overlay: old generation stops before body reflection, new does not leak; apply reflects, releases and sweeps", async () => {
+  const w = await noteWorld("u44e");
+  await dbm.clearNoteInvalidationState();
+  await dbm.setVaultSyncState(`source:${w.noteId}`, w.note.updatedAt);
+  const srcEntry0 = await dbm.getVaultOutboxEntry(`source:${w.noteId}`);
+  if (srcEntry0) await dbm.putVaultOutboxEntry({ ...srcEntry0, status: "done", heldReason: null } as never);
+  const gen2Content = "別端末で書き換えた本文";
+  const gen2 = {
+    ...w.note, content: gen2Content, title: gen2Content, updatedAt: "2026-12-16T03:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash(gen2Content), currentMemoryIds: JSON.stringify(["u44e-gen2"]) },
+  };
+  putVaultSource(w, gen2);
+  const light = await classify(w.root);
+  assert.equal((await dbm.getSource(w.noteId))?.content, "秘密の本文です", "body not yet reflected");
+  assert.equal((await overlayEntryOf(w.noteId))?.kind, "superseded");
+  const usable = await usableNoteIds();
+  assert.equal(usable.has("u44e-cur"), false, "old generation suspended by subtraction only");
+  assert.equal(usable.has("u44e-gen2"), false, "new generation not enabled before body reflection");
+  assert.ok(await dbm.getMemoryObject("u44e-cur"), "suspension is reversible: nothing deleted yet");
+  const outcome = await vaultMod.applyVaultLightCheckCandidates(w.root, light.records, light.localSnapshots);
+  assert.equal(outcome.timedOut, false);
+  assert.equal((await dbm.getSource(w.noteId))?.content, gen2Content, "body reflected by apply");
+  assert.equal(await overlayEntryOf(w.noteId), undefined, "overlay released on Source-state determination");
+  assert.equal(await dbm.getMemoryObject("u44e-cur"), undefined, "out-of-current-set local Memory swept");
+  const swept = await dbm.getTombstone("memory", "u44e-cur");
+  assert.equal(swept?.noteCleanup, true);
+  assert.equal(swept?.vault, "kept", "unknown/losing Vault copy is not deleted in v1");
+  assert.ok(hasId(w.v.snapshot()[w.dayPath], "u44e-cur"), "Vault copy remains, suspended");
+  assert.ok(await dbm.getMemoryObject("u44e-other"));
+});
+
+test("unit4-4 parallel Capture losing generation: suspended, never deleted, Vault copy kept", async () => {
+  const w = await noteWorld("u44f");
+  await dbm.clearNoteInvalidationState();
+  // Local generation B (unsynced), Vault generation A captured later wins.
+  const localB = {
+    ...w.note, content: "端末Bの本文", title: "端末Bの本文", updatedAt: "2026-12-16T02:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("端末Bの本文"), currentMemoryIds: JSON.stringify(["u44f-cur"]) },
+  };
+  await dbm.putSourceWithOutbox(localB as never);
+  const vaultA = {
+    ...w.note, content: "端末Aの本文", title: "端末Aの本文", updatedAt: "2026-12-16T03:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("端末Aの本文"), currentMemoryIds: JSON.stringify(["u44f-a"]) },
+  };
+  const result = await dbm.propagateNoteVaultSource(vaultA as never);
+  assert.equal(result.status, "superseded-overlay");
+  assert.equal((await dbm.getSource(w.noteId))?.content, "端末Bの本文", "losing body retained");
+  assert.ok(await dbm.getMemoryObject("u44f-cur"), "losing generation retained, not deleted");
+  assert.equal((await usableNoteIds()).has("u44f-cur"), false, "but suspended");
+  assert.equal(await dbm.getTombstone("memory", "u44f-cur"), undefined);
+});
+
+test("unit4-4 overlay derivation guards: uncaptured/unknown Vault state makes no overlay; stale classification does not overwrite", async () => {
+  const w = await noteWorld("u44g");
+  await dbm.clearNoteInvalidationState();
+  const uncaptured = { ...w.note, content: "未捕捉の本文", updatedAt: "2026-12-16T03:00:00.000Z", sourceDetail: { format: "note/1" } };
+  assert.equal((await dbm.propagateNoteVaultSource(uncaptured as never)).status, "no-overlay");
+  const unknown = { ...w.note, content: "状態不明の本文", updatedAt: "2026-12-16T03:00:00.000Z", sourceDetail: { format: "note/1", capturedHash: 42, currentMemoryIds: "not-json" } };
+  assert.equal((await dbm.propagateNoteVaultSource(unknown as never)).status, "no-overlay");
+  assert.equal(await overlayEntryOf(w.noteId), undefined);
+  const newer = {
+    ...w.note, content: "新しい世代", title: "新しい世代", updatedAt: "2026-12-16T05:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("新しい世代"), currentMemoryIds: JSON.stringify(["u44g-new"]) },
+  };
+  assert.equal((await dbm.propagateNoteVaultSource(newer as never)).status, "superseded-overlay");
+  const stale = {
+    ...w.note, content: "古い世代", title: "古い世代", updatedAt: "2026-12-16T04:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash("古い世代"), currentMemoryIds: JSON.stringify(["u44g-old"]) },
+  };
+  await dbm.propagateNoteVaultSource(stale as never);
+  const entry = await overlayEntryOf(w.noteId);
+  assert.equal(entry?.kind, "superseded");
+  assert.deepEqual(entry?.kind === "superseded" ? entry.currentMemoryIds : null, ["u44g-new"], "stale classification kept the newer overlay");
+});
+
+test("unit4-4 restore sweep: marker and new generation restore as Sources; marker-derived / out-of-set Memories swept with tombstones", async () => {
+  const w = await noteWorld("u44h");
+  await dbm.clearNoteInvalidationState();
+  const emptyDevice = (() => {
+    const state = fakeIdb.__captureFakeIdbDeviceState("tsumugi");
+    for (const store of ["sources", "memoryObjects", "vaultOutbox", "vaultSyncState"]) state.get(store)?.clear();
+    return state;
+  })();
+  // Vault holds the marker plus derived/other Memories.
+  putVaultSource(w, markerOf(w));
+  fakeIdb.__applyFakeIdbDeviceState("tsumugi", emptyDevice);
+  const { result } = await vaultRestoreMod.restoreMissingRecordsFromVault(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(await dbm.getSource(w.noteId)), true, "marker restored as a normal Source");
+  assert.equal(await dbm.getMemoryObject("u44h-cur"), undefined, "marker-derived Memory swept");
+  assert.equal(await dbm.getMemoryObject("u44h-vault-only"), undefined);
+  assert.ok(await dbm.getMemoryObject("u44h-other"), "other Memory restored and kept");
+  assert.ok(result.sweptNoteMemories >= 2);
+  assert.ok(await dbm.getTombstone("memory", "u44h-cur"), "sweep leaves tombstones");
+  assert.equal((await noteTombstoneOf(w.noteId)).cascade, true);
+
+  const w2 = await noteWorld("u44i");
+  await dbm.clearNoteInvalidationState();
+  const gen2Content = "移行先で見る新しい本文";
+  const gen2 = {
+    ...w2.note, content: gen2Content, title: gen2Content, updatedAt: "2026-12-16T03:00:00.000Z",
+    sourceDetail: { format: "note/1", capturedHash: noteSrc.noteContentHash(gen2Content), currentMemoryIds: JSON.stringify(["u44i-gen2"]) },
+  };
+  putVaultSource(w2, gen2);
+  const dayNow = w2.v.snapshot()[w2.dayPath];
+  w2.v.put(w2.dayPath, dayNow + "\n<!-- tsumugi:entry -->\n\n" + md.memoryObjectToMarkdown(noteMem("u44i-gen2", w2.noteId)));
+  const empty2 = (() => {
+    const state = fakeIdb.__captureFakeIdbDeviceState("tsumugi");
+    for (const store of ["sources", "memoryObjects", "vaultOutbox", "vaultSyncState"]) state.get(store)?.clear();
+    return state;
+  })();
+  fakeIdb.__applyFakeIdbDeviceState("tsumugi", empty2);
+  const restored = await vaultRestoreMod.restoreMissingRecordsFromVault(w2.root);
+  assert.equal((await dbm.getSource(w2.noteId))?.content, gen2Content, "new generation restored as a normal Source");
+  assert.ok(await dbm.getMemoryObject("u44i-gen2"), "current-set Memory kept");
+  assert.equal(await dbm.getMemoryObject("u44i-cur"), undefined, "out-of-current-set Memory swept");
+  assert.ok(restored.result.sweptNoteMemories >= 1);
+  assert.equal((await usableNoteIds()).has("u44i-gen2"), true);
+});
+
+test("unit4-4 re-projection prevention: a device that imported the marker cannot re-project the old body or derived Memories", async () => {
+  const w = await noteWorld("u44j");
+  await dbm.clearNoteInvalidationState();
+  await dbm.setVaultSyncState(`source:${w.noteId}`, w.note.updatedAt);
+  putVaultSource(w, markerOf(w));
+  await classify(w.root);
+  assert.equal(noteSrc.isNoteDeletionMarker(await dbm.getSource(w.noteId)), true);
+  await assert.rejects(() => dbm.putSourceWithOutbox({ ...w.note, updatedAt: "2026-12-16T06:00:00.000Z" } as never), "old body write refused");
+  await assert.rejects(() => dbm.putMemoryObjectWithOutbox(noteMem("u44j-cur", w.noteId)), "derived Memory write refused");
+  const auto = await flow.autoResumeNoteDeletions(w.access);
+  assert.ok(auto.resumed >= 0);
+  const final = w.v.snapshot();
+  assert.equal(noteSrc.isNoteDeletionMarker(md.parseSourceMarkdown(final[w.sourcePath])), true, "Vault Source stays the marker");
+  assert.ok(!final[w.sourcePath].includes("秘密の本文"));
+});
+
+test("unit4-4 same-Vault reconnect keeps overlay; another Vault never receives it", async () => {
+  const w = await noteWorld("u44k");
+  await dbm.clearNoteInvalidationState();
+  await dbm.recordNoteOverlay(w.noteId, { kind: "deleted", deletedAt: "2026-12-16T03:00:00.000Z", vaultUpdatedAt: "2026-12-16T03:00:00.000Z" });
+  assert.equal((await usableNoteIds()).has("u44k-cur"), false);
+  const epoch = await dbm.getActiveVaultEpoch();
+  // Switch identity to another Vault: overlay must not apply there.
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: "someone-else-vault", activeVaultEpoch: epoch, registryGeneration: null, pairedAt: T } as never);
+  const snapOther = await dbm.readNoteInvalidationSnapshot();
+  const { applicableOverlayEntry } = require(path.join(OUT, "lib/noteInvalidation.js")) as typeof import("../noteInvalidation");
+  assert.equal(applicableOverlayEntry(snapOther.overlay, snapOther.vaultId, w.noteId), undefined, "no misapplication to another Vault");
+  // Reconnect the same Vault (epoch may have advanced): overlay retained.
+  await dbm.putVaultIdentityRecord({ id: "current", vaultId: w.vaultId, activeVaultEpoch: epoch + 1, registryGeneration: null, pairedAt: T } as never);
+  const snapBack = await dbm.readNoteInvalidationSnapshot();
+  assert.equal(applicableOverlayEntry(snapBack.overlay, snapBack.vaultId, w.noteId)?.kind, "deleted", "same-Vault reconnect retains overlay");
+  assert.equal((await usableNoteIds()).has("u44k-cur"), false);
+});
+
+test("unit4-4 marker presence check: marker / body / absent are distinguished for 「保存先を確認」", async () => {
+  const w = await noteWorld("u44l");
+  assert.equal(await life.checkNoteDeletionMarkerInVault(w.root, w.noteId), "body");
+  putVaultSource(w, markerOf(w));
+  assert.equal(await life.checkNoteDeletionMarkerInVault(w.root, w.noteId), "marker");
+  assert.equal(await life.checkNoteDeletionMarkerInVault(w.root, "u44l-absent-note"), "absent");
+});

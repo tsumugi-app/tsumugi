@@ -41,14 +41,24 @@ import {
   putMemoryObjectAndMarkSynced,
   saveSourceAndMarkSynced,
   setVaultSyncState,
+  sourceWriteBlockReason,
+  getNoteDeletionGuard,
+  invalidateNoteSourcesConfirmed,
+  markNoteSourcesConfirmed,
+  propagateNoteVaultSource,
+  releaseNoteOverlay,
+  readNoteInvalidationSnapshot,
+  sweepNoteDerivedMemoriesAfterReflection,
 } from "./db";
+import { loadNoteWriteBackGate, noteWriteBackBlockNow } from "./noteMemoryPool";
+import { applicableOverlayEntry, NOTE_MEMORY_SUSPENDED_REASON, NOTE_SOURCE_UNCONFIRMED_REASON, SOURCE_DELETED_OVERLAY_REASON, type NoteWriteBackBlockReason } from "./noteInvalidation";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import { migrateRecordDraftBodyHash, recordDraftBodyMatches, sanitizeRecordDraft } from "./recordDraft";
 import { carryWebSearchActivityOnMerge } from "./webSearchActivity";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import { logTimingEvent } from "./debugTimingLog";
 import { nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { isSourceLegitimateSuccessor } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, isSourceLegitimateSuccessor, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
 import type { Conversation, MemoryObject, MemorySource, MemoryType, Source } from "./types";
 import {
   asString,
@@ -2538,6 +2548,16 @@ async function writeSourceMarkdownImpl(
     } catch {
       parsed = null;
     }
+    // Deletion-marker guard (unit 4-2): the marker is newer than any revision saved
+    // before the deletion, so successor + Registry proof alone would let this
+    // background write overwrite a Vault revision the user never confirmed deleting
+    // (the deletion plan refused it as source-changed and left it to the
+    // incomplete-deletion review). Refuse as a conflict until that explicit
+    // re-confirmation runs the plan; the Vault copy stays untouched.
+    if (parsed !== null && isNoteDeletionMarker(source)
+      && noteDeletionMarkerOverwriteIsUnconfirmed(parsed, await getNoteDeletionGuard(source.id))) {
+      throw new VaultRecordNeedsResyncError("source", registryKey, "conflict", "conflict");
+    }
     const safeSuccessor =
       registeredVersion &&
       parsed !== null &&
@@ -2579,8 +2599,16 @@ export async function writeSourceMarkdown(
 ): Promise<void> {
   await enqueueVaultWrite(
     async () => {
-      // Deletion can finish while this snapshot waits in the save queue.
-      if (await isTombstoned("source", source.id)) throw new Error("deleted-record-write-refused");
+      // Deletion can finish while this snapshot waits in the save queue. The
+      // strict deletion marker is the one exception (it IS the Vault form of
+      // the tombstone); a non-marker snapshot over a marker canonical, or
+      // under a deleted overlay, is refused. Corrupt tombstone store refuses all.
+      const canonical = await getSource(source.id);
+      const block = await sourceWriteBlockReason(source);
+      if (block) throw new Error("deleted-record-write-refused");
+      if (isNoteDeletionMarker(source) && !(canonical && isNoteDeletionMarker(canonical) && canonical.createdAt === source.createdAt)) {
+        throw new Error("deleted-record-write-refused");
+      }
       await writeSourceMarkdownImpl(root, source, dirHandleCache, options);
     },
     priority,
@@ -2588,6 +2616,25 @@ export async function writeSourceMarkdown(
     vaultSyncKeyFor("source", source.id)
   );
   await markVaultSynced("source", source.id, source.updatedAt);
+  if (isNoteSource(source)) {
+    // Registry proof obtained in this session: the Source state is confirmed
+    // (§6.3 (iii)); a superseded overlay can release on the same evidence as
+    // projection. A deleted overlay never releases here.
+    const gate = await readNoteInvalidationSnapshot();
+    const overlayEntry = applicableOverlayEntry(gate.overlay, gate.vaultId, source.id);
+    if (overlayEntry?.kind === "superseded" && !isNoteDeletionMarker(source)) {
+      const state = readNoteCaptureState(source);
+      if (state?.capturedHash && state.capturedHash === noteContentHash(source.content)) {
+        const sameSet = state.currentMemoryIds.length === overlayEntry.currentMemoryIds.length
+          && state.currentMemoryIds.every((id) => overlayEntry.currentMemoryIds.includes(id));
+        if (sameSet) await releaseNoteOverlay(source.id, { kind: "body-reflected", localCurrentMemoryIds: state.currentMemoryIds });
+        else {
+          await releaseNoteOverlay(source.id, { kind: "reedit-capture-projected", localCapturedHash: state.capturedHash, localCurrentMemoryIds: state.currentMemoryIds, projectionProof: true });
+        }
+      }
+    }
+    await markNoteSourcesConfirmed([source.id]);
+  }
 }
 
 /**
@@ -2880,6 +2927,9 @@ export async function writeMemoryObjectMarkdown(
     async () => {
       // Includes cascade deletion of the owning conversation; checked inside save lock.
       if (await isMemoryBlockedByTombstone(memoryObject)) throw new Error("deleted-record-write-refused");
+      // Suspended / Source-unconfirmed note-derived Memory: held, never written back.
+      const noteBlock = await noteWriteBackBlockNow(memoryObject);
+      if (noteBlock) throw new VaultNoteWriteBackHeldError(noteBlock);
       if (await hasDeletedMemoryReferences(memoryObject.links.flatMap((l) => [l.sourceId, l.targetId]))) throw new Error("deleted-reference-write-refused");
       await writeMemoryObjectMarkdownImpl(root, memoryObject, dirHandleCache, options);
     },
@@ -2954,7 +3004,7 @@ export interface FlushResult {
 }
 
 function emptyHeldByReason(): Record<VaultHoldReason, number> {
-  return { "baseline-not-established": 0, "needs-resync": 0, missing: 0, conflict: 0 };
+  return { "baseline-not-established": 0, "needs-resync": 0, missing: 0, conflict: 0, [NOTE_MEMORY_SUSPENDED_REASON]: 0, [NOTE_SOURCE_UNCONFIRMED_REASON]: 0, [SOURCE_DELETED_OVERLAY_REASON]: 0 };
 }
 
 /**
@@ -3009,6 +3059,9 @@ export async function flushPendingToVault(
   const dirHandleCache: VaultDirHandleCache = new Map();
   // 全件を1回の読み取りで判定する。台帳と一致しなかった記録だけ、1件ずつ読み直す
   const ledger = await readVaultSyncLedger().catch(() => new Map<string, string>());
+  // Note write-back gate (§2.5/§6.3), read once: suspended / unconfirmed
+  // note-derived Memories are counted held, never failed, and not written.
+  const noteGate = await loadNoteWriteBackGate();
   const alreadySynced = (kind: VaultSyncKind, id: string, updatedAt: string) => ledger.get(vaultSyncKeyFor(kind, id)) === updatedAt || isAlreadySyncedToVault(kind, id, updatedAt);
   for (const conversation of conversations) {
     if (signal?.aborted) {
@@ -3041,11 +3094,22 @@ export async function flushPendingToVault(
     }
     if (await alreadySynced("memory", memoryObject.id, memoryObject.updatedAt)) continue;
     pendingCount += 1;
+    const noteBlock = noteGate.block(memoryObject);
+    if (noteBlock) {
+      heldCount += 1;
+      heldByReason[noteBlock] += 1;
+      logTimingEvent("Vault flush:held", { holdReason: noteBlock, recordType: "memory" });
+      continue;
+    }
     try {
       await writeMemoryObjectMarkdown(root, memoryObject, priority, dirHandleCache);
       writtenCount += 1;
     } catch (error) {
-      if (error instanceof VaultRecordNeedsResyncError) {
+      if (error instanceof VaultNoteWriteBackHeldError) {
+        heldCount += 1;
+        heldByReason[error.holdReason] += 1;
+        logTimingEvent("Vault flush:held", { holdReason: error.holdReason, recordType: "memory" });
+      } else if (error instanceof VaultRecordNeedsResyncError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
         console.log("[Vault] flush: memory write held pending vault resync (expected):", error.message);
@@ -3063,6 +3127,15 @@ export async function flushPendingToVault(
     }
     if (await alreadySynced("source", source.id, source.updatedAt)) continue;
     pendingCount += 1;
+    const sourceBlock = await sourceWriteBlockReason(source);
+    if (sourceBlock) {
+      // Deleted-overlay / tombstoned body: held, never failed, never written.
+      // The marker itself is not blocked and writes normally.
+      heldCount += 1;
+      heldByReason[sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "conflict"] += 1;
+      logTimingEvent("Vault flush:held", { holdReason: sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "conflict", recordType: "source" });
+      continue;
+    }
     try {
       await writeSourceMarkdown(root, source, priority, dirHandleCache);
       writtenCount += 1;
@@ -4212,7 +4285,27 @@ export function checkVaultRegistryIndexPersistPreconditions(
  * 原因を明示的に区別する。既存のwrite可否判定・書き込み保留の条件（いつthrowするか）
  * は一切変更しない——この型・fieldは診断用の追加情報のみ。
  */
-export type VaultHoldReason = "baseline-not-established" | "needs-resync" | "missing" | "conflict";
+export type VaultHoldReason = "baseline-not-established" | "needs-resync" | "missing" | "conflict" | typeof NOTE_MEMORY_SUSPENDED_REASON | typeof NOTE_SOURCE_UNCONFIRMED_REASON | typeof SOURCE_DELETED_OVERLAY_REASON;
+
+/**
+ * Holds the user must act on. Note invalidation holds (suspended /
+ * unconfirmed / deleted-overlay) resolve by themselves once the Source
+ * state is determined, so they never count as a status problem (§2.5).
+ * `heldCount` itself still includes them for switch safety.
+ */
+export function visibleHoldCount(heldByReason: Record<VaultHoldReason, number>): number {
+  return heldByReason["baseline-not-established"] + heldByReason["needs-resync"] + heldByReason.missing + heldByReason.conflict;
+}
+
+/** A note-derived Memory whose write-back is held (suspended / Source state unconfirmed). Normal waiting, not a failure. */
+export class VaultNoteWriteBackHeldError extends Error {
+  readonly holdReason: NoteWriteBackBlockReason;
+  constructor(holdReason: NoteWriteBackBlockReason) {
+    super(`[Tsumugi] vault write held: note-derived memory is ${holdReason}; refusing to write back until the note state is determined`);
+    this.name = "VaultNoteWriteBackHeldError";
+    this.holdReason = holdReason;
+  }
+}
 
 /** Registry entryが実在する場合（status!=="ok"でthrowする分岐）専用。"ok"はこの
  *  分岐に到達しない想定だが、型上の安全側fallbackとして"needs-resync"を返す。 */
@@ -6386,6 +6479,12 @@ export async function performVaultLightCheckDiscovery(
   const missingPathCandidates = level1.candidates.filter((c) => c.reason === "path-missing");
   const readFailedCandidates = level1.candidates.filter((c) => c.reason === "read-failed");
 
+  // 単位4-1 §6.3：確認済みだったメモSourceに他端末更新の候補が見つかったら、
+  // 分類・反映を待たず確認済みを取り消す（メモ由来Memoryの書き戻しを保留へ戻す）。
+  const changedSourceIds = [...metadataChangedCandidates, ...missingPathCandidates, ...readFailedCandidates]
+    .filter((c) => c.recordType === "source").map((c) => c.registryKey);
+  if (changedSourceIds.length > 0) await invalidateNoteSourcesConfirmed(changedSourceIds);
+
   return {
     metadataChangedCandidates,
     missingPathCandidates,
@@ -6408,6 +6507,73 @@ export function countVaultLightCheckCandidates(discovery: VaultLightCheckDiscove
     discovery.missingPathCandidates.length +
     discovery.unknownPathCandidates.length
   );
+}
+
+/**
+ * Registryがokで、ローカル本文から生成したMarkdownのhashがRegistry記載と
+ * 一致するメモSourceだけを「Vault側状態確認済み」にする共通処理。
+ * 削除マーカーは確認対象にしない（削除済みSourceの確認完了として扱わない）。
+ * 分類経路と候補ゼロ経路で同じ判定を使うため、ここへ集約する。
+ */
+async function confirmRegistryMatchedNoteSources(
+  root: FileSystemDirectoryHandle,
+  gateAtStart: Awaited<ReturnType<typeof readNoteInvalidationSnapshot>>,
+  excludedSourceIds: ReadonlySet<string>
+): Promise<string[]> {
+  const gateNow = await readNoteInvalidationSnapshot();
+  if (gateNow.vaultId !== gateAtStart.vaultId || gateNow.epoch !== gateAtStart.epoch) return [];
+  const alreadyConfirmed = new Set(
+    gateNow.confirmed?.vaultId === gateNow.vaultId && gateNow.confirmed?.epoch === gateNow.epoch
+      ? gateNow.confirmed.sourceIds
+      : []
+  );
+  const notes = (await getAllSources()).filter(
+    (note) => isNoteSource(note) && !isNoteDeletionMarker(note)
+  );
+  const confirm: string[] = [];
+  for (const note of notes) {
+    if (alreadyConfirmed.has(note.id) || excludedSourceIds.has(note.id)) continue;
+    const lookup = await lookupVaultRegistryRecord(root, note.id);
+    if (lookup.entry?.status !== "ok") continue;
+    if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\r\n/g, "\n"))) continue;
+    confirm.push(note.id);
+  }
+  if (confirm.length === 0) return [];
+  // Registry照合中にローカル本文が変わったSourceは、照合した版とは別物なので
+  // 確認済みにしない。保存先切替もmark側のexpectedで最終確認する。
+  const currentById = new Map((await getAllSources()).map((source) => [source.id, source]));
+  const stillMatched = confirm.filter((id) => {
+    const before = notes.find((note) => note.id === id);
+    const current = currentById.get(id);
+    return !!before && !!current && isNoteSource(current) && !isNoteDeletionMarker(current)
+      && sourceToMarkdown(current) === sourceToMarkdown(before);
+  });
+  if (stillMatched.length === 0) return [];
+  await markNoteSourcesConfirmed(stillMatched, { vaultId: gateAtStart.vaultId, epoch: gateAtStart.epoch });
+  return stillMatched;
+}
+
+/**
+ * 候補ゼロのlight-checkでもセッションのSource確認を完了する。
+ *
+ * 確認済み集合はセッション束縛のため再起動後は空になる。一方、候補ゼロでは
+ * 分類（`classifyVaultLightCheckCandidates`）が呼ばれない経路があり、その末尾の
+ * 確認処理へ到達しないと、投影済みSourceに由来するMemory更新が
+ * `note-source-unconfirmed` のまま保留され続ける。Level 2が完走し、未知pathも
+ * 読み取り失敗も無い正常経路に限って、分類末尾と同じRegistry一致確認を行う。
+ * 戻り値は今回新たに確認済みになったSource id（呼び出し元がflush再開に使う）。
+ */
+export async function confirmNoteSourcesAfterZeroCandidateLightCheck(
+  root: FileSystemDirectoryHandle,
+  discovery: VaultLightCheckDiscoveryResult
+): Promise<string[]> {
+  if (
+    countVaultLightCheckCandidates(discovery) !== 0
+    || discovery.readFailedCandidates.length !== 0
+    || !discovery.level2Completed
+  ) return [];
+  const gateAtStart = await readNoteInvalidationSnapshot();
+  return confirmRegistryMatchedNoteSources(root, gateAtStart, new Set());
 }
 
 // ---------------------------------------------------------------------------
@@ -6985,6 +7151,27 @@ async function applySingleRecordAdded(
   }
   const syncKey = vaultSyncKeyFor(vaultSyncKindOf(kind), record.registryKey);
 
+  // Unit 4-4: an added deletion marker is applied as a whole (derived Memories
+  // deleted + cascade tombstone), never imported as a bare Source. With an
+  // unsynced local body it stays a deleted overlay and the Registry is not
+  // committed; the dedicated conflict route owns the body decision.
+  if (kind === "source" && record.parsed && isNoteDeletionMarker(record.parsed as Source)) {
+    const propagated = await propagateNoteVaultSource(record.parsed as Source);
+    if (propagated.status === "deleted-overlay" || propagated.status === "blocked" || propagated.status === "no-overlay") return;
+    await commitVaultRegistrySingleRecordOk(
+      root,
+      record.registryKey,
+      record.recordType,
+      record.currentPath,
+      record.previousPath,
+      record.mtime,
+      record.size,
+      record.contentHash
+    );
+    await markNoteSourcesConfirmed([record.registryKey]);
+    return;
+  }
+
   if (record.addedIndexedDbEquivalent === true) {
     // legacy-equivalent（F節）：IndexedDB本文は変更せず、vaultSyncStateの
     // baselineだけ確立する。History Indexも更新しない（IndexedDBが変わって
@@ -6999,7 +7186,10 @@ async function applySingleRecordAdded(
     // （Beta仕様として許容）。
     // ユーザーが削除した記録（tombstone）は取り込まない（History行も作らない）。
     if (kind === "conversation" && (await isTombstoned("conversation", record.registryKey))) return;
-    if (kind === "source" && (await isTombstoned("source", record.registryKey))) return;
+    // A strict deletion marker may be imported under its tombstone; a body
+    // version under a tombstone / deleted overlay / marker canonical may not,
+    // and the Registry is not committed for it.
+    if (kind === "source" && (await sourceWriteBlockReason(record.parsed as Source))) return;
     if (kind === "reflection" && (await isMemoryBlockedByTombstone(record.parsed as MemoryObject))) return;
     let inserted = true;
     if (kind === "conversation") {
@@ -7011,7 +7201,7 @@ async function applySingleRecordAdded(
     }
     // ユーザーが削除した記録（tombstone）が直前に作られていた場合：履歴行もRegistryも更新しない
     if (!inserted && kind === "conversation" && (await isTombstoned("conversation", record.registryKey))) return;
-    if (!inserted && kind === "source" && (await isTombstoned("source", record.registryKey))) return;
+    if (!inserted && kind === "source" && (await sourceWriteBlockReason(record.parsed as Source))) return;
     if (!inserted && kind === "reflection" && (await isMemoryBlockedByTombstone(record.parsed as MemoryObject))) return;
     if (kind !== "source") {
       await updateHistoryIndexForSingleRecord(root, kind, record.parsed);
@@ -7028,6 +7218,15 @@ async function applySingleRecordAdded(
     record.size,
     record.contentHash
   );
+  if (kind === "source" && record.parsed && isNoteSource(record.parsed as Source)) {
+    const applied = record.parsed as Source;
+    if (isNoteDeletionMarker(applied)) await releaseNoteOverlay(applied.id, { kind: "marker-applied" });
+    // Body reflection complete: release the overlay and sweep local derived
+    // Memories outside the current set (unit 4-4; Vault copies of unknown /
+    // losing generations stay, suspended).
+    else await sweepNoteDerivedMemoriesAfterReflection(applied.id);
+    await markNoteSourcesConfirmed([applied.id]);
+  }
 }
 
 /**
@@ -7060,12 +7259,36 @@ async function applySingleRecordEdited(
 
   if (kind === "source") {
     // 削除済み（tombstone）のSourceへ外部編集を取り込んで復活させない。
-    // 自動適用できない正常な結果としてconflictへ倒し、Registryも確定しない。
-    if (await isTombstoned("source", record.registryKey)) {
+    // 厳密な削除マーカーだけは例外。非マーカー版がマーカーcanonical・削除
+    // overlayの下にある場合も、自動適用できない正常な結果としてconflictへ
+    // 倒し、Registryも確定しない。
+    const f = record.parsed as Source;
+    // Unit 4-4: an edited deletion marker is applied as a whole (derived
+    // Memories deleted + cascade tombstone in one transaction), not merely
+    // saved over the body. An unsynced local body keeps the deleted overlay
+    // and this becomes a conflict for the dedicated route.
+    if (isNoteDeletionMarker(f)) {
+      const propagated = await propagateNoteVaultSource(f);
+      if (propagated.status === "deleted-overlay" || propagated.status === "blocked" || propagated.status === "no-overlay") {
+        return { outcome: "conflict", anchorCommit: null };
+      }
+      await commitVaultRegistrySingleRecordOk(
+        root,
+        record.registryKey,
+        record.recordType,
+        record.currentPath,
+        record.previousPath,
+        record.mtime,
+        record.size,
+        record.contentHash
+      );
+      await markNoteSourcesConfirmed([f.id]);
+      return { outcome: "edited", anchorCommit: null };
+    }
+    if (await sourceWriteBlockReason(f)) {
       return { outcome: "conflict", anchorCommit: null };
     }
     // Sourceは全フィールドが素直に往復するためmerge不要（D節）。History Index対象外。
-    const f = record.parsed as Source;
     const syncKey = vaultSyncKeyFor("source", record.registryKey);
     await saveSourceAndMarkSynced(f, syncKey);
     await commitVaultRegistrySingleRecordOk(
@@ -7078,6 +7301,12 @@ async function applySingleRecordEdited(
       record.size,
       record.contentHash
     );
+    if (isNoteSource(f)) {
+      // 新状態の反映完了＝確認済み（§6.3 (ii)）。本文反映でoverlay解除＋
+      // 現行集合外のローカル由来Memory掃除（単位4-4）。
+      await sweepNoteDerivedMemoriesAfterReflection(f.id);
+      await markNoteSourcesConfirmed([f.id]);
+    }
     return { outcome: "edited", anchorCommit: null };
   }
 
@@ -7149,6 +7378,38 @@ interface VaultResyncApplyOutcomeResult {
   anchorCommit: VaultRegistryConflictAnchorCommit | null;
 }
 
+/**
+ * Unchanged/moved note Source (unit 4-4): a properly projected other-device
+ * update classifies as "unchanged" (Registry hash already matches the file),
+ * so body reflection must happen here when the local copy is synced (ledger
+ * equals the local version) and the Vault version is strictly newer. With an
+ * unsynced local edit, propagation records the overlay only and the conflict
+ * route owns the body. Markers were already auto-applied at classification.
+ */
+async function confirmNoteSourceAfterApply(record: VaultResyncRecordResult): Promise<void> {
+  if (record.recordType !== "source") return;
+  if (record.parsed && isNoteSource(record.parsed as Source)) {
+    const vaultSource = record.parsed as Source;
+    try {
+      const local = await getSource(record.registryKey);
+      if (local && !isNoteDeletionMarker(vaultSource) && !isNoteDeletionMarker(local)
+        && local.createdAt === vaultSource.createdAt
+        && Date.parse(vaultSource.updatedAt) > Date.parse(local.updatedAt)
+        && (await getVaultSyncState(vaultSyncKeyFor("source", record.registryKey))) === local.updatedAt
+        && !(await sourceWriteBlockReason(vaultSource))) {
+        await saveSourceAndMarkSynced(vaultSource, vaultSyncKeyFor("source", record.registryKey));
+        await sweepNoteDerivedMemoriesAfterReflection(record.registryKey);
+        await markNoteSourcesConfirmed([record.registryKey]);
+        return;
+      }
+      const propagated = await propagateNoteVaultSource(vaultSource);
+      if (propagated.status !== "blocked") await markNoteSourcesConfirmed([record.registryKey]);
+      return;
+    } catch { /* fall through to the plain confirmation below */ }
+  }
+  if (isNoteSource(await getSource(record.registryKey) as Source)) await markNoteSourcesConfirmed([record.registryKey]);
+}
+
 async function applySingleRecordOutcome(
   root: FileSystemDirectoryHandle,
   record: VaultResyncRecordResult
@@ -7156,6 +7417,7 @@ async function applySingleRecordOutcome(
   const kind = record.recordType as VaultResyncSingleKind;
   switch (record.outcome) {
     case "unchanged":
+      await confirmNoteSourceAfterApply(record);
       return { finalOutcome: "unchanged", anchorCommit: null };
     case "moved": {
       if (
@@ -7176,6 +7438,7 @@ async function applySingleRecordOutcome(
         record.size,
         record.contentHash
       );
+      await confirmNoteSourceAfterApply(record);
       return { finalOutcome: "moved", anchorCommit: null };
     }
     case "added":
@@ -7187,12 +7450,28 @@ async function applySingleRecordOutcome(
     }
     case "missing":
       await setVaultRegistryMissing(root, record.registryKey);
+      if (record.recordType === "source") await invalidateNoteSourcesConfirmed([record.registryKey]);
       return { finalOutcome: "missing", anchorCommit: null };
     case "conflict": {
       const anchorCommit = await applyConflictOutcome(root, record);
+      if (record.recordType === "source") {
+        // Unit 4-4: a conflict still propagates the Vault state as an overlay
+        // (deleted / superseded), which is itself a confirmation (§6.3 (ii)).
+        // Only when nothing could be determined is the confirmation withdrawn.
+        let confirmedByPropagation = false;
+        if (record.parsed && isNoteSource(record.parsed as Source)) {
+          try {
+            const propagated = await propagateNoteVaultSource(record.parsed as Source);
+            confirmedByPropagation = propagated.status === "marker-applied" || propagated.status === "deleted-overlay"
+              || propagated.status === "superseded-overlay" || propagated.status === "already-reflected";
+          } catch { /* fail safe: invalidate below */ }
+        }
+        if (!confirmedByPropagation) await invalidateNoteSourcesConfirmed([record.registryKey]);
+      }
       return { finalOutcome: "conflict", anchorCommit };
     }
     case "unreadable":
+      if (record.recordType === "source") await invalidateNoteSourcesConfirmed([record.registryKey]);
       return { finalOutcome: "unreadable", anchorCommit: null };
   }
 }
@@ -8400,6 +8679,7 @@ export async function classifyVaultLightCheckCandidates(
   discovery: VaultLightCheckDiscoveryResult
 ): Promise<VaultLightCheckClassifyResult> {
   const l3Start = Date.now();
+  const gateAtStart = await readNoteInvalidationSnapshot();
   const state: VaultResyncScanState = {
     // Codexレビュー指摘（A2）対応：L1/L2終了後にRegistry全体を読み直さない。
     // `previousByKey`/`previousEntries`は最初は空で、各candidateを処理する
@@ -8602,6 +8882,30 @@ export async function classifyVaultLightCheckCandidates(
   }
 
   const records = [...state.recordsByKey.values()];
+
+  // 入り口再編・単位4-4：分類で確認できたVault側メモ状態を端末へ伝播する。
+  // 削除マーカーは未同期編集が無ければ確認なしで全面自動適用し、未同期編集が
+  // あれば削除overlay、世代交代はoverlay記録に留める（本文反映はapply側）。
+  // outcome・件数は分類のまま変えない（applyでRegistryを確定できるように）。
+  // ローカルsnapshotはこの後に作るため、自動適用後の状態が再検証の基準になる。
+  // 分類中に保存先が切り替わっていたら旧worldの結果を適用しない。
+  const propagatedConfirmed = new Set<string>();
+  {
+    const gateNow = await readNoteInvalidationSnapshot();
+    if (gateNow.vaultId === gateAtStart.vaultId && gateNow.epoch === gateAtStart.epoch) {
+      for (const record of records) {
+        if (record.recordType !== "source" || !record.parsed || !isNoteSource(record.parsed as Source)) continue;
+        try {
+          const propagated = await propagateNoteVaultSource(record.parsed as Source);
+          if (propagated.status === "marker-applied" || propagated.status === "deleted-overlay"
+            || propagated.status === "superseded-overlay" || propagated.status === "already-reflected") {
+            propagatedConfirmed.add(record.registryKey);
+          }
+        } catch { /* fail safe: the candidate invalidation below holds write-back */ }
+      }
+    }
+  }
+
   const counts = { unchanged: 0, moved: 0, edited: 0, added: 0, missing: 0, conflict: 0, unreadable: 0 };
   for (const record of records) {
     counts[record.outcome] += 1;
@@ -8640,6 +8944,36 @@ export async function classifyVaultLightCheckCandidates(
     shardReadCount: shardCache.size,
     durationMs: Date.now() - l3Start,
   });
+
+  // 単位4-1 §6.3 (i)：分類で候補が無く Registry ok＋ローカル一致のメモSourceを
+  // 確認済みにし、保留中のメモ由来Memoryを自動再開する。候補・問題outcomeの
+  // Sourceは確認済みを取り消す（セッション途中の無効化）。分類中に保存先が
+  // 切り替わっていたら何もしない。
+  {
+    const gateNow = await readNoteInvalidationSnapshot();
+    if (gateNow.vaultId === gateAtStart.vaultId && gateNow.epoch === gateAtStart.epoch) {
+      const candidateSourceIds = new Set(
+        [...discovery.metadataChangedCandidates, ...discovery.missingPathCandidates, ...discovery.readFailedCandidates]
+          .filter((c) => c.recordType === "source").map((c) => c.registryKey));
+      const recordByKey = new Map(records.filter((r) => r.recordType === "source").map((r) => [r.registryKey, r]));
+      const notes = (await getAllSources()).filter(isNoteSource);
+      const invalidate = notes.filter((note) => {
+        // overlay記録・マーカー適用自体が確認（§6.3 (ii)）のため取り消さない。
+        if (propagatedConfirmed.has(note.id)) return false;
+        if (candidateSourceIds.has(note.id)) return true;
+        const record = recordByKey.get(note.id);
+        return record !== undefined && record.outcome !== "unchanged";
+      }).map((note) => note.id);
+      if (invalidate.length > 0) await invalidateNoteSourcesConfirmed(invalidate);
+      if (discovery.unknownPathCandidates.length === 0 && discovery.level2Completed && state.unreadableFiles.length === 0) {
+        const excluded = new Set(candidateSourceIds);
+        for (const record of records) {
+          if (record.recordType === "source" && record.outcome !== "unchanged") excluded.add(record.registryKey);
+        }
+        await confirmRegistryMatchedNoteSources(root, gateAtStart, excluded);
+      }
+    }
+  }
 
   return {
     records,

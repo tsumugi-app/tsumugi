@@ -25,7 +25,8 @@
  * 利用停止は意思（will）の濾過とは独立した無条件の基礎プール濾過として、
  * プール取得の各箇所で適用する（意思が無い通常ケースでも効くため）。
  */
-import { isNoteSource, noteContentHash, readNoteCaptureState, NOTE_SOURCE_TYPE } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, noteContentHash, readNoteCaptureState, NOTE_SOURCE_TYPE } from "./noteSource";
+import type { NoteOverlayState } from "./noteInvalidation";
 import type { MemoryObject, Source } from "./types";
 
 /** メモ由来 Memory か。形成時に明示する2点（sourceId＋metadata.sourceType=note）で判定する。 */
@@ -38,14 +39,33 @@ export function isNoteDerivedMemory(memory: Pick<MemoryObject, "sourceId" | "met
  * 読めて現在本文が捕捉済みの場合だけ、その現行集合を有効とする。
  * 状態不明（null）・未捕捉の Source は何も有効にしない。
  */
-export function usableNoteMemoryIds(sources: readonly Source[]): Set<string> {
+/**
+ * overlay 減算の材料。`overlay` は現在のペアリングに適用できる状態だけを
+ * 渡すこと（vaultId 不一致のものは呼び出し側で空状態に落とす）。
+ * 破損（null）は fail-closed：メモ由来は全て利用停止側に倒す。
+ * 省略時は overlay なしとして従来どおり判定する（純粋判定の単体利用向け。
+ * 本番の活用プールは noteMemoryPool が必ず overlay を読んで渡す）。
+ */
+export type NoteOverlayInput = NoteOverlayState | null | undefined;
+
+export function usableNoteMemoryIds(sources: readonly Source[], overlay?: NoteOverlayInput): Set<string> {
   const usable = new Set<string>();
+  if (overlay === null) return usable;
   for (const source of sources) {
     if (!isNoteSource(source)) continue;
+    if (isNoteDeletionMarker(source)) continue;
+    const entry = overlay?.entries[source.id];
+    if (entry?.kind === "deleted") continue;
     const state = readNoteCaptureState(source);
     if (!state?.capturedHash) continue;
     if (state.capturedHash !== noteContentHash(source.content)) continue;
-    for (const id of state.currentMemoryIds) usable.add(id);
+    // 世代交代 overlay：減算のみ。overlay の現行集合にも含まれるものだけ通す
+    // （新世代は本文反映まで有効化されない）。
+    const overlayIds = entry?.kind === "superseded" ? new Set(entry.currentMemoryIds) : null;
+    for (const id of state.currentMemoryIds) {
+      if (overlayIds && !overlayIds.has(id)) continue;
+      usable.add(id);
+    }
   }
   return usable;
 }
@@ -54,14 +74,63 @@ export function usableNoteMemoryIds(sources: readonly Source[]): Set<string> {
  * 活用プールから利用停止中のメモ由来 Memory を除く。メモ由来でない Memory は
  * そのまま通す（順序も変えない）。
  */
-export function filterUsableMemories<T extends MemoryObject>(memories: readonly T[], sources: readonly Source[]): T[] {
+export function filterUsableMemories<T extends MemoryObject>(memories: readonly T[], sources: readonly Source[], overlay?: NoteOverlayInput): T[] {
   if (!memories.some(isNoteDerivedMemory)) return [...memories];
-  const usable = usableNoteMemoryIds(sources);
+  const usable = usableNoteMemoryIds(sources, overlay);
   return memories.filter((memory) => !isNoteDerivedMemory(memory) || usable.has(memory.id));
 }
 
 /** 単体判定（起点 Memory の直接読みなど、プールを経由しない経路用）。 */
-export function isUsableMemory(memory: MemoryObject, sources: readonly Source[]): boolean {
+export function isUsableMemory(memory: MemoryObject, sources: readonly Source[], overlay?: NoteOverlayInput): boolean {
   if (!isNoteDerivedMemory(memory)) return true;
-  return usableNoteMemoryIds(sources).has(memory.id);
+  return usableNoteMemoryIds(sources, overlay).has(memory.id);
+}
+
+/**
+ * 着地前確認（単位4-5）：処理開始時に材料として保持したメモ由来 Memory ID のうち、
+ * 現在の有効集合から外れたもの。空でなければ、材料送出後に編集・削除・世代交代・
+ * overlay 記録で無効化された材料に依存する結果であり、着地させてはいけない。
+ * 材料 ID を直接持たない派生材料（前提・人物・話題・検索・分析・Synthesis 仮説）は
+ * 全て有効プールから組み立てられるため、組み立て前後の有効集合の版（下の
+ * `noteIdSetChanged`）と合わせて保持すれば漏れない。
+ */
+export function invalidatedNoteMaterialIds(
+  materialIds: Iterable<string>,
+  usableIds: ReadonlySet<string>,
+): string[] {
+  return [...materialIds].filter((id) => !usableIds.has(id));
+}
+
+/** 有効集合の版が変わったか（追加・除去のどちらも変化として扱う）。 */
+export function noteIdSetChanged(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return true;
+  for (const id of a) if (!b.has(id)) return true;
+  return false;
+}
+
+/**
+ * 利用停止中のメモ由来 Memory ID 集合（表示漏れ最終確認、単位4-5）。
+ * 端末内にあるメモ由来 Memory のうち有効でないものに加え、本文未捕捉・マーカー・
+ * 削除 overlay の Source の現行集合 ID（Memory 本体がこの端末に無くても、履歴の
+ * 索引行のような ID だけの表示から除外できるように）と、世代交代 overlay で
+ * 減算された ID を含む。overlay 破損（null）は fail-closed で全メモ由来を止める。
+ */
+export function suspendedNoteMemoryIds(
+  memories: readonly MemoryObject[],
+  sources: readonly Source[],
+  overlay?: NoteOverlayInput,
+): Set<string> {
+  const usable = usableNoteMemoryIds(sources, overlay);
+  const suspended = new Set<string>();
+  for (const memory of memories) {
+    if (isNoteDerivedMemory(memory) && !usable.has(memory.id)) suspended.add(memory.id);
+  }
+  for (const source of sources) {
+    if (!isNoteSource(source)) continue;
+    const state = readNoteCaptureState(source);
+    for (const id of state?.currentMemoryIds ?? []) {
+      if (!usable.has(id)) suspended.add(id);
+    }
+  }
+  return suspended;
 }

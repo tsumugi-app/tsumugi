@@ -15,7 +15,7 @@ type MemoryObject = import("./types").MemoryObject;
 
 let pool: MemoryObject[] = [];
 const stubs: Record<string, unknown> = {
-  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => pool, getMemoryObject: async (id: string) => pool.find((m) => m.id === id) },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => pool, getMemoryObject: async (id: string) => pool.find((m) => m.id === id) , readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown; _resolveFilename: (request: string, ...rest: unknown[]) => string };

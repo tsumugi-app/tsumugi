@@ -19,15 +19,19 @@
  * Vault projectionは書くたびには駆動せず、
  * エディタ／パネルを閉じたとき・アイドル20秒・visibilitychange hiddenで最新1件だけ
  * onRequestVaultFlush（ChatScreen側の既存background flush経路）へ依頼する。
- * 空の新規メモは記録を作らない。既存メモを空にした場合は元の記録を残す（削除は単位4。
- * データを勝手に消さないため、空本文では上書きしない）。
+ * 空の新規メモは記録を作らない。既存メモを空にして閉じようとしたら、件数表示付きの
+ * 削除確認を1回だけ出す（単位4-2。「削除する／編集を続ける」）。空本文では自動保存が
+ * 上書きしないため、空のまま強制終了した場合は元の記録が残る。削除は一覧・エディタ
+ * どちらからもでき、由来Memoryも一緒に削除される（DeleteNoteDialog）。
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { getAllSources, putSourceWithOutboxIfCurrent, SourceVersionConflictError } from "@/lib/db";
+import { getAllSources, putSourceWithOutboxIfCurrent, readNoteInvalidationSnapshot, SourceVersionConflictError } from "@/lib/db";
+import { applicableOverlayEntry } from "@/lib/noteInvalidation";
 import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } from "@/lib/vaultWorldLock";
 import {
   createNoteSource,
   isNoteCaptured,
+  isNoteDeletionMarker,
   isNoteSource,
   normalizeNoteContent,
   noteContentHash,
@@ -43,6 +47,9 @@ import {
   type NoteCaptureAttempts,
 } from "@/lib/noteCapture";
 import type { AIProviderName } from "@/lib/ai/types";
+import DeleteNoteDialog from "./DeleteNoteDialog";
+import { autoResumeNoteDeletions } from "@/lib/deleteFlow";
+import { autoResumeNoteCleanupDeletions } from "@/lib/noteCleanup";
 import type { MemoryObject, Source } from "@/lib/types";
 
 /** 自動保存のデバウンスと、書き続けてもここまでで一度保存する最大待ち（design §2.4：500ms〜1秒＋上限）。 */
@@ -116,6 +123,11 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
   const [closeBlocked, setCloseBlocked] = useState(false);
   /** Memory化の試行記録（失敗表示・手動再試行の判定用。本文は含まない）。 */
   const [captureAttempts, setCaptureAttempts] = useState<NoteCaptureAttempts>({});
+  /** 別端末で削除され、本文の扱いが未決定のメモ（削除overlay。単位4-4）。 */
+  const [deletedOverlayIds, setDeletedOverlayIds] = useState<ReadonlySet<string>>(new Set());
+  const deletedOverlayIdsRef = useRef<ReadonlySet<string>>(new Set());
+  /** 削除確認ダイアログ。after は削除確定後に進む先（stay=一覧のまま／list=一覧へ／panel=パネルを閉じる）。 */
+  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "stay" | "list" | "panel" } | null>(null);
   // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
   const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
@@ -153,16 +165,19 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
 
   const reload = useCallback(async () => {
     try {
-      const [sources, attempts] = await Promise.all([getAllSources(), loadNoteCaptureAttempts()]);
+      const [sources, attempts, gate] = await Promise.all([getAllSources(), loadNoteCaptureAttempts(), readNoteInvalidationSnapshot()]);
       if (!mountedRef.current) return;
-      setNotes(sortNotes(sources.filter(isNoteSource)));
+      setNotes(sortNotes(sources.filter((source) => isNoteSource(source) && !isNoteDeletionMarker(source))));
       setCaptureAttempts(attempts);
+      const deletedIds = new Set(sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id));
+      deletedOverlayIdsRef.current = deletedIds;
+      setDeletedOverlayIds(deletedIds);
       // Capture着地後の再読込では、開いているメモのCapture状態も新しい版へ合わせる
       // （本文が保存済み内容と一致するときだけ。本文編集中の版は上書きしない）。
       const current = editorSourceRef.current;
       if (current) {
         const fresh = sources.find((source) => source.id === current.id);
-        if (fresh && isNoteSource(fresh) && fresh.content === savedContentRef.current && fresh !== current) {
+        if (fresh && isNoteSource(fresh) && !isNoteDeletionMarker(fresh) && fresh.content === savedContentRef.current && fresh !== current) {
           editorSourceRef.current = fresh;
           setEditor((prev) => (prev ? { source: fresh } : prev));
         }
@@ -179,10 +194,13 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     let cancelled = false;
     void (async () => {
       try {
-        const [sources, attempts] = await Promise.all([getAllSources(), loadNoteCaptureAttempts()]);
+        const [sources, attempts, gate] = await Promise.all([getAllSources(), loadNoteCaptureAttempts(), readNoteInvalidationSnapshot()]);
         if (cancelled) return;
-        setNotes(sortNotes(sources.filter(isNoteSource)));
+        setNotes(sortNotes(sources.filter((source) => isNoteSource(source) && !isNoteDeletionMarker(source))));
         setCaptureAttempts(attempts);
+        const deletedIds = new Set(sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id));
+        deletedOverlayIdsRef.current = deletedIds;
+        setDeletedOverlayIds(deletedIds);
         setLoadError(false);
       } catch {
         if (!cancelled) setLoadError(true);
@@ -194,6 +212,18 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
       cancelled = true;
     };
   }, []);
+
+  // 確認済みメモ削除の自動再開（単位4-2）。権限が既に許可されている場合だけ進み、
+  // 前提が崩れていれば止まって未完了削除の案内に委ねる。完了したら一覧へ反映する。
+  useEffect(() => {
+    let cancelled = false;
+    void autoResumeNoteDeletions().then((r) => {
+      if (!cancelled && r.resumed > 0) void reload();
+    }).catch(() => { /* stopped safely; the incomplete-deletion UI owns it */ });
+    // 確認済み旧世代掃除の自動再開も同じ契機で（単位4-3。静穏条件付き、権限granted時のみ）
+    void autoResumeNoteCleanupDeletions().catch(() => { /* held/stopped safely; retried on the next trigger */ });
+    return () => { cancelled = true; };
+  }, [reload]);
 
   // Capture の開始・完了通知で保存済み Source と試行記録を再取得する。閉じた後に
   // 開き直したパネルは Capture 前の版を持っているため、再描画だけでは反映済み表示に
@@ -380,6 +410,8 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
   const captureOnCloseIfChanged = useCallback(() => {
     const source = editorSourceRef.current;
     if (!source || saveBlockedRef.current) return;
+    // 別端末で削除されたメモは、判断が決まるまでMemory化しない（単位4-4）。
+    if (deletedOverlayIdsRef.current.has(source.id)) return;
     if (normalizeNoteContent(source.content).trim() === "") return;
     if (source.content === openedContentRef.current) return;
     const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
@@ -397,14 +429,23 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     }
     const source = editorSourceRef.current;
     if (!source || normalizeNoteContent(source.content).trim() === "") return;
+    if (deletedOverlayIdsRef.current.has(source.id)) return;
     openedContentRef.current = source.content;
     const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
     await (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture);
     if (mountedRef.current) void reload();
   };
 
+  /** 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。 */
+  const emptiedExistingNow = () =>
+    !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
+
   /** エディタを閉じて一覧へ戻る。最新本文のIDB保存完了を待ってから戻る。保存できなければ画面に留まり、理由と逃げ道を出す。 */
   const backToList = async () => {
+    if (emptiedExistingNow()) {
+      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "list" });
+      return;
+    }
     const ok = await flushSave();
     if (!ok) {
       setCloseBlocked(true);
@@ -425,6 +466,10 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
 
   /** パネル自体を閉じる（エディタからでも一覧からでも）。エディタ表示中は最新本文のIDB保存完了を待つ。 */
   const closePanel = async () => {
+    if (editor && emptiedExistingNow()) {
+      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "panel" });
+      return;
+    }
     if (editor) {
       const ok = await flushSave();
       if (!ok) {
@@ -439,6 +484,48 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     captureOnCloseIfChanged();
     requestVaultFlush();
     onClose();
+  };
+
+  /** 一覧からの削除。 */
+  const openDeleteFromList = (note: Source) => {
+    if (stale) return;
+    setDeleteDialog({ noteId: note.id, emptied: false, after: "stay" });
+  };
+
+  /** エディタからの削除。未保存分を先に保存し、確認対象の版を確定させる。空にした場合は空メモ確認と同じ1段確認。 */
+  const openDeleteFromEditor = async () => {
+    const source = editorSourceRef.current;
+    if (!source || stale) return;
+    if (emptiedExistingNow()) {
+      setDeleteDialog({ noteId: source.id, emptied: true, after: "list" });
+      return;
+    }
+    const ok = await flushSave();
+    if (!ok) {
+      setCloseBlocked(true);
+      return;
+    }
+    setDeleteDialog({ noteId: source.id, emptied: false, after: "list" });
+  };
+
+  const handleDeleteDialogClose = (result: { changed: boolean }) => {
+    const dialog = deleteDialog;
+    setDeleteDialog(null);
+    if (!dialog || !result.changed) return; // 編集を続ける／キャンセル：そのまま残る
+    // 削除確定：このメモのCaptureは行わず、マーカー投影を依頼して一覧へ反映する。
+    discardRef.current = true;
+    if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
+    vaultFlushPendingRef.current = true;
+    requestVaultFlush();
+    if (editorSourceRef.current?.id === dialog.noteId) {
+      editorSourceRef.current = null;
+      savedContentRef.current = "";
+      contentRef.current = "";
+      setContent("");
+      setEditor(null);
+    }
+    void reload();
+    if (dialog.after === "panel") onClose();
   };
 
   const discardAndClose = () => {
@@ -470,7 +557,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
   const saveStatusText = (() => {
     if (!editor) return "";
     if (saveBlocked === "switching" && saveState !== "saved") return "保存先の切り替え中のため、保存を待っています";
-    if (emptiedExisting) return "本文が空のため、元の記録はそのまま残ります";
+    if (emptiedExisting) return "本文が空です。閉じるときに、このメモを削除するか確認します";
     switch (saveState) {
       case "dirty":
       case "saving":
@@ -489,8 +576,10 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
   })();
 
   // Memory反映状態（保存状態とは分けて表示する）。件数は出さない。
+  const editingDeletedOverlay = !!editingSource && deletedOverlayIds.has(editingSource.id);
   const memoryStatus = (() => {
     if (!editor || !editingSource) return null;
+    if (editingDeletedOverlay) return { kind: "deleted-overlay" as const, text: "別の端末で削除されたため、記憶への反映は止まっています" };
     if (isNoteReflecting(editingSource.id)) return { kind: "reflecting" as const, text: "記憶に反映中…" };
     if (isNoteCaptured(editingSource)) return { kind: "captured" as const, text: "記憶に反映済み" };
     const attempt = captureAttempts[editingSource.id];
@@ -500,6 +589,7 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
     return { kind: "pending" as const, text: "記憶にはまだ反映されていません" };
   })();
   const noteMemoryLabel = (note: Source): string | null => {
+    if (deletedOverlayIds.has(note.id)) return "別の端末で削除されました（この端末の本文は未決定）";
     if (isNoteReflecting(note.id)) return "記憶に反映中…";
     if (isNoteCaptured(note)) return null; // 正常時は一覧に出さない
     const attempt = captureAttempts[note.id];
@@ -579,6 +669,11 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
                 </button>
               </p>
             )}
+            {editingDeletedOverlay && (
+              <p data-testid="note-deleted-overlay-warning" className="text-xs leading-relaxed text-amber-700 dark:text-amber-400" role="alert">
+                別の端末で削除されたメモです。この端末の本文はまだ残っていますが、記憶への反映と保存先への保存は止まっています。設定の「端末と保存先で内容が異なる記録」で、削除を受け入れるか、別のメモとして保存するか選んでください。
+              </p>
+            )}
             {memoryStatus && (
               <p data-testid="note-memory-status" className="text-xs text-stone-400 dark:text-stone-500" aria-live="polite">
                 {memoryStatus.text}
@@ -592,6 +687,16 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
             <p className="text-xs leading-relaxed text-stone-400 dark:text-stone-500">
               自動で保存されます。返事はしません。閉じると、書いた内容から記憶を作成します。
             </p>
+            {editingSource && !stale && (
+              <button
+                type="button"
+                data-testid="note-editor-delete"
+                onClick={() => void openDeleteFromEditor()}
+                className="self-start pt-1 text-xs text-red-700/80 underline decoration-red-300 underline-offset-4 hover:text-red-700 dark:text-red-300/80 dark:decoration-red-700 dark:hover:text-red-300"
+              >
+                このメモを削除
+              </button>
+            )}
           </div>
         </div>
       ) : (
@@ -629,27 +734,42 @@ export default function NotePanel({ onClose, saveBlocked = null, aiLabel, provid
             )}
             <div className="flex flex-col">
               {notes.map((note) => (
-                <button
-                  key={note.id}
-                  type="button"
-                  data-testid="note-list-item"
-                  onClick={() => openEditor(note)}
-                  className="border-b border-black/5 px-1 py-3 text-left transition hover:bg-stone-900/5 dark:border-white/10 dark:hover:bg-white/5"
-                >
-                  <span className="block text-xs text-stone-400 dark:text-stone-500">{formatNoteDate(note.createdAt)}</span>
-                  <span className="mt-0.5 block truncate text-sm text-stone-700 dark:text-stone-200">
-                    {noteExcerpt(note.content) || "（本文なし）"}
-                  </span>
-                  {noteMemoryLabel(note) && (
-                    <span data-testid="note-list-memory-status" className="mt-0.5 block text-xs text-stone-400 dark:text-stone-500">
-                      {noteMemoryLabel(note)}
+                <div key={note.id} className="flex items-start gap-2 border-b border-black/5 px-1 py-3 dark:border-white/10">
+                  <button
+                    type="button"
+                    data-testid="note-list-item"
+                    onClick={() => openEditor(note)}
+                    className="min-w-0 flex-1 text-left transition hover:bg-stone-900/5 dark:hover:bg-white/5"
+                  >
+                    <span className="block text-xs text-stone-400 dark:text-stone-500">{formatNoteDate(note.createdAt)}</span>
+                    <span className="mt-0.5 block truncate text-sm text-stone-700 dark:text-stone-200">
+                      {noteExcerpt(note.content) || "（本文なし）"}
                     </span>
+                    {noteMemoryLabel(note) && (
+                      <span data-testid="note-list-memory-status" className="mt-0.5 block text-xs text-stone-400 dark:text-stone-500">
+                        {noteMemoryLabel(note)}
+                      </span>
+                    )}
+                  </button>
+                  {!stale && (
+                    <button
+                      type="button"
+                      data-testid="note-delete"
+                      aria-label="このメモを削除"
+                      onClick={() => openDeleteFromList(note)}
+                      className="shrink-0 rounded-full border border-stone-300/70 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                    >
+                      削除
+                    </button>
                   )}
-                </button>
+                </div>
               ))}
             </div>
           </div>
         </div>
+      )}
+      {deleteDialog && (
+        <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}
     </div>
   );

@@ -10,7 +10,7 @@ import Module from "node:module";
 
 const ROOT = path.join(__dirname, "..");
 const stubs: Record<string, unknown> = {
-  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getMemoryObject: async () => undefined },
+  "./db": { getAllSources: async () => [], getAllMemoryObjects: async () => [], getMemoryObject: async () => undefined , readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) },
   "./vaultWorldLock": { withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
 };
 const mod = Module as unknown as { _load: (request: string, parent?: { filename?: string }, isMain?: boolean) => unknown };

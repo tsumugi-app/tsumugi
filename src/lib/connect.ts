@@ -17,9 +17,9 @@ import { withVaultSaveLock } from "./vaultSaveLock";
 import { assertNoPendingRecovery } from "./vaultRecoveryJournal";
 import { reconcileMemoryOutboxEntry, reconcileReflectionOutboxEntry } from "./vaultProjection";
 import { ulid } from "ulid";
-import { getAllSources, getMemoryObject, addMemoryLinkDurably, getVaultIdentityRecord, getVaultOutboxEntry, markMemoryProjectionSynced } from "./db";
-import { isNoteDerivedMemory, isUsableMemory } from "./noteMemory";
-import { loadUsableMemoryPool } from "./noteMemoryPool";
+import { getMemoryObject, addMemoryLinkDurably, getVaultIdentityRecord, getVaultOutboxEntry, markMemoryProjectionSynced } from "./db";
+import { isNoteDerivedMemory } from "./noteMemory";
+import { isUsableMemoryNow, loadUsableMemoryPool } from "./noteMemoryPool";
 import { type VaultWritePriority } from "./vault";
 import { retrieveRelevantMemoriesImpl } from "./retrieval";
 import { IncompleteVaultWorldError, StaleVaultTabError, withVaultWorldRead } from "./vaultWorldLock";
@@ -106,7 +106,7 @@ async function connectMemoryImpl(
   void _priority;
   // 起点が利用停止中のメモ由来Memoryなら接続しない（編集で世代が替わった後の
   // 古い結果を着地させない。noteMemory.ts）。
-  if (isNoteDerivedMemory(newMemory) && !isUsableMemory(newMemory, await getAllSources())) return;
+  if (isNoteDerivedMemory(newMemory) && !(await isUsableMemoryNow(newMemory))) return;
   // 意思適用（ラインC段階1）：意思が読めない間は過去の記録を形成の材料にしない
   // （claim も取らないので、読めるようになれば再試行できる）。
   const willState = await loadProfileWillState();
@@ -163,8 +163,11 @@ async function connectMemoryImpl(
 
     // 起点も着地時点で再確認する。判定中に元メモが編集されて利用停止になった
     // 旧世代へは Link を書かない（候補側だけの確認では止まらない）。
+    // 単位4-5：起点無効化時は接続済み扱いにもしない（クレームを解放し、
+    // 本文が戻る等で再び有効になれば次回キャッチアップで再試行できる）。
     if (!byId.has(newMemory.id)) {
-      await markMemoryConnected(newMemory.id);
+      if (isNoteDerivedMemory(newMemory)) await releaseMemoryConnectClaim(newMemory.id);
+      else await markMemoryConnected(newMemory.id);
       return;
     }
 
@@ -190,6 +193,13 @@ async function connectMemoryImpl(
         const updated = await addMemoryLinkDurably(link);
         for (const memory of updated) changedIds.add(memory.id);
       });
+    }
+
+    // 単位4-5：プール再読後〜Link tx の狭い窓で起点が無効化され、Link が
+    // 1件も着地しなかった場合は接続済み扱いにしない（tx 内確認が書かなかった）。
+    if (changedIds.size === 0 && isNoteDerivedMemory(newMemory) && !(await isUsableMemoryNow(newMemory))) {
+      await releaseMemoryConnectClaim(newMemory.id);
+      return;
     }
 
     // Every accepted Link is durable before projection starts. A projection failure

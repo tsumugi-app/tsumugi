@@ -45,6 +45,7 @@ export const REASON_TEXT: Record<ConsistencyReason, string> = {
   "registry-mismatch": "保存先の状態の記録と、実際のファイルが一致しません",
   "save-held": "保存先への書き込みが止められています",
   "different-content": "端末と保存先で内容が異なります",
+  "note-deleted": "別の端末で削除されたメモです",
   "multiple-copies": "保存先に同じ記録が複数あります",
   "unreadable-file": "保存先のファイルの形式を読み取れません",
   "trace-without-file": "状態の記録だけが残り、本体のファイルが見つかりません",
@@ -88,6 +89,7 @@ export type RecoveryUserView =
   | { kind: "repairing" };
 
 export const MULTIPLE_COPIES_ACTION_TEXT = "同じ記録が複数のファイルにあります。どのファイルも変更していません。保存先のフォルダで、移動やコピーをしたファイルのうち余分なものを外してから「もう一度確認する」を押してください。";
+export const NOTE_DELETED_ACTION_TEXT = "「内容を見る」で、削除を受け入れるか、別のメモとして保存してから削除を受け入れるか選べます。選ぶまで、この端末の本文はそのまま残し、記憶への反映と保存先への保存は止めています。";
 
 /** 確認結果（report）から、要確認の表示（種類ごとの見出し・説明・件数×理由の行）を作る。保存待ちも隠さず最後に数える。 */
 export function attentionSections(report: ConsistencyReport): RecoveryAttentionSection[] {
@@ -98,7 +100,10 @@ export function attentionSections(report: ConsistencyReport): RecoveryAttentionS
       const section = { category, ...CATEGORY_TEXT[category], lines: groups.map(consistencyGroupText), count: groups.reduce((n, g) => n + g.count, 0) };
       // 同じ記録が複数のファイルにある場合は、版を見比べて選ぶ画面が無い。無いものを案内しない
       const copies = groups.some((g) => g.reason === "multiple-copies");
-      return copies ? { ...section, action: groups.every((g) => g.reason === "multiple-copies") ? MULTIPLE_COPIES_ACTION_TEXT : `${MULTIPLE_COPIES_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` } : section;
+      if (copies) return { ...section, action: groups.every((g) => g.reason === "multiple-copies") ? MULTIPLE_COPIES_ACTION_TEXT : `${MULTIPLE_COPIES_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` };
+      // 削除されたメモは「どちらを残すか」ではなく削除受入／別メモ保存の選択。案内を合わせる
+      const noteDeleted = groups.some((g) => g.reason === "note-deleted");
+      return noteDeleted ? { ...section, action: groups.every((g) => g.reason === "note-deleted") ? NOTE_DELETED_ACTION_TEXT : `${NOTE_DELETED_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` } : section;
     })
     .filter((s) => s.count > 0);
 }
@@ -129,7 +134,7 @@ export function deriveRecoveryUserView(
 export const conflictRefsOf = (report: ConsistencyReport | null): ConflictRef[] => {
   const seen = new Set<string>();
   return (report?.findings ?? []).flatMap((f) => {
-    if (f.category !== "needsChoice" || f.reason !== "different-content" || f.recordId === undefined || f.recordType === "file" || seen.has(f.recordId)) return [];
+    if (f.category !== "needsChoice" || (f.reason !== "different-content" && f.reason !== "note-deleted") || f.recordId === undefined || f.recordType === "file" || seen.has(f.recordId)) return [];
     seen.add(f.recordId);
     return [{ recordType: f.recordType, recordId: f.recordId }];
   });

@@ -352,7 +352,28 @@ test("Connect判定中に元メモが編集されて起点が利用停止にな�
   assert.equal((await dbMod.getMemoryObject("note-mem-stale-1"))!.links.length, 0, "停止済みの起点へLinkを書かない");
   assert.equal((await dbMod.getMemoryObject("note-target-stale-1"))!.links.length, 0, "候補側にもLinkを書かない");
   assert.deepEqual(rec.vaultWrites, []);
-  assert.deepEqual(rec.connected, ["note-mem-stale-1"]);
+  // 単位4-5：起点無効化時は接続済み扱いにしない（クレーム解放＝再び有効になれば再試行できる）
+  assert.deepEqual(rec.connected, []);
+  assert.deepEqual(rec.released, ["note-mem-stale-1"]);
+});
+
+test("unit4-5 Connect判定中に候補メモが編集されて候補が利用停止になったら、Linkを着地させない", async () => {
+  const { source, origin } = noteOrigin("note-stale-2", "note-mem-stale-2", "登山の計画");
+  const candidate = noteOrigin("note-stale-3", "note-mem-stale-3", "山の装備");
+  await dbMod.putSourceWithOutbox(source);
+  await dbMod.putMemoryObjectWithOutbox(origin);
+  await dbMod.putSourceWithOutbox(candidate.source);
+  await dbMod.putMemoryObjectWithOutbox(candidate.origin);
+  setup([judgment("note-mem-stale-3")], ["note-mem-stale-3"]);
+  rec.onJudge = async () => {
+    await dbMod.putSourceWithOutbox({ ...candidate.source, content: "装備は買わない", updatedAt: "2026-02-01T06:00:00.000Z" } as Source);
+  };
+
+  await connectMod.connectMemory(VAULT, origin);
+
+  assert.equal((await dbMod.getMemoryObject("note-mem-stale-2"))!.links.length, 0, "利用停止候補へLinkを書かない");
+  assert.equal((await dbMod.getMemoryObject("note-mem-stale-3"))!.links.length, 0);
+  assert.deepEqual(rec.vaultWrites, []);
 });
 
 // ---------------------------------------------------------------------------
@@ -387,4 +408,22 @@ test("connect.ts：Memory全体のputMemoryObjectを使わず、canonical+outbox
   const src = readSource("src/lib/connect.ts").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   assert.ok(!/\bputMemoryObject\b/.test(src));
   assert.ok(src.indexOf("await addMemoryLinkDurably(") < src.indexOf("await reconcileMemoryOutboxEntry("), "transaction確定が先、Vault反映が後");
+});
+
+test("unit4-5 Revisit生成冒頭：利用停止済みメモ由来MemoryではAPIを呼ばず未生成として返す", async () => {
+  const { source, origin } = noteOrigin("note-revisit-1", "note-mem-revisit-1", "問いかけ材料の本文");
+  await dbMod.putSourceWithOutbox(source);
+  await dbMod.putMemoryObjectWithOutbox(origin);
+  // Capture直後スナップショットを材料にする経路で、生成開始前に元メモが編集済み
+  await dbMod.putSourceWithOutbox({ ...source, content: "書き換えた本文", updatedAt: "2026-02-01T06:00:00.000Z" } as Source);
+  const topPromptMod = require(path.join(OUT, "lib/topPrompt.js")) as typeof import("./topPrompt");
+  let fetchCalls = 0;
+  const originalFetch = globalThis.fetch;
+  (globalThis as unknown as { fetch: unknown }).fetch = async () => { fetchCalls += 1; throw new Error("API must not be called"); };
+  try {
+    assert.equal(await topPromptMod.generateRevisitPrompt(origin), undefined);
+  } finally {
+    (globalThis as unknown as { fetch: unknown }).fetch = originalFetch;
+  }
+  assert.equal(fetchCalls, 0, "無効化済み材料ではAPI消費しない");
 });

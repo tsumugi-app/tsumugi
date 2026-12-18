@@ -14,7 +14,8 @@
  * ファイルを書いた後のRegistry・目次・同期済み台帳の更新は、通常の保存（Outbox）が行う。
  */
 import {
-  adoptVaultVersionWithOutbox, getConversation, getMemoryObject, getSource, getTombstone, getVaultOutboxEntry, isMemoryBlockedByTombstone,
+  adoptVaultVersionWithOutbox, getConversation, getMemoryObject, getSource, getTombstone, getVaultOutboxEntry, isMemoryBlockedByTombstone, isTombstoned,
+  propagateNoteVaultSource, putSourceWithOutbox, readNoteInvalidationSnapshot, releaseNoteOverlay, sweepNoteDerivedMemoriesAfterReflection,
   RecoveryPendingError, requeueRecordForVault, VaultVersionChangedError,
 } from "./db";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
@@ -30,6 +31,9 @@ import { isRecoveryBlockingNormalWrites } from "./vaultRecoveryJournal";
 import { decodeVaultText, MEMORY_EVOLVING_KEYS, rewriteKeepsContent, VaultFileNotUtf8Error, withMemoryDayFileLock } from "./vaultRewriteSafety";
 import { withVaultSaveLock } from "./vaultSaveLock";
 import { writeFileHandleContent } from "./vaultWriter";
+import { createNoteSource, isNoteDeletionMarker, isNoteSource } from "./noteSource";
+import { applicableOverlayEntry } from "./noteInvalidation";
+import { noteWriteBackBlockNow } from "./noteMemoryPool";
 
 export const KEPT_VERSIONS_DIR = ".tsumugi/conflict-versions";
 
@@ -45,7 +49,20 @@ type LocalRecord = Conversation | MemoryObject | Source;
 export type ConflictChoice = "adopt-device" | "adopt-vault" | "resume";
 
 export type ConflictBlockReason =
-  | "device-missing" | "tombstoned" | "file-unreadable" | "registry-unreadable" | "stored-elsewhere" | "not-separable" | "duplicate-in-file" | "unparseable" | "repair-in-progress";
+  | "device-missing" | "tombstoned" | "file-unreadable" | "registry-unreadable" | "stored-elsewhere" | "not-separable" | "duplicate-in-file" | "unparseable" | "repair-in-progress"
+  | "note-superseded" // メモの削除・世代交代が未確定で、ここでは選択肢を出さない
+  | "note-marker"; // 端末側が削除マーカー（本文で上書きする選択肢は出さず「削除を続ける」へ誘導）
+
+/**
+ * Vaultが削除マーカー／端末が本文の専用経路（単位4-4、オーナー判断④）。
+ * 通常競合解決（バックアップZIP＋保管版）は使わない。本文差分も出さない。
+ */
+export type NoteDeletedChoice = "accept-delete" | "save-as-new-then-accept" | "hold";
+export const NOTE_DELETED_CHOICE_LABEL: Record<NoteDeletedChoice, string> = {
+  "accept-delete": "削除を受け入れる",
+  "save-as-new-then-accept": "別のメモとして保存してから削除を受け入れる",
+  hold: "今は決めない",
+};
 export type AdoptVaultBlockReason = "would-lose-content" | "identity-differs" | "active-conversation";
 
 /** ユーザーが見た状態。実行の直前に読み直して、1つでも違えば中止する */
@@ -64,7 +81,9 @@ export interface DiffLine { kind: "same" | "device" | "vault"; text: string }
 
 export interface ConflictView {
   ref: ConflictRef;
-  state: "differs" | "same" | "absent" | "blocked";
+  state: "differs" | "same" | "absent" | "blocked" | "note-deleted";
+  /** state==="note-deleted"のときだけ。choices（通常経路）は空のまま。 */
+  noteDeletedChoices?: NoteDeletedChoice[];
   blockReason?: ConflictBlockReason;
   adoptVaultBlock?: AdoptVaultBlockReason;
   date?: string;
@@ -294,8 +313,18 @@ async function inspect(root: FileSystemDirectoryHandle, ref: ConflictRef, active
   if (!found) return blocked("device-missing");
   const { type, record, outboxUpdatedAt } = found;
   const date = type === "conversation" ? (record as Conversation).startedAt.slice(0, 10) : type === "source" ? record.createdAt.slice(0, 10) : (record as MemoryObject).date.slice(0, 10);
-  const tombstoned = type === "conversation" ? !!(await getTombstone("conversation", record.id)) : type === "source" ? false : await isMemoryBlockedByTombstone(record as MemoryObject);
+  // Unit 4-4: a deletion-marker canonical has no choices here, whatever the
+  // Vault side holds (marker / resurrected body / held outbox). The deletion
+  // plan resume returns the Vault to the marker; a body is never kept as a
+  // kept version and never offered as adopt-device.
+  if (type === "source" && isNoteDeletionMarker(record as Source)) return blocked("note-marker", date);
+  const tombstoned = type === "conversation" ? !!(await getTombstone("conversation", record.id))
+    : type === "source" ? await isTombstoned("source", record.id)
+    : await isMemoryBlockedByTombstone(record as MemoryObject);
   if (tombstoned) return blocked("tombstoned", date);
+  // A suspended note-derived Memory is not resolvable by adopting either side
+  // (adopt-device would write the old summary back).
+  if ((type === "memory" || type === "reflection") && (await noteWriteBackBlockNow(record as MemoryObject)) === "note-memory-suspended") return blocked("note-superseded", date);
   const registry = await readRegistryRow(root, registryKeyOf(type, record));
   if (!registry) return blocked("registry-unreadable", date);
   const path = registry.path ?? defaultPathOf(type, record);
@@ -305,6 +334,14 @@ async function inspect(root: FileSystemDirectoryHandle, ref: ConflictRef, active
   const base = { recordType: type, recordId: record.id, path, deviceUpdatedAt: record.updatedAt, deviceSha: await shaOfText(JSON.stringify(record)), registrySha: registry.sha, outboxUpdatedAt };
   const nextRef: ConflictRef = { recordType: type, recordId: record.id };
   const absent = async (): Promise<Inspected> => {
+    // A body under a deleted overlay never resumes saving, even if the Vault
+    // file is gone: the deletion decision owns it (unit 4-4).
+    if (type === "source" && isNoteSource(record as Source)) {
+      const gate = await readNoteInvalidationSnapshot();
+      if (applicableOverlayEntry(gate.overlay, gate.vaultId, record.id)?.kind === "deleted") {
+        return blocked("note-superseded", date);
+      }
+    }
     // 見込みの場所に無いだけで、別の場所にあるかもしれない。無いと確かめられたときだけ保存を再開する（二重に作らない）
     if ((await findRecordInVault(root, record.id)) !== "absent") return blocked("stored-elsewhere", date);
     return { view: { ref: nextRef, state: "absent", date, snapshot: { ...base, fileSha: bytes === null ? null : await sha256Hex(bytes as Uint8Array) }, deviceText, choices: ["resume"] }, device: record, fileText: null };
@@ -317,6 +354,30 @@ async function inspect(root: FileSystemDirectoryHandle, ref: ConflictRef, active
   if (located === "absent") return absent();
   if (typeof located === "string") return blocked(located, date);
   const snapshot: ConflictSnapshot = { ...base, fileSha: await sha256Hex(bytes) };
+  // Unit 4-4 dedicated route: the Vault side is a deletion marker while this
+  // device still holds the body. No body diff, no adopt-device (that would
+  // resurrect the deleted note), no backup ZIP / kept version.
+  if (type === "source" && isNoteSource(record as Source)) {
+    const vaultParsed = parseVersion(type, located.version) as Source | null;
+    if (vaultParsed && isNoteDeletionMarker(vaultParsed)) {
+      if (vaultParsed.createdAt !== record.createdAt) return blocked("note-superseded", date);
+      return {
+        view: {
+          ref: nextRef, state: "note-deleted", date, snapshot, choices: [],
+          noteDeletedChoices: ["accept-delete", "save-as-new-then-accept", "hold"],
+          deviceUpdatedAt: record.updatedAt, vaultUpdatedAt: vaultParsed.updatedAt,
+        },
+        located, device: record, fileText,
+      };
+    }
+    // A deleted overlay whose Vault marker is no longer there (body resurfaced
+    // or vanished externally) is not decidable here: the body stays preserved
+    // and suspended until the marker state is seen again.
+    const gate = await readNoteInvalidationSnapshot();
+    if (applicableOverlayEntry(gate.overlay, gate.vaultId, record.id)?.kind === "deleted") {
+      return blocked("note-superseded", date);
+    }
+  }
   const same = located.version.trim() === deviceText.trim();
   if (same) return { view: { ref: nextRef, state: "same", date, snapshot, deviceText, vaultText: located.version, choices: ["resume"] }, located, device: record, fileText };
   if (fileWithVersion(located, record.id, deviceText) === null) return blocked("not-separable", date);
@@ -445,7 +506,9 @@ export type ConflictOutcome =
   /** 途中で止まった。元の版は保管されている。もう一度開いて同じ操作をやり直せる */
   | { kind: "stopped"; stage: "kept-version" | "device" | "file" | "requeue"; kept: string | null; after: ConsistencyReport | null }
   /** `resolved`は、もう一度確認した結果でこの記録の問題が無くなったときだけtrue。`kept`は、保管版が実際に残っているときだけそのid（通常は解決の完了時に削除される） */
-  | { kind: "done"; choice: ConflictChoice; kept: string | null; resolved: boolean; adopted: LocalRecord | null; after: ConsistencyReport };
+  | { kind: "done"; choice: ConflictChoice; kept: string | null; resolved: boolean; adopted: LocalRecord | null; after: ConsistencyReport }
+  /** 削除マーカー専用経路（単位4-4）。バックアップZIPも保管版も作らない。`newNoteId`は別メモとして保存した場合の新しいメモ。 */
+  | { kind: "note-deleted-done"; choice: NoteDeletedChoice; newNoteId: string | null; resolved: boolean; after: ConsistencyReport | null };
 
 export type ConflictResolveEnv = Pick<AutoRepairEnv, "check" | "createBackup" | "withExclusive" | "readVaultFile" | "settleSaves" | "isCancelled"> & {
   root: FileSystemDirectoryHandle;
@@ -584,6 +647,22 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
       }
       await env.checkpoint?.("after-requeue");
     }
+    // Unit 4-4 generation conflict (both sides bodies): adopting the Vault
+    // version releases the superseded overlay and sweeps local derived
+    // Memories outside the new current set; adopting the device version
+    // releases it on the projection proof (the file now holds the device
+    // version, verified by read-back) and the old generation is usable again.
+    if (seen.recordType === "source" && isNoteSource(device as Source)) {
+      try {
+        if (choice === "adopt-vault" && adopted) {
+          await sweepNoteDerivedMemoriesAfterReflection(seen.recordId, env.now());
+        } else if (choice === "adopt-device") {
+          await releaseNoteOverlay(seen.recordId, { kind: "conflict-adopt-device", projectionProof: true }, env.now());
+        }
+      } catch (error) {
+        console.error("[Tsumugi] conflict resolution: note overlay follow-up failed; it stays for the next determination", error);
+      }
+    }
     // 適用の全書き込みが終わり、ファイルは読み戻して照合済み。ここで、この解決で作った保管版を消す
     // （選ばなかった版を残さない。オーナー決定 2026-12-05）。まだ排他区間の中なので、別タブの解決や
     // 通常の保存と競合しない。消せなくても解決は成立しているので結果は変えず、実際に残った場合だけ
@@ -621,6 +700,87 @@ export async function resolveConflict(env: ConflictResolveEnv, seen: ConflictSna
   await env.settleSaves([targetOf(seen)]);
   const after = await env.check();
   return { kind: "done", choice, kept: ran.kept, resolved: confirmedResolved(after, seen.recordId), adopted: ran.adopted, after };
+}
+
+/**
+ * 削除マーカー専用経路の実行（単位4-4、オーナー判断④）。
+ * 通常競合解決のバックアップZIP＋保管版は使わない（削除した本文を新たに
+ * 退避しない）。排他区間の中で読み直し、見た状態と違えば何も変えず中止する。
+ * 「別のメモとして保存」は新規Source IDで保存を確定させてから元の削除を
+ * 受け入れる（旧Source・旧Memoryは復活させず、新メモは通常のCapture対象）。
+ * Vault側に由来Memoryが残っていれば、呼び出し側の削除計画再開が消す。
+ */
+export async function resolveNoteDeletedConflict(
+  env: ConflictResolveEnv, seen: ConflictSnapshot, choice: NoteDeletedChoice,
+): Promise<ConflictOutcome> {
+  const ref: ConflictRef = { recordType: seen.recordType, recordId: seen.recordId };
+  if (choice === "hold") {
+    return { kind: "note-deleted-done", choice, newNoteId: null, resolved: false, after: null };
+  }
+  const first = await inspect(env.root, ref, env.activeConversationId);
+  if (first.view.blockReason === "repair-in-progress") return { kind: "not-started", reason: "repair-in-progress" };
+  if (!sameSnapshot(seen, first.view.snapshot)) return { kind: "not-started", reason: "changed" };
+  if (first.view.state !== "note-deleted" || !first.view.noteDeletedChoices?.includes(choice)) {
+    return { kind: "not-started", reason: "choice-unavailable" };
+  }
+  if (env.isCancelled()) return { kind: "not-started", reason: "cancelled" };
+
+  type Ran =
+    | { kind: "not-started"; reason: ConflictNotStarted }
+    | { kind: "applied"; newNoteId: string | null }
+    | { kind: "new-note-saved"; newNoteId: string };
+  const locked = await env.withExclusive<Ran>(() => withVaultSaveLock(async (): Promise<Ran> => {
+    if (env.isCancelled()) return { kind: "not-started", reason: "cancelled" };
+    const now = await inspect(env.root, ref, env.activeConversationId);
+    if (now.view.blockReason === "repair-in-progress") return { kind: "not-started", reason: "repair-in-progress" };
+    if (!sameSnapshot(seen, now.view.snapshot)) return { kind: "not-started", reason: "changed" };
+    if (now.view.state !== "note-deleted" || !now.view.noteDeletedChoices?.includes(choice)) {
+      return { kind: "not-started", reason: "choice-unavailable" };
+    }
+    if (await hasAnyDetachedVaultWriteInFlightAnyTab()) return { kind: "not-started", reason: "busy" };
+    const device = now.device as Source;
+    const marker = parseVersion("source", (now.located as Located).version) as Source | null;
+    if (!marker || !isNoteDeletionMarker(marker) || marker.createdAt !== device.createdAt) {
+      return { kind: "not-started", reason: "choice-unavailable" };
+    }
+    let newNoteId: string | null = null;
+    if (choice === "save-as-new-then-accept") {
+      // Save the body as a brand-new note first; only a finalized save lets
+      // the original deletion complete. A failure here changes nothing.
+      try {
+        const fresh = createNoteSource(device.content, env.now());
+        await putSourceWithOutbox(fresh, env.now());
+        newNoteId = fresh.id;
+      } catch (error) {
+        if (error instanceof RecoveryPendingError) return { kind: "not-started", reason: "repair-in-progress" };
+        console.error("[Tsumugi] note-deleted conflict: saving as a new note failed; nothing was changed", error);
+        return { kind: "not-started", reason: "choice-unavailable" };
+      }
+    }
+    try {
+      const propagated = await propagateNoteVaultSource(marker, env.now(), { forceAcceptDelete: true });
+      if (propagated.status !== "marker-applied" && propagated.status !== "already-reflected") {
+        return newNoteId ? { kind: "new-note-saved", newNoteId } : { kind: "not-started", reason: "choice-unavailable" };
+      }
+    } catch (error) {
+      if (error instanceof RecoveryPendingError && !newNoteId) return { kind: "not-started", reason: "repair-in-progress" };
+      console.error("[Tsumugi] note-deleted conflict: accepting the deletion failed", error);
+      return newNoteId ? { kind: "new-note-saved", newNoteId } : { kind: "not-started", reason: "choice-unavailable" };
+    }
+    return { kind: "applied", newNoteId };
+  }));
+  if (!locked.ok) return { kind: "not-started", reason: "busy" };
+  const ran = locked.value;
+  if (ran.kind === "not-started") return ran;
+  await env.settleSaves([targetOf(seen)]);
+  const after = await env.check().catch(() => null);
+  if (ran.kind === "new-note-saved") {
+    return { kind: "note-deleted-done", choice, newNoteId: ran.newNoteId, resolved: false, after };
+  }
+  return {
+    kind: "note-deleted-done", choice, newNoteId: ran.newNoteId,
+    resolved: after !== null && confirmedResolved(after, seen.recordId), after,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +830,8 @@ export const BLOCK_REASON_TEXT: Record<ConflictBlockReason, string> = {
   "duplicate-in-file": "同じファイルにこの記録が複数あるため、選択肢を出していません。どちらかをファイルで直すと解決できるようになります。",
   unparseable: "保存先のファイルを記録として読めないため、選択肢を出していません。ファイルの形を直すと解決できるようになります。",
   "repair-in-progress": "別の修復が途中のため、今は解決できません。「続きを完了する」の後にもう一度開いてください。",
+  "note-superseded": "メモの削除や更新がまだ確定していないため、ここでは解決できません。どちらの記録もそのまま残しています。",
+  "note-marker": "このメモは削除済みです。本文で上書きする選択肢はありません。保存先に本文や由来の記憶が残っている場合は、「削除を続ける」で削除を完了できます。",
 };
 
 export const ADOPT_VAULT_BLOCK_TEXT: Record<AdoptVaultBlockReason, string> = {
@@ -694,6 +856,16 @@ export const STOPPED_TEXT = "途中で止まりました。両方の記録は残
 export function conflictOutcomeText(outcome: ConflictOutcome): string {
   if (outcome.kind === "not-started") return NOT_STARTED_REASON_TEXT[outcome.reason];
   if (outcome.kind === "stopped") return STOPPED_TEXT;
+  if (outcome.kind === "note-deleted-done") {
+    if (outcome.choice === "hold") return "今は決めないことにしました。何も変更していません。この端末の本文は残っていますが、記憶への反映と保存先への保存は止まったままです。";
+    if (!outcome.resolved && outcome.newNoteId && outcome.choice === "save-as-new-then-accept") {
+      return "別のメモとして保存しましたが、元のメモの削除はまだ完了していません。もう一度開いて「削除を受け入れる」を選んでください。";
+    }
+    const base = outcome.choice === "save-as-new-then-accept"
+      ? "別のメモとして保存してから、削除を受け入れました。新しいメモは通常のメモとして記憶に反映できます。"
+      : "削除を受け入れました。この端末の本文と由来の記憶は削除されています。";
+    return outcome.resolved ? `${base}もう一度確認して問題が無くなったことを確かめました。` : base;
+  }
   if (!outcome.resolved && !outcome.after.settled) return `「${CHOICE_LABEL[outcome.choice]}」を実行しましたが、保存中のため確認を完了できませんでした。「もう一度確認する」で確かめてください。`;
   return outcome.resolved
     ? `「${CHOICE_LABEL[outcome.choice]}」を実行し、もう一度確認して問題が無くなったことを確かめました。`

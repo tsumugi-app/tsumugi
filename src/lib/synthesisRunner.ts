@@ -79,10 +79,29 @@ export async function runSynthesisOnce(deps: SynthesisRunDeps): Promise<Synthesi
     return { status: "failed", error: error instanceof Error ? error.message : String(error) };
   }
   // the route already gated the result; gate it again against what THIS device sent (a response is never trusted as is)
-  const items: SynthesisItem[] = gateS1Items(validateSynthesisItems({ items: response.items }, plan.clusters).items, plan.clusters).items;
+  const gated: SynthesisItem[] = gateS1Items(validateSynthesisItems({ items: response.items }, plan.clusters).items, plan.clusters).items;
   const reactions = validateReactions({ reactions: response.reactions }, checks);
+  // Landing check (unit 4-5): re-read the usable pool just before commit and
+  // drop items whose evidence was invalidated while the AI was running (a note
+  // edited/deleted meanwhile leaves the pool). The Synthesis store is a
+  // separate database, so this is not atomic with the commit; delivery also
+  // re-checks evidence (usableItemsForChat), so a hypothesis that slips into
+  // the narrow window is still never delivered or re-formed from.
+  let freshMemories: MemoryObject[];
+  try {
+    freshMemories = await deps.readMemories();
+  } catch (error) {
+    await deps.store.commit(failureChanges(state, plan, now)).catch(() => undefined);
+    return { status: "failed", error: error instanceof Error ? error.message : String(error) };
+  }
+  const freshById = new Map(freshMemories.map((m) => [m.id, m]));
+  const items = gated.filter((item) => item.evidenceIds.every((id) => {
+    const before = memories.find((m) => m.id === id);
+    const fresh = freshById.get(id);
+    return fresh !== undefined && before !== undefined && fresh.updatedAt === before.updatedAt;
+  }));
   const generationId = deps.newId();
-  const changes = applyGenerationResult(state, plan, { items, reactions }, memories, now, generationId, examinedThrough);
+  const changes = applyGenerationResult(state, plan, { items, reactions }, freshMemories, now, generationId, examinedThrough);
   try {
     await deps.store.commit(changes);
   } catch (error) {
