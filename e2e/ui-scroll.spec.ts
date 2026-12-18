@@ -55,7 +55,7 @@ test("settings scroll (PC): full-width scroll container, wheel works outside the
   await openApp(page);
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "設定" }).click();
-  const close = page.getByRole("button", { name: "閉じる" }).first();
+  const close = page.getByTestId("panel-close").first();
   await expect(close).toBeVisible();
 
   // exactly one tall scrollable area, and it spans the whole window width (the scrollbar sits at the window's right edge)

@@ -698,7 +698,7 @@ test("the conversation open on screen, edited outside: 更新する shows the ed
   });
   const BEFORE = "架空の開いている話題", AFTER = "架空の開いている話題を外で直した", NEXT = "架空の続きの発言";
   const send = async (text: string) => { await page.locator("footer textarea").fill(text); await page.locator("footer").getByRole("button", { name: "送る" }).click(); };
-  await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+  await page.getByTestId("panel-close").first().click();
   // 1. the conversation is open, and saved
   await page.getByRole("button", { name: "話す", exact: true }).click();
   await send(BEFORE);
@@ -716,7 +716,7 @@ test("the conversation open on screen, edited outside: 更新する shows the ed
   await pressCheck(page);
   await pressUpdate(page);
   await waitLatest(page);
-  await page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+  await page.getByTestId("panel-close").first().click();
   // 4. the open screen shows the edit, and no longer the old words
   await expect.soft(page.getByText(AFTER, { exact: true }), "the open screen shows the edit").toHaveCount(1, { timeout: 10_000 });
   await expect.soft(page.getByText(BEFORE, { exact: true }), "the open screen no longer shows the old words").toHaveCount(0);
@@ -757,7 +757,7 @@ test("更新する pressed while a message to the same conversation is still on 
   });
   const BEFORE = "架空の送信中の話題", AFTER = "架空の送信中の話題を外で直した", NEXT = "架空の送信中の発言";
   const send = async (text: string) => { await page.locator("footer textarea").fill(text); await page.locator("footer").getByRole("button", { name: "送る" }).click(); };
-  const close = () => page.getByRole("button", { name: "閉じる", exact: true }).first().click();
+  const close = () => page.getByTestId("panel-close").first().click();
   const fileWith = (needle: string) => page.evaluate(async (text) => { const root = await navigator.storage.getDirectory(); let found = ""; const walk = async (d: any, prefix: string): Promise<void> => { for await (const [name, h] of d.entries()) { if (h.kind === "directory") await walk(h, `${prefix}${name}/`); else if ((await (await h.getFile()).text()).includes(text)) found = `${prefix}${name}`; } }; await walk(await root.getDirectoryHandle("Conversations"), "Conversations/"); return found; }, needle);
   await close();
   await page.getByRole("button", { name: "話す", exact: true }).click();

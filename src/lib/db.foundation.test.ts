@@ -1710,3 +1710,36 @@ test("unit4-5 Revisit write-back: prompt for a note Memory invalidated during ge
   await dbMod.putMemoryObjectWithOutbox({ ...memory("u45-revisit-normal"), conversationId: "c-x" });
   assert.equal((await dbMod.updateMemoryRevisitPrompt("u45-revisit-normal", "問いかけ"))?.revisitPrompt, "問いかけ");
 });
+
+test("PR #128 Codex P1 setNoteMemorize: expectedContent mismatch refuses and writes nothing", async () => {
+  const note = u4Note("p1-note-1", "別タブで保存された本文");
+  await dbMod.putSourceWithOutbox(note);
+  // 編集画面が古い本文を表示したまま切り替えた場合：切替自体を行わない
+  const refused = await dbMod.setNoteMemorize("p1-note-1", false, U4_T2, "古い表示本文");
+  assert.deepEqual(refused, { outcome: "refused", reason: "version-conflict" });
+  const stored = await dbMod.getSource("p1-note-1");
+  assert.equal(stored?.content, "別タブで保存された本文", "stored body untouched");
+  assert.equal(stored?.updatedAt, note.updatedAt, "no new version written");
+  assert.equal(noteSourceMod.isNoteMemorizeEnabled(stored!), true, "memorize setting untouched");
+  // 本文が一致していれば従来どおり切り替わる
+  const updated = await dbMod.setNoteMemorize("p1-note-1", false, U4_T2, "別タブで保存された本文");
+  assert.equal(updated.outcome, "updated");
+  assert.equal(noteSourceMod.isNoteMemorizeEnabled((await dbMod.getSource("p1-note-1"))!), false);
+});
+
+test("PR #128 Codex P2 updateNoteCaptureAttemptsRaw: concurrent updates for different notes both survive", async () => {
+  await dbMod.saveNoteCaptureAttemptsRaw(JSON.stringify({}));
+  const add = (id: string) => dbMod.updateNoteCaptureAttemptsRaw((raw) => {
+    const attempts = raw ? JSON.parse(raw) : {};
+    attempts[id] = { hash: `h-${id}`, attempts: 1, lastAttemptAt: U4_T2, lastResult: "failed" };
+    return JSON.stringify(attempts);
+  });
+  await Promise.all([add("p2-note-1"), add("p2-note-2"), add("p2-note-3")]);
+  const attempts = JSON.parse((await dbMod.loadNoteCaptureAttemptsRaw())!);
+  assert.deepEqual(Object.keys(attempts).sort(), ["p2-note-1", "p2-note-2", "p2-note-3"],
+    "no failure record lost to a concurrent completion");
+  // null を返した更新は書き込まない
+  await dbMod.updateNoteCaptureAttemptsRaw(() => null);
+  assert.deepEqual(Object.keys(JSON.parse((await dbMod.loadNoteCaptureAttemptsRaw())!)).sort(),
+    ["p2-note-1", "p2-note-2", "p2-note-3"]);
+});

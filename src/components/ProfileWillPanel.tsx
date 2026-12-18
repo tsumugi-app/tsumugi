@@ -13,6 +13,7 @@
  * スクロール領域にする）。ApiKeySetupと同じく設定の上に重ねて表示され、閉じると設定へ戻る
  * （開閉状態はChatScreen.tsx側が持ち、ここはonCloseを受け取るだけ）。
  */
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useCallback, useEffect, useState } from "react";
 import { getAllMemoryObjects } from "@/lib/db";
 import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
@@ -27,7 +28,7 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-delivery": "過去の記録の配送を止める",
 };
 
-export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
+export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
   const [willState, setWillState] = useState<WillReadState | null>(null);
@@ -73,13 +74,6 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
     <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
         <p className="text-lg text-stone-800 dark:text-stone-100">前提と記憶の意思</p>
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-full border border-stone-300/70 px-4 py-1.5 text-xs text-stone-600 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5"
-        >
-          閉じる
-        </button>
       </div>
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-3">
@@ -141,6 +135,7 @@ export function ProfileWillPanel({ onClose }: { onClose: () => void }) {
           )}
         </div>
       </div>
+      <PanelCloseButton onClick={onClose} onHome={onHome} />
     </div>
   );
 }

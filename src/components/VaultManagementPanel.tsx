@@ -1,5 +1,6 @@
 "use client";
 
+import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { autoRepairOutcomeView, type AutoRepairOutcome } from "@/lib/vaultAutoRepair";
 import type { VaultBackend } from "@/lib/vault";
 import type { LocalOnlyUiStatus, VaultRestoreUiStatus, VaultStatus } from "./ChatScreen";
@@ -22,6 +23,7 @@ import { VaultKeptVersions } from "./VaultConflictSection";
  */
 export function VaultManagementPanel({
   onClose,
+  onHome,
   vaultStatus,
   vaultHandle,
   vaultBackend,
@@ -37,6 +39,7 @@ export function VaultManagementPanel({
   conflictResult = null,
 }: {
   onClose: () => void;
+  onHome?: () => void;
   vaultStatus: VaultStatus;
   vaultHandle: FileSystemDirectoryHandle | null;
   vaultBackend: VaultBackend | null;
@@ -57,14 +60,6 @@ export function VaultManagementPanel({
     <div data-testid="vault-management-panel" className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
         <p className="text-lg text-stone-800 dark:text-stone-100">詳細な管理</p>
-        <button
-          type="button"
-          onClick={onClose}
-          data-testid="vault-management-close"
-          className="rounded-full border border-black/10 px-4 py-1.5 text-sm text-stone-600 transition hover:bg-black/5 dark:border-white/15 dark:text-stone-300 dark:hover:bg-white/10"
-        >
-          閉じる
-        </button>
       </div>
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-6">
@@ -357,6 +352,7 @@ export function VaultManagementPanel({
           )}
         </div>
       </div>
+      <PanelCloseButton testId="vault-management-close" onClick={onClose} onHome={onHome} />
     </div>
   );
 }
