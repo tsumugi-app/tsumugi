@@ -833,7 +833,11 @@ function buildPersonViewSection(views: PersonView[]): string {
   const lines = views
     .map((view) => {
       const relationLabel = view.relation && !view.relationContested ? PERSON_RELATION_LABEL[view.relation] : undefined;
-      return relationLabel ? `- ${view.displayName}：${relationLabel}` : `- ${view.displayName}`;
+      // 人物基本事実シート v1：年齢・生年月・学年・所属を時点つきで1行に添える
+      // （年齢は言われた時点の値であり、現在値へ換算しない）。
+      const facts = (view.basicFacts ?? []).join("、");
+      const parts = [relationLabel, facts].filter(Boolean).join("、");
+      return parts ? `- ${view.displayName}：${parts}` : `- ${view.displayName}`;
     })
     .join("\n");
   return `

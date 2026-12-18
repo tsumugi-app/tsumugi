@@ -24,6 +24,7 @@ import type {
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { sanitizeStoredProfileClaims } from "./profile";
 import { sanitizeStoredPersonMentions } from "./person";
+import { sanitizeStoredPersonFactClaims } from "./personBasicFacts";
 import { sanitizeStoredTopicEvents } from "./topicEvent";
 import { sanitizeStoredCorrections } from "./correction";
 import { evidencePositionsCorrespondToQuotes, sanitizeStoredEvidencePositions, sanitizeStoredEvidenceSelection } from "./evidenceSelection";
@@ -116,6 +117,8 @@ export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
     profile: memoryObject.profileClaims && memoryObject.profileClaims.length > 0 ? JSON.stringify(memoryObject.profileClaims) : undefined,
     // Person Memory v1：`profile`と同じパターン（JSON文字列）。mentionが無いMemoryには、キー自体を書かない。
     person: memoryObject.personMentions && memoryObject.personMentions.length > 0 ? JSON.stringify(memoryObject.personMentions) : undefined,
+    // 人物基本事実シート v1：`person`と同じパターン（JSON文字列）。claimが無いMemoryには、キー自体を書かない。
+    personFacts: memoryObject.personFactClaims && memoryObject.personFactClaims.length > 0 ? JSON.stringify(memoryObject.personFactClaims) : undefined,
     // Topic / Current State v1：`person`と同じパターン（JSON文字列）。eventが無いMemoryには、キー自体を書かない。
     topicEvents: memoryObject.topicEvents && memoryObject.topicEvents.length > 0 ? JSON.stringify(memoryObject.topicEvents) : undefined,
     // 根拠quote（ユーザー発言の逐語）：`topicEvents`と同じパターン（JSON文字列）。無いMemoryには、キー自体を書かない。
@@ -442,6 +445,20 @@ function parsePersonMentions(raw: unknown) {
 }
 
 /**
+ * 人物基本事実シート v1：`personFacts`は`person`と同じパターン（JSON文字列）。fail-soft：
+ * JSONが壊れている・形が違うclaimは、そのclaimだけ捨てる。Memory本体の読み込みは必ず成功させる。
+ * 古いMemory Markdownにはこのキー自体が無いため、その場合は空配列（＝従来どおり）になる。
+ */
+function parsePersonFactClaims(raw: unknown) {
+  if (typeof raw !== "string") return [];
+  try {
+    return sanitizeStoredPersonFactClaims(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Topic / Current State v1：`topicEvents`は`person`と同じパターン（JSON文字列）。fail-soft：
  * JSONが壊れている・形が違うeventは、そのeventだけ捨てる。Memory本体の読み込みは、この値の
  * 状態に関わらず必ず成功させる（例外を投げない）。古いMemory Markdownにはこのキー自体が
@@ -620,6 +637,7 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const eventTime = eventTimePrecision ? rawEventTime : undefined;
   const profileClaims = parseProfileClaims(frontmatter.profile);
   const personMentions = parsePersonMentions(frontmatter.person);
+  const personFactClaims = parsePersonFactClaims(frontmatter.personFacts);
   const topicEvents = parseTopicEvents(frontmatter.topicEvents);
   const evidenceQuotes = parseEvidenceQuotes(frontmatter.evidence);
   const evidenceSelection = parseEvidenceSelection(frontmatter.evidenceSelection);
@@ -654,6 +672,7 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
     links: parseLinks(frontmatter.links),
     ...(profileClaims.length > 0 ? { profileClaims } : {}),
     ...(personMentions.length > 0 ? { personMentions } : {}),
+    ...(personFactClaims.length > 0 ? { personFactClaims } : {}),
     ...(topicEvents.length > 0 ? { topicEvents } : {}),
     ...(evidenceQuotes.length > 0 ? { evidenceQuotes } : {}),
     ...(evidenceSelection.length > 0 ? { evidenceSelection } : {}),

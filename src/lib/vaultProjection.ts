@@ -748,6 +748,14 @@ export function isMemoryLegitimateSuccessor(onDisk: MemoryObject, canonical: Mem
   // conflict / HOLD（安全側）に残す。statedAtを持つMemoryがまだ無い間は、この条件は常に偽で挙動は変わらない。
   const vaultStatedAt = validStatedAt(onDisk.statedAt);
   if (vaultStatedAt !== undefined && validStatedAt(canonical.statedAt) !== vaultStatedAt) return false;
+  // 人物基本事実シート v1：Vault側にある基本事実claimを、canonicalが同じidで持っていない限り、
+  // successorとして上書きして消さない（基本事実を知らない旧buildが書き戻したcanonicalで
+  // 記録が失われないように。statedAtと同じ保護。conflict / HOLDの安全側に残す）。
+  const vaultFactIds = (onDisk.personFactClaims ?? []).map((c) => c.id);
+  if (vaultFactIds.length > 0) {
+    const canonicalFactIds = new Set((canonical.personFactClaims ?? []).map((c) => c.id));
+    if (vaultFactIds.some((id) => !canonicalFactIds.has(id))) return false;
+  }
   // Temporal Phase 1A.5：statedAtだけが欠落したVault memberは、canonicalから再投影できる安全なsuccessor（下記）。
   if (isMemoryStatedAtOnlyMissing(onDisk, canonical)) return true;
   if (onDisk.date.slice(0, 10) !== canonical.date.slice(0, 10)) return false;

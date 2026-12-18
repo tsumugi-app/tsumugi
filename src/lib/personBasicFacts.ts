@@ -1,0 +1,761 @@
+/**
+* 人物基本事実シート v1（Personal Modelの第三者層の属性欄）。
+*
+* Personal Profile（profile.ts）／Person Memory（person.ts）と同じ二層：
+* - ソース層（保存）：Captureが、ユーザー自身の明示的な発言から見つけた第三者の基本事実
+* （年齢・生年月・学年・所属）を `PersonFactClaim` として `MemoryObject.personFactClaims`
+* に付ける（追加のみ）。専用のIndexedDB store・Vault folderは作らない。既存データの
+* bulk書き換え・再抽出はしない（この層が無い過去のMemoryは従来どおり）。
+* - ビュー層（計算のみ）：全Memoryのclaimから、人物ごとの「現在渡してよい基本事実」を
+* 決定的に畳んで計算する（`computePersonBasicFacts`）。保存しない。シート本文
+* （読めるMarkdown＋機械可読JSON、関連人物への [[...]] リンクつき）は
+* `renderPersonBasicFactsSheet` が同じ材料から作る派生表示であり、配信の入力には
+* 使わない（配信は意思遮断を通る構造化経路だけ。Markdown解析で配信すると
+* person-background遮断とfail-closedを迂回するため）。
+*
+*
+* - LLMが出すのは候補だけ。id・groupingKey・statedAt・sourceConversationId・recordedAt・
+* correctionSignalは、Tsumugi側が決定的に付与する。
+* - 明示的なユーザー発言だけを根拠にする（quoteはユーザーturnに逐語で含まれ、対象人物の
+* displayNameもquote内にあり、値そのもの（「0歳」「2026年5月」「小学3年」所属名）が
+* quote本文で確認できること）。AIの推測（性格・感情・人物像）は保存しない。健康・宗教・
+* 詳細住所などの機微情報も保存しない（kind自体を狭く保ち、各kindで肯定的な手がかりを
+* 要求する。denyリストに一致しなかったことを安全の根拠にはしない）。
+* - 年齢・学年は「言われた時点の値」。現在値へ換算せず、時点つき（「0歳（2026年12月時点）」）
+* で渡す。生年月が分かれば年齢より優先する（古い年齢を現在値と誤認させない）。
+* - 訂正・更新・競合：claimは追加のみで履歴を壊さない。新しい明示発言が優先するが、
+* 時間経過で説明できない食い違い（年齢が減る、生年月が複数ある等）は自動では確定せず、
+* そのkindは渡さない（contested、fail-closed）。本人の明示的な訂正（correctionSignal）
+* だけが競合を解消する。
+*
+* このモジュールはサーバー（/api/capture）とクライアントの両方から使う純粋関数だけを持つ。
+*/
+import { normalizeKey, normalizeText} from "./profile";
+import { jstDateOf} from "./dateModel";
+import {
+PERSON_FACT_KINDS,
+PERSON_RELATIONS,
+type ConversationTurn,
+type MemoryObject,
+type PersonFactClaim,
+type PersonFactKind,
+type PersonRelation,
+} from "./types";
+
+export const PERSON_FACT_LIMITS = {
+displayNameMax: 20,
+quoteMin: 2,
+quoteMax: 80,
+affiliationMax: 20,
+/** 1つのMemory候補（Capture出力の1項目）あたり */
+perMemoryItem: 3,
+/** 1回のCapture全体 */
+perCapture: 5,
+/** 1つのMemoryに保存する上限（超えたら新しい重複から捨てる。既存claimは削除しない） */
+perMemoryStored: 8,
+/** 同じgroupingKeyの保存上限（別Conversationの根拠として残す） */
+perGroupingKeyStored: 6,
+/** 配信する基本事実の合計文字数の上限（人物特定時のみ。1〜2行に収める） */
+deliveryMaxChars: 100,
+} as const;
+
+const KIND_SET: readonly string[] = PERSON_FACT_KINDS;
+const RELATION_SET: readonly string[] = PERSON_RELATIONS;
+
+/**
+* relationカテゴリの代表語彙。person.tsのPERSON_RELATION_WORDSと同じ定義を共有する
+* （person.tsがここからimportする。片方だけがずれないように定義はここにだけ置く）。
+*/
+export const PERSON_RELATION_WORDS: Record<PersonRelation, RegExp> = {
+spouse: /妻|夫|配偶者|パートナー|奥さん|旦那/,
+child: /子|息子|娘|長男|長女|次男|次女|三男|三女/,
+parent: /父|母|親|お父さん|お母さん/,
+sibling: /兄|弟|姉|妹|兄弟|姉妹/,
+pet: /犬|猫|ペット|飼|うさぎ|インコ/,
+colleague: /同僚|仕事仲間/,
+boss: /上司|部長|課長|社長|マネージャー/,
+friend: /友人|友達|親友/,
+acquaintance: /知り合い|知人/,
+other: /祖父|祖母|叔父|叔母|甥|姪|先輩|後輩/,
+};
+
+/** 迷い・仮定・比喩の標識。基本事実として確定できない発言は保存しない（fail-closed）。 */
+const HEDGE_PATTERN = /かも|だろう|らしい|みたい|もし|仮に|冗談|想像|かな[。？?！!]?$/;
+/** 本人の明示的な訂正の標識（profile.tsのCORRECTION_MARKERと同じ考え方）。 */
+const CORRECTION_MARKER = /訂正|じゃなくて|ではなく|じゃない|間違え|間違い|取り消し|撤回/;
+/** 所属として保存しないもの（医療・宗教・詳細住所に触れる名前）。 */
+const AFFILIATION_DENY = /病院|医院|クリニック|丁目|番地|号室|マンション|アパート|教会|神社|お寺/;
+
+const GRADE_PATTERN = /^(小学|中学|高校|大学)([1-6])年$|^(年少|年中|年長)$/;
+const BIRTH_PATTERN = /^(\d{4})(?:-(\d{2}))?$/;
+
+function isValidIso(value: unknown): value is string {
+return typeof value === "string" &&!Number.isNaN(Date.parse(value));
+}
+
+function isValidRelation(value: unknown): value is PersonRelation {
+return typeof value === "string" && RELATION_SET.includes(value);
+}
+
+/** 0〜99の漢数字表記（「一歳」「十五歳」等、quote内の年齢の手がかり照合用）。 */
+function kanjiNumber(n: number): string {
+const digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+if (n < 10) return digits[n];
+const tens = Math.floor(n / 10);
+const ones = n % 10;
+return `${tens > 1? digits[tens]: ""}十${ones > 0? digits[ones]: ""}`;
+}
+
+/** 年齢の表記ゆれ（quote本文で確認する形）。 */
+function ageForms(ageYears: number): string[] {
+const forms = [`${ageYears}歳`, `${ageYears}才`];
+if (ageYears <= 99) forms.push(`${kanjiNumber(ageYears)}歳`, `${kanjiNumber(ageYears)}才`);
+return forms;
+}
+
+const MONTH_FORM = (months: number) => new RegExp(`${months}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`);
+const FUTURE_PREFIX = /(?:もうすぐ|来月|来週|来年|明日|今度|あと\d+日).{0,8}$/;
+
+function escapeRegExp(s: string): string {
+return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+* kindごとの決定的な検証（値がquote本文で確認できるか、過去・未来の値でないか）。
+* 通らなければnull（候補ごと捨てる）。年齢の月齢部分だけが確認できない場合は、
+* 月齢だけを外して年齢を採用する（relationのfail-softと同じ扱い）。
+*/
+function validateFactValue(
+kind: PersonFactKind,
+c: PersonFactCandidate,
+nq: string,
+statedAt: string
+): { fields: Partial<PersonFactClaim>; monthsStripped: boolean} | null {
+if (kind === "age") {
+const ageYears = c.ageYears;
+if (typeof ageYears!== "number" ||!Number.isInteger(ageYears) || ageYears < 0 || ageYears > 120) return null;
+const forms = ageForms(ageYears);
+const formPattern = forms.map(escapeRegExp).join("|");
+// 過去の年齢（「1歳のとき」）・未来の年齢（「来月1歳」「1歳になる」）は現在の基本事実にしない
+if (new RegExp(`(?:${formPattern})(?:のとき|の時|の頃|だった)`).test(nq)) return null;
+if (new RegExp(`(?:${formPattern})になる`).test(nq)) return null;
+const ageIndex = forms.map((f) => nq.indexOf(f)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
+let ageMonths: number | undefined;
+let monthsStripped = false;
+if (c.ageMonths!== undefined) {
+if (typeof c.ageMonths!== "number" ||!Number.isInteger(c.ageMonths) || c.ageMonths < 0 || c.ageMonths > 11) return null;
+if (MONTH_FORM(c.ageMonths).test(nq) || (c.ageMonths === 6 && new RegExp(`(?:${formPattern})半`).test(nq))) {
+ageMonths = c.ageMonths;
+} else {
+monthsStripped = true;
+}
+}
+if (ageIndex === undefined) {
+// 「生後6か月」の形だけは、0歳の根拠として認める
+const baby = /生後(\d{1,2})\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)/.exec(nq);
+if (ageYears!== 0 ||!baby) return null;
+const months = Number(baby[1]);
+if (months > 11) return null;
+return { fields: { ageYears: 0, ageMonths: months}, monthsStripped: false};
+}
+if (FUTURE_PREFIX.test(nq.slice(0, ageIndex))) return null;
+return { fields: { ageYears,...(ageMonths!== undefined? { ageMonths}: {})}, monthsStripped};
+}
+if (kind === "birth") {
+const birthYearMonth = typeof c.birthYearMonth === "string"? c.birthYearMonth.trim(): "";
+const m = BIRTH_PATTERN.exec(birthYearMonth);
+if (!m) return null;
+const year = Number(m[1]);
+const month = m[2]!== undefined? Number(m[2]): undefined;
+if (month!== undefined && (month < 1 || month > 12)) return null;
+const statedYear = Number((jstDateOf(statedAt)?? statedAt.slice(0, 10)).slice(0, 4));
+if (year < statedYear - 120 || year > statedYear) return null;
+// 「2026年5月生まれ」「2026年に生まれた」等、生まれの手がかりと年月がquoteで確認できること
+if (!/生まれ|誕生/.test(nq)) return null;
+if (!nq.includes(`${year}年`)) return null;
+if (month!== undefined &&!nq.includes(`${month}月`)) return null;
+return { fields: { birthYearMonth}, monthsStripped: false};
+}
+if (kind === "grade") {
+const grade = typeof c.grade === "string"? c.grade.trim(): "";
+if (!GRADE_PATTERN.test(grade)) return null;
+const abbrev = grade.replace("小学", "小").replace("中学", "中").replace("高校", "高").replace("大学", "大");
+const forms = [grade, abbrev];
+const index = forms.map((f) => nq.indexOf(f)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
+if (index === undefined) return null;
+const formPattern = forms.map(escapeRegExp).join("|");
+if (new RegExp(`(?:${formPattern})(?:だった|のとき|の時|の頃)`).test(nq)) return null;
+if (new RegExp(`(?:${formPattern})になる`).test(nq)) return null;
+if (FUTURE_PREFIX.test(nq.slice(0, index))) return null;
+return { fields: { grade}, monthsStripped: false};
+}
+// affiliation
+const affiliation = typeof c.affiliation === "string"? c.affiliation.trim(): "";
+if (affiliation.length < 2 || affiliation.length > PERSON_FACT_LIMITS.affiliationMax) return null;
+if (AFFILIATION_DENY.test(affiliation)) return null;
+const index = nq.indexOf(normalizeText(affiliation));
+if (index < 0) return null;
+const escaped = escapeRegExp(normalizeText(affiliation));
+// 過去の所属（辞めた・卒業した・通っていた）と未来の所属（来月から〜）は現在の基本事実にしない
+if (new RegExp(`${escaped}(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)`).test(nq)) return null;
+if (FUTURE_PREFIX.test(nq.slice(0, index))) return null;
+return { fields: { affiliation}, monthsStripped: false};
+}
+
+/** LLMが返す生の候補（Capture structured output）。 */
+export interface PersonFactCandidate {
+displayName?: unknown;
+relation?: unknown;
+kind?: unknown;
+ageYears?: unknown;
+ageMonths?: unknown;
+birthYearMonth?: unknown;
+grade?: unknown;
+affiliation?: unknown;
+quote?: unknown;
+}
+
+/** 検証済みの候補。id・sourceConversationId・recordedAtは、保存時にTsumugiが付ける。 */
+export interface PersonFactDraft {
+groupingKey: string;
+displayName: string;
+kind: PersonFactKind;
+ageYears?: number;
+ageMonths?: number;
+birthYearMonth?: string;
+grade?: string;
+affiliation?: string;
+relation?: PersonRelation;
+quote: string;
+statedAt: string;
+correctionSignal?: boolean;
+}
+
+export type PersonFactDropReason =
+| "schema"
+| "displayName"
+| "quote"
+| "not-user"
+| "kind"
+| "value"
+| "hedge"
+| "cap";
+
+export interface PersonFactValidationContext {
+turns: ConversationTurn[];
+/** この呼び出しで受理する最大件数（既定：perMemoryItem） */
+maxItems?: number;
+/** quoteを含むturnにtimestampが無い場合の代替 */
+fallbackStatedAt?: string;
+}
+
+export interface PersonFactValidationResult {
+drafts: PersonFactDraft[];
+proposed: number;
+dropped: Partial<Record<PersonFactDropReason, number>>;
+/** relation／月齢のgroundingに失敗し、claim自体は採用しつつその部分だけ取り除いた件数。 */
+stripped: number;
+}
+
+/**
+* LLMが出した候補を、決定的に検証する。外れた候補だけを個別に破棄する（Memory自体には影響しない）。
+* サーバー（/api/capture）で検証し、クライアント（capture.ts）でも同じ関数で再検証する（冪等）。
+* 「安全に判定できない」候補は保存しない（fail-closed）。
+*/
+export function validatePersonFactCandidates(
+raw: unknown,
+ctx: PersonFactValidationContext
+): PersonFactValidationResult {
+const dropped: Partial<Record<PersonFactDropReason, number>> = {};
+const drop = (reason: PersonFactDropReason) => {
+dropped[reason] = (dropped[reason]?? 0) + 1;
+};
+const list = Array.isArray(raw)? raw: [];
+const result: PersonFactDraft[] = [];
+let stripped = 0;
+const maxItems = ctx.maxItems?? PERSON_FACT_LIMITS.perMemoryItem;
+const userTurns = ctx.turns.filter((turn) => turn.role === "user");
+const aiTurns = ctx.turns.filter((turn) => turn.role!== "user");
+
+for (const item of list) {
+if (result.length >= maxItems) {
+drop("cap");
+continue;
+}
+if (typeof item!== "object" || item === null || Array.isArray(item)) {
+drop("schema");
+continue;
+}
+const c = item as PersonFactCandidate;
+const displayName = typeof c.displayName === "string"? c.displayName.trim(): "";
+const quote = typeof c.quote === "string"? c.quote.trim(): "";
+if (!displayName || displayName.length > PERSON_FACT_LIMITS.displayNameMax) {
+drop("displayName");
+continue;
+}
+if (!quote || quote.length < PERSON_FACT_LIMITS.quoteMin || quote.length > PERSON_FACT_LIMITS.quoteMax) {
+drop("quote");
+continue;
+}
+if (typeof c.kind!== "string" ||!KIND_SET.includes(c.kind)) {
+drop("kind");
+continue;
+}
+const kind = c.kind as PersonFactKind;
+
+// 1. quoteが、ユーザーturnに逐語で含まれること（AI発言にしか無い引用は根拠にしない）
+const nq = normalizeText(quote);
+const sourceTurn = userTurns.find((turn) => normalizeText(turn.content).includes(nq));
+if (!sourceTurn) {
+drop(aiTurns.some((turn) => normalizeText(turn.content).includes(nq))? "not-user": "quote");
+continue;
+}
+// 2. 対象人物（displayName）自体がquote内に確認できること
+if (!nq.includes(normalizeText(displayName))) {
+drop("displayName");
+continue;
+}
+// 3. 迷い・仮定・比喩の発言は基本事実として確定しない
+if (HEDGE_PATTERN.test(nq)) {
+drop("hedge");
+continue;
+}
+const statedAt = isValidIso(sourceTurn.timestamp)? sourceTurn.timestamp: ctx.fallbackStatedAt;
+if (!statedAt ||!isValidIso(statedAt)) {
+drop("schema");
+continue;
+}
+// 4. 値そのものがquote本文で確認できること（kindごとの肯定的な手がかり）
+const validated = validateFactValue(kind, c, nq, statedAt);
+if (!validated) {
+drop("value");
+continue;
+}
+if (validated.monthsStripped) stripped += 1;
+
+// relationはquote本文に明示された場合だけ採用する（PersonMentionと同じfail-soft）
+let relation: PersonRelation | undefined;
+if (c.relation!== undefined) {
+if (isValidRelation(c.relation) && PERSON_RELATION_WORDS[c.relation].test(nq)) {
+relation = c.relation;
+} else {
+stripped += 1;
+}
+}
+
+result.push({
+groupingKey: normalizeKey(displayName),
+displayName,
+kind,
+...validated.fields,
+...(relation!== undefined? { relation}: {}),
+quote,
+statedAt,
+...(CORRECTION_MARKER.test(nq)? { correctionSignal: true}: {}),
+});
+}
+
+return { drafts: result, proposed: list.length, dropped, stripped};
+}
+
+/**
+* サーバー（/api/capture）が検証済みdraftをクライアントへ返す際の中間形。
+* クライアント（capture.ts）が同じ`validatePersonFactCandidates`で再検証してから
+* `draftsToPersonFactClaims`で最終的なPersonFactClaimを組み立てる（二重検証パターン）。
+*/
+export function draftsToPersonFactCandidates(drafts: PersonFactDraft[]): PersonFactCandidate[] {
+return drafts.map((d) => ({
+displayName: d.displayName,
+...(d.relation!== undefined? { relation: d.relation}: {}),
+kind: d.kind,
+...(d.ageYears!== undefined? { ageYears: d.ageYears}: {}),
+...(d.ageMonths!== undefined? { ageMonths: d.ageMonths}: {}),
+...(d.birthYearMonth!== undefined? { birthYearMonth: d.birthYearMonth}: {}),
+...(d.grade!== undefined? { grade: d.grade}: {}),
+...(d.affiliation!== undefined? { affiliation: d.affiliation}: {}),
+quote: d.quote,
+}));
+}
+
+/** 検証済みdraftから、保存するclaimを作る（id・sourceConversationId・recordedAt・origin・schemaVersionはTsumugiが付与する）。 */
+export function draftsToPersonFactClaims(
+drafts: PersonFactDraft[],
+meta: { conversationId: string; recordedAt: string; newId: () => string}
+): PersonFactClaim[] {
+return drafts.map((d) => ({
+id: meta.newId(),
+groupingKey: d.groupingKey,
+displayName: d.displayName,
+kind: d.kind,
+...(d.ageYears!== undefined? { ageYears: d.ageYears}: {}),
+...(d.ageMonths!== undefined? { ageMonths: d.ageMonths}: {}),
+...(d.birthYearMonth!== undefined? { birthYearMonth: d.birthYearMonth}: {}),
+...(d.grade!== undefined? { grade: d.grade}: {}),
+...(d.affiliation!== undefined? { affiliation: d.affiliation}: {}),
+...(d.relation!== undefined? { relation: d.relation}: {}),
+stated: "explicit" as const,
+quote: d.quote,
+statedAt: d.statedAt,
+sourceConversationId: meta.conversationId,
+recordedAt: meta.recordedAt,
+...(d.correctionSignal? { correctionSignal: true}: {}),
+origin: "ai-extracted" as const,
+schemaVersion: 1 as const,
+}));
+}
+
+// ---------------------------------------------------------------------------
+// 保存済みclaimの読み込み（fail-soft）と、UPDATE時のmerge
+// ---------------------------------------------------------------------------
+
+const MAX_STORED_ON_READ = 24;
+
+function storedValueFields(m: Record<string, unknown>): Partial<PersonFactClaim> | null {
+if (m.kind === "age") {
+if (typeof m.ageYears!== "number" ||!Number.isInteger(m.ageYears) || m.ageYears < 0 || m.ageYears > 120) return null;
+const ageMonths =
+typeof m.ageMonths === "number" && Number.isInteger(m.ageMonths) && m.ageMonths >= 0 && m.ageMonths <= 11
+? m.ageMonths
+: undefined;
+return { ageYears: m.ageYears,...(ageMonths!== undefined? { ageMonths}: {})};
+}
+if (m.kind === "birth") {
+if (typeof m.birthYearMonth!== "string" ||!BIRTH_PATTERN.test(m.birthYearMonth)) return null;
+const month = m.birthYearMonth.slice(5, 7);
+if (month && (Number(month) < 1 || Number(month) > 12)) return null;
+return { birthYearMonth: m.birthYearMonth};
+}
+if (m.kind === "grade") {
+if (typeof m.grade!== "string" ||!GRADE_PATTERN.test(m.grade)) return null;
+return { grade: m.grade};
+}
+if (m.kind === "affiliation") {
+if (typeof m.affiliation!== "string" || m.affiliation.length < 2 || m.affiliation.length > PERSON_FACT_LIMITS.affiliationMax) return null;
+return { affiliation: m.affiliation};
+}
+return null;
+}
+
+/** 保存済み（Markdown・IndexedDB）のclaimを検証して読み込む。壊れたclaimは、そのclaimだけ捨てる（例外を投げない）。 */
+export function sanitizeStoredPersonFactClaims(raw: unknown): PersonFactClaim[] {
+if (!Array.isArray(raw)) return [];
+const out: PersonFactClaim[] = [];
+for (const item of raw) {
+if (out.length >= MAX_STORED_ON_READ) break;
+if (typeof item!== "object" || item === null || Array.isArray(item)) continue;
+const m = item as Record<string, unknown>;
+if (
+typeof m.id!== "string" ||!m.id ||
+typeof m.groupingKey!== "string" ||!m.groupingKey ||
+typeof m.displayName!== "string" ||!m.displayName ||
+typeof m.kind!== "string" ||!KIND_SET.includes(m.kind) ||
+m.stated!== "explicit" ||
+typeof m.quote!== "string" ||!m.quote ||
+!isValidIso(m.statedAt) ||
+typeof m.sourceConversationId!== "string" ||!m.sourceConversationId ||
+!isValidIso(m.recordedAt)
+) {
+continue;
+}
+if (m.relation!== undefined &&!isValidRelation(m.relation)) continue;
+const fields = storedValueFields(m);
+if (!fields) continue;
+out.push({
+id: m.id,
+groupingKey: m.groupingKey,
+displayName: m.displayName,
+kind: m.kind as PersonFactKind,
+...fields,
+...(m.relation!== undefined? { relation: m.relation as PersonRelation}: {}),
+stated: "explicit",
+quote: m.quote,
+statedAt: m.statedAt as string,
+sourceConversationId: m.sourceConversationId,
+recordedAt: m.recordedAt as string,
+...(m.correctionSignal === true? { correctionSignal: true}: {}),
+origin: "ai-extracted",
+schemaVersion: 1,
+});
+}
+return out;
+}
+
+/** claimの値の同一性キー（重複排除・競合判定用）。 */
+export function personFactValueKey(claim: Pick<PersonFactClaim, "kind" | "ageYears" | "ageMonths" | "birthYearMonth" | "grade" | "affiliation">): string {
+switch (claim.kind) {
+case "age": return `age:${claim.ageYears}:${claim.ageMonths?? ""}`;
+case "birth": return `birth:${claim.birthYearMonth?? ""}`;
+case "grade": return `grade:${claim.grade?? ""}`;
+case "affiliation": return `affiliation:${normalizeKey(claim.affiliation?? "")}`;
+}
+}
+
+/**
+* Capture UPDATE時のmerge。追加のみ：既存のclaimは編集も削除もしない
+* （現在有効な値はビュー計算時に決める）。同じ人物・kind・値・会話・quoteのclaimは
+* 追加しない（retryでの重複防止）。
+*/
+export function mergePersonFactClaims(existing: PersonFactClaim[] | undefined, incoming: PersonFactClaim[]): PersonFactClaim[] {
+const merged: PersonFactClaim[] = [...(existing?? [])];
+for (const claim of incoming) {
+if (merged.length >= PERSON_FACT_LIMITS.perMemoryStored) break;
+const sameGroup = merged.filter((m) => m.groupingKey === claim.groupingKey);
+if (sameGroup.some((m) => m.kind === claim.kind && personFactValueKey(m) === personFactValueKey(claim) && m.sourceConversationId === claim.sourceConversationId && m.quote === claim.quote)) continue;
+if (sameGroup.length >= PERSON_FACT_LIMITS.perGroupingKeyStored) continue;
+merged.push(claim);
+}
+return merged;
+}
+
+// ---------------------------------------------------------------------------
+// ビュー層（派生。保存しない）：人物ごとの、現在渡してよい基本事実
+// ---------------------------------------------------------------------------
+
+/** 学年の順序（競合判定用。年少→年中→年長→小学1年→…→大学6年）。 */
+function gradeRank(grade: string): number {
+if (grade === "年少") return 0;
+if (grade === "年中") return 1;
+if (grade === "年長") return 2;
+const m = /^(小学|中学|高校|大学)([1-6])年$/.exec(grade);
+if (!m) return -1;
+const base = { 小学: 2, 中学: 8, 高校: 11, 大学: 14}[m[1] as "小学" | "中学" | "高校" | "大学"];
+return base + Number(m[2]);
+}
+
+const MONTH_MS = 30.4375 * 86_400_000;
+
+/**
+* 同じkindのclaim列（statedAt昇順）を畳む。新しい明示発言が優先するが、時間経過で
+* 説明できない食い違いはcontestedとして渡さない。本人の明示的な訂正だけが競合を解消し、
+* 同じ値の再言明も競合を解消する（PersonViewのrelationと同じ考え方）。
+*/
+function foldKindClaims(kind: PersonFactKind, claims: PersonFactClaim[]): { claim: PersonFactClaim | null; contested: boolean} {
+let current: PersonFactClaim | null = null;
+let contested = false;
+for (const claim of claims) {
+if (claim.correctionSignal) {
+current = claim;
+contested = false;
+continue;
+}
+if (!current) {
+current = claim;
+continue;
+}
+if (personFactValueKey(current) === personFactValueKey(claim)) {
+current = claim; // 再言明：時点が新しくなる。競合は解消したとみなす
+contested = false;
+continue;
+}
+if (kind === "affiliation") {
+current = claim; // 所属の変化（転園・転職等）は通常の更新
+contested = false;
+continue;
+}
+if (kind === "birth") {
+contested = true; // 生年月は変わらない。異なる値の併存は訂正なしには確定しない
+continue;
+}
+const elapsedMonths = Math.max(0, (Date.parse(claim.statedAt) - Date.parse(current.statedAt)) / MONTH_MS);
+if (kind === "age") {
+const diffMonths = (claim.ageYears! * 12 + (claim.ageMonths?? 0)) - (current.ageYears! * 12 + (current.ageMonths?? 0));
+// 年齢は減らない。増え方も、経過時間＋誕生日のずれ（最大12か月）を超えない
+if (diffMonths < 0 || diffMonths > elapsedMonths + 12) {
+contested = true;
+continue;
+}
+current = claim;
+contested = false;
+continue;
+}
+// grade
+const diffSteps = gradeRank(claim.grade!) - gradeRank(current.grade!);
+if (diffSteps < 0 || diffSteps > elapsedMonths / 12 + 1) {
+contested = true;
+continue;
+}
+current = claim;
+contested = false;
+}
+return { claim: contested? null: current, contested};
+}
+
+/** statedAt（ISO）をJSTの「◯年◯月」ラベルにする。 */
+function jstYearMonthLabel(iso: string): string {
+const date = jstDateOf(iso)?? iso.slice(0, 10);
+return `${date.slice(0, 4)}年${Number(date.slice(5, 7))}月`;
+}
+
+/** 解決済みの基本事実1件の表示文。年齢・学年・所属は時点つき、生年月は時点に依存しない。 */
+export function personFactText(claim: PersonFactClaim): string {
+switch (claim.kind) {
+case "birth": {
+const [year, month] = (claim.birthYearMonth?? "").split("-");
+return month? `${year}年${Number(month)}月生まれ`: `${year}年生まれ`;
+}
+case "age":
+return `${claim.ageYears}歳${claim.ageMonths!== undefined && claim.ageYears! < 10? `${claim.ageMonths}か月`: ""}（${jstYearMonthLabel(claim.statedAt)}時点）`;
+case "grade":
+return `${claim.grade}（${jstYearMonthLabel(claim.statedAt)}時点）`;
+case "affiliation":
+return `所属：${claim.affiliation}（${jstYearMonthLabel(claim.statedAt)}時点）`;
+}
+}
+
+export interface ResolvedPersonFact {
+kind: PersonFactKind;
+text: string;
+claim: PersonFactClaim;
+}
+
+export interface PersonBasicFacts {
+groupingKey: string;
+/** このgroupingKeyの最新claimのdisplayName。 */
+displayName: string;
+/** 現在渡してよい基本事実（競合中のkindは含まない。生年月があるとき年齢は含まない）。 */
+facts: ResolvedPersonFact[];
+/** 競合中で渡していないkind（シート表示・診断用。配信文には出さない）。 */
+contestedKinds: PersonFactKind[];
+/** 配信文（factsを「、」でつないだ1行。上限内。factsが無ければ空文字）。 */
+line: string;
+}
+
+const KIND_ORDER: PersonFactKind[] = ["birth", "age", "grade", "affiliation"];
+
+/**
+* 全MemoryObjectの`personFactClaims`から、groupingKeyごとに基本事実ビューを計算する。
+* 保存しない派生ビュー（ProfileFact／PersonViewと同じ設計）。
+*/
+export function computePersonBasicFacts(memories: MemoryObject[]): PersonBasicFacts[] {
+const byGroup = new Map<string, PersonFactClaim[]>();
+for (const memory of memories) {
+for (const claim of memory.personFactClaims?? []) {
+const list = byGroup.get(claim.groupingKey)?? [];
+list.push(claim);
+byGroup.set(claim.groupingKey, list);
+}
+}
+const out: PersonBasicFacts[] = [];
+for (const [groupingKey, claims] of byGroup) {
+const sorted = [...claims].sort(
+(a, b) => Date.parse(a.statedAt) - Date.parse(b.statedAt) || Date.parse(a.recordedAt) - Date.parse(b.recordedAt) || (a.id < b.id? -1: 1)
+);
+const facts: ResolvedPersonFact[] = [];
+const contestedKinds: PersonFactKind[] = [];
+for (const kind of KIND_ORDER) {
+const kindClaims = sorted.filter((c) => c.kind === kind);
+if (kindClaims.length === 0) continue;
+const { claim, contested} = foldKindClaims(kind, kindClaims);
+if (contested) contestedKinds.push(kind);
+if (claim) facts.push({ kind, text: personFactText(claim), claim});
+}
+// 生年月が分かれば年齢は渡さない（古い年齢を現在値と誤認させない。履歴はシートに残る）
+const delivered = facts.some((f) => f.kind === "birth")? facts.filter((f) => f.kind!== "age"): facts;
+let line = "";
+for (const fact of delivered) {
+const next = line? `${line}、${fact.text}`: fact.text;
+if (next.length > PERSON_FACT_LIMITS.deliveryMaxChars) break;
+line = next;
+}
+out.push({
+groupingKey,
+displayName: sorted[sorted.length - 1].displayName,
+facts: delivered,
+contestedKinds,
+line,
+});
+}
+return out;
+}
+
+/** 特定のgroupingKeyについてだけ基本事実ビューを取り出す。 */
+export function computePersonBasicFactsFor(memories: MemoryObject[], groupingKey: string): PersonBasicFacts | undefined {
+return computePersonBasicFacts(memories).find((f) => f.groupingKey === groupingKey);
+}
+
+// ---------------------------------------------------------------------------
+// シート本文（読めるMarkdown＋機械可読JSON。People/二層方式の拡張）
+// ---------------------------------------------------------------------------
+
+/** 同じMemoryに一緒に現れた他の人物の呼び方（シートの関連リンク材料。推測では結ばない）。 */
+export function relatedPersonNames(memories: MemoryObject[], groupingKey: string): string[] {
+const names = new Set<string>();
+for (const memory of memories) {
+const claims = memory.personFactClaims?? [];
+if (!claims.some((c) => c.groupingKey === groupingKey)) continue;
+for (const mention of memory.personMentions?? []) {
+if (mention.groupingKey!== groupingKey && mention.displayName) names.add(mention.displayName);
+}
+for (const claim of claims) {
+if (claim.groupingKey!== groupingKey) names.add(claim.displayName);
+}
+}
+return [...names].sort();
+}
+
+const SHEET_FACTS_OPEN = "<!-- tsumugi-person-basic-facts";
+const SHEET_FACTS_CLOSE = "-->";
+const linkName = (name: string) => name.replace(/[[\]|#^]/g, "").trim();
+
+export interface PersonBasicFactsSheetInput {
+displayName: string;
+/** 本人が確定した同じ人物の呼び方（あれば）。 */
+aliases?: string[];
+facts: ResolvedPersonFact[];
+contestedKinds?: PersonFactKind[];
+/** 根拠の履歴（全claim。statedAt昇順で渡す）。 */
+history: PersonFactClaim[];
+/** 関連人物の呼び方（[[...]]リンクにする）。 */
+relatedNames?: string[];
+}
+
+/**
+* 人物基本事実シートの本文。読めるMarkdown（基本事実・根拠の履歴・関連人物への
+* [[...]]リンク）と、機械可読JSON（HTMLコメント内のclaim一覧）の二層。
+* People/*.md（personAlias.ts）と同じ方式で、所有・可視化・移植性のための表示である。
+* アプリの配信はこの本文を解析しない（配信は意思遮断を通る構造化経路だけ。
+* リンクを解析して配信に使うと遮断とfail-closedを迂回するため、v1では必須にしない）。
+*/
+export function renderPersonBasicFactsSheet(input: PersonBasicFactsSheetInput): string {
+const aliases = (input.aliases?? []).filter((a) => a && a!== input.displayName);
+const related = (input.relatedNames?? []).map(linkName).filter(Boolean);
+const lines = [
+`# ${input.displayName}`,
+"",
+...(aliases.length > 0? [`同じ人物として確定した呼び方：${[input.displayName,...aliases].join("、")}`, ""]: []),
+"## 基本事実",
+...(input.facts.length > 0
+? input.facts.map((f) => `- ${f.text}`)
+: ["- （まだ確定した基本事実はありません）"]),
+...((input.contestedKinds?? []).length > 0
+? [`- （食い違いがあり、確定していない項目：${(input.contestedKinds?? []).join("、")}）`]
+: []),
+"",
+"## 根拠の履歴",
+...(input.history.length > 0
+? input.history.map((c) => `- ${jstYearMonthLabel(c.statedAt)} 「${c.quote}」`)
+: ["- （根拠の記録はありません）"]),
+"",
+...(related.length > 0? ["## 関連",...related.map((n) => `- [[${n}]]`), ""]: []),
+"この欄は読むためのものです。Tsumugiは下の記録（変更しないでください）から読み直します。",
+"",
+SHEET_FACTS_OPEN,
+JSON.stringify(
+input.history.map((c) => ({
+id: c.id,
+kind: c.kind,
+...(c.ageYears!== undefined? { ageYears: c.ageYears}: {}),
+...(c.ageMonths!== undefined? { ageMonths: c.ageMonths}: {}),
+...(c.birthYearMonth!== undefined? { birthYearMonth: c.birthYearMonth}: {}),
+...(c.grade!== undefined? { grade: c.grade}: {}),
+...(c.affiliation!== undefined? { affiliation: c.affiliation}: {}),
+quote: c.quote,
+statedAt: c.statedAt,
+sourceConversationId: c.sourceConversationId,
+}))
+),
+SHEET_FACTS_CLOSE,
+"",
+];
+return lines.join("\n");
+}

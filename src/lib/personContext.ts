@@ -613,12 +613,23 @@ export function explainPersonContext(memories: MemoryObject[], key: string, opti
   return { context, trace };
 }
 
-/** the PersonView entries of people the person context already covers are not sent twice (the context carries their relation) */
-export function withoutCoveredPersonViews<T extends { displayName: string }>(views: T[] | null, contexts: PersonContext[]): T[] | null {
+/**
+ * the PersonView entries of people the person context already covers are not sent twice (the context carries their relation).
+ * Exception: basic facts (age / birth / grade / affiliation) are not part of the person context, so a covered view that
+ * carries them stays, with its relation removed (the context already says it) — facts only, never twice.
+ */
+export function withoutCoveredPersonViews<T extends { displayName: string; relation?: unknown; basicFacts?: string[] }>(views: T[] | null, contexts: PersonContext[]): T[] | null {
   if (!views || contexts.length === 0) return views;
   try {
     const covered = new Set(contexts.flatMap((c) => [c.key, ...c.names.map(personSheetKey)]));
-    const left = views.filter((v) => !covered.has(personSheetKey(String(v.displayName ?? ""))));
+    const left: T[] = [];
+    for (const view of views) {
+      if (!covered.has(personSheetKey(String(view.displayName ?? "")))) {
+        left.push(view);
+      } else if (view.basicFacts && view.basicFacts.length > 0) {
+        left.push({ ...view, relation: undefined });
+      }
+    }
     return left.length > 0 ? left : null;
   } catch {
     return views;

@@ -414,6 +414,19 @@ export function memoryPoolDeliveryView(
         !(p.relation && plan.blockedRelations.has(p.relation)) &&
         !plan.topic.persons.some((person) => topicPersonMentionMatches(p, person))
     );
+    // 人物基本事実シート v1：背景材料である基本事実は、person-background／person-topicの
+    // 人物対象と、前提範囲で遮断された関係についてはプールから外す（mentionと同じ扱い。
+    // 遮断時は渡さない、fail-closed）。
+    const factClaims = m.personFactClaims;
+    const keptFactClaims = factClaims?.filter(
+      (c) =>
+        !(c.relation && plan.blockedRelations.has(c.relation)) &&
+        !plan.topic.persons.some(
+          (person) =>
+            c.groupingKey === person.personKey ||
+            person.confirmedNames.some((n) => normalizeForMatch(n) === normalizeForMatch(c.displayName))
+        )
+    );
     const links = m.links;
     const keptLinks = links?.filter(
       (l) =>
@@ -436,11 +449,12 @@ export function memoryPoolDeliveryView(
     }
     const claimsChanged = claims !== undefined && keptClaims !== undefined && keptClaims.length !== claims.length;
     const mentionsChanged = mentions !== undefined && keptMentions !== undefined && keptMentions.length !== mentions.length;
+    const factClaimsChanged = factClaims !== undefined && keptFactClaims !== undefined && keptFactClaims.length !== factClaims.length;
     const linksChanged = links !== undefined && keptLinks !== undefined && keptLinks.length !== links.length;
     const contentChanged = content !== m.content;
     const quotesChanged = evidenceQuotes !== m.evidenceQuotes && (evidenceQuotes?.length ?? 0) !== (m.evidenceQuotes?.length ?? 0);
     const eventsChanged = topicEvents !== m.topicEvents && (topicEvents?.length ?? 0) !== (m.topicEvents?.length ?? 0);
-    if (!claimsChanged && !mentionsChanged && !linksChanged && !contentChanged && !quotesChanged && !eventsChanged) {
+    if (!claimsChanged && !mentionsChanged && !factClaimsChanged && !linksChanged && !contentChanged && !quotesChanged && !eventsChanged) {
       out.push(m);
       continue;
     }
@@ -448,6 +462,7 @@ export function memoryPoolDeliveryView(
       ...m,
       ...(claimsChanged ? { profileClaims: keptClaims } : {}),
       ...(mentionsChanged ? { personMentions: keptMentions } : {}),
+      ...(factClaimsChanged ? { personFactClaims: keptFactClaims } : {}),
       ...(linksChanged ? { links: keptLinks } : {}),
       ...(contentChanged ? { content } : {}),
       ...(quotesChanged ? { evidenceQuotes } : {}),
@@ -489,7 +504,11 @@ export function finalCheckRetrievedMemories(
   return out;
 }
 
-/** 人物ビューの最終検査：遮断関係の relation 表示を外す（人物自体・別話題の記録は落とさない）。 */
+/**
+ * 人物ビューの最終検査：遮断関係の relation 表示を外す（人物自体・別話題の記録は落とさない）。
+ * 人物基本事実（basicFacts）は背景材料として、遮断関係に当たる場合と、遮断 claim の言明・
+ * 話題範囲対象を含む場合に外す。話題範囲の人物対象はビューごと外れる（上のfilter）。
+ */
 export function finalCheckPersonViews(views: readonly PersonView[] | null, plan: DeliveryWillPlan): PersonView[] | null {
   if (!views || !plan.hasActiveWill) return views ? [...views] : views;
   return views
@@ -504,7 +523,16 @@ export function finalCheckPersonViews(views: readonly PersonView[] | null, plan:
     .map((v) => {
       const memoryIds = v.memoryIds.filter((id) => !plan.topic.blockedMemoryIds.has(id));
       const relation = v.relation && plan.blockedRelations.has(v.relation) ? undefined : v.relation;
-      return { ...v, memoryIds, ...(relation !== v.relation ? { relation } : {}) };
+      const basicFacts =
+        v.basicFacts && !(v.relation && plan.blockedRelations.has(v.relation))
+          ? v.basicFacts.filter((line) => !blockedText(line, plan))
+          : undefined;
+      return {
+        ...v,
+        memoryIds,
+        ...(relation !== v.relation ? { relation } : {}),
+        ...(basicFacts !== v.basicFacts ? { basicFacts: basicFacts && basicFacts.length > 0 ? basicFacts : undefined } : {}),
+      };
     });
 }
 

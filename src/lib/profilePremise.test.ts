@@ -1099,3 +1099,17 @@ test("意思：計画の使い回し（prepareWillApplication）は Memory ご�
   const emptyPlan = prepareWillApplication([], all);
   assert.deepEqual(groups.map((g) => filterClaimsWithWillPlan(g, emptyPlan).length), [1, 1, 1, 1]);
 });
+
+// ---- 小修正A：relevant トリガー語（長男・次男等） ----
+
+test("trigger: 長男・次男・長女・次女の発言で household の前提が relevant に届く", () => {
+  const facts = computeProfileFacts([
+    mem("m1", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-11-20T10:00:00.000Z", "convA")]),
+  ]);
+  for (const text of ["長男が熱を出した", "次男が泣き叫んでいる", "長女の保育園の話", "次女が寝ない"]) {
+    const sel = selectProfileContext(facts, { userTexts: [text], nowMs: NOW });
+    assert.ok(sel.relevant.some((i) => i.text === "仙台に家族がいる"), text);
+  }
+  const none = selectProfileContext(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
+  assert.equal(none.relevant.length, 0);
+});
