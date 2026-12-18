@@ -113,11 +113,55 @@ if (ageYears <= 99) forms.push(`${kanjiNumber(ageYears)}歳`, `${kanjiNumber(age
 return forms;
 }
 
-const MONTH_FORM = (months: number) => new RegExp(`${months}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`);
+const MONTH_FORM = (months: number) => new RegExp(`(?<!\\d)${months}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`);
 const FUTURE_PREFIX = /(?:もうすぐ|来月|来週|来年|明日|今度|あと\d+日).{0,8}$/;
 
 function escapeRegExp(s: string): string {
 return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+* 値の出現位置（完全な数値トークンとして一致したものだけ）。
+* 部分文字列一致だと「10歳」から0歳、「2020年11月」から2020年1月を
+* 本人が言っていない値として通してしまうため、数値の前後を区切る。
+*/
+interface ValueOccurrence { index: number; end: number}
+function findOccurrences(nq: string, pattern: RegExp): ValueOccurrence[] {
+const out: ValueOccurrence[] = [];
+const re = new RegExp(pattern.source, "g");
+let m: RegExpExecArray | null;
+while ((m = re.exec(nq))!== null) {
+out.push({ index: m.index, end: m.index + m[0].length});
+if (m[0].length === 0) re.lastIndex += 1;
+}
+return out;
+}
+
+/**
+* その出現が明示的に否定されているか（「1歳じゃなくて0歳」の1歳側）。
+* 否定された旧値を候補として通すと、訂正の権威（correctionSignal）まで
+* 付いて正しい事実を上書きしうるため、否定された出現は根拠にしない。
+* 判定は出現の直後から次の句読点までの範囲に限る（fail-closed）。
+*/
+const NEGATION_AFTER_VALUE = /じゃなくて|じゃなく|ではなくて|ではなく|じゃない|ではない|じゃありません|ではありません|というのは間違い|は間違い|というのは誤り|は誤り/;
+function isNegatedOccurrence(nq: string, occ: ValueOccurrence): boolean {
+const rest = nq.slice(occ.end, occ.end + 24);
+const clause = rest.split(/[、。]/)[0];
+return NEGATION_AFTER_VALUE.test(clause);
+}
+
+/** 否定・過去・未来でない出現が1つでもあるか。あれば最初の肯定出現を返す。 */
+function affirmedOccurrence(
+nq: string,
+occurrences: ValueOccurrence[],
+pastSuffix?: RegExp
+): ValueOccurrence | undefined {
+return occurrences.find((occ) => {
+if (isNegatedOccurrence(nq, occ)) return false;
+if (pastSuffix && pastSuffix.test(nq.slice(occ.end))) return false;
+if (FUTURE_PREFIX.test(nq.slice(0, occ.index))) return false;
+return true;
+});
 }
 
 /**
@@ -136,10 +180,17 @@ const ageYears = c.ageYears;
 if (typeof ageYears!== "number" ||!Number.isInteger(ageYears) || ageYears < 0 || ageYears > 120) return null;
 const forms = ageForms(ageYears);
 const formPattern = forms.map(escapeRegExp).join("|");
-// 過去の年齢（「1歳のとき」）・未来の年齢（「来月1歳」「1歳になる」）は現在の基本事実にしない
-if (new RegExp(`(?:${formPattern})(?:のとき|の時|の頃|だった)`).test(nq)) return null;
-if (new RegExp(`(?:${formPattern})になる`).test(nq)) return null;
-const ageIndex = forms.map((f) => nq.indexOf(f)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
+// 完全な数値トークンで照合する（「10歳」から0歳を通さない。漢数字も同様に
+// 「十一歳」から一歳を通さない）。否定された出現（「1歳じゃなくて0歳」の1歳）・
+// 過去の年齢（「1歳のとき」）・未来の年齢（「来月1歳」「1歳になる」）は根拠にしない。
+const ageOccurrences = [
+...findOccurrences(nq, new RegExp(`(?<!\\d)${ageYears}(?:歳|才)`)),
+...(ageYears <= 99
+? findOccurrences(nq, new RegExp(`(?<![零一二三四五六七八九十])${escapeRegExp(kanjiNumber(ageYears))}(?:歳|才)`))
+: []),
+].sort((a, b) => a.index - b.index);
+const affirmedAge = affirmedOccurrence(nq, ageOccurrences, /^(?:のとき|の時|の頃|だった|になる)/);
+const ageIndex = affirmedAge?.index;
 let ageMonths: number | undefined;
 let monthsStripped = false;
 if (c.ageMonths!== undefined) {
@@ -170,10 +221,16 @@ const month = m[2]!== undefined? Number(m[2]): undefined;
 if (month!== undefined && (month < 1 || month > 12)) return null;
 const statedYear = Number((jstDateOf(statedAt)?? statedAt.slice(0, 10)).slice(0, 4));
 if (year < statedYear - 120 || year > statedYear) return null;
-// 「2026年5月生まれ」「2026年に生まれた」等、生まれの手がかりと年月がquoteで確認できること
+// 「2026年5月生まれ」「2026年に生まれた」等、生まれの手がかりと年月がquoteで確認できること。
+// 年・月は完全な数値トークンで照合する（「2020年11月」から2020年1月を通さない）。
+// 否定された出現（「2020年11月生まれじゃなくて…」の旧値）は根拠にしない。
 if (!/生まれ|誕生/.test(nq)) return null;
-if (!nq.includes(`${year}年`)) return null;
-if (month!== undefined &&!nq.includes(`${month}月`)) return null;
+const yearOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${year}年`));
+if (!affirmedOccurrence(nq, yearOccurrences)) return null;
+if (month!== undefined) {
+const monthOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${month}月`));
+if (!affirmedOccurrence(nq, monthOccurrences)) return null;
+}
 return { fields: { birthYearMonth}, monthsStripped: false};
 }
 if (kind === "grade") {
@@ -181,24 +238,28 @@ const grade = typeof c.grade === "string"? c.grade.trim(): "";
 if (!GRADE_PATTERN.test(grade)) return null;
 const abbrev = grade.replace("小学", "小").replace("中学", "中").replace("高校", "高").replace("大学", "大");
 const forms = [grade, abbrev];
-const index = forms.map((f) => nq.indexOf(f)).filter((i) => i >= 0).sort((a, b) => a - b)[0];
-if (index === undefined) return null;
-const formPattern = forms.map(escapeRegExp).join("|");
-if (new RegExp(`(?:${formPattern})(?:だった|のとき|の時|の頃)`).test(nq)) return null;
-if (new RegExp(`(?:${formPattern})になる`).test(nq)) return null;
-if (FUTURE_PREFIX.test(nq.slice(0, index))) return null;
+// 学年の数字は完全なトークンで照合し、否定・過去・未来の出現は根拠にしない
+const occurrences = forms
+.flatMap((f) =>
+findOccurrences(
+nq,
+/\d年$/.test(f)? new RegExp(`${escapeRegExp(f.slice(0, -1))}(?!\\d)年`): new RegExp(escapeRegExp(f))
+)
+)
+.sort((a, b) => a.index - b.index);
+if (!affirmedOccurrence(nq, occurrences, /^(?:だった|のとき|の時|の頃|になる)/)) return null;
 return { fields: { grade}, monthsStripped: false};
 }
 // affiliation
 const affiliation = typeof c.affiliation === "string"? c.affiliation.trim(): "";
 if (affiliation.length < 2 || affiliation.length > PERSON_FACT_LIMITS.affiliationMax) return null;
 if (AFFILIATION_DENY.test(affiliation)) return null;
-const index = nq.indexOf(normalizeText(affiliation));
-if (index < 0) return null;
 const escaped = escapeRegExp(normalizeText(affiliation));
-// 過去の所属（辞めた・卒業した・通っていた）と未来の所属（来月から〜）は現在の基本事実にしない
-if (new RegExp(`${escaped}(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)`).test(nq)) return null;
-if (FUTURE_PREFIX.test(nq.slice(0, index))) return null;
+const occurrences = findOccurrences(nq, new RegExp(escaped));
+if (occurrences.length === 0) return null;
+// 否定された所属（「AじゃなくてB」）・過去の所属（辞めた・卒業した・通っていた）・
+// 未来の所属（来月から〜）は現在の基本事実にしない
+if (!affirmedOccurrence(nq, occurrences, /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/)) return null;
 return { fields: { affiliation}, monthsStripped: false};
 }
 

@@ -155,6 +155,38 @@ test("formation: a correction marker in the quote becomes correctionSignal (dete
   assert.equal(result.drafts[0].correctionSignal, true);
 });
 
+test("formation: a shorter number inside a longer numeric token does not ground a fact", () => {
+  const turns = [turn("次男は10歳だよ。次男は2020年11月生まれだよ")];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "age", ageYears: 0, quote: "次男は10歳だよ" },
+      { displayName: "次男", kind: "birth", birthYearMonth: "2020-01", quote: "次男は2020年11月生まれだよ" },
+      { displayName: "次男", kind: "age", ageYears: 10, quote: "次男は10歳だよ" },
+      { displayName: "次男", kind: "birth", birthYearMonth: "2020-11", quote: "次男は2020年11月生まれだよ" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 2);
+  assert.equal(result.drafts[0].ageYears, 10);
+  assert.equal(result.drafts[1].birthYearMonth, "2020-11");
+  assert.equal(result.dropped.value, 2);
+});
+
+test("formation: an explicitly negated old value is rejected and gets no correction authority", () => {
+  const turns = [turn("次男は1歳じゃなくて0歳だよ")];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "age", ageYears: 1, quote: "次男は1歳じゃなくて0歳だよ" },
+      { displayName: "次男", kind: "age", ageYears: 0, quote: "次男は1歳じゃなくて0歳だよ" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 1);
+  assert.equal(result.drafts[0].ageYears, 0);
+  assert.equal(result.drafts[0].correctionSignal, true);
+  assert.equal(result.dropped.value, 1);
+});
+
 // ---------------------------------------------------------------------------
 // 畳み込み：更新・競合・時点表示
 // ---------------------------------------------------------------------------
