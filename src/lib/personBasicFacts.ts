@@ -174,7 +174,7 @@ kind: PersonFactKind,
 c: PersonFactCandidate,
 nq: string,
 statedAt: string
-): { fields: Partial<PersonFactClaim>; monthsStripped: boolean} | null {
+): { fields: Partial<PersonFactClaim>; monthsStripped: boolean; valueIndex: number} | null {
 if (kind === "age") {
 const ageYears = c.ageYears;
 if (typeof ageYears!== "number" ||!Number.isInteger(ageYears) || ageYears < 0 || ageYears > 120) return null;
@@ -207,10 +207,10 @@ const baby = /生後(\d{1,2})\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)/.exec(nq)
 if (ageYears!== 0 ||!baby) return null;
 const months = Number(baby[1]);
 if (months > 11) return null;
-return { fields: { ageYears: 0, ageMonths: months}, monthsStripped: false};
+return { fields: { ageYears: 0, ageMonths: months}, monthsStripped: false, valueIndex: baby.index};
 }
 if (FUTURE_PREFIX.test(nq.slice(0, ageIndex))) return null;
-return { fields: { ageYears,...(ageMonths!== undefined? { ageMonths}: {})}, monthsStripped};
+return { fields: { ageYears,...(ageMonths!== undefined? { ageMonths}: {})}, monthsStripped, valueIndex: ageIndex};
 }
 if (kind === "birth") {
 const birthYearMonth = typeof c.birthYearMonth === "string"? c.birthYearMonth.trim(): "";
@@ -226,12 +226,13 @@ if (year < statedYear - 120 || year > statedYear) return null;
 // 否定された出現（「2020年11月生まれじゃなくて…」の旧値）は根拠にしない。
 if (!/生まれ|誕生/.test(nq)) return null;
 const yearOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${year}年`));
-if (!affirmedOccurrence(nq, yearOccurrences)) return null;
+const affirmedYear = affirmedOccurrence(nq, yearOccurrences);
+if (!affirmedYear) return null;
 if (month!== undefined) {
 const monthOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${month}月`));
 if (!affirmedOccurrence(nq, monthOccurrences)) return null;
 }
-return { fields: { birthYearMonth}, monthsStripped: false};
+return { fields: { birthYearMonth}, monthsStripped: false, valueIndex: affirmedYear.index};
 }
 if (kind === "grade") {
 const grade = typeof c.grade === "string"? c.grade.trim(): "";
@@ -247,8 +248,9 @@ nq,
 )
 )
 .sort((a, b) => a.index - b.index);
-if (!affirmedOccurrence(nq, occurrences, /^(?:だった|のとき|の時|の頃|になる)/)) return null;
-return { fields: { grade}, monthsStripped: false};
+const affirmedGrade = affirmedOccurrence(nq, occurrences, /^(?:だった|のとき|の時|の頃|になる)/);
+if (!affirmedGrade) return null;
+return { fields: { grade}, monthsStripped: false, valueIndex: affirmedGrade.index};
 }
 // affiliation
 const affiliation = typeof c.affiliation === "string"? c.affiliation.trim(): "";
@@ -259,8 +261,9 @@ const occurrences = findOccurrences(nq, new RegExp(escaped));
 if (occurrences.length === 0) return null;
 // 否定された所属（「AじゃなくてB」）・過去の所属（辞めた・卒業した・通っていた）・
 // 未来の所属（来月から〜）は現在の基本事実にしない
-if (!affirmedOccurrence(nq, occurrences, /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/)) return null;
-return { fields: { affiliation}, monthsStripped: false};
+const affirmedAffiliation = affirmedOccurrence(nq, occurrences, /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/);
+if (!affirmedAffiliation) return null;
+return { fields: { affiliation}, monthsStripped: false, valueIndex: affirmedAffiliation.index};
 }
 
 /** LLMが返す生の候補（Capture structured output）。 */
@@ -316,6 +319,26 @@ proposed: number;
 dropped: Partial<Record<PersonFactDropReason, number>>;
 /** relation／月齢のgroundingに失敗し、claim自体は採用しつつその部分だけ取り除いた件数。 */
 stripped: number;
+}
+
+/**
+* 値が対象人物の主張に属するか。quote内に複数の人物がいる場合、名前と値を
+* 独立に照合すると別人の属性を対象人物の事実として保存してしまう
+* （「次男は0歳で、長男は5歳」から次男=5歳）。値のある節に対象人物以外の
+* 人物主語があり、対象人物自体がその節にいなければ、曖昧として落とす。
+*/
+const OTHER_PERSON_SUBJECT = /(長男|次男|三男|長女|次女|三女|長子|末っ子|息子|娘|妻|夫|奥さん|旦那|父|母|お父さん|お母さん|兄|弟|姉|妹|祖父|祖母|叔父|叔母|甥|姪|先輩|後輩|同僚|上司|友人|友達|知り合い|知人|[^\s、。]{1,6}?(?:さん|くん|ちゃん))(?:は|が|も|と|の)/g;
+function valueBelongsToPerson(nq: string, displayName: string, valueIndex: number): boolean {
+const clauseStart = Math.max(nq.lastIndexOf("、", valueIndex), nq.lastIndexOf("。", valueIndex)) + 1;
+const clauseEndCandidates = [nq.indexOf("、", valueIndex), nq.indexOf("。", valueIndex)].filter((i) => i >= 0);
+const clauseEnd = clauseEndCandidates.length > 0? Math.min(...clauseEndCandidates): nq.length;
+const clause = nq.slice(clauseStart, clauseEnd);
+if (clause.includes(normalizeText(displayName))) return true;
+for (const m of clause.matchAll(OTHER_PERSON_SUBJECT)) {
+const subject = m[1];
+if (subject!== normalizeText(displayName) &&!normalizeText(displayName).startsWith(subject)) return false;
+}
+return true;
 }
 
 /**
@@ -389,6 +412,11 @@ continue;
 // 4. 値そのものがquote本文で確認できること（kindごとの肯定的な手がかり）
 const validated = validateFactValue(kind, c, nq, statedAt);
 if (!validated) {
+drop("value");
+continue;
+}
+// 5. 値が対象人物の主張に属すること（複数人物のquoteで別人の属性を付けない）
+if (!valueBelongsToPerson(nq, displayName, validated.valueIndex)) {
 drop("value");
 continue;
 }
@@ -614,6 +642,14 @@ contested = false;
 continue;
 }
 if (kind === "birth") {
+// 年だけ→年月への精度追加（2020年生まれ→2020年4月生まれ）は矛盾ではなく
+// 詳細化。より精密な方を残す。逆（年月→年だけ）も既存の精密な値を維持する。
+const currentBirth = current.birthYearMonth?? "";
+const claimBirth = claim.birthYearMonth?? "";
+if (!contested && currentBirth.slice(0, 4) === claimBirth.slice(0, 4) && (currentBirth.length === 4 || claimBirth.length === 4)) {
+if (claimBirth.length > currentBirth.length) current = claim;
+continue;
+}
 contested = true; // 生年月は変わらない。異なる値の併存は訂正なしには確定しない
 continue;
 }

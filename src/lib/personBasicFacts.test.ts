@@ -222,6 +222,30 @@ test("view: an age that decreases or jumps beyond elapsed time is contested and 
   assert.deepEqual(resolved[0].contestedKinds, []);
 });
 
+test("formation: a value from another person's clause is not bound to the named person", () => {
+  const turns = [turn("次男は0歳で、長男は5歳だよ")];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "age", ageYears: 5, quote: "次男は0歳で、長男は5歳だよ" },
+      { displayName: "次男", kind: "age", ageYears: 0, quote: "次男は0歳で、長男は5歳だよ" },
+      { displayName: "長男", kind: "age", ageYears: 5, quote: "次男は0歳で、長男は5歳だよ" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 2);
+  assert.equal(result.drafts[0].ageYears, 0);
+  assert.equal(result.drafts[1].displayName, "長男");
+  assert.equal(result.dropped.value, 1);
+});
+
+test("view: adding a birth month to a year-only birth claim refines it instead of contesting", () => {
+  const yearOnly = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2020", quote: "次男は2020年生まれ" });
+  const refined = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2020-04", quote: "次男は2020年4月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
+  const facts = computePersonBasicFacts([memory({ personFactClaims: [yearOnly, refined] })]);
+  assert.equal(facts[0].line, "2020年4月生まれ");
+  assert.deepEqual(facts[0].contestedKinds, []);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
