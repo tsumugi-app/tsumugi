@@ -381,6 +381,30 @@ return true;
 }
 
 /**
+* quoteが元の発言から切り取られた断片の場合、quoteの外側に否定・未来・過去・
+* 迷いの限定が残っていないかを見る（「次男は2歳になる」から quote「次男は2歳」
+* だけを切り取って現在の年齢として通さない）。限定はquoteに隣接する範囲だけを
+* 対象にする（同じ文の別節の限定で落とさない）。
+*/
+function sourceQualifierBlocks(source: string, quoteStart: number, quoteEnd: number): boolean {
+const suffix = source.slice(quoteEnd, quoteEnd + 32);
+if (
+/^(?:\s*(?:と\s*)?\d{1,2}\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)|\s*半)?\s*(?:じゃない|ではない|じゃありません|ではありません|じゃなくて|ではなくて|とは言えない|になる|のとき|の時|の頃|だった|かも|だろう|らしい|みたい|くらい|ぐらい|なら|を辞め|を卒業|に通っていた|に勤めていた)/.test(suffix)
+) {
+return true;
+}
+const clauseStart = Math.max(
+source.lastIndexOf("、", quoteStart - 1),
+source.lastIndexOf("。", quoteStart - 1),
+source.lastIndexOf("！", quoteStart - 1),
+source.lastIndexOf("？", quoteStart - 1),
+source.lastIndexOf("\n", quoteStart - 1)
+) + 1;
+const prefix = source.slice(clauseStart, quoteStart);
+return /(?:もうすぐ|来月|来週|来年|明日|今度|もし|仮に|あと\d+日)/.test(prefix);
+}
+
+/**
 * LLMが出した候補を、決定的に検証する。外れた候補だけを個別に破棄する（Memory自体には影響しない）。
 * サーバー（/api/capture）で検証し、クライアント（capture.ts）でも同じ関数で再検証する（冪等）。
 * 「安全に判定できない」候補は保存しない（fail-closed）。
@@ -426,11 +450,29 @@ continue;
 }
 const kind = c.kind as PersonFactKind;
 
-// 1. quoteが、ユーザーturnに逐語で含まれること（AI発言にしか無い引用は根拠にしない）
+// 1. quoteが、ユーザーturnに逐語で含まれること（AI発言にしか無い引用は根拠にしない）。
+// あわせて、quoteの外側に否定・未来・過去・迷いの限定が残る切り取りは根拠にしない
+// （限定のない出現が別のturnにあればそちらを根拠にする）。
 const nq = normalizeText(quote);
-const sourceTurn = userTurns.find((turn) => normalizeText(turn.content).includes(nq));
+let sourceTurn: ConversationTurn | undefined;
+let quoteFound = false;
+for (const turn of userTurns) {
+const source = normalizeText(turn.content);
+let from = 0;
+for (;;) {
+const at = source.indexOf(nq, from);
+if (at < 0) break;
+quoteFound = true;
+if (!sourceQualifierBlocks(source, at, at + nq.length)) {
+sourceTurn = turn;
+break;
+}
+from = at + 1;
+}
+if (sourceTurn) break;
+}
 if (!sourceTurn) {
-drop(aiTurns.some((turn) => normalizeText(turn.content).includes(nq))? "not-user": "quote");
+drop(quoteFound? "value": aiTurns.some((turn) => normalizeText(turn.content).includes(nq))? "not-user": "quote");
 continue;
 }
 // 2. 対象人物（displayName）自体がquote内に確認できること

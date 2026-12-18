@@ -403,6 +403,29 @@ test("formation: temporal suffixes are checked after the complete compound age",
   assert.equal(result.dropped.value, 3);
 });
 
+test("formation: a truncated quote cannot hide negation, future, past or hedge qualifiers in the source", () => {
+  const turns = [
+    turn("次男は2歳になる"),
+    turn("次男は2歳じゃない"),
+    turn("次男は2歳かも"),
+    turn("次男は2歳3か月のとき入院した"),
+    turn("来月次男は2歳だ"),
+    turn("次男は2歳だよ", "2026-12-19T03:00:00.000Z"),
+  ];
+  const candidate = { displayName: "次男", kind: "age", ageYears: 2, quote: "次男は2歳" };
+  const result = validatePersonFactCandidates(
+    [candidate, candidate, candidate, candidate, candidate, candidate],
+    { turns, maxItems: 10 }
+  );
+  // 限定のない出現（最後のturn）を根拠に1件だけ通る。候補の重複は別々に数える
+  assert.equal(result.drafts.length, 6);
+  assert.equal(result.drafts[0].statedAt, turns[5].timestamp);
+
+  const blockedOnly = validatePersonFactCandidates([candidate], { turns: turns.slice(0, 5), maxItems: 10 });
+  assert.equal(blockedOnly.drafts.length, 0);
+  assert.equal(blockedOnly.dropped.value, 1);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
