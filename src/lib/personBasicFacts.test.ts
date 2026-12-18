@@ -447,6 +447,41 @@ test("formation: correction authority is scoped to the person and fact being cor
   assert.equal(result.drafts[2].correctionSignal, true);
 });
 
+test("formation: a planned or future birth is not stored as an established birth date", () => {
+  const turns = [
+    turn("次男は2026年5月に生まれる予定です", "2026-04-01T03:00:00.000Z"),
+    turn("次男は2026年5月生まれです", "2026-04-01T03:00:00.000Z"),
+    turn("次男は2026年3月生まれです", "2026-04-01T03:00:00.000Z"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "birth", birthYearMonth: "2026-05", quote: "次男は2026年5月に生まれる予定です" },
+      { displayName: "次男", kind: "birth", birthYearMonth: "2026-05", quote: "次男は2026年5月生まれです" },
+      { displayName: "次男", kind: "birth", birthYearMonth: "2026-03", quote: "次男は2026年3月生まれです" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 1);
+  assert.equal(result.drafts[0].birthYearMonth, "2026-03");
+  assert.equal(result.dropped.value, 2);
+});
+
+test("will: omitting relation does not bypass a household:child refusal", () => {
+  // 形成時：relation省略でも呼び方から関係が付く
+  const formed = validatePersonFactCandidates(
+    [{ displayName: "次男", kind: "age", ageYears: 0, quote: "次男は0歳だよ" }],
+    { turns: [turn("次男は0歳だよ")] }
+  );
+  assert.equal(formed.drafts[0].relation, "child");
+
+  // 配送時：relationの無い保存済みclaimでも、呼び方から関係を解決して遮断する
+  const mem = memory({ personFactClaims: [claim({ relation: undefined })] });
+  const plan = prepareDeliveryWillPlan([willRecord({ slot: "household:child" })], [mem]);
+  assert.equal(memoryPoolDeliveryView([mem], plan)[0].personFactClaims?.length ?? 0, 0);
+  const checked = finalCheckPersonViews(computePersonViews([mem]), plan);
+  assert.equal(checked?.[0].basicFacts, undefined);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });

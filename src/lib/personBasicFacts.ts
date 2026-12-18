@@ -79,6 +79,28 @@ acquaintance: /知り合い|知人/,
 other: /祖父|祖母|叔父|叔母|甥|姪|先輩|後輩/,
 };
 
+/**
+* 呼び方自体が関係を表す場合（「次男」「妻」「父」等）の関係。候補のrelationが
+* 省略されていても、関係遮断（household:child等）をすり抜けさせないために使う。
+* 名前らしい呼び方（「さきさん」等）からは推測しない。
+*/
+const DISPLAY_NAME_RELATION: [PersonRelation, RegExp][] = [
+["spouse", /^(?:妻|夫|配偶者|パートナー|奥さん|旦那さん?)$/],
+["child", /^(?:子|息子|娘|長男|次男|三男|長女|次女|三女|長子|末っ子)$/],
+["parent", /^(?:父|母|親|お父さん|お母さん)$/],
+["sibling", /^(?:兄|弟|姉|妹|兄弟|姉妹)$/],
+["pet", /^(?:犬|猫|ペット|うさぎ|インコ)$/],
+["colleague", /^(?:同僚|仕事仲間)$/],
+["boss", /^(?:上司|部長|課長|社長|マネージャー)$/],
+["friend", /^(?:友人|友達|親友)$/],
+["acquaintance", /^(?:知り合い|知人)$/],
+["other", /^(?:祖父|祖母|叔父|叔母|甥|姪|先輩|後輩)$/],
+];
+export function relationFromDisplayName(displayName: string): PersonRelation | undefined {
+const name = normalizeText(displayName).replace(/(?:さん|くん|ちゃん)$/, "");
+return DISPLAY_NAME_RELATION.find(([, re]) => re.test(name))?.[0];
+}
+
 /** 迷い・仮定・比喩の標識。基本事実として確定できない発言は保存しない（fail-closed）。 */
 const HEDGE_PATTERN = /かも|だろう|らしい|みたい|もし|仮に|冗談|想像|かな[。？?！!]?$/;
 /** 本人の明示的な訂正の標識（profile.tsのCORRECTION_MARKERと同じ考え方）。 */
@@ -249,13 +271,19 @@ if (!m) return null;
 const year = Number(m[1]);
 const month = m[2]!== undefined? Number(m[2]): undefined;
 if (month!== undefined && (month < 1 || month > 12)) return null;
-const statedYear = Number((jstDateOf(statedAt)?? statedAt.slice(0, 10)).slice(0, 4));
+const statedDate = jstDateOf(statedAt)?? statedAt.slice(0, 10);
+const statedYear = Number(statedDate.slice(0, 4));
 if (year < statedYear - 120 || year > statedYear) return null;
-// 「2026年5月生まれ」「2026年に生まれた」等、生まれの手がかりと年月がquoteで確認できること。
+// 未来の生年月（出産予定）は確定した生年月として保存しない
+if (month!== undefined && `${year}-${String(month).padStart(2, "0")}` > statedDate.slice(0, 7)) return null;
+// 「2026年5月生まれ」「2026年に生まれた」等、完了した生まれの手がかりと年月が
+// quoteで確認できること。「2026年5月に生まれる予定」のような予定・未来形は
+// 確定した生年月として保存しない（年齢配信まで抑止してしまうため）。
 // 年・月は完全な数値トークンで照合し、月がある場合は「2026年5月」の形で
 // 同じ生年月表現の中にあることを要求する（「2020年11月生まれで、1月から保育園」
 // から2020年1月生まれを通さない）。否定された出現は根拠にしない。
 if (!/生まれ|誕生/.test(nq)) return null;
+if (/(?:生まれる予定|出産予定|誕生予定|生まれる|出産する予定)/.test(nq)) return null;
 if (month!== undefined) {
 const ymOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${year}年\\s*${month}月(?!\\d)`));
 const affirmedYm = affirmedOccurrence(nq, ymOccurrences);
@@ -532,7 +560,9 @@ continue;
 }
 if (validated.monthsStripped) stripped += 1;
 
-// relationはquote本文に明示された場合だけ採用する（PersonMentionと同じfail-soft）
+// relationはquote本文に明示された場合だけ採用する（PersonMentionと同じfail-soft）。
+// 候補がrelationを省略しても、呼び方自体が関係を表す場合（「次男」等）は
+// その関係を付ける（関係遮断を省略ですり抜けさせない）。
 let relation: PersonRelation | undefined;
 if (c.relation!== undefined) {
 if (isValidRelation(c.relation) && PERSON_RELATION_WORDS[c.relation].test(nq)) {
@@ -541,6 +571,7 @@ relation = c.relation;
 stripped += 1;
 }
 }
+if (relation === undefined) relation = relationFromDisplayName(displayName);
 
 result.push({
 groupingKey: normalizeKey(displayName),

@@ -41,6 +41,7 @@ import type { ExplicitSearchContext } from "./memorySearch";
 import type { MemoryAnalyticsContext } from "./memoryAnalytics";
 import type { TopicContinuityCandidate } from "./topicContinuity";
 import type { RecentConversationPayload } from "./recentConversation";
+import { relationFromDisplayName } from "./personBasicFacts";
 
 /** 意思記録の読み取り状態（4状態＋Vault未選択で以前の状態が不明な場合）。 */
 export type WillReadState =
@@ -420,7 +421,8 @@ export function memoryPoolDeliveryView(
     const factClaims = m.personFactClaims;
     const keptFactClaims = factClaims?.filter(
       (c) =>
-        !(c.relation && plan.blockedRelations.has(c.relation)) &&
+        !((c.relation ?? relationFromDisplayName(c.displayName)) &&
+          plan.blockedRelations.has((c.relation ?? relationFromDisplayName(c.displayName))!)) &&
         !plan.topic.persons.some(
           (person) =>
             c.groupingKey === person.personKey ||
@@ -522,9 +524,10 @@ export function finalCheckPersonViews(views: readonly PersonView[] | null, plan:
     )
     .map((v) => {
       const memoryIds = v.memoryIds.filter((id) => !plan.topic.blockedMemoryIds.has(id));
-      const relation = v.relation && plan.blockedRelations.has(v.relation) ? undefined : v.relation;
+      const effectiveRelation = v.relation ?? relationFromDisplayName(v.displayName);
+      const relation = effectiveRelation && plan.blockedRelations.has(effectiveRelation) ? undefined : v.relation;
       const basicFacts =
-        v.basicFacts && !(v.relation && plan.blockedRelations.has(v.relation))
+        v.basicFacts && !(effectiveRelation && plan.blockedRelations.has(effectiveRelation))
           ? v.basicFacts.filter((line) => !blockedText(line, plan))
           : undefined;
       return {
