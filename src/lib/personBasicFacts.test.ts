@@ -510,6 +510,24 @@ test("formation: past-tense employment or enrolment is not a current affiliation
   assert.equal(pastOnly.drafts.length, 0);
 });
 
+test("formation: planned affiliations are not current affiliations", () => {
+  const turns = [
+    turn("父はA商事に入社する予定です"),
+    turn("長女はひまわり保育園に通う予定です"),
+    turn("父は来月からA商事に勤める"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "父", kind: "affiliation", affiliation: "A商事", quote: "父はA商事に入社する予定です" },
+      { displayName: "長女", kind: "affiliation", affiliation: "ひまわり保育園", quote: "長女はひまわり保育園に通う予定です" },
+      { displayName: "父", kind: "affiliation", affiliation: "A商事", quote: "父はA商事" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 0);
+  assert.equal(result.dropped.value, 3);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
