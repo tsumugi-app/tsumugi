@@ -107,10 +107,18 @@ const DATA_QUESTION =
 const FEATURE_QUESTION =
   /(書き留める|リアルタイム日記|話す)(と|は|って).{0,12}(何|なに|違い|どう違う|どういう)|インポート|復元|書き出し|エクスポート|バックアップ|APIキー|料金|無料|有料|課金|モデル(を|は)?(変|選)|検索(は|って)?(できる|使える)|覚えないで.{0,8}(できる|どう)|記憶(は|って)?どう(やって|して)(作|覚|残)/;
 
+// 外部サービス・他製品が主語の質問（「Netflixの料金」「Excelの使い方」等）は
+// このアプリへの質問ではない。アプリへの言及がある場合だけ例外とする。
+const EXTERNAL_SUBJECT = /[A-Za-z][A-Za-z0-9]*の|[\u30A0-\u30FF]{2,}の(料金|使い方|課金|無料|有料|機能)/;
+// 機能・保存の語があっても、質問の形でなければ日常の話題として扱う
+// （「子供がゲームに課金しすぎて困っている」等で発火させない）。
+const QUESTION_FORM = /？|\?|教えて|知りたい|分からない|どう|何|なに|できる|ダメ|か$|の$/;
+
 export function isAppSelfDescriptionQuestion(latestUserMessage: string): boolean {
   const text = latestUserMessage.trim();
   if (!text) return false;
-  if (DATA_QUESTION.test(text) || FEATURE_QUESTION.test(text)) return true;
+  if (EXTERNAL_SUBJECT.test(text) && !APP_REFERENCE.test(text)) return false;
+  if ((DATA_QUESTION.test(text) || FEATURE_QUESTION.test(text)) && QUESTION_FORM.test(text)) return true;
   if (CAPABILITY_QUESTION.test(text)) {
     // 「何ができる？」単独はアプリへの質問として扱う。自己言及の形
     // （「自分に何ができるか分からない」等）は除く。
