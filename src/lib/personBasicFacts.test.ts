@@ -382,6 +382,27 @@ test("formation: the month component must belong to the affirmed age expression"
   assert.equal(result.stripped, 1);
 });
 
+test("formation: temporal suffixes are checked after the complete compound age", () => {
+  const turns = [
+    turn("次男は2歳3か月のとき入院した"),
+    turn("次男は2歳3か月になる"),
+    turn("次男は2歳半のとき入院した"),
+    turn("次男は2歳3か月になった"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 3, quote: "次男は2歳3か月のとき入院した" },
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 3, quote: "次男は2歳3か月になる" },
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 6, quote: "次男は2歳半のとき入院した" },
+      { displayName: "次男", kind: "age", ageYears: 2, ageMonths: 3, quote: "次男は2歳3か月になった" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 1);
+  assert.equal(result.drafts[0].ageMonths, 3);
+  assert.equal(result.dropped.value, 3);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });

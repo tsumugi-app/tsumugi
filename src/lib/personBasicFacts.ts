@@ -135,7 +135,7 @@ return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 * 部分文字列一致だと「10歳」から0歳、「2020年11月」から2020年1月を
 * 本人が言っていない値として通してしまうため、数値の前後を区切る。
 */
-interface ValueOccurrence { index: number; end: number}
+interface ValueOccurrence { index: number; end: number; baseEnd?: number}
 function findOccurrences(nq: string, pattern: RegExp): ValueOccurrence[] {
 const out: ValueOccurrence[] = [];
 const re = new RegExp(pattern.source, "g");
@@ -197,6 +197,16 @@ const ageOccurrences = [
 ? findOccurrences(nq, new RegExp(`(?<![零一二三四五六七八九十])${escapeRegExp(kanjiNumber(ageYears))}(?:歳|才)`))
 : []),
 ].sort((a, b) => a.index - b.index);
+// 複合年齢（「2歳3か月」「2歳半」）は月齢部分まで含めて1つの年齢表現とし、
+// 否定・過去・未来の判定は表現全体の後ろで行う（「2歳3か月のとき」を
+// 現在の年齢として通さない）。
+for (const occ of ageOccurrences) {
+const tail = /^\s*(?:と\s*)?\d{1,2}\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)|^半/.exec(nq.slice(occ.end));
+if (tail) {
+occ.baseEnd = occ.end;
+occ.end += tail[0].length;
+}
+}
 const affirmedAge = affirmedOccurrence(nq, ageOccurrences, /^(?:のとき|の時|の頃|だった|になる)/);
 const ageIndex = affirmedAge?.index;
 let ageMonths: number | undefined;
@@ -206,7 +216,7 @@ if (typeof c.ageMonths!== "number" ||!Number.isInteger(c.ageMonths) || c.ageMont
 // 月齢部分は、肯定された年齢表現に隣接する場合だけ認める（「2歳3か月」
 // 「2歳と3か月」「2歳半」）。quote内の無関係な期間（「保育園に通い始めて
 // 3か月」）を年齢の月齢として流用しない。確認できなければ月齢だけ外す。
-const afterAge = affirmedAge ? nq.slice(affirmedAge.end) : "";
+const afterAge = affirmedAge ? nq.slice(affirmedAge.baseEnd ?? affirmedAge.end) : "";
 const monthAdjacent =
 new RegExp(`^\\s*(?:と\\s*)?${c.ageMonths}\\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)`).test(afterAge) ||
 (c.ageMonths === 6 && /^半/.test(afterAge));
