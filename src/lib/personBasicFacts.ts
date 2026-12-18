@@ -240,16 +240,19 @@ if (month!== undefined && (month < 1 || month > 12)) return null;
 const statedYear = Number((jstDateOf(statedAt)?? statedAt.slice(0, 10)).slice(0, 4));
 if (year < statedYear - 120 || year > statedYear) return null;
 // 「2026年5月生まれ」「2026年に生まれた」等、生まれの手がかりと年月がquoteで確認できること。
-// 年・月は完全な数値トークンで照合する（「2020年11月」から2020年1月を通さない）。
-// 否定された出現（「2020年11月生まれじゃなくて…」の旧値）は根拠にしない。
+// 年・月は完全な数値トークンで照合し、月がある場合は「2026年5月」の形で
+// 同じ生年月表現の中にあることを要求する（「2020年11月生まれで、1月から保育園」
+// から2020年1月生まれを通さない）。否定された出現は根拠にしない。
 if (!/生まれ|誕生/.test(nq)) return null;
+if (month!== undefined) {
+const ymOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${year}年\\s*${month}月(?!\\d)`));
+const affirmedYm = affirmedOccurrence(nq, ymOccurrences);
+if (!affirmedYm) return null;
+return { fields: { birthYearMonth}, monthsStripped: false, valueIndex: affirmedYm.index};
+}
 const yearOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${year}年`));
 const affirmedYear = affirmedOccurrence(nq, yearOccurrences);
 if (!affirmedYear) return null;
-if (month!== undefined) {
-const monthOccurrences = findOccurrences(nq, new RegExp(`(?<!\\d)${month}月`));
-if (!affirmedOccurrence(nq, monthOccurrences)) return null;
-}
 return { fields: { birthYearMonth}, monthsStripped: false, valueIndex: affirmedYear.index};
 }
 if (kind === "grade") {
@@ -645,19 +648,33 @@ const MONTH_MS = 30.4375 * 86_400_000;
 function foldKindClaims(kind: PersonFactKind, claims: PersonFactClaim[]): { claim: PersonFactClaim | null; contested: boolean} {
 let current: PersonFactClaim | null = null;
 let contested = false;
+// 年齢の制約区間（月単位、両端含む）。粗い言い換え（生後6か月→0歳）で
+// currentを置き換えても、精密な月齢の制約を失わないために保持する
+// （生後6か月→0歳→1歳を、最初の制約と矛盾するのに通さない）。
+let ageConstraint: { lo: number; hi: number; at: number } | null = null;
+const ageRange = (c: PersonFactClaim): { lo: number; hi: number } => {
+const lo = c.ageYears! * 12 + (c.ageMonths ?? 0);
+return { lo, hi: lo + (c.ageMonths !== undefined ? 1 : 12) };
+};
+const resetAgeConstraint = (c: PersonFactClaim) => {
+ageConstraint = kind === "age" ? { ...ageRange(c), at: Date.parse(c.statedAt) } : null;
+};
 for (const claim of claims) {
 if (claim.correctionSignal) {
 current = claim;
 contested = false;
+resetAgeConstraint(claim);
 continue;
 }
 if (!current) {
 current = claim;
+resetAgeConstraint(claim);
 continue;
 }
 if (personFactValueKey(current) === personFactValueKey(claim)) {
 current = claim; // 再言明：時点が新しくなる。競合は解消したとみなす
 contested = false;
+resetAgeConstraint(claim);
 continue;
 }
 if (kind === "affiliation") {
@@ -681,22 +698,23 @@ const elapsedMonths = Math.max(0, (Date.parse(claim.statedAt) - Date.parse(curre
 if (kind === "age") {
 // 月齢省略は「0か月」ではなく範囲として扱う（「生後6か月」→「0歳」は
 // 整合する言い換えであり、6か月減少の競合にしない）。月齢つきは1か月の
-// 範囲、月齢なしは12か月の範囲として、範囲同士で比較する。
-const range = (c: PersonFactClaim): { lo: number; hi: number } => {
-const lo = c.ageYears! * 12 + (c.ageMonths ?? 0);
-return { lo, hi: lo + (c.ageMonths !== undefined ? 1 : 12) };
-};
-const cur = range(current);
-const next = range(claim);
-// 確実な減少（新しい範囲全体が古い範囲より下）だけを競合にする。
-// 増え方は、範囲で見た最小の増加が経過時間＋報告のずれ（1か月）を
-// 超える場合だけ競合にする（「0歳」→「1歳」は誕生日直後なら即日ありうる）。
-const definiteDecrease = next.hi <= cur.lo;
-const minIncrease = next.lo - cur.hi;
-if (definiteDecrease || minIncrease > elapsedMonths + 1) {
+// 範囲、月齢なしは12か月の範囲。比較相手は直前のclaimではなく、経過時間で
+// ずらした制約区間（過去の精密な月齢の制約を粗い言い換えで失わない）。
+const next = ageRange(claim);
+const anchor = ageConstraint ?? { ...ageRange(current), at: Date.parse(current.statedAt) };
+const shift = Math.max(0, (Date.parse(claim.statedAt) - anchor.at) / MONTH_MS);
+const shifted = { lo: anchor.lo + shift, hi: anchor.hi + shift };
+// 報告のずれ1か月まで許容して、制約区間と重ならない年齢だけを競合にする
+// （「0歳」→「1歳」は誕生日直後なら即日ありうるため区間の端の接触を許す）。
+if (next.lo > shifted.hi + 1 || next.hi < shifted.lo - 1) {
 contested = true;
 continue;
 }
+const lo = Math.max(next.lo, shifted.lo);
+const hi = Math.min(next.hi, shifted.hi);
+ageConstraint = lo <= hi
+? { lo, hi, at: Date.parse(claim.statedAt) }
+: { lo: (lo + hi) / 2, hi: (lo + hi) / 2, at: Date.parse(claim.statedAt) };
 current = claim;
 contested = false;
 continue;

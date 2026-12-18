@@ -307,6 +307,40 @@ test("view: baby-months and a plain 0歳 are consistent restatements, not a cont
   assert.deepEqual(back[0].contestedKinds, ["age"]);
 });
 
+test("formation: birth year and month must belong to the same birth expression", () => {
+  const turns = [turn("次男は2020年11月生まれで、1月から保育園です")];
+  const result = validatePersonFactCandidates(
+    [
+      // 別節の「1月」を生まれ月に流用しない
+      { displayName: "次男", kind: "birth", birthYearMonth: "2020-01", quote: "次男は2020年11月生まれで、1月から保育園です" },
+      { displayName: "次男", kind: "birth", birthYearMonth: "2020-11", quote: "次男は2020年11月生まれで、1月から保育園です" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 1);
+  assert.equal(result.drafts[0].birthYearMonth, "2020-11");
+  assert.equal(result.dropped.value, 1);
+});
+
+test("view: a coarse restatement does not erase the precise baby-months constraint", () => {
+  const facts = computePersonBasicFacts([memory({ personFactClaims: [
+    claim({ ageYears: 0, ageMonths: 6, quote: "次男は生後6か月です", statedAt: "2026-12-01T03:00:00.000Z" }),
+    claim({ ageYears: 0, quote: "次男は0歳です", statedAt: "2026-12-01T03:05:00.000Z" }),
+    claim({ ageYears: 1, quote: "次男は1歳です", statedAt: "2026-12-01T03:10:00.000Z" }),
+  ] })]);
+  assert.equal(facts[0].line, "");
+  assert.deepEqual(facts[0].contestedKinds, ["age"]);
+
+  // 経過時間と整合する進行（生後6か月→0歳→半年後に1歳）は競合にしない
+  const ok = computePersonBasicFacts([memory({ personFactClaims: [
+    claim({ ageYears: 0, ageMonths: 6, quote: "次男は生後6か月です", statedAt: "2026-06-01T03:00:00.000Z" }),
+    claim({ ageYears: 0, quote: "次男は0歳です", statedAt: "2026-07-01T03:00:00.000Z" }),
+    claim({ ageYears: 1, quote: "次男は1歳です", statedAt: "2026-12-15T03:00:00.000Z" }),
+  ] })]);
+  assert.equal(ok[0].line, "1歳（2026年12月時点）");
+  assert.deepEqual(ok[0].contestedKinds, []);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
