@@ -207,6 +207,7 @@ import CopyButton from "./CopyButton";
 import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
 import NotePanel from "./NotePanel";
+import AboutPanel from "./AboutPanel";
 import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds } from "@/lib/noteMemoryPool";
 import { isNoteDerivedMemory, noteIdSetChanged } from "@/lib/noteMemory";
 import {
@@ -883,6 +884,8 @@ export default function ChatScreen() {
   const [historyOpen, setHistoryOpen] = useState(false);
   /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
   const [noteOpen, setNoteOpen] = useState(false);
+  /** 「Tsumugiについて」リンク（起動画面の木とロゴの下／ホーム入口の下）で開閉するAboutPanelの開閉状態。 */
+  const [aboutOpen, setAboutOpen] = useState(false);
   /** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */
   const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);
   /**
@@ -5356,6 +5359,7 @@ export default function ChatScreen() {
     setNoteInitialId(undefined);
     setApiKeySetupProvider(null);
     setProfileWillOpen(false);
+    setAboutOpen(false);
     if (!showEntryScreen) handleGoToTop();
   }
 
@@ -6183,7 +6187,26 @@ export default function ChatScreen() {
     一切触れないため、起動時以外にこの画面が再び現れることはない。
   */
   if (showLaunchTree) {
-    return <LaunchTreeScreen signals={launchTreeSignals} onProceed={() => setShowLaunchTree(false)} />;
+    return (
+      <>
+        <LaunchTreeScreen
+          signals={launchTreeSignals}
+          onProceed={() => setShowLaunchTree(false)}
+          onAbout={() => setAboutOpen(true)}
+        />
+        {aboutOpen && (
+          <div className="fixed inset-0 z-50">
+            <AboutPanel
+              onClose={() => setAboutOpen(false)}
+              onHome={() => {
+                setAboutOpen(false);
+                setShowLaunchTree(false);
+              }}
+            />
+          </div>
+        )}
+      </>
+    );
   }
 
   // アンカー方式：最新のuserターンの位置（描画時にrefを付けるためだけに使う）。
@@ -6535,6 +6558,13 @@ export default function ChatScreen() {
                 書き留める
               </button>
             </div>
+            <button
+              onClick={() => setAboutOpen(true)}
+              data-testid="about-open"
+              className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+            >
+              Tsumugiについて
+            </button>
           </div>
         ) : (
           <>
@@ -7314,6 +7344,12 @@ export default function ChatScreen() {
           <ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />
         </div>
       )}
+
+      {aboutOpen && (
+        <div className="fixed inset-0 z-50">
+          <AboutPanel onClose={() => setAboutOpen(false)} onHome={goHomeFromPanels} />
+        </div>
+      )}
       <DebugTimingPanel />
       <ConversationDebugPanel />
     </div>
@@ -7351,7 +7387,15 @@ export default function ChatScreen() {
  * この画面自体が起動のたびに一度だけ現れる「今日の木を見る」場であるため、
  * 表示対象全体が揃って静かに現れる形にとどめている）。
  */
-function LaunchTreeScreen({ signals, onProceed }: { signals: TreeSignals | null; onProceed: () => void }) {
+function LaunchTreeScreen({
+  signals,
+  onProceed,
+  onAbout,
+}: {
+  signals: TreeSignals | null;
+  onProceed: () => void;
+  onAbout: () => void;
+}) {
   const [imageFailed, setImageFailed] = useState(false);
   const [failedLeafSprites, setFailedLeafSprites] = useState<Set<string>>(new Set());
   const [leavesVisible, setLeavesVisible] = useState(false);
@@ -7446,9 +7490,21 @@ function LaunchTreeScreen({ signals, onProceed }: { signals: TreeSignals | null;
           })}
         </div>
       )}
-      <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="w-[min(220px,60%)] rounded-lg">
-        <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
-      </button>
+      <div className="flex flex-col items-center gap-3">
+        <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="w-[min(220px,60%)] rounded-lg">
+          <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
+        </button>
+        {/* できること要約への入口（オーナー提案 2026-12-18）：木とロゴの下に静かなリンク。
+            ハンバーガーは項目が説明1つだけでは過剰なため採らない。 */}
+        <button
+          type="button"
+          onClick={onAbout}
+          data-testid="about-open-launch"
+          className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+        >
+          Tsumugiについて
+        </button>
+      </div>
     </div>
   );
 }
