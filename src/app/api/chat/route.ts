@@ -10,6 +10,7 @@ import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from 
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
 import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
+import { buildAppSelfDescriptionSection } from "@/lib/appCapabilities";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -1120,6 +1121,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_CANDIDATE_REGISTRATION : "",
       webSearchInstruction,
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
+      buildAppSelfDescriptionSection(latestUserMessage),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
     ],
