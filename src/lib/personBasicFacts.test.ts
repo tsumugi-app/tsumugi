@@ -341,6 +341,25 @@ test("view: a coarse restatement does not erase the precise baby-months constrai
   assert.deepEqual(ok[0].contestedKinds, []);
 });
 
+test("formation: future or past baby-month expressions do not ground a current age", () => {
+  const turns = [
+    turn("次男は来月生後6か月になる"),
+    turn("次男は生後6か月のとき入院した"),
+    turn("次男は生後6か月になった"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      { displayName: "次男", kind: "age", ageYears: 0, ageMonths: 6, quote: "次男は来月生後6か月になる" },
+      { displayName: "次男", kind: "age", ageYears: 0, ageMonths: 6, quote: "次男は生後6か月のとき入院した" },
+      { displayName: "次男", kind: "age", ageYears: 0, ageMonths: 6, quote: "次男は生後6か月になった" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 1);
+  assert.equal(result.drafts[0].ageMonths, 6);
+  assert.equal(result.dropped.value, 2);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });

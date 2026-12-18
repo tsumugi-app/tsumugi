@@ -220,12 +220,17 @@ monthsStripped = true;
 }
 }
 if (ageIndex === undefined) {
-// 「生後6か月」の形だけは、0歳の根拠として認める
-const baby = /生後(\d{1,2})\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)/.exec(nq);
-if (ageYears!== 0 ||!baby) return null;
-const months = Number(baby[1]);
+// 「生後6か月」の形だけは、0歳の根拠として認める。通常の年齢と同じく
+// 否定・過去（「生後6か月のとき」）・未来（「来月生後6か月になる」）の
+// 出現は現在の年齢の根拠にしない。
+if (ageYears!== 0) return null;
+const babyOccurrences = findOccurrences(nq, /生後\d{1,2}\s*(?:か月|ヶ月|カ月|ヵ月|ケ月)/);
+const affirmedBaby = affirmedOccurrence(nq, babyOccurrences, /^(?:のとき|の時|の頃|だった|になる)/);
+if (!affirmedBaby) return null;
+const months = Number(/生後(\d{1,2})/.exec(nq.slice(affirmedBaby.index, affirmedBaby.end))![1]);
 if (months > 11) return null;
-return { fields: { ageYears: 0, ageMonths: months}, monthsStripped: false, valueIndex: baby.index};
+if (c.ageMonths!== undefined && c.ageMonths!== months) return null;
+return { fields: { ageYears: 0, ageMonths: months}, monthsStripped: false, valueIndex: affirmedBaby.index};
 }
 if (FUTURE_PREFIX.test(nq.slice(0, ageIndex))) return null;
 return { fields: { ageYears,...(ageMonths!== undefined? { ageMonths}: {})}, monthsStripped, valueIndex: ageIndex};
