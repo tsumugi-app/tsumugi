@@ -405,6 +405,35 @@ return /(?:もうすぐ|来月|来週|来年|明日|今度|もし|仮に|あと\
 }
 
 /**
+* 訂正の権威（correctionSignal）は、対象人物・対象事実の主張に結び付いた
+* 訂正標識にだけ与える。別人の属性の訂正（「次男は2021年4月生まれで、
+* 長男は5歳じゃなくて6歳」）で次男の生年月の競合を解消させない。
+* 標識のある節が値の節かその隣で、別人の主語を含まない場合だけ認める
+* （「次男は1歳じゃなくて、まだ0歳」のように節をまたぐ訂正は認める）。
+*/
+function hasScopedCorrection(nq: string, displayName: string, valueIndex: number): boolean {
+const clauses: { start: number; end: number; text: string }[] = [];
+let start = 0;
+for (let i = 0; i <= nq.length; i++) {
+if (i === nq.length || "、。！？\n".includes(nq[i])) {
+clauses.push({ start, end: i, text: nq.slice(start, i) });
+start = i + 1;
+}
+}
+const valueClause = clauses.findIndex((c) => valueIndex >= c.start && valueIndex < c.end);
+const name = normalizeText(displayName);
+return clauses.some((clause, i) => {
+if (!CORRECTION_MARKER.test(clause.text)) return false;
+if (valueClause >= 0 && Math.abs(i - valueClause) > 1) return false;
+if (clause.text.includes(name)) return true;
+for (const m of clause.text.matchAll(OTHER_PERSON_SUBJECT)) {
+if (m[1] !== name && !name.startsWith(m[1])) return false;
+}
+return true;
+});
+}
+
+/**
 * LLMが出した候補を、決定的に検証する。外れた候補だけを個別に破棄する（Memory自体には影響しない）。
 * サーバー（/api/capture）で検証し、クライアント（capture.ts）でも同じ関数で再検証する（冪等）。
 * 「安全に判定できない」候補は保存しない（fail-closed）。
@@ -521,7 +550,7 @@ kind,
 ...(relation!== undefined? { relation}: {}),
 quote,
 statedAt,
-...(CORRECTION_MARKER.test(nq)? { correctionSignal: true}: {}),
+...(hasScopedCorrection(nq, displayName, validated.valueIndex)? { correctionSignal: true}: {}),
 });
 }
 

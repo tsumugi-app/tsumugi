@@ -426,6 +426,27 @@ test("formation: a truncated quote cannot hide negation, future, past or hedge q
   assert.equal(blockedOnly.dropped.value, 1);
 });
 
+test("formation: correction authority is scoped to the person and fact being corrected", () => {
+  const turns = [
+    turn("次男は2021年4月生まれで、長男は5歳じゃなくて6歳だよ"),
+    turn("次男は1歳じゃなくて、まだ0歳だよ"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      // 別人の訂正では次男の生年月に訂正権威を与えない
+      { displayName: "次男", kind: "birth", birthYearMonth: "2021-04", quote: "次男は2021年4月生まれで、長男は5歳じゃなくて6歳だよ" },
+      { displayName: "長男", kind: "age", ageYears: 6, quote: "次男は2021年4月生まれで、長男は5歳じゃなくて6歳だよ" },
+      // 節をまたぐ本人の訂正は認める
+      { displayName: "次男", kind: "age", ageYears: 0, quote: "次男は1歳じゃなくて、まだ0歳だよ" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 3);
+  assert.equal(result.drafts[0].correctionSignal, undefined);
+  assert.equal(result.drafts[1].correctionSignal, true);
+  assert.equal(result.drafts[2].correctionSignal, true);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });
