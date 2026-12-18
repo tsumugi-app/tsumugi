@@ -246,6 +246,67 @@ test("view: adding a birth month to a year-only birth claim refines it instead o
   assert.deepEqual(facts[0].contestedKinds, []);
 });
 
+test("formation: affiliation requires a positive organisation cue; health facts never pass as affiliation", () => {
+  const turns = [
+    turn("父は糖尿病です"),
+    turn("母は高血圧だよ"),
+    turn("妻はABC商事に勤めている"),
+    turn("妻の勤務先はXYZだよ"),
+    turn("長男はひまわり小学校だよ"),
+    turn("父は糖尿病で、母はABC商事に勤めている"),
+  ];
+  const result = validatePersonFactCandidates(
+    [
+      // 肯定的な所属の手がかりが無い機微情報は、denyリスト不在では通らない
+      { displayName: "父", kind: "affiliation", affiliation: "糖尿病", quote: "父は糖尿病です" },
+      { displayName: "母", kind: "affiliation", affiliation: "高血圧", quote: "母は高血圧だよ" },
+      // 組織名らしい語尾＋勤務文脈
+      { displayName: "妻", kind: "affiliation", affiliation: "ABC商事", quote: "妻はABC商事に勤めている" },
+      // 語尾が無くても、出現に隣接する勤務先文脈があれば通る
+      { displayName: "妻", kind: "affiliation", affiliation: "XYZ", quote: "妻の勤務先はXYZだよ" },
+      // 学校名の語尾だけでも通る
+      { displayName: "長男", kind: "affiliation", affiliation: "ひまわり小学校", quote: "長男はひまわり小学校だよ" },
+      // 別の節の勤務文脈では機微情報を通さない
+      { displayName: "父", kind: "affiliation", affiliation: "糖尿病", quote: "父は糖尿病で、母はABC商事に勤めている" },
+    ],
+    { turns, maxItems: 10 }
+  );
+  assert.equal(result.drafts.length, 3);
+  assert.deepEqual(result.drafts.map((d) => d.affiliation), ["ABC商事", "XYZ", "ひまわり小学校"]);
+  assert.equal(result.dropped.value, 3);
+});
+
+test("view: baby-months and a plain 0歳 are consistent restatements, not a contest", () => {
+  const baby = claim({ ageYears: 0, ageMonths: 6, quote: "次男は生後6か月になった", statedAt: "2026-11-01T03:00:00.000Z" });
+  const plain = claim({ ageYears: 0, quote: "次男は0歳だよ", statedAt: "2026-12-01T03:00:00.000Z" });
+  const facts = computePersonBasicFacts([memory({ personFactClaims: [baby, plain] })]);
+  assert.equal(facts[0].line, "0歳（2026年12月時点）");
+  assert.deepEqual(facts[0].contestedKinds, []);
+
+  // 逆順（0歳→生後6か月）は詳細化として月齢つきを採用する
+  const refined = computePersonBasicFacts([memory({ personFactClaims: [
+    claim({ ageYears: 0, statedAt: "2026-11-01T03:00:00.000Z" }),
+    claim({ ageYears: 0, ageMonths: 6, quote: "次男は生後6か月になった", statedAt: "2026-12-01T03:00:00.000Z" }),
+  ] })]);
+  assert.equal(refined[0].line, "0歳6か月（2026年12月時点）");
+  assert.deepEqual(refined[0].contestedKinds, []);
+
+  // 精密な月齢と矛盾する年齢は引き続き競合（生後6か月の直後に1歳／1歳の後に生後6か月）
+  const jump = computePersonBasicFacts([memory({ personFactClaims: [
+    baby,
+    claim({ ageYears: 1, quote: "次男は1歳だよ", statedAt: "2026-11-08T03:00:00.000Z" }),
+  ] })]);
+  assert.equal(jump[0].line, "");
+  assert.deepEqual(jump[0].contestedKinds, ["age"]);
+
+  const back = computePersonBasicFacts([memory({ personFactClaims: [
+    claim({ ageYears: 1, quote: "次男は1歳だよ", statedAt: "2026-11-01T03:00:00.000Z" }),
+    claim({ ageYears: 0, ageMonths: 6, quote: "次男は生後6か月だよ", statedAt: "2026-12-01T03:00:00.000Z" }),
+  ] })]);
+  assert.equal(back[0].line, "");
+  assert.deepEqual(back[0].contestedKinds, ["age"]);
+});
+
 test("view: two different birth year-months are contested until an explicit correction", () => {
   const a = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-05", quote: "次男は2026年5月生まれ" });
   const b = claim({ kind: "birth", ageYears: undefined, birthYearMonth: "2026-06", quote: "次男は2026年6月生まれ", statedAt: "2027-01-01T03:00:00.000Z" });

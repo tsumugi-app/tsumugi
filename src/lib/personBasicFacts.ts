@@ -85,6 +85,24 @@ const HEDGE_PATTERN = /かも|だろう|らしい|みたい|もし|仮に|冗談
 const CORRECTION_MARKER = /訂正|じゃなくて|ではなく|じゃない|間違え|間違い|取り消し|撤回/;
 /** 所属として保存しないもの（医療・宗教・詳細住所に触れる名前）。 */
 const AFFILIATION_DENY = /病院|医院|クリニック|丁目|番地|号室|マンション|アパート|教会|神社|お寺/;
+/**
+* 所属の肯定的な手がかり。denyリストに一致しないことを安全の根拠にしない
+* （「父は糖尿病です」から affiliation=糖尿病 を通さない）。組織名らしい
+* 語尾・法人格か、値の出現に隣接する所属文脈（勤務・通園・在籍等）の
+* どちらかがある場合だけ所属として通す。文脈は出現の直前・直後に限る
+* （別の人物・別の節の勤務文脈で機微情報を通さないため）。
+*/
+const AFFILIATION_ORG_SUFFIX = /(?:保育園|幼稚園|こども園|小学校|中学校|高等学校|高校|大学院|大学|専門学校|学校|学園|学院|会社|商事|商会|産業|工業|製作所|研究所|銀行|信用金庫|市役所|区役所|役所|役場|消防署|警察署|郵便局|図書館|出版社|新聞社|放送局|事務所|予備校|塾|教室|クラブ|サークル|チーム)$/;
+const AFFILIATION_ORG_PREFIX = /^(?:株式会社|有限会社|合同会社)/;
+const AFFILIATION_CUE_AFTER = /^(?:に通っ|に通う|へ通っ|へ通う|に勤め|で働|に勤務|で勤務|に在籍|に所属|所属|に入園|に入学|に入社|に就職|へ入園|へ入学|へ入社|の社員|の職員|の生徒|の園児|の学生|を経営|に転職|に転校|に転園|へ転職|へ転校|へ転園|に務め|で務め)/;
+const AFFILIATION_CUE_BEFORE = /(?:勤務先は|勤務先が|所属は|所属先は|通園先は|通学先は|学校は|保育園は|幼稚園は|会社は)$/;
+function hasAffiliationCue(affiliation: string, nq: string, occ: ValueOccurrence): boolean {
+const normalized = normalizeText(affiliation);
+if (AFFILIATION_ORG_SUFFIX.test(normalized) || AFFILIATION_ORG_PREFIX.test(normalized)) return true;
+if (normalized.length >= 3 && normalized.endsWith("部")) return true;
+if (AFFILIATION_CUE_AFTER.test(nq.slice(occ.end))) return true;
+return AFFILIATION_CUE_BEFORE.test(nq.slice(Math.max(0, occ.index - 8), occ.index));
+}
 
 const GRADE_PATTERN = /^(小学|中学|高校|大学)([1-6])年$|^(年少|年中|年長)$/;
 const BIRTH_PATTERN = /^(\d{4})(?:-(\d{2}))?$/;
@@ -260,8 +278,14 @@ const escaped = escapeRegExp(normalizeText(affiliation));
 const occurrences = findOccurrences(nq, new RegExp(escaped));
 if (occurrences.length === 0) return null;
 // 否定された所属（「AじゃなくてB」）・過去の所属（辞めた・卒業した・通っていた）・
-// 未来の所属（来月から〜）は現在の基本事実にしない
-const affirmedAffiliation = affirmedOccurrence(nq, occurrences, /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/);
+// 未来の所属（来月から〜）は現在の基本事実にしない。あわせて、組織所属である
+// 肯定的な手がかり（組織名らしい語尾、または出現に隣接する勤務・通園・在籍等の
+// 文脈）を要求する（「父は糖尿病です」のような機微情報を所属として保存しない）。
+const affirmedAffiliation = occurrences.find(
+(occ) =>
+hasAffiliationCue(affiliation, nq, occ) &&
+affirmedOccurrence(nq, [occ], /^(?:を辞め|を卒業|に通っていた|に勤めていた|にいた)/) !== undefined
+);
 if (!affirmedAffiliation) return null;
 return { fields: { affiliation}, monthsStripped: false, valueIndex: affirmedAffiliation.index};
 }
@@ -655,9 +679,21 @@ continue;
 }
 const elapsedMonths = Math.max(0, (Date.parse(claim.statedAt) - Date.parse(current.statedAt)) / MONTH_MS);
 if (kind === "age") {
-const diffMonths = (claim.ageYears! * 12 + (claim.ageMonths?? 0)) - (current.ageYears! * 12 + (current.ageMonths?? 0));
-// 年齢は減らない。増え方も、経過時間＋誕生日のずれ（最大12か月）を超えない
-if (diffMonths < 0 || diffMonths > elapsedMonths + 12) {
+// 月齢省略は「0か月」ではなく範囲として扱う（「生後6か月」→「0歳」は
+// 整合する言い換えであり、6か月減少の競合にしない）。月齢つきは1か月の
+// 範囲、月齢なしは12か月の範囲として、範囲同士で比較する。
+const range = (c: PersonFactClaim): { lo: number; hi: number } => {
+const lo = c.ageYears! * 12 + (c.ageMonths ?? 0);
+return { lo, hi: lo + (c.ageMonths !== undefined ? 1 : 12) };
+};
+const cur = range(current);
+const next = range(claim);
+// 確実な減少（新しい範囲全体が古い範囲より下）だけを競合にする。
+// 増え方は、範囲で見た最小の増加が経過時間＋報告のずれ（1か月）を
+// 超える場合だけ競合にする（「0歳」→「1歳」は誕生日直後なら即日ありうる）。
+const definiteDecrease = next.hi <= cur.lo;
+const minIncrease = next.lo - cur.hi;
+if (definiteDecrease || minIncrease > elapsedMonths + 1) {
 contested = true;
 continue;
 }
