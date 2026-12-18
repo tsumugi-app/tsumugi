@@ -375,6 +375,26 @@ export function carryWebSearchActivityOnMerge(
 export const SEARCH_CITATIONS_LABEL = "検索で参照した出典";
 
 /**
+ * ターン末尾の出典一覧を出すかどうか。本文中に引用リンク（出典URL）が
+ * 既にある場合は、それ自体が出典表示であり、一覧は重複になるため出さない
+ * （オーナー判断 2026-12-15）。本文にリンクが無いのに検索出典だけがある
+ * 場合（モデルが引用を付けなかった等）は、一覧が唯一の出典表示になるため出す。
+ * URLの照合はクエリ文字列を除いた形でも行う（本文側に utm 等が付くため）。
+ */
+export function shouldShowSearchCitationList(
+  content: string,
+  activity: WebSearchActivity | undefined
+): WebSearchCitation[] | null {
+  const citations = searchCitationsForDisplay(activity);
+  if (!citations) return null;
+  const stripQuery = (url: string) => url.split(/[?#]/)[0];
+  const bodyHasCitationLink = citations.some(
+    (citation) => content.includes(citation.url) || content.includes(stripQuery(citation.url))
+  );
+  return bodyHasCitationLink ? null : citations;
+}
+
+/**
  * 検索観測Dの状態分類（決定的）。入力は保存済みの観測値だけであり、会話本文や
  * クエリは読まない。表示には使わず、診断・回帰確認のための分類に限定する
  * （通常UIに出すと「検索していない」等の誤読を招くため。出典表示は従来どおり）。
