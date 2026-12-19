@@ -7620,12 +7620,14 @@ function LaunchTreeScreen({
           <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
         </button>
         {/* できること要約への入口（オーナー提案 2026-12-18）：木とロゴの下に静かなリンク。
-            ハンバーガーは項目が説明1つだけでは過剰なため採らない。 */}
+            ハンバーガーは項目が説明1つだけでは過剰なため採らない。
+            スマホではロゴ直下だと近すぎるため、少し下へ離す（オーナー指摘 2026-12-19）。
+            下部ナビとは競合しない範囲の余白にとどめる。 */}
         <button
           type="button"
           onClick={onAbout}
           data-testid="about-open-launch"
-          className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+          className="mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
         >
           Tsumugiについて
         </button>
