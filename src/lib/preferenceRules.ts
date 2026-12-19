@@ -238,6 +238,32 @@ export function homeRuleButtons(state: PreferenceRulesState, today: string): Pre
   return activeRules(state).filter((r) => r.enabled && (r.kind === "scene" || r.lastDoneDate !== today));
 }
 
+/**
+ * ルールボタンで発動した送信が失敗・中断したとき、再試行でも同じルールを
+ * 渡せるよう、発動中のルールを会話に紐付けて保持する（タブ内のみ・保存しない）。
+ * 応答が正常に保存されたら呼び出し側が消す。別の会話の再試行には渡さない。
+ */
+export interface PendingPreferenceRuleActivation {
+  conversationId: string;
+  ruleId: string;
+}
+
+export function retryActivatedPreferenceRuleId(
+  pending: PendingPreferenceRuleActivation | null,
+  conversationId: string
+): string | undefined {
+  return pending && pending.conversationId === conversationId ? pending.ruleId : undefined;
+}
+
+/**
+ * ホームのルールボタンは日付（午前4時区切り）に依存するため、最後に読み込んだ
+ * 日付と今日が違えば読み直す。開きっぱなしで日付境界を跨いでも、実施済みの
+ * 頻度型ボタンが翌日分として戻るようにするため。
+ */
+export function homeRulesDateChanged(lastRefreshedDate: string | null, today: string): boolean {
+  return lastRefreshedDate !== null && lastRefreshedDate !== today;
+}
+
 // ---------------------------------------------------------------------------
 // 意思制御との関係・配信選定
 // ---------------------------------------------------------------------------

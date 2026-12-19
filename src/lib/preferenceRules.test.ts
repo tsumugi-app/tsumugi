@@ -6,6 +6,7 @@ import {
   detectPreferenceRuleCandidate,
   emptyPreferenceRulesState,
   homeRuleButtons,
+  homeRulesDateChanged,
   markPreferenceRuleDone,
   mergePreferenceRulesStates,
   parsePreferenceRulesStateDetailed,
@@ -14,6 +15,7 @@ import {
   preferenceRuleDeliveryLine,
   preferenceRuleWouldExceedCap,
   removePreferenceRule,
+  retryActivatedPreferenceRuleId,
   ruleBlockedByWill,
   sanitizePreferenceRuleLines,
   selectSceneRule,
@@ -268,4 +270,24 @@ test("上限：同じ場面の置き換えは上限到達時でも追加でき�
   assert.ok(replacement);
   assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"] }), false);
   assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["新しい場面"] }), true);
+});
+
+test("再試行：発動ルールは同じ会話の再試行にだけ引き継ぐ", () => {
+  const pending = { conversationId: "conv-1", ruleId: "rule-9" };
+  assert.equal(retryActivatedPreferenceRuleId(pending, "conv-1"), "rule-9");
+  assert.equal(retryActivatedPreferenceRuleId(pending, "conv-2"), undefined);
+  assert.equal(retryActivatedPreferenceRuleId(null, "conv-1"), undefined);
+});
+
+test("日付境界：読み込んだ日付と今日が違えばホームボタンを読み直す", () => {
+  assert.equal(homeRulesDateChanged("2026-12-19", "2026-12-20"), true);
+  assert.equal(homeRulesDateChanged("2026-12-19", "2026-12-19"), false);
+  // 初回読み込み前は読み直しの対象にしない（初回effectが担う）
+  assert.equal(homeRulesDateChanged(null, "2026-12-19"), false);
+  // 実施済みの頻度型は翌日にはボタンへ戻る
+  const state = stateWith("自分の出来事を少し混ぜて、毎日物語を作ってほしい");
+  const rule = state.rules[0];
+  const done = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
+  assert.equal(homeRuleButtons(done, "2026-12-19").length, 0);
+  assert.equal(homeRuleButtons(done, "2026-12-20").length, 1);
 });

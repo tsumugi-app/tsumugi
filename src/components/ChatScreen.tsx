@@ -126,7 +126,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { homeRuleButtons, preferenceRuleActivationText, type PreferenceRule } from "@/lib/preferenceRules";
+import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -976,6 +976,10 @@ export default function ChatScreen() {
   const [appOutdated, setAppOutdated] = useState(false);
   const startupSaveFoundationBootstrapRanRef = useRef(false);
   const homePreferenceRanRef = useRef(false);
+  /** ホームのルールボタンを最後に読み込んだ日付（午前4時区切り）。日付が変わったら読み直す。 */
+  const homePreferenceDateRef = useRef<string | null>(null);
+  /** ルールボタンで発動し、応答がまだ正常保存されていない送信。再試行でも同じルールを渡す。 */
+  const pendingRuleActivationRef = useRef<PendingPreferenceRuleActivation | null>(null);
   /** setConversationを呼ぶ箇所では必ず同時に更新する、常に最新のconversationを指すref。 */
   const latestConversationRef = useRef(conversation);
   /** 会話を書き込む途中の処理（送信・会話の区切りの保存）。保存先の変更を取り込む前に終わりを待つ。 */
@@ -2181,6 +2185,7 @@ export default function ChatScreen() {
       loadProfileWillRecordsStrict(),
     ]);
     if (generation !== vaultGenerationRef.current) return;
+    homePreferenceDateRef.current = diaryDateOf(new Date());
     if (!rulesState || willRecords === null) {
       setHomeRules([]);
       if (withQuestion) setHomeQuestion(null);
@@ -2218,6 +2223,28 @@ export default function ChatScreen() {
       })
     );
   }, [vaultStatus, refreshHomePreference]);
+
+  /**
+   * 開きっぱなしで午前4時の日付境界を跨いだら、ホームのルールボタンを読み直す
+   * （実施済みの頻度型が翌日分として戻る）。日付が変わったときだけ読み込むため、
+   * 1分ごとの確認と画面へ戻ったときの確認で足りる。初回読み込み前は何もしない。
+   */
+  useEffect(() => {
+    const check = () => {
+      if (!homePreferenceRanRef.current) return;
+      if (!homeRulesDateChanged(homePreferenceDateRef.current, diaryDateOf(new Date()))) return;
+      void refreshHomePreference(false).catch(() => undefined);
+    };
+    const timer = window.setInterval(check, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refreshHomePreference]);
 
   /**
    * Android Vault問題（in-flight scanの協調的キャンセル）：新しいVault切替操作
@@ -5377,6 +5404,8 @@ export default function ChatScreen() {
     setSendStatus("idle");
     setEntryConfirmed(false);
     setDiaryFinish({ kind: "idle" });
+    // ホームへ戻るたびに日付依存のルールボタンを読み直す（日付境界を跨いだ場合の翌日分表示）
+    void refreshHomePreference(false).catch(() => undefined);
   }
 
   /**
@@ -5474,6 +5503,15 @@ export default function ChatScreen() {
       setReflectionStatus("idle");
       setReflectionText("");
       setSessionCapturedMemories([]);
+    }
+
+    // 希望ルール：ボタン発動の送信は、応答が正常保存されるまで発動ルールを保持し、
+    // 失敗・中断後の再試行でも同じルールを渡す。同じ会話で別の発言を送ったら保持を解く
+    // （その発言の再試行にルールが付いて回らないようにする）。
+    if (activatedPreferenceRuleId) {
+      pendingRuleActivationRef.current = { conversationId: baseConversation.id, ruleId: activatedPreferenceRuleId };
+    } else if (!retryTurns && pendingRuleActivationRef.current?.conversationId === baseConversation.id) {
+      pendingRuleActivationRef.current = null;
     }
 
     const userTurn: ConversationTurn = {
@@ -5838,6 +5876,10 @@ export default function ChatScreen() {
       setBusy(false);
       saveConversationFile(updated);
       if (interrupted) setSendStatus("interrupted");
+      // 希望ルール：応答が正常に保存されたら発動の保持を解く（中断時は再試行のため残す）
+      if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
+        pendingRuleActivationRef.current = null;
+      }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
       if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {
@@ -5873,7 +5915,7 @@ export default function ChatScreen() {
     const current = latestConversationRef.current;
     const turns = current.endedAt ? null : retryableTurns(current.turns);
     if (!turns) return;
-    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns);
+    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id));
   }
 
   /** ホーム画面から、途中で止まった応答で終わった会話を開き直す。最新の記録を読み直してから開く。 */
