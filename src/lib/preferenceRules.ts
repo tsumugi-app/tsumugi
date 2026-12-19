@@ -63,15 +63,19 @@ export function emptyPreferenceRulesState(): PreferenceRulesState {
 // 形成判定（決定的・fail-closed）
 // ---------------------------------------------------------------------------
 
-/** 継続を表す表現。これが無い単発依頼はルール化しない。 */
+/** 継続を表す表現。これが無い単発依頼はルール化しない。
+ * 「伝えていくので〜もらいたい」型の、自分の継続行動を前提にした希望も継続表現として扱う。 */
 const CONTINUATION =
-  /ルール化|次から|今後|これから|いつも|毎回|毎日|1日1回|一日一回|毎朝|毎晩|毎週/;
+  /ルール化|次から|今後|これから|いつも|毎回|毎日|1日1回|一日一回|毎朝|毎晩|毎週|伝えていく|報告していく|送っていく|続けていく|記録していく|話していく|書いていく/;
 /** 依頼形。継続表現だけ（「いつもありがとう」等）は拾わない。 */
 const REQUEST_FORM =
-  /してほしい|して欲しい|してください|して下さい|お願い|してね|してよ|して$|して。|返して|作って|創って|聞かせて|教えて|言って|出して|混ぜて|ほしい|欲しい/;
+  /してほしい|して欲しい|してください|して下さい|お願い|してね|してよ|して$|して。|返して|作って|創って|聞かせて|教えて|言って|出して|混ぜて|もらいたい|いただきたい|頂きたい|ほしい|欲しい/;
 /** 迷い・仮定・他者発言の引用・否定・撤回は形成しない。 */
 const EXCLUDE =
-  /かも|もし|仮に|って言ってた|と言ってた|と言われた|って言われた|と言っていた|って言っていた|と言ってる|って言ってる|ほしくない|欲しくない|してほしくない|しないで|やめて|止めて|なくていい|いらない|冗談|想像|例えば|たとえば/;
+  /かも|もし|仮に|って言ってた|と言ってた|と言われた|って言われた|と言っていた|って言っていた|と言ってる|って言ってる|ほしくない|欲しくない|してほしくない|もらいたくない|いただきたくない|しないで|やめて|止めて|なくていい|いらない|冗談|想像|例えば|たとえば/;
+/** 「これをルール化したい」型：内容は直前の本人の希望発言を指す指示表現。 */
+const REFERENTIAL_RULEIZE =
+  /^(?:これ|それ|この形|このやり方|この内容)?を?(?:ルール化|ルールに)(?:したい|してほしい|して欲しい|してください|して下さい|してね|してよ|して|お願いします?)?[。！!]?$/;
 const DAILY_PATTERN = /1日1回|一日一回|毎日|毎朝|毎晩/;
 
 /** 場面型トリガー語の既知語彙（発言への出現で発火させる話題語）。 */
@@ -112,16 +116,7 @@ function deriveTitle(kind: PreferenceRuleKind, instruction: string, triggerTerms
   return (head || "希望ルール").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
 }
 
-/**
- * 本人の発言が「継続的な希望の明示」かどうかを決定的に判定する。
- * 継続表現＋依頼形が揃い、除外表現が無い場合だけ候補を返す（それ以外は null）。
- */
-export function detectPreferenceRuleCandidate(rawText: string): PreferenceRuleCandidate | null {
-  const text = normalizeText(rawText);
-  if (!text || text.length > 400) return null;
-  if (/[？?]$/.test(text)) return null;
-  if (!CONTINUATION.test(text) || !REQUEST_FORM.test(text)) return null;
-  if (EXCLUDE.test(text)) return null;
+function buildCandidate(text: string, quote: string): PreferenceRuleCandidate | null {
   const kind: PreferenceRuleKind = DAILY_PATTERN.test(text) ? "daily" : "scene";
   const instruction = text
     .replace(/ルール化して(ほしい|ください|ね|よ)?[。]?/g, "")
@@ -137,8 +132,45 @@ export function detectPreferenceRuleCandidate(rawText: string): PreferenceRuleCa
     title: deriveTitle(kind, instruction, triggerTerms),
     instruction,
     triggerTerms,
-    quote: text.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),
+    quote: quote.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),
   };
+}
+
+/** 「これをルール化したい」のように、内容を直前の合意に委ねる指示表現かどうか。 */
+export function isReferentialRuleizeRequest(rawText: string): boolean {
+  const text = normalizeText(rawText);
+  return !!text && !/[？?]$/.test(text) && !EXCLUDE.test(text) && REFERENTIAL_RULEIZE.test(text);
+}
+
+/**
+ * 本人の発言が「継続的な希望の明示」かどうかを決定的に判定する。
+ * 継続表現＋依頼形が揃い、除外表現が無い場合だけ候補を返す（それ以外は null）。
+ * 「これをルール化したい」型は、同じ会話の直前の本人発言（previousUserTexts、新しい順に
+ * 遡って最大4件）から希望の内容を探し、その発言を指示文・根拠として候補を作る。
+ * 内容が特定できなければ null（fail-closed。AIの提案文は指示文にしない）。
+ */
+export function detectPreferenceRuleCandidate(
+  rawText: string,
+  context?: { previousUserTexts?: readonly string[] }
+): PreferenceRuleCandidate | null {
+  const text = normalizeText(rawText);
+  if (!text || text.length > 400) return null;
+  if (/[？?]$/.test(text)) return null;
+  if (EXCLUDE.test(text)) return null;
+  if (REFERENTIAL_RULEIZE.test(text)) {
+    const previous = (context?.previousUserTexts ?? []).slice(-4).reverse();
+    for (const rawPrevious of previous) {
+      const source = normalizeText(rawPrevious);
+      if (!source || source.length > 400 || /[？?]$/.test(source) || EXCLUDE.test(source)) continue;
+      // 希望らしい依頼形を含む本人の発言だけを内容として採る（単なる報告・雑談は採らない）
+      if (!REQUEST_FORM.test(source)) continue;
+      const candidate = buildCandidate(source, `${source}／${text}`);
+      if (candidate) return candidate;
+    }
+    return null;
+  }
+  if (!CONTINUATION.test(text) || !REQUEST_FORM.test(text)) return null;
+  return buildCandidate(text, text);
 }
 
 // ---------------------------------------------------------------------------
@@ -332,6 +364,14 @@ export function preferenceRuleDeliveryLine(
 
 export function preferenceRuleCreatedLine(candidate: PreferenceRuleCandidate): string {
   return `本人は今、継続的な希望を明示した：「${candidate.quote}」。希望ルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。長く説明しない。`;
+}
+
+export function preferenceRuleAlreadyLine(candidate: PreferenceRuleCandidate): string {
+  return `本人は継続的な希望を明示したが、同じ内容の希望ルール（「${candidate.title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
+}
+
+export function preferenceRuleUnresolvedLine(): string {
+  return `本人は「これをルール化したい」と言ったが、ルールの内容を直前の本人の発言から特定できなかったため、今回は保存されない。保存したとは言わず、どんなときに何をしてほしいかを1行で聞き返す。`;
 }
 
 export function preferenceRuleCapLine(): string {
