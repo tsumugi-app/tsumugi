@@ -800,10 +800,15 @@ test("history search: focusing the search input collapses the calendar so result
   await expect(page.getByTestId("history-calendar")).toBeVisible();
   await expect(input).toHaveValue("");
 
-  // clearing the keyword and moving focus out of the panel also restores it
+  // an internal tap that does not transfer focus (Safari) keeps search mode;
+  // a real external blur with an empty keyword restores the calendar
   await input.click();
   await expect(page.getByTestId("history-calendar")).toHaveCount(0);
   await page.getByText("これまでの記憶", { exact: true }).click();
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  await input.click();
+  await page.waitForTimeout(600);
+  await input.evaluate((element) => (element as HTMLElement).blur());
   await expect(page.getByTestId("history-calendar")).toBeVisible();
 });
 
