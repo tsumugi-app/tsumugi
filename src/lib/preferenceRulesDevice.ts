@@ -71,7 +71,7 @@ async function currentVaultId(): Promise<string | null> {
 export async function loadPreferenceRulesState(): Promise<PreferenceRulesState | null> {
   try {
     const vaultId = await currentVaultId();
-    if (!vaultId) return emptyPreferenceRulesState();
+    if (!vaultId) return { ...emptyPreferenceRulesState(), persistenceAvailable: false };
     if ((await readPreferenceRulesUnavailableRaw(vaultId)) != null) return null;
     return await devicePreferenceRulesStore(vaultId).readStateStrict();
   } catch {

@@ -236,7 +236,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     lines.push(preferenceRuleDeliveryLine(activated, "activated"));
     if (activated.kind === "daily") activatedDailyId = activated.id;
   } else {
-    const detected = detectPreferenceRuleCandidate(input.text);
+    const detected = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleCandidate(input.text);
     if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);

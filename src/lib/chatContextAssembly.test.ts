@@ -506,7 +506,7 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);
   }
   const device = fs.readFileSync(path.join(ROOT, "../src/lib/chatContextSources.ts"), "utf8");
-  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()", "loadPreferenceRules: () => loadPreferenceRulesState()"]) {
+  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()", "loadPreferenceRules: () => withVaultWorldRead(() => loadPreferenceRulesState())"]) {
     assert.ok(device.includes(wire), wire);
   }
   const code = (f: string) => fs.readFileSync(path.join(ROOT, "../src/lib", f), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
