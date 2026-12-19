@@ -5566,6 +5566,7 @@ export default function ChatScreen() {
       // 有効なメモ由来Memory ID集合を保持する。fetch直前（組み立て直後）に集合が
       // 変わっていたら1回だけ再組み立てし、保存前・保存tx内では保持集合の
       // 無効化を検査して、無効化材料に依存する応答を保存せず破棄する。
+      const sendVaultGeneration = vaultGenerationRef.current;
       let noteMaterialIds = await loadUsableNoteMemoryIds();
       const assembleOnce = () => assembleChatContext(
         { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId },
@@ -5889,15 +5890,21 @@ export default function ChatScreen() {
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
       if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {
-        void (async () => {
-          if (assembled.preferenceRuleCandidate) {
-            await addPreferenceRuleFromCandidate(assembled.preferenceRuleCandidate, updated.id).catch(() => undefined);
-          }
-          if (assembled.preferenceRuleActivatedDailyId) {
-            await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
-          }
-          await refreshHomePreference(false).catch(() => undefined);
-        })();
+        // 送信時点のVaultに束縛する。応答待ちの間に別タブでVaultが切り替わったら
+        // 旧会話の希望を新Vaultへ書かない（世代確認＋Vault-world保護＋切替待ち追跡）。
+        void trackMemoryTask(
+          withVaultWorldRead(async () => {
+            if (sendVaultGeneration !== vaultGenerationRef.current) return;
+            if (assembled.preferenceRuleCandidate) {
+              await addPreferenceRuleFromCandidate(assembled.preferenceRuleCandidate, updated.id).catch(() => undefined);
+            }
+            if (assembled.preferenceRuleActivatedDailyId) {
+              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
+            }
+          })
+            .then(() => refreshHomePreference(false))
+            .catch(() => undefined)
+        );
       }
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
