@@ -134,7 +134,7 @@ import {
   markPreferenceRuleDoneOnDevice,
   saveHomeQuestionState,
 } from "@/lib/preferenceRulesDevice";
-import { selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
+import { revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
@@ -2188,11 +2188,17 @@ export default function ChatScreen() {
     homePreferenceDateRef.current = diaryDateOf(new Date());
     if (!rulesState || willRecords === null) {
       setHomeRules([]);
-      if (withQuestion) setHomeQuestion(null);
+      setHomeQuestion(null);
       return;
     }
     setHomeRules(homeRuleButtons(rulesState, diaryDateOf(new Date())));
-    if (!withQuestion) return;
+    if (!withQuestion) {
+      // 起動時同期で意思記録が後から入った場合、表示中の質問が遮断カテゴリなら消す
+      // （新しい表示として頻度制御には数えない）。
+      const blocked = willRecords.filter((r) => r.status === "active" && r.category).map((r) => r.category as string);
+      setHomeQuestion((current) => revalidateHomePersonalQuestion(current, blocked));
+      return;
+    }
     const [questionState, memories] = await Promise.all([
       loadHomeQuestionState(),
       withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]),

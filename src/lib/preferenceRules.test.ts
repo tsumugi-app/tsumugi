@@ -23,7 +23,7 @@ import {
   setPreferenceRuleEnabled,
   type PreferenceRulesState,
 } from "./preferenceRules";
-import { selectHomePersonalQuestion, type HomeQuestionState } from "./homePersonalQuestion";
+import { HOME_PERSONAL_QUESTIONS, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomeQuestionState } from "./homePersonalQuestion";
 import type { ProfileFact } from "./profile";
 import type { ProfileWillRecord } from "./profileWill";
 
@@ -245,6 +245,13 @@ test("ホーム質問：未充足だけを聞き、回答済み・充足済み�
     const q = selectHomePersonalQuestion({ today, state: empty, facts });
     assert.notEqual(q?.id, "music", today);
   }
+});
+
+test("ホーム質問：同期後に遮断カテゴリになった表示中の質問は消える", () => {
+  const music = HOME_PERSONAL_QUESTIONS.find((q) => q.id === "music")!;
+  assert.equal(revalidateHomePersonalQuestion(music, ["preference"]), null);
+  assert.equal(revalidateHomePersonalQuestion(music, ["occupation"]), music);
+  assert.equal(revalidateHomePersonalQuestion(null, ["preference"]), null);
 });
 
 test("頻度型：物語でない毎日の希望に物語の指示を付けない", () => {

@@ -81,6 +81,18 @@ function isFulfilled(question: HomePersonalQuestion, facts: readonly ProfileFact
  * - 日付の序数で間引く（3日に1日程度は出さない日になる）。
  * - 未充足・未回答・意思遮断カテゴリでない項目から、日付で決まる順序で1件選ぶ。
  */
+/**
+ * 表示中の質問を、後から同期された意思記録で再検証する。
+ * 遮断カテゴリなら消す（新しい表示として頻度制御には数えない）。
+ */
+export function revalidateHomePersonalQuestion(
+  question: HomePersonalQuestion | null,
+  blockedCategories: readonly string[]
+): HomePersonalQuestion | null {
+  if (!question) return null;
+  return blockedCategories.includes(question.category) ? null : question;
+}
+
 export function selectHomePersonalQuestion(input: {
   today: string;
   state: HomeQuestionState;
