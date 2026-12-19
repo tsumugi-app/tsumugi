@@ -5,6 +5,7 @@
 import { getAllConversations } from "./db";
 import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadProfileWillState } from "./profileWillDevice";
+import { loadPreferenceRulesState } from "./preferenceRulesDevice";
 import { retrieveRelevantMemories } from "./retrieval";
 import { loadConfirmedAliasLists } from "./personAliasDevice";
 import { recordSynthesisShown, synthesisContextForTurn } from "./synthesisChat";
@@ -22,6 +23,7 @@ export const deviceChatContextSources: ChatContextSources = {
   // 利用停止中のメモ由来Memoryは会話配送・検索・分析の材料に入れない（noteMemory.ts）
   loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool()),
   loadProfileWill: () => loadProfileWillState(),
+  loadPreferenceRules: () => loadPreferenceRulesState(),
   synthesisContextForTurn: (memories, turn) => synthesisContextForTurn(memories, turn),
   recordSynthesisShown: (ids, conversationId) => recordSynthesisShown(ids, conversationId),
 };

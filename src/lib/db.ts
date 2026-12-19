@@ -3512,6 +3512,50 @@ export async function writeProfileWillUnavailableRaw(vaultId: string, unavailabl
   else await db.delete("settings", profileWillUnavailableKey(vaultId));
 }
 
+// 希望ルール（preferenceRules.ts）も意思記録と同じ置き方：端末側は settings store に
+// Vault ごとのキーで持ち、Vault 側は .tsumugi/preference-rules.json と同期する。
+const preferenceRulesStateKey = (vaultId: string) => `preferenceRules:v1:${vaultId}`;
+export async function readPreferenceRulesRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", preferenceRulesStateKey(vaultId));
+}
+export async function updatePreferenceRulesRaw<T>(vaultId: string, fn: (raw: unknown) => { value: string; result: T }): Promise<T> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  let result: T;
+  try {
+    const out = fn(await tx.objectStore("settings").get(preferenceRulesStateKey(vaultId)));
+    await tx.objectStore("settings").put(out.value, preferenceRulesStateKey(vaultId));
+    result = out.result;
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result!;
+}
+const preferenceRulesUnavailableKey = (vaultId: string) => `preferenceRulesUnavailable:v1:${vaultId}`;
+export async function readPreferenceRulesUnavailableRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", preferenceRulesUnavailableKey(vaultId));
+}
+export async function writePreferenceRulesUnavailableRaw(vaultId: string, unavailable: boolean): Promise<void> {
+  const db = await getDB();
+  if (unavailable) await db.put("settings", "1", preferenceRulesUnavailableKey(vaultId));
+  else await db.delete("settings", preferenceRulesUnavailableKey(vaultId));
+}
+
+// ホームのパーソナル質問の表示状態（homePersonalQuestion.ts）。表示制御であり
+// ユーザーデータではないため端末だけに持つ（lastPromptedMemoryIds と同じ扱い）。
+const HOME_QUESTION_STATE_KEY = "homePersonalQuestion:v1";
+export async function loadHomeQuestionStateRaw(): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", HOME_QUESTION_STATE_KEY);
+}
+export async function saveHomeQuestionStateRaw(json: string) {
+  const db = await getDB();
+  await db.put("settings", json, HOME_QUESTION_STATE_KEY);
+}
+
 const REALTIME_DIARY_AUTO_SETTINGS_KEY = "realtimeDiaryAuto:settings";
 const REALTIME_DIARY_AUTO_STATE_KEY = "realtimeDiaryAuto:state";
 

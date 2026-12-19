@@ -1,0 +1,414 @@
+/**
+ * 希望ルール v1（本人の明示希望だけを「こういうとき、こうする」として保持する）。
+ *
+ * - 形成は会話ターンの決定的検出（継続表現＋依頼形が必須）。AI推測・LLM抽出では作らない。
+ *   根拠発言（quote）と指示文（instruction）は本人の文をそのまま保持する（言い換えを保存しない）。
+ * - 場面型（scene）は発言がトリガー語に一致したターンだけ、頻度型（daily）はホームの
+ *   ボタンを本人が押したときだけ発動する。通知・常時プロンプト注入はしない。
+ * - 保存は意思記録（profileWill）と同じ置き方（端末 settings＋Vault .tsumugi/preference-rules.json）。
+ *   このモジュールは純粋関数だけを持つ（端末側は preferenceRulesDevice.ts）。
+ * - 意思制御（will）が優先：遮断対象語を含むルールは発火・形成しない。意思が読めない間の
+ *   停止は呼び出し側（chatContextAssembly）が担う。
+ */
+import { normalizeKey, normalizeText } from "./profile";
+import type { ProfileWillRecord } from "./profileWill";
+
+export type PreferenceRuleKind = "scene" | "daily";
+export type PreferenceRuleStatus = "active" | "superseded" | "removed";
+
+export interface PreferenceRule {
+  id: string;
+  kind: PreferenceRuleKind;
+  /** ホームのボタン・一覧の見出し（決定的に作る短い名前） */
+  title: string;
+  /** 本人の指示文（トリガー表現を除いた本人の文そのまま） */
+  instruction: string;
+  /** 場面型の発火条件（発言に含まれれば発火）。空ならボタン発動のみ */
+  triggerTerms: string[];
+  /** 根拠になった本人の発言（逐語） */
+  quote: string;
+  sourceConversationId?: string;
+  createdAt: string;
+  updatedAt: string;
+  enabled: boolean;
+  status: PreferenceRuleStatus;
+  /** 頻度型の最終実施日（YYYY-MM-DD、午前4時区切り）。同日は再表示しない */
+  lastDoneDate?: string;
+  schemaVersion: 1;
+}
+
+export interface PreferenceRulesState {
+  version: 1;
+  rules: PreferenceRule[];
+}
+
+export const PREFERENCE_RULE_LIMITS = {
+  /** 有効ルール（active）の上限。制御の積み重ねに戻らないための歯止め */
+  activeMax: 12,
+  quoteMax: 200,
+  instructionMax: 160,
+  titleMax: 24,
+  triggerTermsMax: 6,
+  /** 配信する1行の上限（サーバー側でも再検証する） */
+  deliveryLineMax: 320,
+} as const;
+
+export function emptyPreferenceRulesState(): PreferenceRulesState {
+  return { version: 1, rules: [] };
+}
+
+// ---------------------------------------------------------------------------
+// 形成判定（決定的・fail-closed）
+// ---------------------------------------------------------------------------
+
+/** 継続を表す表現。これが無い単発依頼はルール化しない。 */
+const CONTINUATION =
+  /ルール化|次から|今後|これから|いつも|毎回|毎日|1日1回|一日一回|毎朝|毎晩|毎週/;
+/** 依頼形。継続表現だけ（「いつもありがとう」等）は拾わない。 */
+const REQUEST_FORM =
+  /してほしい|して欲しい|してください|して下さい|お願い|してね|してよ|して$|して。|返して|作って|創って|聞かせて|教えて|言って|出して|混ぜて|ほしい|欲しい/;
+/** 迷い・仮定・他者発言の引用・否定・撤回は形成しない。 */
+const EXCLUDE =
+  /かも|もし|仮に|って言ってた|と言ってた|と言われた|って言われた|しないで|やめて|止めて|なくていい|いらない|冗談|想像|例えば|たとえば/;
+const DAILY_PATTERN = /1日1回|一日一回|毎日|毎朝|毎晩/;
+
+/** 場面型トリガー語の既知語彙（発言への出現で発火させる話題語）。 */
+const TOPIC_LEXICON = [
+  "体重", "トレーニング", "筋トレ", "ランニング", "歩数", "血圧", "食事", "睡眠", "仕事",
+  "勉強", "読書", "相談", "愚痴", "日記", "振り返り", "目標", "家計", "買い物", "料理",
+  "子供", "家族", "体調", "疲れ", "ストレス", "アイデア", "文章", "コード", "英語",
+];
+
+export interface PreferenceRuleCandidate {
+  kind: PreferenceRuleKind;
+  title: string;
+  instruction: string;
+  triggerTerms: string[];
+  quote: string;
+}
+
+function extractTriggerTerms(text: string): string[] {
+  const terms: string[] = [];
+  const push = (term: string) => {
+    const t = term.trim();
+    if (t.length >= 2 && t.length <= 12 && !terms.includes(t)) terms.push(t);
+  };
+  for (const word of TOPIC_LEXICON) if (text.includes(word)) push(word);
+  // 「体重の報告」「〜と言ったら」「〜のとき」型の場面表現
+  for (const m of text.matchAll(/([一-龯ぁ-んァ-ヶー]{2,10}?)(?:の報告|を報告|と言ったら|って言ったら|のとき|の時|たら|れば)/g)) {
+    const head = m[1].replace(/^(?:次から|今後|これから|いつも|毎回|毎日|私が|僕が|俺が|自分が)/, "");
+    if (head && !/^(?:し|言|話|書|送|出|返|作|聞|教)/.test(head)) push(head);
+  }
+  for (const m of text.matchAll(/「([^」]{2,12})」/g)) push(m[1]);
+  return terms.slice(0, PREFERENCE_RULE_LIMITS.triggerTermsMax);
+}
+
+function deriveTitle(kind: PreferenceRuleKind, instruction: string, triggerTerms: string[]): string {
+  if (/物語|お話|ストーリー/.test(instruction)) return kind === "daily" ? "今日の物語" : "物語";
+  if (triggerTerms.length > 0) return triggerTerms.slice(0, 2).join("・").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  const head = instruction.replace(/[、。].*$/, "").trim();
+  return (head || "希望ルール").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+}
+
+/**
+ * 本人の発言が「継続的な希望の明示」かどうかを決定的に判定する。
+ * 継続表現＋依頼形が揃い、除外表現が無い場合だけ候補を返す（それ以外は null）。
+ */
+export function detectPreferenceRuleCandidate(rawText: string): PreferenceRuleCandidate | null {
+  const text = normalizeText(rawText);
+  if (!text || text.length > 400) return null;
+  if (/[？?]$/.test(text)) return null;
+  if (!CONTINUATION.test(text) || !REQUEST_FORM.test(text)) return null;
+  if (EXCLUDE.test(text)) return null;
+  const kind: PreferenceRuleKind = DAILY_PATTERN.test(text) ? "daily" : "scene";
+  const instruction = text
+    .replace(/ルール化して(ほしい|ください|ね|よ)?[。]?/g, "")
+    .replace(/^(?:次から|今後|これからは?|いつも|毎回|毎日|毎朝|毎晩|毎週|1日1回|一日一回)[、,]?/, "")
+    .replace(/[、,]\s*(?:次から|今後|これからは?|いつも|毎回|毎日|1日1回|一日一回)/g, "、")
+    .replace(/。$/, "")
+    .trim()
+    .slice(0, PREFERENCE_RULE_LIMITS.instructionMax);
+  if (instruction.length < 4) return null;
+  const triggerTerms = kind === "scene" ? extractTriggerTerms(text) : [];
+  return {
+    kind,
+    title: deriveTitle(kind, instruction, triggerTerms),
+    instruction,
+    triggerTerms,
+    quote: text.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 状態の操作（追加・置き換え・オンオフ・削除・実施記録）
+// ---------------------------------------------------------------------------
+
+export function activeRules(state: PreferenceRulesState): PreferenceRule[] {
+  return state.rules.filter((r) => r.status === "active");
+}
+
+function sameScene(a: PreferenceRule, candidate: PreferenceRuleCandidate): boolean {
+  if (a.kind !== candidate.kind) return false;
+  if (a.kind === "daily") return normalizeKey(a.title) === normalizeKey(candidate.title);
+  return a.triggerTerms.some((t) => candidate.triggerTerms.includes(t));
+}
+
+export type AddRuleResult =
+  | { ok: true; state: PreferenceRulesState; rule: PreferenceRule; supersededIds: string[] }
+  | { ok: false; reason: "duplicate" | "cap" };
+
+export function addPreferenceRule(
+  state: PreferenceRulesState,
+  candidate: PreferenceRuleCandidate,
+  meta: { newId: () => string; now: string; sourceConversationId?: string }
+): AddRuleResult {
+  const active = activeRules(state);
+  if (active.some((r) => normalizeKey(r.instruction) === normalizeKey(candidate.instruction))) {
+    return { ok: false, reason: "duplicate" };
+  }
+  const superseded = active.filter((r) => sameScene(r, candidate));
+  if (active.length - superseded.length >= PREFERENCE_RULE_LIMITS.activeMax) {
+    return { ok: false, reason: "cap" };
+  }
+  const rule: PreferenceRule = {
+    id: meta.newId(),
+    kind: candidate.kind,
+    title: candidate.title,
+    instruction: candidate.instruction,
+    triggerTerms: candidate.triggerTerms,
+    quote: candidate.quote,
+    ...(meta.sourceConversationId ? { sourceConversationId: meta.sourceConversationId } : {}),
+    createdAt: meta.now,
+    updatedAt: meta.now,
+    enabled: true,
+    status: "active",
+    schemaVersion: 1,
+  };
+  const supersededIds = superseded.map((r) => r.id);
+  return {
+    ok: true,
+    rule,
+    supersededIds,
+    state: {
+      version: 1,
+      rules: [
+        ...state.rules.map((r) =>
+          supersededIds.includes(r.id) ? { ...r, status: "superseded" as const, enabled: false, updatedAt: meta.now } : r
+        ),
+        rule,
+      ],
+    },
+  };
+}
+
+export function setPreferenceRuleEnabled(state: PreferenceRulesState, id: string, enabled: boolean, now: string): PreferenceRulesState {
+  return {
+    version: 1,
+    rules: state.rules.map((r) => (r.id === id && r.status === "active" ? { ...r, enabled, updatedAt: now } : r)),
+  };
+}
+
+/** 削除は tombstone として残す（同期・復元で復活させない。意思記録と同じ）。 */
+export function removePreferenceRule(state: PreferenceRulesState, id: string, now: string): PreferenceRulesState {
+  return {
+    version: 1,
+    rules: state.rules.map((r) => (r.id === id && r.status !== "removed" ? { ...r, status: "removed" as const, enabled: false, updatedAt: now } : r)),
+  };
+}
+
+export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, date: string, now: string): PreferenceRulesState {
+  return {
+    version: 1,
+    rules: state.rules.map((r) => (r.id === id && r.kind === "daily" ? { ...r, lastDoneDate: date, updatedAt: now } : r)),
+  };
+}
+
+/** ホームのボタンに出すルール（有効・オン。頻度型は今日分が未実施のときだけ）。 */
+export function homeRuleButtons(state: PreferenceRulesState, today: string): PreferenceRule[] {
+  return activeRules(state).filter((r) => r.enabled && (r.kind === "scene" || r.lastDoneDate !== today));
+}
+
+// ---------------------------------------------------------------------------
+// 意思制御との関係・配信選定
+// ---------------------------------------------------------------------------
+
+/** 遮断対象語（話題範囲の targetTerms／前提範囲の anchorTerms）を含むルールは発火・形成しない。 */
+export function ruleBlockedByWill(
+  rule: Pick<PreferenceRule, "title" | "instruction" | "quote" | "triggerTerms">,
+  willRecords: readonly ProfileWillRecord[]
+): boolean {
+  const haystack = normalizeKey([rule.title, rule.instruction, rule.quote, ...rule.triggerTerms].join(" "));
+  if (!haystack) return false;
+  for (const record of willRecords) {
+    if (record.status !== "active") continue;
+    const terms = [...(record.targetTerms ?? []), ...record.anchorTerms];
+    for (const term of terms) {
+      const key = normalizeKey(term);
+      if (key.length >= 2 && haystack.includes(key)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 発言に一致する場面型ルールを最大1件選ぶ（一致語が多いもの、同点なら新しいもの）。
+ * オフ・置き換え済み・削除済み・意思遮断・トリガー語なしは発火しない。
+ */
+export function selectSceneRule(
+  text: string,
+  rules: readonly PreferenceRule[],
+  willRecords: readonly ProfileWillRecord[]
+): PreferenceRule | null {
+  const normalized = normalizeText(text);
+  let best: { rule: PreferenceRule; hits: number } | null = null;
+  for (const rule of rules) {
+    if (rule.kind !== "scene" || rule.status !== "active" || !rule.enabled) continue;
+    if (rule.triggerTerms.length === 0) continue;
+    if (ruleBlockedByWill(rule, willRecords)) continue;
+    const hits = rule.triggerTerms.filter((t) => normalized.includes(t)).length;
+    if (hits === 0) continue;
+    if (!best || hits > best.hits || (hits === best.hits && rule.createdAt > best.rule.createdAt)) {
+      best = { rule, hits };
+    }
+  }
+  return best?.rule ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// 配信文（1行だけ渡す。常時注入しない）
+// ---------------------------------------------------------------------------
+
+const STORY_GUARD =
+  "今日分として、渡された過去の文脈にある本人の出来事を少し混ぜた短い物語を創作する。創作であることを冒頭で明示し、実在の出来事として断定しない。渡されていない個人の事実を作らない。物語自体は事実の記録ではない。";
+
+export function preferenceRuleDeliveryLine(
+  rule: Pick<PreferenceRule, "kind" | "instruction">,
+  mode: "scene" | "activated"
+): string {
+  const base = `希望ルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
+  if (rule.kind === "daily") return `${base}。${STORY_GUARD}`;
+  return mode === "activated"
+    ? `${base}。本人がホームのボタンでこのルールを選んだので、この希望に沿って応答する。`
+    : `${base}。今回の発言がその場面に当たるので、この希望に沿って応答する。`;
+}
+
+export function preferenceRuleCreatedLine(candidate: PreferenceRuleCandidate): string {
+  return `本人は今、継続的な希望を明示した：「${candidate.quote}」。希望ルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。長く説明しない。`;
+}
+
+export function preferenceRuleCapLine(): string {
+  return `本人は継続的な希望を明示したが、希望ルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。設定の「希望ルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
+}
+
+/** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */
+export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" | "title" | "instruction">): string {
+  if (/物語|お話|ストーリー/.test(rule.instruction)) return "今日の物語を聞かせて";
+  return `「${rule.title}」のルールでお願いします`;
+}
+
+/** サーバー側の再検証：形・件数・長さだけ守る。不正なら空（従来プロンプトと同一）。 */
+export function sanitizePreferenceRuleLines(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const lines: string[] = [];
+  for (const item of input.slice(0, 2)) {
+    if (typeof item !== "string") continue;
+    const line = item.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.deliveryLineMax);
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+export function buildPreferenceRuleSection(lines: readonly string[]): string {
+  if (lines.length === 0) return "";
+  return `\n\n## 本人の希望ルール\n\n${lines.map((l) => `- ${l}`).join("\n")}`;
+}
+
+// ---------------------------------------------------------------------------
+// 保存形式（parse / serialize / merge）。読めないものは黙って捨てず数える。
+// ---------------------------------------------------------------------------
+
+function isValidIso(value: unknown): value is string {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value));
+}
+
+function parseRule(raw: unknown): PreferenceRule | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.id !== "string" || !r.id) return null;
+  if (r.kind !== "scene" && r.kind !== "daily") return null;
+  if (typeof r.title !== "string" || !r.title) return null;
+  if (typeof r.instruction !== "string" || !r.instruction) return null;
+  if (typeof r.quote !== "string" || !r.quote) return null;
+  if (!Array.isArray(r.triggerTerms) || !r.triggerTerms.every((t) => typeof t === "string")) return null;
+  if (!isValidIso(r.createdAt) || !isValidIso(r.updatedAt)) return null;
+  if (typeof r.enabled !== "boolean") return null;
+  if (r.status !== "active" && r.status !== "superseded" && r.status !== "removed") return null;
+  if (r.lastDoneDate !== undefined && (typeof r.lastDoneDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(r.lastDoneDate))) return null;
+  if (r.sourceConversationId !== undefined && typeof r.sourceConversationId !== "string") return null;
+  return {
+    id: r.id,
+    kind: r.kind,
+    title: r.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax),
+    instruction: r.instruction.slice(0, PREFERENCE_RULE_LIMITS.instructionMax),
+    triggerTerms: (r.triggerTerms as string[]).slice(0, PREFERENCE_RULE_LIMITS.triggerTermsMax),
+    quote: r.quote.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),
+    ...(typeof r.sourceConversationId === "string" ? { sourceConversationId: r.sourceConversationId } : {}),
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+    enabled: r.enabled,
+    status: r.status,
+    ...(typeof r.lastDoneDate === "string" ? { lastDoneDate: r.lastDoneDate } : {}),
+    schemaVersion: 1,
+  };
+}
+
+export function parsePreferenceRulesStateDetailed(raw: unknown): { state: PreferenceRulesState; droppedCount: number } {
+  if (raw === null || raw === undefined || raw === "") return { state: emptyPreferenceRulesState(), droppedCount: 0 };
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return { state: emptyPreferenceRulesState(), droppedCount: 1 };
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { state: emptyPreferenceRulesState(), droppedCount: 1 };
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== 1 || !Array.isArray(obj.rules)) {
+    return { state: emptyPreferenceRulesState(), droppedCount: 1 };
+  }
+  const rules: PreferenceRule[] = [];
+  let droppedCount = 0;
+  for (const item of obj.rules) {
+    const rule = parseRule(item);
+    if (rule) rules.push(rule);
+    else droppedCount++;
+  }
+  return { state: { version: 1, rules }, droppedCount };
+}
+
+/** 厳密読み取り：1件でも読めなければ null（「記録なし」と取り違えて上書きしない）。 */
+export function parsePreferenceRulesStateStrict(raw: unknown): PreferenceRulesState | null {
+  const { state, droppedCount } = parsePreferenceRulesStateDetailed(raw);
+  return droppedCount === 0 ? state : null;
+}
+
+export function serializePreferenceRulesState(state: PreferenceRulesState): string {
+  return JSON.stringify(state, null, 2);
+}
+
+/** 同期・復元時の統合：id ごとの和集合で、新しい updatedAt の版を採る（削除・オフが巻き戻らない）。 */
+export function mergePreferenceRulesStates(a: PreferenceRulesState, b: PreferenceRulesState): PreferenceRulesState {
+  const byId = new Map<string, PreferenceRule>();
+  for (const rule of [...a.rules, ...b.rules]) {
+    const cur = byId.get(rule.id);
+    if (!cur || rule.updatedAt > cur.updatedAt) byId.set(rule.id, rule);
+  }
+  return { version: 1, rules: [...byId.values()].sort((x, y) => (x.createdAt < y.createdAt ? -1 : 1)) };
+}
+
+export function isPreferenceRulesMissingFileError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "NotFoundError";
+}

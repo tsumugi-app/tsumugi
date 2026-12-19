@@ -56,6 +56,7 @@ export default function SettingsPanel({
   onDeleteApiKey,
   onOpenApiKeySetup,
   onOpenProfileWill,
+  onOpenPreferenceRules,
   onSelectChatProvider,
   onConnectVault,
   onReauthorizeVault,
@@ -116,6 +117,8 @@ export default function SettingsPanel({
   onOpenApiKeySetup: (provider: SupportedChatProvider) => void;
   /** 「前提と記憶の意思」の入口行から、その管理画面（ProfileWillPanel）を開く。件数の表示はこの画面では読み込まず、入口行だけを出す。 */
   onOpenProfileWill: () => void;
+  /** 「希望ルール」の入口行から、その一覧画面（PreferenceRulesPanel）を開く。 */
+  onOpenPreferenceRules: () => void;
   onSelectChatProvider: (provider: SupportedChatProvider) => void;
   onConnectVault: () => void;
   /** Android等：以前選択したフォルダへの書き込み許可がリロードで失効した状態から、同じhandleへ再許可を求める。 */
@@ -349,6 +352,19 @@ export default function SettingsPanel({
             <button
               type="button"
               onClick={onOpenProfileWill}
+              className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+            >
+              確認する
+            </button>
+          </div>
+        </section>
+
+        <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-sm text-stone-500 dark:text-stone-400">希望ルール</span>
+            <button
+              type="button"
+              onClick={onOpenPreferenceRules}
               className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
             >
               確認する

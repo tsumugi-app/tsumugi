@@ -1,0 +1,117 @@
+"use client";
+
+/**
+ * 希望ルールの一覧（設定の入口行から開く独立画面。ProfileWillPanel と同じ流儀）。
+ * 本人が明示した希望だけが並ぶ。内容・場面・根拠発言・時点が見え、オンオフ・削除ができる。
+ * 置き換え済みも分かる形で残す（削除済みは表示しない）。
+ */
+import { PanelCloseButton } from "@/components/PanelCloseButton";
+import { useCallback, useEffect, useState } from "react";
+import {
+  loadPreferenceRulesState,
+  removePreferenceRuleOnDevice,
+  setPreferenceRuleEnabledOnDevice,
+} from "@/lib/preferenceRulesDevice";
+import type { PreferenceRule } from "@/lib/preferenceRules";
+
+function formatDate(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
+  const [rules, setRules] = useState<PreferenceRule[]>([]);
+  const [unreadable, setUnreadable] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  const reload = useCallback(async () => {
+    try {
+      const state = await loadPreferenceRulesState();
+      setUnreadable(state === null);
+      setRules(state ? state.rules.filter((r) => r.status !== "removed") : []);
+    } catch {
+      setUnreadable(true);
+    } finally {
+      setLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const toggle = async (rule: PreferenceRule) => {
+    await setPreferenceRuleEnabledOnDevice(rule.id, !rule.enabled).catch(() => undefined);
+    void reload();
+  };
+
+  const remove = async (rule: PreferenceRule) => {
+    await removePreferenceRuleOnDevice(rule.id).catch(() => undefined);
+    void reload();
+  };
+
+  return (
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">希望ルール</p>
+      </div>
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+          <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+            あなたが「次から〜して」「ルール化して」と明示した希望だけが、ここに残ります。通知はしません。
+            場面に合う発言をしたときと、ホームのボタンを押したときだけ発動します。いつでも止めたり消したりできます。
+          </p>
+          {unreadable && (
+            <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
+              希望ルールの記録が読み取れないため、今は発動していません。記録は削除も上書きもされていません。保存先を再接続すると読み直されます。
+            </p>
+          )}
+          {loaded && !unreadable && rules.length === 0 && (
+            <p className="text-xs text-stone-400 dark:text-stone-500">
+              まだ希望ルールはありません。会話で「次から〜して」と言うと、ここに追加されます。
+            </p>
+          )}
+          {rules.map((rule) => (
+            <div key={rule.id} className="flex flex-col gap-1 rounded-xl border border-stone-300/60 px-3 py-2 dark:border-stone-700/60">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm text-stone-700 dark:text-stone-200">
+                  {rule.title}
+                  {rule.status === "superseded" && <span className="ml-2 text-xs text-stone-400">置き換え済み</span>}
+                  {rule.status === "active" && !rule.enabled && <span className="ml-2 text-xs text-stone-400">停止中</span>}
+                </span>
+                {rule.status === "active" && (
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                      onClick={() => void toggle(rule)}
+                    >
+                      {rule.enabled ? "止める" : "再開する"}
+                    </button>
+                    <button
+                      className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                      onClick={() => void remove(rule)}
+                    >
+                      消す
+                    </button>
+                  </span>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">{rule.instruction}</p>
+              <p className="text-xs text-stone-400 dark:text-stone-500">
+                {rule.kind === "daily"
+                  ? `1日1回${rule.lastDoneDate ? `（前回 ${rule.lastDoneDate}）` : ""}`
+                  : rule.triggerTerms.length > 0
+                    ? `場面：${rule.triggerTerms.join("・")}`
+                    : "場面：ホームのボタンから"}
+                {" ／ "}
+                {formatDate(rule.createdAt)}に作成
+              </p>
+              <p className="text-xs text-stone-400 dark:text-stone-500">根拠：「{rule.quote}」</p>
+            </div>
+          ))}
+        </div>
+      </div>
+      <PanelCloseButton onClick={onClose} onHome={onHome} />
+    </div>
+  );
+}

@@ -190,6 +190,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const personBasicFactsLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPersonBasicFactsLines.json"), "utf8")).lines);
   const personBasicFacts = (l: string) => personBasicFactsLines.has(l[0] + l.slice(1).trim());
   const personBasicFactsRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => personBasicFacts(l) || profilePremise(l) || modelSelection(l) || profileObservability(l) || evidenceSelection(l) || evidenceExcerpt(l) || recordStage1(l) || recordAltProtection(l) || entryUnit3(l));
+  // Reviewed (preference rules + home personal question, owner direction 2026-12-19): explicit-only
+  // preference rules (scene/daily), home rule buttons, and the personal-question home block replacing
+  // the revisit prompt. Exact added / removed lines of ChatScreen.tsx, the chat route and
+  // productionBootstrap.ts only (never a pattern); no storage format break (new .tsumugi file +
+  // settings keys), no will-control weakening, normal turns byte-identical.
+  const preferenceRulesLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPreferenceRulesLines.json"), "utf8")).lines);
+  const preferenceRules = (l: string) => preferenceRulesLines.has(l[0] + l.slice(1).trim());
   const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l) || modelSelection(l));
   // Reviewed (Profile drop-reason observability, Codex fix round on PR #83): the capture route may pass the server gate's existing
   // aggregate profileStats (counts and drop reasons only) through the opt-in captureDebug payload, so server-side gate rejections
@@ -208,7 +215,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
     for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
-    for (const l of bootDiff) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)), `${f} must not be modified (unreviewed line): ${l}`);
+    for (const l of bootDiff) assert.ok(doneIntegrityLines.has(l[0] + l.slice(1).trim()) || issue69(l) || (f === "src/lib/productionBootstrap.ts" && people(l)) || (f === "src/lib/productionBootstrap.ts" && preferenceRules(l)), `${f} must not be modified (unreviewed line): ${l}`);
   }
   // Reviewed exception (Memory Timeline trial): the chat route may only gain the optional memoryTimeline section
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
@@ -302,7 +309,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -329,6 +336,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const memorySynthesisChat = /memorySynthesis|MemorySynthesis|Memory Synthesis|synthesisContextForTurn|synthesisTurn|recordSynthesisShown|runSynthesisAfterSession|synthesisChat/;
   const startupIoChat = /waitUntilIdle|const waited|const idle = waited|waited === "cancelled"|^-\s+let idle = false;|^-\s+for \(let attempt|attempt === 0|if \(generation !== vaultGenerationRef\.current\) return;|idle = true; break;|^-\s+\}\s*$/;
   const chatDiff = git("diff", "-U0", ...range, "--", "src/components/ChatScreen.tsx").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (preferenceRules(chatDiff[i])) chatDiff.splice(i, 1); // preferenceRules-reviewed lines are pre-approved (hope rules + home personal question)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (issue69(chatDiff[i])) chatDiff.splice(i, 1); // issue69-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's uiScrollHome version (clean merge)
   // The second reviewed change: the calendar's "delete this conversation" callback (handleHistoryConversationDeleted + the HistoryPanel prop). It only tidies React display state
   // (today's captured Memories, the last ended conversation's Memories, the "question from the past", an open conversation that was just deleted) and bumps the History refresh token.
@@ -534,6 +542,7 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   personAliasDevice: People/<id>.md is not a queue target and has no other writer, so no tail can roll it back.
  *   profileWillDevice: .tsumugi/profile-will.json is not a queue target and has no other writer, so no tail can
  *   roll it back; the startup sync writes it inside the save lock (same shape as personAliasDevice).
+ *   preferenceRulesDevice: .tsumugi/preference-rules.json, same shape as profileWillDevice.
  *   dataWipe: the delete-everything escape hatch — a wedged write must not be able to block it (the wipe flag stops
  *   new enqueues, and the vault connection is discarded afterwards).  opfsWriteProbe: diagnostics probe directory
  *   only.  maintenance/restoreGuard + maintenance/vaultGuard: the maintenance facades (path allowlists + the
@@ -567,6 +576,7 @@ test("Vault file write surface: every production file that writes Vault files di
     "lib/memoryNarrowRepair.ts": ["writeFileInDir"],
     "lib/opfsWriteProbe.ts": ["removeEntry"],
     "lib/personAliasDevice.ts": ["writeFileInDir"],
+    "lib/preferenceRulesDevice.ts": ["writeFileInDir"],
     "lib/profileWillDevice.ts": ["writeFileInDir"],
     "lib/vault.ts": ["createWritable", "removeEntry", "writeFileInDir"],
     "lib/vaultBackup.ts": ["writeNewFileIndependently"],
