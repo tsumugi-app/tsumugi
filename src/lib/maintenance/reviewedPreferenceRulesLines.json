@@ -66,6 +66,7 @@
   "+await syncPreferenceRulesOnStartup(root);",
   "+blockedCategories: willRecords.filter((r) => r.status === \"active\" && r.category).map((r) => r.category as string),",
   "+buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)),",
+  "+className=\"mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2\"",
   "+className=\"rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900\"",
   "+console.error(\"Failed to load home preference rules/question\", error);",
   "+const [homeQuestion, setHomeQuestion] = useState<HomePersonalQuestion | null>(null);",
@@ -203,6 +204,9 @@
   "+}, [vaultStatus, vaultHandle, refreshHomePreference]);",
   "+};",
   "+}}",
+  "+スマホではロゴ直下だと近すぎるため、少し下へ離す（オーナー指摘 2026-12-19）。",
+  "+ハンバーガーは項目が説明1つだけでは過剰なため採らない。",
+  "+下部ナビとは競合しない範囲の余白にとどめる。 */}",
   "-",
   "-*",
   "-* Beta「過去からの問いかけ」。マウント後に1回だけバックグラウンドで生成する。",
@@ -249,6 +253,7 @@
   "-await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);",
   "-await refreshHomePreference(false).catch(() => undefined);",
   "-cancelled = true;",
+  "-className=\"text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300\"",
   "-console.error(\"Failed to generate top prompt\", error);",
   "-console.warn(\"[Tsumugi] top prompt blocked before send: relative time expression detected.\");",
   "-const [rulesState, willRecords] = await Promise.all([",
@@ -310,6 +315,7 @@
   "-}, [topPromptInput]);",
   "-}, [vaultStatus, vaultHandle]);",
   "-}, [vaultStatus]);",
-  "-};"
+  "-};",
+  "-ハンバーガーは項目が説明1つだけでは過剰なため採らない。 */}"
  ]
 }

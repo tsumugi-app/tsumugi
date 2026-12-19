@@ -897,7 +897,7 @@ export default function ChatScreen() {
   const [historyOpen, setHistoryOpen] = useState(false);
   /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
   const [noteOpen, setNoteOpen] = useState(false);
-  /** 「Tsumugiについて」リンク（起動画面の木とロゴの下／ホーム入口の下）で開閉するAboutPanelの開閉状態。 */
+  /** 「Tsumugiについて」リンク（起動画面の木とロゴの下のみ。ホーム入口の下は希望ルール用）で開閉するAboutPanelの開閉状態。 */
   const [aboutOpen, setAboutOpen] = useState(false);
   /** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */
   const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);
@@ -6670,13 +6670,8 @@ export default function ChatScreen() {
                 ))}
               </div>
             )}
-            <button
-              onClick={() => setAboutOpen(true)}
-              data-testid="about-open"
-              className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
-            >
-              Tsumugiについて
-            </button>
+            {/* ホーム入口の下は希望ルールのボタンが入る場所（オーナー指摘 2026-12-19）。
+                「Tsumugiについて」は起動画面の木とロゴの下のみに置く。 */}
           </div>
         ) : (
           <>
@@ -7620,12 +7615,14 @@ function LaunchTreeScreen({
           <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
         </button>
         {/* できること要約への入口（オーナー提案 2026-12-18）：木とロゴの下に静かなリンク。
-            ハンバーガーは項目が説明1つだけでは過剰なため採らない。 */}
+            ハンバーガーは項目が説明1つだけでは過剰なため採らない。
+            スマホではロゴ直下だと近すぎるため、少し下へ離す（オーナー指摘 2026-12-19）。
+            下部ナビとは競合しない範囲の余白にとどめる。 */}
         <button
           type="button"
           onClick={onAbout}
           data-testid="about-open-launch"
-          className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+          className="mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
         >
           Tsumugiについて
         </button>
