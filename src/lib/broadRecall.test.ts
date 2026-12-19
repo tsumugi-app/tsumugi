@@ -224,6 +224,16 @@ test("第2弾実例：アイデア単独・以外・人物枠", () => {
   assert.ok(demotedCtx);
   const demotedNames = demotedCtx!.topics.map((t) => t.keyword);
   assert.equal(demotedNames[demotedNames.length - 1], "車", `除外対象は最下位: ${demotedNames}`);
+  // 多様性枠（古い話題）でも除外対象が代替話題を押し出さない
+  seq = 0;
+  const diversityFixture = [
+    mem(["車"], "古い車の話", "2026-01-01T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) => mem([`話題${i}`], `話題${i}の話`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`)),
+  ];
+  const diversityCtx = buildBroadRecallContext(diversityFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(diversityCtx);
+  assert.ok(!diversityCtx!.topics.some((t) => t.keyword === "車"), `除外対象が多様性枠に入らない: ${diversityCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(diversityCtx!.topics.length, 10);
   // 文脈なしの「以外」は発火しない
   assert.equal(detectBroadRecallRequest("車以外なんか無い？", []), false);
   // 明示外部検索・現在情報は創作要求でも発火しない

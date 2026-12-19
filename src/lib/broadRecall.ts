@@ -296,7 +296,8 @@ export function buildBroadRecallContext(
     const head = keywordPool.slice(0, keywordSlots - 1);
     const rest = keywordPool
       .slice(keywordSlots - 1)
-      .sort((a, b) => String(a.lastDate ?? "9999").localeCompare(String(b.lastDate ?? "9999")) || byRank(a, b));
+      // 多様性枠でも除外対象を優先しない（古い除外話題が代替話題を押し出さない）。
+      .sort((a, b) => Number(demoted(a)) - Number(demoted(b)) || String(a.lastDate ?? "9999").localeCompare(String(b.lastDate ?? "9999")) || byRank(a, b));
     keywords = [...head, rest[0]];
   }
   // 人物・キーワードのどちらかが枠に満たない場合は、もう一方の残りで埋める。
