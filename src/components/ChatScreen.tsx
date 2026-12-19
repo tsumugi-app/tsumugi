@@ -6224,18 +6224,6 @@ export default function ChatScreen() {
           onProceed={() => setShowLaunchTree(false)}
           onAbout={() => setAboutOpen(true)}
         />
-        {preferenceRulesOpen && (
-        <div className="fixed inset-0 z-50">
-          <PreferenceRulesPanel
-            onClose={() => {
-              setPreferenceRulesOpen(false);
-              void refreshHomePreference(false).catch(() => undefined);
-            }}
-            onHome={goHomeFromPanels}
-          />
-        </div>
-      )}
-
       {aboutOpen && (
           <div className="fixed inset-0 z-50">
             <AboutPanel
@@ -7399,6 +7387,18 @@ export default function ChatScreen() {
       {profileWillOpen && (
         <div className="fixed inset-0 z-50">
           <ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />
+        </div>
+      )}
+
+      {preferenceRulesOpen && (
+        <div className="fixed inset-0 z-50">
+          <PreferenceRulesPanel
+            onClose={() => {
+              setPreferenceRulesOpen(false);
+              void refreshHomePreference(false).catch(() => undefined);
+            }}
+            onHome={goHomeFromPanels}
+          />
         </div>
       )}
 

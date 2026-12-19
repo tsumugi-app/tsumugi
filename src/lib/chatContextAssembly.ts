@@ -50,7 +50,7 @@ import {
   preferenceRuleDeliveryLine,
   ruleBlockedByWill,
   selectSceneRule,
-  PREFERENCE_RULE_LIMITS,
+  preferenceRuleWouldExceedCap,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -240,7 +240,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);
-      if (!duplicate && active.length >= PREFERENCE_RULE_LIMITS.activeMax) {
+      if (!duplicate && preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
       } else if (!duplicate) {
         candidate = detected;

@@ -12,6 +12,7 @@ import {
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
   preferenceRuleDeliveryLine,
+  preferenceRuleWouldExceedCap,
   removePreferenceRule,
   ruleBlockedByWill,
   sanitizePreferenceRuleLines,
@@ -242,4 +243,29 @@ test("ホーム質問：未充足だけを聞き、回答済み・充足済み�
     const q = selectHomePersonalQuestion({ today, state: empty, facts });
     assert.notEqual(q?.id, "music", today);
   }
+});
+
+test("頻度型：物語でない毎日の希望に物語の指示を付けない", () => {
+  const line = preferenceRuleDeliveryLine(
+    { kind: "daily", instruction: "毎日英語の問題を出してほしい" },
+    "activated"
+  );
+  assert.ok(!line.includes("物語を創作"));
+  assert.ok(line.includes("毎日英語の問題を出してほしい"));
+});
+
+test("上限：同じ場面の置き換えは上限到達時でも追加できる", () => {
+  let state = emptyPreferenceRulesState();
+  for (let i = 0; i < 12; i++) {
+    const candidate = detectPreferenceRuleCandidate(`体重を報告したら、次から${i}番目の形で返して`);
+    assert.ok(candidate);
+    // 場面が重ならないようトリガー語を差し替えて12件まで埋める
+    const out = addPreferenceRule(state, { ...candidate, triggerTerms: [`場面${i}`] }, meta());
+    assert.ok(out.ok, String(i));
+    state = out.state;
+  }
+  const replacement = detectPreferenceRuleCandidate("体重を報告したら、次から短く返して");
+  assert.ok(replacement);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"] }), false);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["新しい場面"] }), true);
 });

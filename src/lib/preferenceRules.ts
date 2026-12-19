@@ -153,6 +153,16 @@ function sameScene(a: PreferenceRule, candidate: PreferenceRuleCandidate): boole
   return a.triggerTerms.some((t) => candidate.triggerTerms.includes(t));
 }
 
+/** 上限判定：同じ場面の置き換えで有効件数が増えない場合は上限でも追加できる。 */
+export function preferenceRuleWouldExceedCap(
+  state: PreferenceRulesState,
+  candidate: PreferenceRuleCandidate
+): boolean {
+  const active = activeRules(state);
+  const superseded = active.filter((r) => sameScene(r, candidate));
+  return active.length - superseded.length >= PREFERENCE_RULE_LIMITS.activeMax;
+}
+
 export type AddRuleResult =
   | { ok: true; state: PreferenceRulesState; rule: PreferenceRule; supersededIds: string[] }
   | { ok: false; reason: "duplicate" | "cap" };
@@ -286,7 +296,7 @@ export function preferenceRuleDeliveryLine(
   mode: "scene" | "activated"
 ): string {
   const base = `希望ルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
-  if (rule.kind === "daily") return `${base}。${STORY_GUARD}`;
+  if (rule.kind === "daily" && /物語|お話|ストーリー/.test(rule.instruction)) return `${base}。${STORY_GUARD}`;
   return mode === "activated"
     ? `${base}。本人がホームのボタンでこのルールを選んだので、この希望に沿って応答する。`
     : `${base}。今回の発言がその場面に当たるので、この希望に沿って応答する。`;
