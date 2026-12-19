@@ -162,6 +162,8 @@ export function detectPreferenceRuleCandidate(
     for (const rawPrevious of previous) {
       const source = normalizeText(rawPrevious);
       if (!source || source.length > 400 || /[？?]$/.test(source) || EXCLUDE.test(source)) continue;
+      // 指示表現そのもの（「この内容をルール化してほしい」等）は内容ではないので飛ばし、さらに遡る
+      if (REFERENTIAL_RULEIZE.test(source)) continue;
       // 希望らしい依頼形を含む本人の発言だけを内容として採る（単なる報告・雑談は採らない）
       if (!REQUEST_FORM.test(source)) continue;
       const candidate = buildCandidate(source, `${source}／${text}`);

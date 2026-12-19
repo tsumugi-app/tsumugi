@@ -110,6 +110,14 @@ test("形成：実例（2026-12-19）「伝えていくので〜もらいたい�
   assert.ok(isReferentialRuleizeRequest("これをルール化したい。"));
   assert.equal(isReferentialRuleizeRequest("これをルール化したい？"), false);
 
+  // ルール化指示を繰り返しても、指示表現そのものを内容にせず元の希望まで遡る
+  const repeated = detectPreferenceRuleCandidate("これをルール化したい。", {
+    previousUserTexts: ["体重を伝えるのでフィードバックして", "この内容をルール化してほしい"],
+  });
+  assert.ok(repeated);
+  assert.ok(repeated.instruction.includes("フィードバックして"));
+  assert.ok(!repeated.instruction.includes("この内容を"));
+
   // 否定・伝聞・単発は従来どおり拾わない
   for (const text of [
     "体重を伝えていくのでフィードバックをもらいたくない",
