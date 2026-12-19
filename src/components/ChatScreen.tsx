@@ -2180,10 +2180,19 @@ export default function ChatScreen() {
    */
   const refreshHomePreference = useCallback(async (withQuestion: boolean) => {
     const generation = vaultGenerationRef.current;
-    const [rulesState, willRecords] = await Promise.all([
-      loadPreferenceRulesState(),
-      loadProfileWillRecordsStrict(),
-    ]);
+    // 別タブでVaultが切り替わっていたら、このタブのホームへ新Vaultのルール名を
+    // 出さない（Vault-world保護で stale を拒否し、失敗時は表示を消す）。
+    const snapshot = await withVaultWorldRead(async () =>
+      Promise.all([loadPreferenceRulesState(), loadProfileWillRecordsStrict()])
+    ).catch(() => null);
+    if (!snapshot) {
+      if (generation === vaultGenerationRef.current) {
+        setHomeRules([]);
+        setHomeQuestion(null);
+      }
+      return;
+    }
+    const [rulesState, willRecords] = snapshot;
     if (generation !== vaultGenerationRef.current) return;
     homePreferenceDateRef.current = diaryDateOf(new Date());
     if (!rulesState || willRecords === null) {

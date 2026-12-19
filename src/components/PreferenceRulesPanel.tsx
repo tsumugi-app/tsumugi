@@ -79,22 +79,22 @@ export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void;
                   {rule.status === "superseded" && <span className="ml-2 text-xs text-stone-400">置き換え済み</span>}
                   {rule.status === "active" && !rule.enabled && <span className="ml-2 text-xs text-stone-400">停止中</span>}
                 </span>
-                {rule.status === "active" && (
-                  <span className="flex shrink-0 gap-2">
+                <span className="flex shrink-0 gap-2">
+                  {rule.status === "active" && (
                     <button
                       className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
                       onClick={() => void toggle(rule)}
                     >
                       {rule.enabled ? "止める" : "再開する"}
                     </button>
-                    <button
-                      className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                      onClick={() => void remove(rule)}
-                    >
-                      消す
-                    </button>
-                  </span>
-                )}
+                  )}
+                  <button
+                    className="rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                    onClick={() => void remove(rule)}
+                  >
+                    消す
+                  </button>
+                </span>
               </div>
               <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">{rule.instruction}</p>
               <p className="text-xs text-stone-400 dark:text-stone-500">
