@@ -105,8 +105,11 @@ const normalizeText = (s: string) => (s ?? "").normalize("NFKC").replace(/\s+/g,
  * することが明示されている形だけ。対象限定（「以前話した車の最新価格」）は含めない。
  */
 function isExplicitMemoryExploration(t: string): boolean {
-  if (/(?:記憶|記録|蓄積)(?:の中|から|を)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/.test(t)) return true;
-  if (/(?:今まで|これまで|過去|蓄積)[^。？?！!]*(?:話してきた|話した|会話|内容|記録|記憶)[^。？?！!]*(?:から|探|考え|選|出|振り返|思い出)/.test(t)) return true;
+  // 全体を材料にすることが明示された形だけ（「〜から」）。「過去に話した車の最新価格を探して」の
+  // ような対象限定の現在情報要求を、過去言及＋探す動詞だけで記憶内探索にしない。
+  if (/(?:記憶|記録|蓄積)(?:の中から|から)[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
+  if (/(?:記憶|蓄積)を[^。？?！!]*(?:探|振り返|思い出)/.test(t)) return true;
+  if (/(?:今まで|これまで|過去|蓄積)[^。？?！!]*(?:内容|会話|こと|記録|記憶)から[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
   return false;
 }
 
@@ -270,6 +273,9 @@ export function buildBroadRecallContext(
   const demoted = (t: BroadRecallTopic) => segment.length > 0 && segment.includes(t.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
   const byRank = (a: BroadRecallTopic, b: BroadRecallTopic) =>
     b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? ""));
+  // 最終並びでも除外対象の下位化を保つ（件数順の再ソートで「X以外」が上位に戻らない）。
+  const byRankDemoted = (a: BroadRecallTopic, b: BroadRecallTopic) =>
+    Number(demoted(a)) - Number(demoted(b)) || byRank(a, b);
   const keywordPool = [...dedupedKeywords.filter((t) => !demoted(t)), ...dedupedKeywords.filter(demoted)];
   const personPoolRanked = [...personCandidates.filter((t) => !demoted(t)), ...personCandidates.filter(demoted)];
 
@@ -297,10 +303,10 @@ export function buildBroadRecallContext(
   let topics = [...keywords, ...persons];
   if (topics.length < limit) {
     const chosen = new Set(topics);
-    const fillers = [...keywordPool, ...personPoolRanked].filter((t) => !chosen.has(t)).sort(byRank);
+    const fillers = [...keywordPool, ...personPoolRanked].filter((t) => !chosen.has(t)).sort(byRankDemoted);
     topics = [...topics, ...fillers.slice(0, limit - topics.length)];
   }
-  topics = topics.sort(byRank).slice(0, limit);
+  topics = topics.sort(byRankDemoted).slice(0, limit);
   return {
     intent: BROAD_RECALL_INTENT,
     topics,

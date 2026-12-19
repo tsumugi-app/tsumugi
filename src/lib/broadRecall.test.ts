@@ -82,7 +82,7 @@ test("誤発火なし：通常相談・日常会話・否定では材料が付�
     assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
   }
   // 対象限定の現在情報要求は広域想起にしない（Web検索を抑止しないため）
-  for (const text of ["以前話した車の最新価格を教えて", "前に話したカフェの営業時間を教えて", "過去に話したあの店の在庫を確認して", "以前話した会社についてWebで調べて教えて", "以前話したスマホの新製品について教えて", "以前話した会社について調べて教えて", "過去に話したあの製品をネットで検索して教えて"]) {
+  for (const text of ["以前話した車の最新価格を教えて", "前に話したカフェの営業時間を教えて", "過去に話したあの店の在庫を確認して", "以前話した会社についてWebで調べて教えて", "以前話したスマホの新製品について教えて", "以前話した会社について調べて教えて", "過去に話したあの製品をネットで検索して教えて", "過去に話した車の最新価格を探して", "過去に話した車の新型はもう出た？"]) {
     assert.equal(detectBroadRecallRequest(text, []), false, text);
     assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
   }
@@ -211,6 +211,19 @@ test("第2弾実例：アイデア単独・以外・人物枠", () => {
     const idx = names.indexOf(excluded);
     assert.ok(idx === -1 || idx > sakiIdx, `除外対象 ${excluded} は下位: ${names}`);
   }
+  // 除外対象の会話数が多くても、最終並びで上位に戻らない
+  seq = 0;
+  const demoteFixture = [
+    mem(["車"], "車の話1", "2026-12-01T03:00:00.000Z"),
+    mem(["車"], "車の話2", "2026-12-02T03:00:00.000Z"),
+    mem(["車"], "車の話3", "2026-12-03T03:00:00.000Z"),
+    mem(["カフェ"], "カフェの話", "2026-12-04T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムの話", "2026-12-05T03:00:00.000Z"),
+  ];
+  const demotedCtx = buildBroadRecallContext(demoteFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(demotedCtx);
+  const demotedNames = demotedCtx!.topics.map((t) => t.keyword);
+  assert.equal(demotedNames[demotedNames.length - 1], "車", `除外対象は最下位: ${demotedNames}`);
   // 文脈なしの「以外」は発火しない
   assert.equal(detectBroadRecallRequest("車以外なんか無い？", []), false);
   // 明示外部検索・現在情報は創作要求でも発火しない
