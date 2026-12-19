@@ -42,6 +42,18 @@ import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonCont
 import { StaleVaultTabError } from "./vaultWorldLock";
 import { applyRecordWillFinalCheck, type RecordDraft } from "./recordDraft";
 import type { ReflectionTrace } from "./chatContextProvenance";
+import {
+  activeRules,
+  detectPreferenceRuleCandidate,
+  preferenceRuleCapLine,
+  preferenceRuleCreatedLine,
+  preferenceRuleDeliveryLine,
+  ruleBlockedByWill,
+  selectSceneRule,
+  preferenceRuleWouldExceedCap,
+  type PreferenceRuleCandidate,
+  type PreferenceRulesState,
+} from "./preferenceRules";
 import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory } from "./types";
 
 /** 端末の保存領域を読む部分（会話の画面は chatContextSources.ts の実物、テストは架空のデータ） */
@@ -62,6 +74,9 @@ export interface ChatContextSources {
   /** null は「読み取りに失敗して分からない」：過去文脈を出さない側に倒す（fail-closed）。
    * 状態形（WillReadState）も受け付ける：記録なし／読める／一部だけ読めない／読めない、を区別する。 */
   loadProfileWill?: () => Promise<ProfileWillRecord[] | WillReadState | null>;
+  /** 希望ルールの状態。任意：無い場合はルール配信・形成をしない（評価フィクスチャは従来どおり）。
+   * null は「読めない」：発火・形成を止める（fail-closed）。 */
+  loadPreferenceRules?: () => Promise<PreferenceRulesState | null>;
 }
 
 /**
@@ -88,6 +103,8 @@ export interface ChatContextInput {
   now: () => number;
   /** 診断（?debugLog=1）のときだけ：Profile 選択の事実ごとの判定（届いたか／なぜ落ちたか）を受け取る。送る内容・選択結果は変えない */
   onProfileSelectionExplanation?: (explanation: ProfileFactExplanation[]) => void;
+  /** ホームのルールボタンで開始したターンだけ：発動する希望ルールの id */
+  activatedPreferenceRuleId?: string;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -125,6 +142,12 @@ export interface AssembledChatContext {
    * fail-closed では現在の発言のみ（過去文脈を止め、現在の会話は続ける）。
    */
   deliveryTurns?: ConversationTurn[];
+  /** 希望ルールが発火・形成・ボタン発動したターンだけ：/api/chat へ渡す1行（無ければキー自体が無い） */
+  preferenceRuleLines?: string[];
+  /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
+  preferenceRuleCandidate?: PreferenceRuleCandidate;
+  /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
+  preferenceRuleActivatedDailyId?: string;
 }
 
 /**
@@ -181,15 +204,61 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   const records = [...persisted, ...provisional];
   const failClosed = state !== null && willReadStateIsFailClosed(state);
   const hasActiveWill = records.some((r) => r.status === "active");
-  if (!failClosed && !hasActiveWill) {
-    return assembleChatContextLegacy(
-      input,
-      sources,
-      flags,
-      state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
-    );
+  const assembled =
+    !failClosed && !hasActiveWill
+      ? await assembleChatContextLegacy(
+          input,
+          sources,
+          flags,
+          state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
+        )
+      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  // 希望ルール：意思が読めない間は発火・形成しない（fail-closed）。読み込み手段が無い
+  // 場合（評価フィクスチャ）は従来どおり何も足さない。通常ターンはキー自体が無く、
+  // /api/chat へのペイロードもプロンプトも従来とバイト同一になる。
+  if (failClosed || !sources.loadPreferenceRules) return assembled;
+  let rulesState: PreferenceRulesState | null = null;
+  try {
+    rulesState = await sources.loadPreferenceRules();
+  } catch {
+    rulesState = null;
   }
-  return assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  if (!rulesState) return assembled;
+  const lines: string[] = [];
+  let candidate: PreferenceRuleCandidate | undefined;
+  let activatedDailyId: string | undefined;
+  const activated = input.activatedPreferenceRuleId
+    ? rulesState.rules.find(
+        (r) => r.id === input.activatedPreferenceRuleId && r.status === "active" && r.enabled && !ruleBlockedByWill(r, records)
+      )
+    : undefined;
+  if (activated) {
+    lines.push(preferenceRuleDeliveryLine(activated, "activated"));
+    if (activated.kind === "daily") activatedDailyId = activated.id;
+  } else {
+    const detected = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleCandidate(input.text);
+    if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
+      const active = activeRules(rulesState);
+      const duplicate = active.some((r) => r.instruction === detected.instruction);
+      if (!duplicate && preferenceRuleWouldExceedCap(rulesState, detected)) {
+        lines.push(preferenceRuleCapLine());
+      } else if (!duplicate) {
+        candidate = detected;
+        lines.push(preferenceRuleCreatedLine(detected));
+      }
+    }
+    if (lines.length === 0) {
+      const scene = selectSceneRule(input.text, rulesState.rules, records);
+      if (scene) lines.push(preferenceRuleDeliveryLine(scene, "scene"));
+    }
+  }
+  if (lines.length === 0 && !candidate && !activatedDailyId) return assembled;
+  return {
+    ...assembled,
+    ...(lines.length > 0 ? { preferenceRuleLines: lines } : {}),
+    ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
+    ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
+  };
 }
 
 async function assembleChatContextWithWill(
@@ -643,6 +712,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
+    ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),
     ...(opts.generationId ? { debugGenerationId: opts.generationId } : {}),
     ...(opts.contextDedupe ? { contextDedupe: true } : {}),
   };

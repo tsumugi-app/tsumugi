@@ -500,13 +500,13 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   assert.equal(screen.split("assembleChatContext(").length - 1, 1);
   assert.equal(screen.split("await assembleOnce()").length - 1, 2);
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
-  assert.ok(screen.includes("now: Date.now }"), "the screen passes the real clock");
+  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId }"), "the screen passes the real clock");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
   for (const gone of ["retrieveRelevantMemories(", "buildRecentConversationPayload(", "selectPersonContextsForTurn(", "safeSelectTimelineForTurn(", "synthesisContextForTurn(", "memoryGraphEnabled()", "memoryTimelineEnabled()", "memorySynthesisEnabled()"]) {
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);
   }
   const device = fs.readFileSync(path.join(ROOT, "../src/lib/chatContextSources.ts"), "utf8");
-  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()"]) {
+  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()", "loadPreferenceRules: () => withVaultWorldRead(() => loadPreferenceRulesState())"]) {
     assert.ok(device.includes(wire), wire);
   }
   const code = (f: string) => fs.readFileSync(path.join(ROOT, "../src/lib", f), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");

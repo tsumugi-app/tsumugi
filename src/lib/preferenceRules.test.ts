@@ -1,0 +1,302 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  addPreferenceRule,
+  buildPreferenceRuleSection,
+  detectPreferenceRuleCandidate,
+  emptyPreferenceRulesState,
+  homeRuleButtons,
+  homeRulesDateChanged,
+  markPreferenceRuleDone,
+  mergePreferenceRulesStates,
+  parsePreferenceRulesStateDetailed,
+  parsePreferenceRulesStateStrict,
+  preferenceRuleActivationText,
+  preferenceRuleDeliveryLine,
+  preferenceRuleWouldExceedCap,
+  removePreferenceRule,
+  retryActivatedPreferenceRuleId,
+  ruleBlockedByWill,
+  sanitizePreferenceRuleLines,
+  selectSceneRule,
+  serializePreferenceRulesState,
+  setPreferenceRuleEnabled,
+  type PreferenceRulesState,
+} from "./preferenceRules";
+import { HOME_PERSONAL_QUESTIONS, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomeQuestionState } from "./homePersonalQuestion";
+import type { ProfileFact } from "./profile";
+import type { ProfileWillRecord } from "./profileWill";
+
+let seq = 0;
+const meta = () => ({ newId: () => `rule-${++seq}`, now: "2026-12-19T00:00:00.000Z" });
+
+function stateWith(text: string): PreferenceRulesState {
+  const candidate = detectPreferenceRuleCandidate(text);
+  assert.ok(candidate, text);
+  const out = addPreferenceRule(emptyPreferenceRulesState(), candidate, meta());
+  assert.ok(out.ok);
+  return out.state;
+}
+
+test("形成：明示トリガー＋継続表現だけを拾う", () => {
+  const weight = detectPreferenceRuleCandidate("体重とトレーニング内容を報告したら、次から前回と比較してフィードバックして");
+  assert.ok(weight);
+  assert.equal(weight.kind, "scene");
+  assert.ok(weight.triggerTerms.includes("体重"));
+  assert.ok(weight.triggerTerms.includes("トレーニング"));
+  assert.ok(weight.quote.includes("次から"));
+
+  const story = detectPreferenceRuleCandidate("自分の出来事を少し混ぜて1日1回物語を創作してほしい。ルール化して");
+  assert.ok(story);
+  assert.equal(story.kind, "daily");
+  assert.equal(story.title, "今日の物語");
+
+  const always = detectPreferenceRuleCandidate("いつも相談のときは結論から言ってほしい");
+  assert.ok(always);
+  assert.equal(always.kind, "scene");
+});
+
+test("形成：単発依頼・迷い・他者発言・質問・感謝は拾わない", () => {
+  for (const text of [
+    "今日は短く返して",
+    "体重は74kgだった。フィードバックして",
+    "次から短く返してほしいかも",
+    "もし次から短く返してほしいと言ったらどうする",
+    "彼女が次から短く返してほしいって言ってた",
+    "毎日英語の問題を出してほしくない",
+    "彼女が毎日英語の問題を出してほしいと言っていた",
+    "次から短く返してほしい？",
+    "いつもありがとう",
+    "次から体重の話はしないでほしい",
+    "",
+  ]) {
+    assert.equal(detectPreferenceRuleCandidate(text), null, text);
+  }
+});
+
+test("競合：同じ場面の新しい希望が古い方を置き換え済みにする／重複は作らない／上限", () => {
+  let state = stateWith("体重を報告したら、次から前回と比較して");
+  const dup = addPreferenceRule(state, detectPreferenceRuleCandidate("体重を報告したら、次から前回と比較して")!, meta());
+  assert.deepEqual(dup, { ok: false, reason: "duplicate" });
+
+  const next = addPreferenceRule(state, detectPreferenceRuleCandidate("体重を報告したら、次から励ましてほしい")!, meta());
+  assert.ok(next.ok);
+  state = next.state;
+  assert.equal(state.rules.filter((r) => r.status === "active").length, 1);
+  assert.equal(state.rules.filter((r) => r.status === "superseded").length, 1);
+
+  // 上限12件
+  let capped = emptyPreferenceRulesState();
+  for (let i = 0; i < 12; i++) {
+    const out = addPreferenceRule(
+      capped,
+      { kind: "scene", title: `t${i}`, instruction: `指示${i}をしてほしい`, triggerTerms: [`語${i}`], quote: `次から指示${i}をしてほしい` },
+      meta()
+    );
+    assert.ok(out.ok);
+    capped = out.state;
+  }
+  const over = addPreferenceRule(
+    capped,
+    { kind: "scene", title: "over", instruction: "別の指示をしてほしい", triggerTerms: ["別語"], quote: "次から別の指示をしてほしい" },
+    meta()
+  );
+  assert.deepEqual(over, { ok: false, reason: "cap" });
+});
+
+test("配信：場面一致ターンだけ発火し、オフ・削除・置き換え済みは発火しない", () => {
+  let state = stateWith("体重とトレーニング内容を報告したら、次から前回と比較してフィードバックして");
+  const hit = selectSceneRule("今日の体重は74.5kg、トレーニングはスクワットをした", state.rules, []);
+  assert.ok(hit);
+  assert.equal(selectSceneRule("今日はいい天気だね", state.rules, []), null);
+
+  state = setPreferenceRuleEnabled(state, hit.id, false, "2026-12-19T01:00:00.000Z");
+  assert.equal(selectSceneRule("体重は74kg", state.rules, []), null);
+  assert.equal(homeRuleButtons(state, "2026-12-19").length, 0);
+
+  state = setPreferenceRuleEnabled(state, hit.id, true, "2026-12-19T02:00:00.000Z");
+  assert.ok(selectSceneRule("体重は74kg", state.rules, []));
+  state = removePreferenceRule(state, hit.id, "2026-12-19T03:00:00.000Z");
+  assert.equal(selectSceneRule("体重は74kg", state.rules, []), null);
+  assert.equal(state.rules[0].status, "removed"); // tombstoneとして残る
+});
+
+test("意思遮断：遮断対象語を含むルールは発火しない", () => {
+  const state = stateWith("体重を報告したら、次から前回と比較して");
+  const will: ProfileWillRecord[] = [
+    {
+      id: "w1",
+      kind: "refuse-delivery",
+      anchorTerms: [],
+      targetTerms: ["体重"],
+      createdAt: "2026-12-19T00:00:00.000Z",
+      updatedAt: "2026-12-19T00:00:00.000Z",
+      status: "active",
+    },
+  ];
+  assert.ok(ruleBlockedByWill(state.rules[0], will));
+  assert.equal(selectSceneRule("体重は74kg", state.rules, will), null);
+  // 解除済み意思では遮断しない
+  assert.ok(selectSceneRule("体重は74kg", state.rules, [{ ...will[0], status: "released" }]));
+});
+
+test("頻度型：今日分が未実施ならボタン表示、実施後は同日再表示しない", () => {
+  let state = stateWith("自分の出来事を少し混ぜて1日1回物語を創作してほしい。ルール化して");
+  assert.equal(homeRuleButtons(state, "2026-12-19").length, 1);
+  state = markPreferenceRuleDone(state, state.rules[0].id, "2026-12-19", "2026-12-19T04:00:00.000Z");
+  assert.equal(homeRuleButtons(state, "2026-12-19").length, 0);
+  assert.equal(homeRuleButtons(state, "2026-12-20").length, 1);
+  // オフでは出ない
+  state = setPreferenceRuleEnabled(state, state.rules[0].id, false, "2026-12-19T05:00:00.000Z");
+  assert.equal(homeRuleButtons(state, "2026-12-20").length, 0);
+  assert.equal(preferenceRuleActivationText(state.rules[0]), "今日の物語を聞かせて");
+  const line = preferenceRuleDeliveryLine(state.rules[0], "activated");
+  assert.ok(line.includes("創作であることを冒頭で明示"));
+  assert.ok(line.includes("事実の記録ではない"));
+});
+
+test("保存形式：往復・厳密読み取り・統合で削除が巻き戻らない", () => {
+  let state = stateWith("体重を報告したら、次から前回と比較して");
+  const text = serializePreferenceRulesState(state);
+  assert.deepEqual(parsePreferenceRulesStateStrict(text), state);
+  assert.equal(parsePreferenceRulesStateStrict("{壊れた"), null);
+  assert.equal(parsePreferenceRulesStateDetailed("{壊れた").droppedCount, 1);
+  assert.deepEqual(parsePreferenceRulesStateStrict(null), emptyPreferenceRulesState());
+  assert.deepEqual(parsePreferenceRulesStateStrict(""), emptyPreferenceRulesState());
+
+  const removed = removePreferenceRule(state, state.rules[0].id, "2026-12-20T00:00:00.000Z");
+  const merged = mergePreferenceRulesStates(state, removed);
+  assert.equal(merged.rules[0].status, "removed");
+  const mergedReverse = mergePreferenceRulesStates(removed, state);
+  assert.equal(mergedReverse.rules[0].status, "removed");
+  state = removed;
+});
+
+test("サーバー再検証：不正な配信行は空になり、通常ターンは節自体が無い", () => {
+  assert.deepEqual(sanitizePreferenceRuleLines(undefined), []);
+  assert.deepEqual(sanitizePreferenceRuleLines("文字列"), []);
+  assert.deepEqual(sanitizePreferenceRuleLines([123, null]), []);
+  assert.equal(buildPreferenceRuleSection([]), "");
+  const lines = sanitizePreferenceRuleLines(["希望ルール：「短く返して」", "x".repeat(1000), "3件目"]);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[1].length <= 320);
+  assert.ok(buildPreferenceRuleSection(lines).includes("本人の希望ルール"));
+});
+
+// ---------------------------------------------------------------------------
+// ホームのパーソナル質問
+// ---------------------------------------------------------------------------
+
+function fact(category: string, statement: string): ProfileFact {
+  return {
+    slot: `${category}:x`,
+    category,
+    statement,
+    status: "current",
+    contested: false,
+    pendingCount: 0,
+    evidence: [],
+    distinctConversations: 1,
+    firstStatedAt: "2026-12-01T00:00:00.000Z",
+    lastStatedAt: "2026-12-01T00:00:00.000Z",
+    hasExplicitChange: false,
+  } as ProfileFact;
+}
+
+test("ホーム質問：頻度制御（同日・翌日は出さない／間引き日は出さない）", () => {
+  const empty: HomeQuestionState = { answeredIds: [] };
+  // 2026-12-19 の序数 % 3 を確認し、出る日・出ない日を固定する
+  const shown = ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"].map((today) =>
+    selectHomePersonalQuestion({ today, state: empty, facts: [] })?.id ?? null
+  );
+  assert.ok(shown.some((id) => id !== null), "出る日がある");
+  assert.ok(shown.some((id) => id === null), "間引きで出ない日がある");
+
+  const day = ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"].find(
+    (today) => selectHomePersonalQuestion({ today, state: empty, facts: [] }) !== null
+  )!;
+  // 同日に表示済みなら出さない
+  assert.equal(selectHomePersonalQuestion({ today: day, state: { lastShownDate: day, answeredIds: [] }, facts: [] }), null);
+  // 翌日も出さない（2日空ける）
+  const next = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
+  assert.equal(selectHomePersonalQuestion({ today: next, state: { lastShownDate: day, answeredIds: [] }, facts: [] }), null);
+});
+
+test("ホーム質問：未充足だけを聞き、回答済み・充足済み・意思遮断カテゴリは出さない", () => {
+  const empty: HomeQuestionState = { answeredIds: [] };
+  const day = ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24"].find(
+    (today) => selectHomePersonalQuestion({ today, state: empty, facts: [] }) !== null
+  )!;
+  const first = selectHomePersonalQuestion({ today: day, state: empty, facts: [] })!;
+  // 回答済みなら別の質問になる
+  const afterAnswer = selectHomePersonalQuestion({ today: day, state: { answeredIds: [first.id] }, facts: [] });
+  assert.notEqual(afterAnswer?.id, first.id);
+  // 全カテゴリ遮断なら出さない
+  assert.equal(
+    selectHomePersonalQuestion({
+      today: day,
+      state: empty,
+      facts: [],
+      blockedCategories: ["preference", "occupation", "residence", "goal", "project"],
+    }),
+    null
+  );
+  // 音楽の前提が既にあれば音楽の質問は出ない（全日で確認）
+  const facts = [fact("preference", "好きな音楽はジャズ")];
+  for (const today of ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26"]) {
+    const q = selectHomePersonalQuestion({ today, state: empty, facts });
+    assert.notEqual(q?.id, "music", today);
+  }
+});
+
+test("ホーム質問：同期後に遮断カテゴリになった表示中の質問は消える", () => {
+  const music = HOME_PERSONAL_QUESTIONS.find((q) => q.id === "music")!;
+  assert.equal(revalidateHomePersonalQuestion(music, ["preference"]), null);
+  assert.equal(revalidateHomePersonalQuestion(music, ["occupation"]), music);
+  assert.equal(revalidateHomePersonalQuestion(null, ["preference"]), null);
+});
+
+test("頻度型：物語でない毎日の希望に物語の指示を付けない", () => {
+  const line = preferenceRuleDeliveryLine(
+    { kind: "daily", instruction: "毎日英語の問題を出してほしい" },
+    "activated"
+  );
+  assert.ok(!line.includes("物語を創作"));
+  assert.ok(line.includes("毎日英語の問題を出してほしい"));
+});
+
+test("上限：同じ場面の置き換えは上限到達時でも追加できる", () => {
+  let state = emptyPreferenceRulesState();
+  for (let i = 0; i < 12; i++) {
+    const candidate = detectPreferenceRuleCandidate(`体重を報告したら、次から${i}番目の形で返して`);
+    assert.ok(candidate);
+    // 場面が重ならないようトリガー語を差し替えて12件まで埋める
+    const out = addPreferenceRule(state, { ...candidate, triggerTerms: [`場面${i}`] }, meta());
+    assert.ok(out.ok, String(i));
+    state = out.state;
+  }
+  const replacement = detectPreferenceRuleCandidate("体重を報告したら、次から短く返して");
+  assert.ok(replacement);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"] }), false);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["新しい場面"] }), true);
+});
+
+test("再試行：発動ルールは同じ会話の再試行にだけ引き継ぐ", () => {
+  const pending = { conversationId: "conv-1", ruleId: "rule-9" };
+  assert.equal(retryActivatedPreferenceRuleId(pending, "conv-1"), "rule-9");
+  assert.equal(retryActivatedPreferenceRuleId(pending, "conv-2"), undefined);
+  assert.equal(retryActivatedPreferenceRuleId(null, "conv-1"), undefined);
+});
+
+test("日付境界：読み込んだ日付と今日が違えばホームボタンを読み直す", () => {
+  assert.equal(homeRulesDateChanged("2026-12-19", "2026-12-20"), true);
+  assert.equal(homeRulesDateChanged("2026-12-19", "2026-12-19"), false);
+  // 初回読み込み前は読み直しの対象にしない（初回effectが担う）
+  assert.equal(homeRulesDateChanged(null, "2026-12-19"), false);
+  // 実施済みの頻度型は翌日にはボタンへ戻る
+  const state = stateWith("自分の出来事を少し混ぜて、毎日物語を作ってほしい");
+  const rule = state.rules[0];
+  const done = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
+  assert.equal(homeRuleButtons(done, "2026-12-19").length, 0);
+  assert.equal(homeRuleButtons(done, "2026-12-20").length, 1);
+});

@@ -11,6 +11,7 @@ import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
 import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
 import { buildAppSelfDescriptionSection } from "@/lib/appCapabilities";
+import { buildPreferenceRuleSection, sanitizePreferenceRuleLines } from "@/lib/preferenceRules";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
@@ -911,7 +912,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, memoryTimeline, personContext, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
+  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, memoryTimeline, personContext, preferenceRules, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
     conversationVoiceMode?: unknown;
     persona: Persona;
@@ -945,6 +946,8 @@ export async function POST(request: Request) {
     debugGenerationId?: string;
     /** P1-H 段階2-A（既定OFF、optional）。trueのときだけ、完全な重複（contextDedupe.ts）を外してプロンプトを組み立てる。無ければ従来とバイト単位で同じプロンプト。 */
     contextDedupe?: unknown;
+    /** 希望ルール（optional）。発火・形成・ボタン発動のターンだけクライアントが1行渡す。無ければ従来とバイト単位で同じプロンプト。 */
+    preferenceRules?: unknown;
   };
 
   if (!turns || turns.length === 0) {
@@ -1122,6 +1125,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       webSearchInstruction,
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
       buildAppSelfDescriptionSection(latestUserMessage),
+      buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
     ],
