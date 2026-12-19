@@ -234,6 +234,26 @@ test("第2弾実例：アイデア単独・以外・人物枠", () => {
   assert.ok(diversityCtx);
   assert.ok(!diversityCtx!.topics.some((t) => t.keyword === "車"), `除外対象が多様性枠に入らない: ${diversityCtx!.topics.map((t) => t.keyword)}`);
   assert.equal(diversityCtx!.topics.length, 10);
+  // 除外対象が人物の場合、人物枠の予約が非除外キーワード話題を押し出さない
+  seq = 0;
+  const personExclusionFixture = [
+    personMem("咲さん", ["距離"], "咲さんとの距離を考えた", "2026-12-17T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) => mem([`話題${i}`], `話題${i}の話`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`)),
+  ];
+  const personExclusionCtx = buildBroadRecallContext(personExclusionFixture, "咲さん以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(personExclusionCtx);
+  assert.ok(!personExclusionCtx!.topics.some((t) => t.keyword === "咲さん"), `除外人物が枠を予約しない: ${personExclusionCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(personExclusionCtx!.topics.length, 10, "非除外話題10件で索引が埋まる");
+  // 枠が埋まらないときは除外人物も埋め合わせで入る（下位）
+  seq = 0;
+  const personFillerFixture = [
+    personMem("咲さん", ["距離"], "咲さんとの距離を考えた", "2026-12-17T03:00:00.000Z"),
+    mem(["カフェ"], "カフェの話", "2026-12-04T03:00:00.000Z"),
+  ];
+  const personFillerCtx = buildBroadRecallContext(personFillerFixture, "咲さん以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(personFillerCtx);
+  const fillerNames = personFillerCtx!.topics.map((t) => t.keyword);
+  assert.equal(fillerNames[fillerNames.length - 1], "咲さん", `除外人物は埋め合わせで最下位: ${fillerNames}`);
   // 文脈なしの「以外」は発火しない
   assert.equal(detectBroadRecallRequest("車以外なんか無い？", []), false);
   // 明示外部検索・現在情報は創作要求でも発火しない

@@ -279,12 +279,16 @@ export function buildBroadRecallContext(
   const keywordPool = [...dedupedKeywords.filter((t) => !demoted(t)), ...dedupedKeywords.filter(demoted)];
   const personPoolRanked = [...personCandidates.filter((t) => !demoted(t)), ...personCandidates.filter(demoted)];
 
+  // 人物枠の予約は非除外の人物だけに行う。除外対象の人物を予約すると、
+  // 非除外のキーワード話題を押し出してしまう（「咲さん以外なんか無い？」）。
+  // 除外人物は、枠が埋まらないときの埋め合わせ（fillers）でのみ使う。
+  const reservablePersons = personPoolRanked.filter((t) => !demoted(t));
   const personSlots = Math.min(
-    personPoolRanked.length,
+    reservablePersons.length,
     keywordPool.length >= 8 ? PERSON_SLOTS_MAX - 1 : PERSON_SLOTS_MAX,
     Math.max(0, limit - 1)
   );
-  const persons = personPoolRanked.slice(0, personSlots);
+  const persons = reservablePersons.slice(0, personSlots);
   const keywordSlots = Math.max(0, limit - persons.length);
   let keywords: BroadRecallTopic[];
   if (keywordPool.length <= keywordSlots) {
