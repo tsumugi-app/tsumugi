@@ -63,8 +63,13 @@ const NEGATED = /やめて|しないで|探さない|思い出したくない|�
  * Web検索で答えるべき場面。広域想起にすると索引が付き、/api/chat が検索を抑止してしまうため除外する。
  * ただし「記憶の中から最新のネタを探して」のように全体探索が明示されていれば広域想起のまま。
  */
-const CURRENT_INFO = /最新|価格|値段|在庫|営業|天気|発売|予約|いくら|相場|新型|新作|新モデル|現行|販売中|開催日時/;
+const CURRENT_INFO = /最新|価格|値段|在庫|営業|天気|発売|予約|いくら|相場|新型|新作|新製品|新モデル|リニューアル|発表され|公開され|リリースされ|開催され|もう出た|現行|販売中|開催日時|調べて|検索して|ぐぐって|ググって|確認してみて|見てみて/;
 const WHOLE_EXPLORATION = /(?:全体|の中から|の中を|ネタ|テーマ|アイデア|題材)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/;
+/**
+ * 明示的な外部検索要求（「Webで調べて」等）。全体探索の言い回しが混ざっていても、
+ * 外部で確認してほしいという明示要求を優先し、広域想起で検索を抑止しない。
+ */
+const EXPLICIT_EXTERNAL_LOOKUP = /(?:web|ウェブ|ネット|インターネット|オンライン)で[^。？?！!]*(?:調べ|検索|確認|見て)/i;
 
 /**
  * 発言が「蓄積した記憶全体から探して考えてほしい」場面らしいかを判定する。
@@ -76,6 +81,7 @@ const WHOLE_EXPLORATION = /(?:全体|の中から|の中を|ネタ|テーマ|ア
 export function detectBroadRecallRequest(text: string, recentUserTexts: readonly string[] = []): boolean {
   const t = (text ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
   if (!t || NEGATED.test(t)) return false;
+  if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return false;
   if (CURRENT_INFO.test(t) && !WHOLE_EXPLORATION.test(t)) return false;
   if (/(?:記憶|記録|蓄積)(?:の中|から|を)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/.test(t)) return true;
   if (PAST_SCOPE.test(t) && PAST_MATERIAL.test(t) && SEARCH_OR_CREATE.test(t)) return true;
