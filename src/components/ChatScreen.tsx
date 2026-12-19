@@ -2659,10 +2659,12 @@ export default function ChatScreen() {
             console.error("[Tsumugi] Save Foundation Bootstrap failed to start (app continues; next startup will retry)", error);
           }
         })
+        // 起動時同期でVaultから取り込んだ希望ルールをホーム表示へ反映する。
+        .then(() => refreshHomePreference(false).catch(() => undefined))
         // 通常のstartup（Outbox reconciliation等）が落ち着いた後に、Recoveryの背景検査を（未検査の場合だけ）1回行う。
         .then(() => startRecoveryBackgroundCheck(vaultHandle))
     );
-  }, [vaultStatus, vaultHandle]);
+  }, [vaultStatus, vaultHandle, refreshHomePreference]);
 
   /**
    * ROADMAP.md Phase 2「Connect」。セッション終了ボタンを押さずにブラウザを閉じた場合の
@@ -5393,6 +5395,8 @@ export default function ChatScreen() {
     setNoteInitialId(undefined);
     setApiKeySetupProvider(null);
     setProfileWillOpen(false);
+    setPreferenceRulesOpen(false);
+    void refreshHomePreference(false).catch(() => undefined);
     setAboutOpen(false);
     if (!showEntryScreen) handleGoToTop();
   }
