@@ -39,6 +39,7 @@ import type { TopicTimeline } from "./topicEvent";
 import type { SynthesisThemeContext } from "./memorySynthesis";
 import type { ExplicitSearchContext } from "./memorySearch";
 import type { MemoryAnalyticsContext } from "./memoryAnalytics";
+import type { BroadRecallContext } from "./broadRecall";
 import type { TopicContinuityCandidate } from "./topicContinuity";
 import type { RecentConversationPayload } from "./recentConversation";
 import { relationFromDisplayName } from "./personBasicFacts";
@@ -667,6 +668,18 @@ export function finalCheckExplicitSearch(
   const dropped = context.results.length - results.length;
   if (dropped === 0) return context;
   return { ...context, results, total: Math.max(results.length, context.total - dropped) };
+}
+
+/** 広域想起の最終検査：遮断話題・遮断言明を含む代表要約の行を落とす。件数・期間は選定前プール濾過で既に除外済み。 */
+export function finalCheckBroadRecall(
+  context: BroadRecallContext | null,
+  plan: DeliveryWillPlan
+): BroadRecallContext | null {
+  if (!context || !plan.hasActiveWill) return context;
+  const topics = context.topics.filter(
+    (t) => !topicTextBlocked(t.keyword, plan) && !blockedText(t.keyword, plan) && !blockedText(t.representativeSummary, plan)
+  );
+  return topics.length === context.topics.length ? context : { ...context, topics };
 }
 
 /** 集計の最終検査：対象語そのもののキーワード行を落とす。件数は選定前プール濾過で既に除外済み。 */

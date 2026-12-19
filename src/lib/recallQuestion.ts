@@ -94,9 +94,14 @@ function hasOtherActor(t: string): boolean {
   return false;
 }
 
+/** 話題名指し（「車の話とかガンダムの話とかあるでしょ」）：疑問形でなくても、過去に話した話題を名指ししている */
+const TOPIC_NAMING_FORM = /(?:の話|のこと)[^。？?！!]*(?:あるでしょ|あったよね|あるよね|あったでしょ|あったじゃん|あるじゃん)/;
+
 export function isRecallQuestion(text: string): boolean {
   const t = (text ?? "").normalize("NFKC").trim();
-  if (!t || !QUESTION.test(t)) return false;
+  if (!t) return false;
+  if (TOPIC_NAMING_FORM.test(t) && questionTopicRuns(t).length > 0) return true;
+  if (!QUESTION.test(t)) return false;
   if (hasOtherActor(t)) return false;
   if (RECALL_VERB.test(t)) return RECALL_ANCHOR.test(t.replace(ATTRIBUTIVE_ANCHOR, "　")) || /たっけ/.test(t);
   // 事実の聞き返し（上の FACT_RECALL_FORM のコメント参照）。本人が言ったことの聞き返しではないので、話題語の条件で絞る

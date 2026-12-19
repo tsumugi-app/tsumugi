@@ -35,6 +35,7 @@ import { isTopicKeyword, matchRecallTopic, recallTopicOf, withPoolEvidence, type
 import { adjustForPurpose, asksPersonChange, isRecallOnlyRecord, purposeContextOf, recordTraitOf, sentences, type PurposeContext } from "./recordRelevance";
 import { correctionIndexOf, correctionThemeInText, isRecordRequestTurn, shareThemeKeyword } from "./correction";
 import { personMatchKeys, personNameKey } from "./personKey";
+import { detectBroadRecallRequest } from "./broadRecall";
 
 /** capture.ts側の候補スコア閾値の根拠としても参照する（1キーワード一致分の重み）。 */
 export const KEYWORD_WEIGHT = 3;
@@ -63,11 +64,13 @@ export const REFLECTIVE_MAX_LINKED_ADDITIONS = 2;
 export const REFLECTIVE_LIMIT = 6;
 
 /** 想起を促す語（前提として過去に触れている） */
-const REFLECTIVE_RECALL_WORDS = ["前に", "以前", "これまで", "昔", "過去に", "過去の"];
+const REFLECTIVE_RECALL_WORDS = ["前に", "以前", "これまで", "今まで", "昔", "過去に", "過去の"];
 /** 抽象化・パターン把握を求める語（これ単体でも反射的な問いとみなす） */
 const REFLECTIVE_PATTERN_WORDS = ["パターン", "傾向", "繰り返し", "共通点"];
 /** 疑問形の目安（記号だけでなく、日本語の口語的な疑問表現も含む） */
 const QUESTION_MARKERS = ["？", "?", "かな", "だろう", "かしら", "ますか", "ある？"];
+/** 依頼形（疑問形でなくても振り返りの依頼として認める。「今まで話してきた内容から探してみてほしい」） */
+const REFLECTIVE_REQUEST_MARKERS = ["探して", "探し", "振り返", "思い出", "見てほしい", "考えてほしい", "教えてほしい", "ほしい"];
 
 /**
  * ユーザーの発言が「明示的な振り返りの問い」らしいかを、ローカルの文字列マッチだけで判定する。
@@ -89,7 +92,8 @@ export function isReflectiveQuery(text: string): boolean {
 
   const hasRecallWord = REFLECTIVE_RECALL_WORDS.some((word) => trimmed.includes(word));
   const hasQuestionMarker = QUESTION_MARKERS.some((marker) => trimmed.includes(marker));
-  return hasRecallWord && hasQuestionMarker;
+  const hasRequestMarker = REFLECTIVE_REQUEST_MARKERS.some((marker) => trimmed.includes(marker));
+  return hasRecallWord && (hasQuestionMarker || hasRequestMarker);
 }
 
 function toBigrams(text: string): Set<string> {
@@ -710,9 +714,11 @@ export function selectConversationDirectMatches(
   /** 過去を尋ねる質問の話題（会話の画面だけ。未指定なら従来どおり） */
   recall: RecallTopic | null = null,
   /** 質問の目的（会話の画面だけ。未指定なら従来どおり） */
-  purpose: PurposeContext | null = null
+  purpose: PurposeContext | null = null,
+  /** 広域想起（broadRecall.ts）：過去全体を探す場面では直近話題のアンカー加点で直前話題を押し上げない */
+  options: { suppressAnchor?: boolean } = {}
 ): ConversationDirectSelection {
-  const anchors = deriveConversationTopicAnchors(recentUserTurnsTexts, keywordFrequency);
+  const anchors = options.suppressAnchor ? [] : deriveConversationTopicAnchors(recentUserTurnsTexts, keywordFrequency);
   const personFocus = deriveConversationPersonFocus(recentUserTurnsTexts, pool);
   const allScored = scoreConversationCandidates(pool, trimmed, anchors, keywordFrequency, personFocus, recall, purpose);
 
@@ -1006,11 +1012,13 @@ export function selectConversationWithPersons(
   /** 過去を尋ねる質問の話題（会話の画面だけ。未指定なら従来どおり） */
   recall: RecallTopic | null = null,
   /** 質問の目的（会話の画面だけ。未指定なら従来どおり） */
-  purpose: PurposeContext | null = null
+  purpose: PurposeContext | null = null,
+  /** 広域想起（broadRecall.ts）：直近アンカー加点の停止 */
+  options: { suppressAnchor?: boolean } = {}
 ): PersonAwareSelection {
   // 人物の話でなければ、元の入力のままの従来の選定（「2人」の読み替えも人物の話のときだけ）
   const fallback = (): PersonAwareSelection => ({
-    memories: selectConversationDirectMatches(pool, trimmed, recentUserTurnsTexts, keywordFrequency, limit, recall, purpose).kept.map((entry) => entry.memory),
+    memories: selectConversationDirectMatches(pool, trimmed, recentUserTurnsTexts, keywordFrequency, limit, recall, purpose, options).kept.map((entry) => entry.memory),
     person: null,
     added: [],
     arc: [],
@@ -1026,7 +1034,7 @@ export function selectConversationWithPersons(
   const keys = resolution.keys;
   const targetKeys = resolution.targetKeys;
   const isAboutTarget = (memory: MemoryObject) => targetKeys.some((key) => isAboutPerson(memory, key));
-  const base = selectConversationDirectMatches(pool, latest, turns, keywordFrequency, limit, recall, purpose).kept.map((entry) => entry.memory);
+  const base = selectConversationDirectMatches(pool, latest, turns, keywordFrequency, limit, recall, purpose, options).kept.map((entry) => entry.memory);
   const aboutOther = (memory: MemoryObject) => keys.some((key) => !targetKeys.includes(key) && isAboutPerson(memory, key));
 
   const dropped: string[] = [];
@@ -1171,7 +1179,9 @@ async function retrieveCreativeMemories(
     Date.now(),
     options.personAliases ?? [],
     withPoolEvidence(options.recall ?? null, pool),
-    purpose
+    purpose,
+    // 広域想起：過去全体から探す場面では、直前話題のアンカー加点で材料を狭めない
+    { suppressAnchor: detectBroadRecallRequest(trimmed, options.recentUserTurnsTexts ?? []) }
   ).memories;
   // P1-F：本人の記録で枠を埋め直すことはしない（analystの選定はそのまま）。同じ会話の本人の記録と重なるReflectionを外し、残りを後ろに回すだけ
   let directMatches = selected;
