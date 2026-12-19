@@ -22,6 +22,7 @@ import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
 import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
+import { waitForPromisesWithTimeout } from "./recentNotes";
 import { withVaultWorldRead } from "./vaultWorldLock";
 import type { AIProviderName } from "./ai/types";
 import type { MemoryObject } from "./types";
@@ -269,4 +270,18 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
     }
     return "failed";
   }
+}
+
+/**
+ * 実行中のメモ形成を上限付きで待つ（直近ノート配信、2026-12-20）。
+ * 「さっき書き留めるで言ったけど」のような明示言及ターンでは、形成が着地すれば
+ * 通常のMemory配送に乗るため、組み立て前に少しだけ待つ。ただし応答を止めない
+ * ため上限は必須で、上限を超えたら形成中でも進む（本文抜粋の配信が受け皿になる）。
+ * 実行中でなければ即座に返る。失敗・例外は握りつぶして進む。
+ */
+export async function waitForPendingNoteCaptures(timeoutMs: number): Promise<void> {
+  const pending = [...inFlight.values()].flatMap((entry) =>
+    entry.followUp ? [entry.promise, entry.followUp.promise] : [entry.promise]
+  );
+  await waitForPromisesWithTimeout(pending, timeoutMs);
 }

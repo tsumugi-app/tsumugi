@@ -319,7 +319,7 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
     if (topicError instanceof StaleVaultTabError) throw topicError;
     console.error("Failed to load topic continuity context", topicError);
   }
-  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
+  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, recentNotesContext: null, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
 }
 type Legacy = Awaited<ReturnType<typeof legacyAssemble>>;
 /** BEFORE: the past-context part of the /api/chat body at main f55e738 (copied as is) */

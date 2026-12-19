@@ -19,6 +19,8 @@ import {
   explicitSearchMemoryBlocked,
   filterHistoryTurnsForDelivery,
   finalCheckBroadRecall,
+  finalCheckRecentNotes,
+  recentNoteContentBlocked,
   finalCheckExplicitSearch,
   finalCheckMemoryAnalytics,
   finalCheckRecentConversation,
@@ -39,6 +41,8 @@ import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
 import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
+import { buildRecentNotesContext, detectExplicitNoteMention, type RecentNotesContext } from "./recentNotes";
+import type { NoteOverlayState } from "./noteInvalidation";
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
 import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonContext } from "./personContext";
 import { StaleVaultTabError } from "./vaultWorldLock";
@@ -59,7 +63,7 @@ import {
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
-import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory } from "./types";
+import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory, Source } from "./types";
 
 /** 端末の保存領域を読む部分（会話の画面は chatContextSources.ts の実物、テストは架空のデータ） */
 export interface ChatContextSources {
@@ -82,6 +86,11 @@ export interface ChatContextSources {
   /** 希望ルールの状態。任意：無い場合はルール配信・形成をしない（評価フィクスチャは従来どおり）。
    * null は「読めない」：発火・形成を止める（fail-closed）。 */
   loadPreferenceRules?: () => Promise<PreferenceRulesState | null>;
+  /** 直近ノート配信（recentNotes.ts）の材料。任意：無い場合は配信しない（評価フィクスチャは従来どおり）。
+   * overlayがnullは破損＝fail-closedで配信しない。 */
+  loadRecentNotes?: () => Promise<{ sources: Source[]; overlay: NoteOverlayState | null } | null>;
+  /** 実行中のメモ形成を上限付きで待つ。明示言及ターンだけ組み立て前に呼ぶ。 */
+  waitForPendingNoteCapture?: (timeoutMs: number) => Promise<void>;
 }
 
 /**
@@ -125,6 +134,8 @@ export interface AssembledChatContext {
   memoryAnalyticsContext: MemoryAnalyticsContext | null;
   /** 広域想起（broadRecall.ts）：過去全体から探す場面だけ。無ければnullで従来と同一 */
   broadRecallContext: BroadRecallContext | null;
+  /** 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ。無ければnullで従来と同一 */
+  recentNotesContext: RecentNotesContext | null;
   memoryTimelineContext: SynthesisThemeContext[];
   personGraphContext: PersonContext[];
   /** この会話で保存拒否が検出されたときだけ：応答が保証範囲を超えて約束しないための見込み（検出されなければキー自体が無い） */
@@ -210,6 +221,16 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     state?.status === "readable" || state?.status === "partially-unreadable" ? state.records : [];
   const records = [...persisted, ...provisional];
   const failClosed = state !== null && willReadStateIsFailClosed(state);
+  // 直近ノート：明示言及ターン（「さっき書き留めるで言ったけど」）では、実行中の
+  // メモ形成が着地すれば通常配送に乗るため上限付きで待つ（応答を止めない上限必須）。
+  // 着地しなくても本文抜粋の配信が受け皿になる。意思が読めない間は過去文脈を止める。
+  if (!failClosed && sources.waitForPendingNoteCapture && detectExplicitNoteMention(input.text)) {
+    try {
+      await sources.waitForPendingNoteCapture(10_000);
+    } catch {
+      // 待機の失敗で会話送信を止めない
+    }
+  }
   const hasActiveWill = records.some((r) => r.status === "active");
   const assembled =
     !failClosed && !hasActiveWill
@@ -280,6 +301,36 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   };
 }
 
+
+/**
+ * 直近ノート配信の組み立て（recentNotes.ts）。読み込み手段が無い場合・失敗した場合は
+ * nullで従来どおり。意思がある場合は本文全文で選定前除外し、最終検査も通す。
+ */
+async function recentNotesForTurn(
+  input: ChatContextInput,
+  sources: ChatContextSources,
+  recentUserTurnsTexts: string[],
+  deliveredMemoryIds: ReadonlySet<string>,
+  plan?: Parameters<typeof finalCheckRecentNotes>[1]
+): Promise<RecentNotesContext | null> {
+  if (!sources.loadRecentNotes) return null;
+  try {
+    const loaded = await sources.loadRecentNotes();
+    if (!loaded) return null;
+    const built = buildRecentNotesContext(loaded.sources, loaded.overlay, input.text, {
+      nowMs: input.now(),
+      recentUserTexts: recentUserTurnsTexts.slice(0, -1),
+      deliveredMemoryIds,
+      ...(plan ? { excludeNote: (source: Source) => recentNoteContentBlocked(source.content, plan) } : {}),
+    });
+    return plan ? finalCheckRecentNotes(built, plan) : built;
+  } catch (error) {
+    if (error instanceof StaleVaultTabError) throw error;
+    console.error("Failed to build recent notes context", error);
+    return null;
+  }
+}
+
 async function assembleChatContextWithWill(
   input: ChatContextInput,
   sources: ChatContextSources,
@@ -310,6 +361,7 @@ async function assembleChatContextWithWill(
     explicitSearchContext: null,
     memoryAnalyticsContext: null,
     broadRecallContext: null,
+    recentNotesContext: null,
     memoryTimelineContext: [],
     personGraphContext: [],
     reflectionTrace: null,
@@ -390,6 +442,13 @@ async function assembleChatContextWithWill(
   } catch (broadRecallError) {
     console.error("Failed to build broad recall context", broadRecallError);
   }
+  const recentNotesContext = await recentNotesForTurn(
+    input,
+    sources,
+    recentUserTurnsTexts,
+    new Set(retrievedMemories.map((memory) => memory.id)),
+    plan
+  );
   let explicitSearchContext: ExplicitSearchContext | null = null;
   try {
     if (memoryAnalyticsContext === null) {
@@ -500,6 +559,7 @@ async function assembleChatContextWithWill(
     explicitSearchContext,
     memoryAnalyticsContext,
     broadRecallContext,
+    recentNotesContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -599,6 +659,8 @@ async function assembleChatContextLegacy(
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
   // 広域想起（broadRecall.ts）：過去全体から探す場面だけ、話題の索引を渡す
   let broadRecallContext: BroadRecallContext | null = null;
+  // 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ、本文抜粋を渡す
+  let recentNotesContext: RecentNotesContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -619,6 +681,12 @@ async function assembleChatContextLegacy(
     } catch (broadRecallError) {
       console.error("Failed to build broad recall context", broadRecallError);
     }
+    recentNotesContext = await recentNotesForTurn(
+      input,
+      sources,
+      recentUserTurnsTexts,
+      new Set(retrievedMemories.map((memory) => memory.id))
+    );
     try {
       if (memoryAnalyticsContext === null) {
         explicitSearchContext = buildExplicitSearchContext(allMemoriesForTopicContinuity, text, { excludeConversationId: input.conversationId });
@@ -731,6 +799,7 @@ async function assembleChatContextLegacy(
     explicitSearchContext,
     memoryAnalyticsContext,
     broadRecallContext,
+    recentNotesContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -754,6 +823,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.explicitSearchContext ? { explicitSearch: ctx.explicitSearchContext } : {}),
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
     ...(ctx.broadRecallContext ? { broadRecall: ctx.broadRecallContext } : {}),
+    ...(ctx.recentNotesContext ? { recentNotes: ctx.recentNotesContext } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),

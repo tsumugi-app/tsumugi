@@ -40,6 +40,7 @@ import type { SynthesisThemeContext } from "./memorySynthesis";
 import type { ExplicitSearchContext } from "./memorySearch";
 import type { MemoryAnalyticsContext } from "./memoryAnalytics";
 import type { BroadRecallContext } from "./broadRecall";
+import type { RecentNotesContext } from "./recentNotes";
 import type { TopicContinuityCandidate } from "./topicContinuity";
 import type { RecentConversationPayload } from "./recentConversation";
 import { relationFromDisplayName } from "./personBasicFacts";
@@ -680,6 +681,28 @@ export function finalCheckBroadRecall(
     (t) => !topicTextBlocked(t.keyword, plan) && !blockedText(t.keyword, plan) && !blockedText(t.representativeSummary, plan)
   );
   return topics.length === context.topics.length ? context : { ...context, topics };
+}
+
+
+/**
+ * 直近ノートの選定前除外：本文全文が遮断 claim の言明・話題範囲の対象語を含む
+ * ノートは、抜粋を切る前に外す（上限を超える遮断言明が抜粋の切り捨てで
+ * 最終検査の完全一致をすり抜けないため。広域想起の代表選定と同じ作法）。
+ */
+export function recentNoteContentBlocked(content: string, plan: DeliveryWillPlan): boolean {
+  if (!plan.hasActiveWill) return false;
+  return blockedText(content, plan);
+}
+
+/** 直近ノートの最終検査（選定前除外の二重防御）：遮断言明を含む抜粋を落とす。 */
+export function finalCheckRecentNotes(
+  context: RecentNotesContext | null,
+  plan: DeliveryWillPlan
+): RecentNotesContext | null {
+  if (!context || !plan.hasActiveWill) return context;
+  const notes = context.notes.filter((n) => !blockedText(n.excerpt, plan));
+  if (notes.length === 0) return null;
+  return notes.length === context.notes.length ? context : { ...context, notes };
 }
 
 /** 集計の最終検査：対象語そのもののキーワード行を落とす。件数は選定前プール濾過で既に除外済み。 */
