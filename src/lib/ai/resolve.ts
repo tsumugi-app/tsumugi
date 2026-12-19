@@ -65,6 +65,16 @@ const MODEL_ENV: Partial<Record<AIProviderName, string | undefined>> = {
   openai: process.env.OPENAI_MODEL,
 };
 
+/**
+ * 裏側処理（Capture・Reflection・抽出・Revisit・Connect・Synthesis）用モデルの
+ * 環境変数。会話モデル（MODEL_ENV）と分け、提供キー利用時の運営原価を制御する。
+ * 未設定なら裏側も従来通りMODEL_ENV→既定に倒れる（切り戻しは環境変数を外すだけ）。
+ */
+const BACKGROUND_MODEL_ENV: Partial<Record<AIProviderName, string | undefined>> = {
+  gemini: process.env.GEMINI_BACKGROUND_MODEL,
+  openai: process.env.OPENAI_BACKGROUND_MODEL,
+};
+
 /** 既定モデルは、環境変数で上書きしない限り使われる最小限のフォールバック1つだけにする。 */
 const DEFAULT_MODEL: Partial<Record<AIProviderName, string>> = {
   gemini: "gemini-3.1-flash-lite",
@@ -97,4 +107,18 @@ export function resolveUserModel(request: Request, provider: AIProviderName): st
   const model = request.headers.get(AI_MODEL_HEADER)?.trim();
   if (!model || model.length > 200 || !isSafeApiKeyHeaderValue(model)) return undefined;
   return model;
+}
+
+/**
+ * 裏側処理routeが`resolveModel`のoverrideとして渡すための解決。
+ * 自分のキーで動く要求では利用者の選択をそのまま尊重する（resolveUserModel）。
+ * 提供キーで動く要求では、裏側用環境変数（OPENAI_BACKGROUND_MODEL等）が
+ * 設定されていればそのモデル、未設定ならundefinedを返し、従来の解決
+ * （MODEL_ENV→既定）に委ねる。会話routeはこれを使わず従来通り。
+ */
+export function resolveBackgroundModelOverride(request: Request, provider: AIProviderName): string | undefined {
+  const ownKey = request.headers.get(API_KEY_HEADER_BY_PROVIDER[provider])?.trim();
+  if (ownKey) return resolveUserModel(request, provider);
+  const background = BACKGROUND_MODEL_ENV[provider]?.trim();
+  return background || undefined;
 }
