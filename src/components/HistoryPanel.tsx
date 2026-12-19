@@ -451,6 +451,10 @@ export default function HistoryPanel({
    */
   const [searchMode, setSearchMode] = useState(false);
   const panelRootRef = useRef<HTMLDivElement>(null);
+  // Safariではボタンをタップしてもフォーカスが移らず、検索入力のblurで
+  // relatedTargetがnullになる。パネル内ポインタ操作の直後なら、パネル外へ
+  // 出たとは扱わない（カレンダー復帰のレイアウトずれでタップが外れるため）。
+  const pointerInsidePanelAtRef = useRef(0);
   /** 検索用に読み込んだ全期間の会話（端末内）。検索が有効な間だけ保持する。 */
   const [searchConversations, setSearchConversations] = useState<Conversation[] | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
@@ -1469,7 +1473,7 @@ export default function HistoryPanel({
   }
 
   return (
-    <div ref={panelRootRef} className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div ref={panelRootRef} onPointerDownCapture={() => { pointerInsidePanelAtRef.current = Date.now(); }} className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
         {/*
           レイアウト安定化（案B）：外枠の高さを固定（h-[85dvh]）＋overflow-hiddenにした
@@ -1563,7 +1567,11 @@ export default function HistoryPanel({
             onChange={(event) => setSearchKeyword(event.target.value)}
             onFocus={() => setSearchMode(true)}
             onBlur={(event) => {
-              if (!searchActive && !panelRootRef.current?.contains(event.relatedTarget as Node | null)) {
+              if (
+                !searchActive &&
+                !panelRootRef.current?.contains(event.relatedTarget as Node | null) &&
+                Date.now() - pointerInsidePanelAtRef.current > 500
+              ) {
                 setSearchMode(false);
               }
             }}
