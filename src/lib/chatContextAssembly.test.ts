@@ -69,6 +69,7 @@ const { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT } = require(path.join(ROOT
 const { computeTopicTimelines, TOPIC_TIMELINE_BUDGET } = require(path.join(ROOT, "lib/topicEvent.js")) as typeof import("./topicEvent");
 const { buildExplicitSearchContext } = require(path.join(ROOT, "lib/memorySearch.js")) as typeof import("./memorySearch");
 const { buildMemoryAnalyticsContext } = require(path.join(ROOT, "lib/memoryAnalytics.js")) as typeof import("./memoryAnalytics");
+const { buildBroadRecallContext } = require(path.join(ROOT, "lib/broadRecall.js")) as typeof import("./broadRecall");
 const { safeSelectTimelineForTurn } = require(path.join(ROOT, "lib/memorySynthesis.js")) as typeof import("./memorySynthesis");
 const { selectPersonContextsForTurn, withoutCoveredPersonViews } = require(path.join(ROOT, "lib/personContext.js")) as typeof import("./personContext");
 const { turnsForAi } = require(path.join(ROOT, "lib/aiReplyOutcome.js")) as typeof import("./aiReplyOutcome");
@@ -235,6 +236,7 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
   // Memory Analytics Phase 1：保存済みMemory全体の集計（キーワードランキング）を求める発言のときだけ、code側で集計する。
   // 優先順位は Memory Analytics → Explicit Search → 通常Retrieval。Analyticsが成立した発言は、Explicit Searchとして処理しない。
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
+  let broadRecallContext: import("./broadRecall").BroadRecallContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -248,6 +250,11 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
       memoryAnalyticsContext = buildMemoryAnalyticsContext(allMemoriesForTopicContinuity, text, { excludeConversationId: baseConversation.id });
     } catch (analyticsError) {
       console.error("Failed to run memory analytics", analyticsError);
+    }
+    try {
+      broadRecallContext = buildBroadRecallContext(allMemoriesForTopicContinuity, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: baseConversation.id });
+    } catch (broadRecallError) {
+      console.error("Failed to build broad recall context", broadRecallError);
     }
     try {
       if (memoryAnalyticsContext === null) {
@@ -312,12 +319,12 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
     if (topicError instanceof StaleVaultTabError) throw topicError;
     console.error("Failed to load topic continuity context", topicError);
   }
-  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
+  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
 }
 type Legacy = Awaited<ReturnType<typeof legacyAssemble>>;
 /** BEFORE: the past-context part of the /api/chat body at main f55e738 (copied as is) */
 function legacyFields(v: Legacy, generationId: string | undefined, contextDedupeOn: boolean): Record<string, unknown> {
-  const { retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, memoryTimelineContext, personGraphContext } = v;
+  const { retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, memoryTimelineContext, personGraphContext } = v;
   return {
           retrievedMemories,
           ...(recentConversation ? { recentConversation } : {}),
@@ -327,6 +334,7 @@ function legacyFields(v: Legacy, generationId: string | undefined, contextDedupe
           ...(topicTimelineContext ? { topicTimeline: topicTimelineContext } : {}),
           ...(explicitSearchContext ? { explicitSearch: explicitSearchContext } : {}),
           ...(memoryAnalyticsContext ? { memoryAnalytics: memoryAnalyticsContext } : {}),
+          ...(broadRecallContext ? { broadRecall: broadRecallContext } : {}),
           ...(memoryTimelineContext.length > 0 ? { memoryTimeline: memoryTimelineContext } : {}),
           ...(personGraphContext.length > 0 ? { personContext: personGraphContext } : {}),
           ...(generationId ? { debugGenerationId: generationId } : {}),

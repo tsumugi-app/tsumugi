@@ -18,6 +18,7 @@ import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, 
 import {
   explicitSearchMemoryBlocked,
   filterHistoryTurnsForDelivery,
+  finalCheckBroadRecall,
   finalCheckExplicitSearch,
   finalCheckMemoryAnalytics,
   finalCheckRecentConversation,
@@ -37,6 +38,7 @@ import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
+import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
 import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonContext } from "./personContext";
 import { StaleVaultTabError } from "./vaultWorldLock";
@@ -121,6 +123,8 @@ export interface AssembledChatContext {
   topicTimelineContext: TopicTimeline[] | null;
   explicitSearchContext: ExplicitSearchContext | null;
   memoryAnalyticsContext: MemoryAnalyticsContext | null;
+  /** 広域想起（broadRecall.ts）：過去全体から探す場面だけ。無ければnullで従来と同一 */
+  broadRecallContext: BroadRecallContext | null;
   memoryTimelineContext: SynthesisThemeContext[];
   personGraphContext: PersonContext[];
   /** この会話で保存拒否が検出されたときだけ：応答が保証範囲を超えて約束しないための見込み（検出されなければキー自体が無い） */
@@ -305,6 +309,7 @@ async function assembleChatContextWithWill(
     topicTimelineContext: null,
     explicitSearchContext: null,
     memoryAnalyticsContext: null,
+    broadRecallContext: null,
     memoryTimelineContext: [],
     personGraphContext: [],
     reflectionTrace: null,
@@ -370,6 +375,16 @@ async function assembleChatContextWithWill(
     );
   } catch (analyticsError) {
     console.error("Failed to run memory analytics", analyticsError);
+  }
+  // 広域想起：意思適用済みプールから組み立て、最終検査で遮断話題を落とす（件数・期間の漏れ防止）
+  let broadRecallContext: BroadRecallContext | null = null;
+  try {
+    broadRecallContext = finalCheckBroadRecall(
+      buildBroadRecallContext(pool, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: input.conversationId }),
+      plan
+    );
+  } catch (broadRecallError) {
+    console.error("Failed to build broad recall context", broadRecallError);
   }
   let explicitSearchContext: ExplicitSearchContext | null = null;
   try {
@@ -480,6 +495,7 @@ async function assembleChatContextWithWill(
     topicTimelineContext,
     explicitSearchContext,
     memoryAnalyticsContext,
+    broadRecallContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -577,6 +593,8 @@ async function assembleChatContextLegacy(
   // Memory Analytics Phase 1：保存済みMemory全体の集計（キーワードランキング）を求める発言のときだけ、code側で集計する。
   // 優先順位は Memory Analytics → Explicit Search → 通常Retrieval。Analyticsが成立した発言は、Explicit Searchとして処理しない。
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
+  // 広域想起（broadRecall.ts）：過去全体から探す場面だけ、話題の索引を渡す
+  let broadRecallContext: BroadRecallContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -591,6 +609,11 @@ async function assembleChatContextLegacy(
       memoryAnalyticsContext = buildMemoryAnalyticsContext(allMemoriesForTopicContinuity, text, { excludeConversationId: input.conversationId });
     } catch (analyticsError) {
       console.error("Failed to run memory analytics", analyticsError);
+    }
+    try {
+      broadRecallContext = buildBroadRecallContext(allMemoriesForTopicContinuity, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: input.conversationId });
+    } catch (broadRecallError) {
+      console.error("Failed to build broad recall context", broadRecallError);
     }
     try {
       if (memoryAnalyticsContext === null) {
@@ -703,6 +726,7 @@ async function assembleChatContextLegacy(
     topicTimelineContext,
     explicitSearchContext,
     memoryAnalyticsContext,
+    broadRecallContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -725,6 +749,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.topicTimelineContext ? { topicTimeline: ctx.topicTimelineContext } : {}),
     ...(ctx.explicitSearchContext ? { explicitSearch: ctx.explicitSearchContext } : {}),
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
+    ...(ctx.broadRecallContext ? { broadRecall: ctx.broadRecallContext } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),

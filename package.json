@@ -78,7 +78,8 @@
     "test:reorg-candidate": "tsc -p tsconfig.reorg-candidate.json && node --test .test-out/lib/reorgCandidatePrompt.test.js",
     "test:person-basic-facts": "tsc -p tsconfig.person-basic-facts.json && node --test .test-out/lib/personBasicFacts.test.js",
     "test:app-capabilities": "tsc -p tsconfig.app-capabilities.json && node --test .test-out/lib/appCapabilities.test.js",
-    "test:preference-rules": "tsc -p tsconfig.preference-rules.json && node --test .test-out/lib/preferenceRules.test.js"
+    "test:preference-rules": "tsc -p tsconfig.preference-rules.json && node --test .test-out/lib/preferenceRules.test.js",
+    "test:broad-recall": "tsc -p tsconfig.broad-recall.json && node --test .test-out/lib/broadRecall.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",
