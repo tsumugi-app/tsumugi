@@ -301,6 +301,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // chat route and ChatScreen.tsx only (never a pattern)
   const appCapabilitiesLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAppCapabilitiesLines.json"), "utf8")).lines);
   const appCapabilities = (l: string) => appCapabilitiesLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (broad recall, owner direction 2026-12-19): whole-history exploration turns
+  // (「今まで話してきた内容から探して」) receive a topic index built client-side from the
+  // will-applied Memory pool; the chat route only sanitizes and renders it, and suppresses
+  // Web search on those turns (targeted current-information requests are excluded in
+  // lib/broadRecall.ts detection). Normal turns add zero mass. Exact added / removed
+  // lines of the chat route only (never a pattern); no storage format or will-control change.
+  const broadRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedBroadRecallLines.json"), "utf8")).lines);
+  const broadRecall = (l: string) => broadRecallLines.has(l[0] + l.slice(1).trim());
   // Reviewed (entry redesign unit 2, owner approval 2026-12-15): the 書き留める note entry wiring in
   // ChatScreen, Source legitimate-successor landing (registry-hash proof required; external edits stay
   // conflict/held), Memory sourceId semantic comparison, and Source tombstone write-side refusal.
@@ -309,7 +317,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)

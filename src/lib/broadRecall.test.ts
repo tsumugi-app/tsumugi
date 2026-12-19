@@ -63,6 +63,13 @@ test("誤発火なし：通常相談・日常会話・否定では材料が付�
     assert.equal(detectBroadRecallRequest(text, []), false, text);
     assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
   }
+  // 対象限定の現在情報要求は広域想起にしない（Web検索を抑止しないため）
+  for (const text of ["以前話した車の最新価格を教えて", "前に話したカフェの営業時間を教えて", "過去に話したあの店の在庫を確認して"]) {
+    assert.equal(detectBroadRecallRequest(text, []), false, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
+  }
+  // 全体探索が明示されていれば現在情報の語があっても広域想起
+  assert.equal(detectBroadRecallRequest("記憶の中から最新のネタを探して考えてほしい"), true);
   assert.equal(detectBroadRecallRequest("記憶の中から探して考えてほしい"), true);
   assert.equal(detectBroadRecallRequest("これまで話したことからテーマを選んで"), true);
 });

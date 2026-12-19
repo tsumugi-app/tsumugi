@@ -56,6 +56,14 @@ const SEARCH_OR_CREATE = /探し|探して|振り返|思い出|見て|考え|選
 const CREATIVE_ENTRY = /ネタ|テーマ|話題|アイデア|題材/;
 /** 否定・中止（「過去の話はやめて」等は広域想起にしない） */
 const NEGATED = /やめて|しないで|探さない|思い出したくない|振り返らない|見ないで/;
+/**
+ * 現在情報を求める語（needsWebSearch.ts の STRONG_TRIGGERS と同じ方向）。
+ * 「以前話した車の最新価格を教えて」のような対象限定の現在情報要求は、過去全体の俯瞰ではなく
+ * Web検索で答えるべき場面。広域想起にすると索引が付き、/api/chat が検索を抑止してしまうため除外する。
+ * ただし「記憶の中から最新のネタを探して」のように全体探索が明示されていれば広域想起のまま。
+ */
+const CURRENT_INFO = /最新|価格|値段|在庫|営業|天気|発売|予約|いくら|相場|新型|新作|新モデル|現行|販売中|開催日時/;
+const WHOLE_EXPLORATION = /(?:全体|の中から|の中を|ネタ|テーマ|アイデア|題材)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/;
 
 /**
  * 発言が「蓄積した記憶全体から探して考えてほしい」場面らしいかを判定する。
@@ -67,6 +75,7 @@ const NEGATED = /やめて|しないで|探さない|思い出したくない|�
 export function detectBroadRecallRequest(text: string, recentUserTexts: readonly string[] = []): boolean {
   const t = (text ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
   if (!t || NEGATED.test(t)) return false;
+  if (CURRENT_INFO.test(t) && !WHOLE_EXPLORATION.test(t)) return false;
   if (/(?:記憶|記録|蓄積)(?:の中|から|を)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/.test(t)) return true;
   if (PAST_SCOPE.test(t) && PAST_MATERIAL.test(t) && SEARCH_OR_CREATE.test(t)) return true;
   if (CREATIVE_ENTRY.test(t) && SEARCH_OR_CREATE.test(t)) {
