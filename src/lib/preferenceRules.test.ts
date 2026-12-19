@@ -7,6 +7,7 @@ import {
   emptyPreferenceRulesState,
   homeRuleButtons,
   homeRulesDateChanged,
+  isReferentialRuleizeRequest,
   markPreferenceRuleDone,
   mergePreferenceRulesStates,
   parsePreferenceRulesStateDetailed,
@@ -71,6 +72,60 @@ test("形成：単発依頼・迷い・他者発言・質問・感謝は拾わ�
     "",
   ]) {
     assert.equal(detectPreferenceRuleCandidate(text), null, text);
+  }
+});
+
+test("形成：実例（2026-12-19）「伝えていくので〜もらいたい」と「これをルール化したい」", () => {
+  const wish = "体重とその日のトレーニングや食べたものなどを伝えていくのでフィードバックをもらいたい。";
+  const direct = detectPreferenceRuleCandidate(wish);
+  assert.ok(direct);
+  assert.equal(direct.kind, "scene");
+  assert.ok(direct.triggerTerms.includes("体重"));
+  assert.ok(direct.triggerTerms.includes("トレーニング"));
+  assert.ok(direct.instruction.includes("フィードバックをもらいたい"));
+
+  // 直前の報告を挟んでも、希望発言を内容として拾う
+  const referential = detectPreferenceRuleCandidate("これをルール化したい。", {
+    previousUserTexts: [wish, "74.1キロ\nトレーニングなし。\nマックでザクザクジューシーチキンを食べる"],
+  });
+  assert.ok(referential);
+  assert.equal(referential.instruction, direct.instruction);
+  assert.ok(referential.quote.includes("伝えていくので"));
+  assert.ok(referential.quote.includes("これをルール化したい"));
+  assert.ok(referential.triggerTerms.includes("体重"));
+
+  // 継続表現の無い希望でも、明示のルール化指示があれば直前発言から形成する
+  const fromSingle = detectPreferenceRuleCandidate("これをルール化して", {
+    previousUserTexts: ["体重を伝えるのでフィードバックして"],
+  });
+  assert.ok(fromSingle);
+  assert.ok(fromSingle.instruction.includes("フィードバックして"));
+
+  // 内容を特定できなければ形成しない（fail-closed）
+  assert.equal(detectPreferenceRuleCandidate("これをルール化したい。"), null);
+  assert.equal(
+    detectPreferenceRuleCandidate("これをルール化したい。", { previousUserTexts: ["今日はいい天気だね"] }),
+    null
+  );
+  assert.ok(isReferentialRuleizeRequest("これをルール化したい。"));
+  assert.equal(isReferentialRuleizeRequest("これをルール化したい？"), false);
+
+  // ルール化指示を繰り返しても、指示表現そのものを内容にせず元の希望まで遡る
+  const repeated = detectPreferenceRuleCandidate("これをルール化したい。", {
+    previousUserTexts: ["体重を伝えるのでフィードバックして", "この内容をルール化してほしい"],
+  });
+  assert.ok(repeated);
+  assert.ok(repeated.instruction.includes("フィードバックして"));
+  assert.ok(!repeated.instruction.includes("この内容を"));
+
+  // 否定・伝聞・単発は従来どおり拾わない
+  for (const text of [
+    "体重を伝えていくのでフィードバックをもらいたくない",
+    "彼女が体重を伝えていくのでフィードバックをもらいたいって言ってた",
+    "今日フィードバックをもらいたい",
+    "これをルール化したくない",
+  ]) {
+    assert.equal(detectPreferenceRuleCandidate(text, { previousUserTexts: [wish] }), null, text);
   }
 });
 

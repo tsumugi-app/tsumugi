@@ -45,8 +45,11 @@ import type { ReflectionTrace } from "./chatContextProvenance";
 import {
   activeRules,
   detectPreferenceRuleCandidate,
+  isReferentialRuleizeRequest,
+  preferenceRuleAlreadyLine,
   preferenceRuleCapLine,
   preferenceRuleCreatedLine,
+  preferenceRuleUnresolvedLine,
   preferenceRuleDeliveryLine,
   ruleBlockedByWill,
   selectSceneRule,
@@ -236,16 +239,28 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     lines.push(preferenceRuleDeliveryLine(activated, "activated"));
     if (activated.kind === "daily") activatedDailyId = activated.id;
   } else {
-    const detected = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleCandidate(input.text);
+    const previousUserTexts = input.turns
+      .filter((turn) => turn.role === "user")
+      .map((turn) => turn.content.trim())
+      .filter(Boolean);
+    if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
+    const detected =
+      rulesState.persistenceAvailable === false
+        ? null
+        : detectPreferenceRuleCandidate(input.text, { previousUserTexts });
     if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);
-      if (!duplicate && preferenceRuleWouldExceedCap(rulesState, detected)) {
+      if (duplicate) {
+        lines.push(preferenceRuleAlreadyLine(detected));
+      } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
-      } else if (!duplicate) {
+      } else {
         candidate = detected;
         lines.push(preferenceRuleCreatedLine(detected));
       }
+    } else if (!detected && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
+      lines.push(preferenceRuleUnresolvedLine());
     }
     if (lines.length === 0) {
       const scene = selectSceneRule(input.text, rulesState.rules, records);
