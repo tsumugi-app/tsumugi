@@ -380,7 +380,11 @@ async function assembleChatContextWithWill(
   let broadRecallContext: BroadRecallContext | null = null;
   try {
     broadRecallContext = finalCheckBroadRecall(
-      buildBroadRecallContext(pool, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: input.conversationId }),
+      buildBroadRecallContext(pool, text, recentUserTurnsTexts.slice(0, -1), {
+        excludeConversationId: input.conversationId,
+        // 代表要約は80字に切られるため、遮断判定は切る前の全文（summary・content・quote）で行う
+        excludeRepresentative: (memory) => explicitSearchMemoryBlocked(memory, plan),
+      }),
       plan
     );
   } catch (broadRecallError) {

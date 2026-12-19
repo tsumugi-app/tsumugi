@@ -12,6 +12,7 @@
  * 外れているため、件数・期間からの漏れも作らない。
  */
 import { computeKeywordRanking, normalizeAnalyticsKeyword } from "./memoryAnalytics";
+import { correctionIndexOf } from "./correction";
 import { jstDateOf } from "./dateModel";
 import type { MemoryObject } from "./types";
 
@@ -108,7 +109,7 @@ export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
   text: string,
   recentUserTexts: readonly string[] = [],
-  options: { excludeConversationId?: string; limit?: number } = {}
+  options: { excludeConversationId?: string; limit?: number; excludeRepresentative?: (memory: MemoryObject) => boolean } = {}
 ): BroadRecallContext | null {
   if (!detectBroadRecallRequest(text, recentUserTexts)) return null;
   const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? BROAD_RECALL_MAX_TOPICS)));
@@ -116,10 +117,16 @@ export function buildBroadRecallContext(
     limit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
   });
-  // 代表Memory：その話題で最新の通常Memory（Reflection・現在の会話を除く。集計と同じ母集団）
+  // 代表Memory：その話題で最新の通常Memory（Reflection・現在の会話を除く。集計と同じ母集団）。
+  // 訂正で打ち消された記録は代表にしない（訂正前の理由を根拠として渡さない）。
+  // 遮断判定（excludeRepresentative）は要約を80字に切る**前**の全文で行う：
+  // 切った後では、80字を超える遮断言明が最終検査の完全一致をすり抜けるため。
+  const supersededIds = new Set(correctionIndexOf(memories).keys());
   const representative = new Map<string, MemoryObject>();
   for (const memory of memories) {
     if (isReflection(memory)) continue;
+    if (supersededIds.has(memory.id)) continue;
+    if (options.excludeRepresentative?.(memory)) continue;
     if (options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId) continue;
     for (const raw of memory.keywords ?? []) {
       if (typeof raw !== "string") continue;

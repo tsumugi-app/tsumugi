@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { buildBroadRecallContext, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
 import { isReflectiveQuery, selectConversationDirectMatches } from "./retrieval";
 import { isRecallQuestion, recallTopicOf } from "./recallQuestion";
-import { finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
+import { explicitSearchMemoryBlocked, finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
 import type { MemoryObject } from "./types";
 import type { ProfileWillRecord } from "./profileWill";
 
@@ -127,4 +127,48 @@ test("sanitize：不正payloadはnull、話題は10件・要約80字で切る", 
   const ctx = buildBroadRecallContext(fixture(), "今まで話してきた内容から探してみてほしい", [])!;
   const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)));
   assert.deepEqual(round?.topics.map((t) => t.keyword), ctx.topics.map((t) => t.keyword));
+});
+
+test("意思遮断P1回帰：80字を超える遮断言明が代表要約の切り捨てで漏れない", () => {
+  const statement = "造語カナリア言明" + "あ".repeat(93); // 101字
+  const claimMemory = mem(["家族"], statement, "2026-12-05T03:00:00.000Z");
+  (claimMemory as unknown as Record<string, unknown>).profileClaims = [{
+    id: "claim-long", category: "household", slot: "household:child", value: "x",
+    statement, tense: "current", change: "new", stated: "explicit",
+    quote: statement, statedAt: "2026-12-05T03:00:00.000Z",
+    sourceConversationId: "C-old", recordedAt: "2026-12-05T03:00:00.000Z",
+    origin: "capture", schemaVersion: 1,
+  }];
+  const pool = [...fixture(), claimMemory];
+  const record = {
+    id: "will-long-1", kind: "refuse-use", slot: "household:child", category: "household",
+    anchorTerms: ["家族"], createdAt: "2026-12-06T00:00:00.000Z",
+    updatedAt: "2026-12-06T00:00:00.000Z", status: "active",
+  } as unknown as ProfileWillRecord;
+  const plan = prepareDeliveryWillPlan([record], pool);
+  const view = memoryPoolDeliveryView(pool, plan);
+  const ctx = finalCheckBroadRecall(
+    buildBroadRecallContext(view, "今まで話してきた内容から探してみてほしい", [], {
+      excludeConversationId: "NOW",
+      excludeRepresentative: (m) => explicitSearchMemoryBlocked(m, plan),
+    }),
+    plan
+  );
+  assert.ok(ctx);
+  assert.ok(!JSON.stringify(ctx).includes("造語カナリア言明"), "遮断言明の先頭80字も漏れない");
+});
+
+test("訂正P2回帰：訂正で打ち消された記録が代表要約にならない", () => {
+  const old = mem(["転職", "お金"], "転職の理由はお金の不安", "2026-11-01T03:00:00.000Z");
+  const fixing = mem(["転職", "仕事内容"], "転職の理由は仕事内容への不満", "2026-12-01T03:00:00.000Z");
+  (fixing as unknown as Record<string, unknown>).corrections = [{
+    id: "corr-1", targetMemoryId: old.id, quote: "理由はお金じゃなく仕事内容",
+    statedAt: "2026-12-01T03:00:00.000Z", sourceConversationId: fixing.conversationId,
+    recordedAt: "2026-12-01T03:00:00.000Z", schemaVersion: 1,
+  }];
+  const ctx = buildBroadRecallContext([...fixture(), old, fixing], "今まで話してきた内容から探してみてほしい", [], { excludeConversationId: "NOW" })!;
+  const money = ctx.topics.find((t) => t.keyword === "お金");
+  assert.ok(!money || !money.representativeSummary.includes("お金の不安"), "訂正前の理由が代表にならない");
+  const job = ctx.topics.find((t) => t.keyword === "転職");
+  assert.ok(job && job.representativeSummary.includes("仕事内容"), "訂正側が代表になる");
 });
