@@ -115,6 +115,7 @@
   "+import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from \"@/lib/preferenceRules\";",
   "+import { homeRuleButtons, preferenceRuleActivationText, type PreferenceRule } from \"@/lib/preferenceRules\";",
   "+import { selectHomePersonalQuestion, type HomePersonalQuestion } from \"@/lib/homePersonalQuestion\";",
+  "+import { revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from \"@/lib/homePersonalQuestion\";",
   "+import { syncPreferenceRulesOnStartup } from \"./preferenceRulesDevice\";",
   "+key={rule.id}",
   "+latestConversationRef.current = fresh;",
