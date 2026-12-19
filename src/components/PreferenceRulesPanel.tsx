@@ -13,6 +13,7 @@ import {
   setPreferenceRuleEnabledOnDevice,
 } from "@/lib/preferenceRulesDevice";
 import type { PreferenceRule } from "@/lib/preferenceRules";
+import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 
 function formatDate(iso: string): string {
   const d = new Date(iso);
@@ -26,10 +27,11 @@ export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void;
 
   const reload = useCallback(async () => {
     try {
-      const state = await loadPreferenceRulesState();
+      const state = await withVaultWorldRead(() => loadPreferenceRulesState());
       setUnreadable(state === null);
       setRules(state ? state.rules.filter((r) => r.status !== "removed") : []);
     } catch {
+      setRules([]);
       setUnreadable(true);
     } finally {
       setLoaded(true);
@@ -41,12 +43,12 @@ export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void;
   }, [reload]);
 
   const toggle = async (rule: PreferenceRule) => {
-    await setPreferenceRuleEnabledOnDevice(rule.id, !rule.enabled).catch(() => undefined);
+    await withVaultWorldRead(() => setPreferenceRuleEnabledOnDevice(rule.id, !rule.enabled)).catch(() => undefined);
     void reload();
   };
 
   const remove = async (rule: PreferenceRule) => {
-    await removePreferenceRuleOnDevice(rule.id).catch(() => undefined);
+    await withVaultWorldRead(() => removePreferenceRuleOnDevice(rule.id)).catch(() => undefined);
     void reload();
   };
 
