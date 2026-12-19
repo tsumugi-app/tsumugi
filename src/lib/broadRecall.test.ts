@@ -254,6 +254,19 @@ test("第2弾実例：アイデア単独・以外・人物枠", () => {
   assert.ok(personFillerCtx);
   const fillerNames = personFillerCtx!.topics.map((t) => t.keyword);
   assert.equal(fillerNames[fillerNames.length - 1], "咲さん", `除外人物は埋め合わせで最下位: ${fillerNames}`);
+  // 非除外人物が予約枠を超える場合、除外キーワードが残りの非除外人物を押し出さない
+  seq = 0;
+  const keywordExclusionFixture = [
+    mem(["車"], "車の話", "2026-12-01T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) =>
+      personMem(`人物${i}さん`, ["日常"], `人物${i}さんとの話`, `2026-12-${String(i + 2).padStart(2, "0")}T03:00:00.000Z`)
+    ),
+  ];
+  const keywordExclusionCtx = buildBroadRecallContext(keywordExclusionFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(keywordExclusionCtx);
+  assert.ok(!keywordExclusionCtx!.topics.some((t) => t.keyword === "車"), `除外キーワードが非除外人物を押し出さない: ${keywordExclusionCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(keywordExclusionCtx!.topics.length, 10, "非除外人物10件で索引が埋まる");
+  assert.ok(keywordExclusionCtx!.topics.every((t) => t.kind === "person"), "索引は人物話題のみ");
   // 文脈なしの「以外」は発火しない
   assert.equal(detectBroadRecallRequest("車以外なんか無い？", []), false);
   // 明示外部検索・現在情報は創作要求でも発火しない

@@ -283,22 +283,26 @@ export function buildBroadRecallContext(
   // 非除外のキーワード話題を押し出してしまう（「咲さん以外なんか無い？」）。
   // 除外人物は、枠が埋まらないときの埋め合わせ（fillers）でのみ使う。
   const reservablePersons = personPoolRanked.filter((t) => !demoted(t));
+  // 除外キーワードも先に選ばない。非除外の人物が予約枠を超える場合に、
+  // 除外キーワードが残りの非除外人物を押し出してしまう（「車以外なんか無い？」）。
+  // 除外キーワードは、枠が埋まらないときの埋め合わせ（fillers）でのみ使う。
+  const selectableKeywords = keywordPool.filter((t) => !demoted(t));
   const personSlots = Math.min(
     reservablePersons.length,
-    keywordPool.length >= 8 ? PERSON_SLOTS_MAX - 1 : PERSON_SLOTS_MAX,
+    selectableKeywords.length >= 8 ? PERSON_SLOTS_MAX - 1 : PERSON_SLOTS_MAX,
     Math.max(0, limit - 1)
   );
   const persons = reservablePersons.slice(0, personSlots);
   const keywordSlots = Math.max(0, limit - persons.length);
   let keywords: BroadRecallTopic[];
-  if (keywordPool.length <= keywordSlots) {
-    keywords = keywordPool;
+  if (selectableKeywords.length <= keywordSlots) {
+    keywords = selectableKeywords;
   } else if (keywordSlots === 0) {
     keywords = [];
   } else {
     // 件数順で上位（枠-1）件を確保し、最後の1枠は残りから期間の古い話題を混ぜる。
-    const head = keywordPool.slice(0, keywordSlots - 1);
-    const rest = keywordPool
+    const head = selectableKeywords.slice(0, keywordSlots - 1);
+    const rest = selectableKeywords
       .slice(keywordSlots - 1)
       // 多様性枠でも除外対象を優先しない（古い除外話題が代替話題を押し出さない）。
       .sort((a, b) => Number(demoted(a)) - Number(demoted(b)) || String(a.lastDate ?? "9999").localeCompare(String(b.lastDate ?? "9999")) || byRank(a, b));
