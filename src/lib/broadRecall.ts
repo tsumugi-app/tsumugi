@@ -7,27 +7,39 @@
  * ここでは既存の集計（computeKeywordRanking）を土台に、話題名・会話数・期間・代表Memoryの要約1件を
  * 最大10話題、発火ターンだけ渡す。保存形式の変更・新規AI呼び出しは無い（純粋関数のみ）。
  *
+ * 第2弾（2026-12-20、オーナー指示）：索引がキーワード頻度だけだと人物・関係の話題（人物軸に
+ * 蓄積されている）が系統的に漏れるため、computePersonViews から人物話題を下限枠で混ぜる。
+ * 「なんかアイデア出して」型の創作要求単独でも発火する（クリエイトが核）。ただし創作要求では
+ * Web検索を抑止しない（外部情報が要る創作相談を邪魔しない）。検索抑止は、明示的に記憶内探索を
+ * 求めた場面（kind="memory"）だけ。
+ *
  * 意思制御：呼び出し側が意思適用済みプール（memoryPoolDeliveryView）から組み立て、最終検査
- * （willDelivery.finalCheckBroadRecall）で遮断話題を落とす。集計・代表選定の前に遮断対象が
+ * （willDelivery.finalCheckBroadRecall）で遮断話題・遮断人物を落とす。集計・代表選定の前に遮断対象が
  * 外れているため、件数・期間からの漏れも作らない。
  */
 import { computeKeywordRanking, normalizeAnalyticsKeyword } from "./memoryAnalytics";
 import { correctionIndexOf } from "./correction";
 import { jstDateOf } from "./dateModel";
+import { computePersonViews } from "./person";
 import type { MemoryObject } from "./types";
 
 export const BROAD_RECALL_INTENT = "broad-recall";
 export const BROAD_RECALL_MAX_TOPICS = 10;
-/** 集計の候補プール（一般語除外と期間分散の選定前）。 */
+/** 集計の候補プール（一般語除外は切り捨て前に行うため、実質の候補が痩せない）。 */
 const CANDIDATE_LIMIT = 20;
 const SUMMARY_MAX = 80;
 const KEYWORD_MAX = 60;
+/** 人物話題の下限枠（最大）。キーワード候補が多いときは2枠に抑え、継続話題を落とさない。 */
+const PERSON_SLOTS_MAX = 3;
 
 /** WHEN/HOWを表す語（memorySynthesis.ts の GENERIC_THEMES と同じ集合）。話題の索引には載せない。 */
 const GENERIC_TOPICS = new Set(["週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り"]);
 
 export interface BroadRecallTopic {
+  /** キーワード話題はキーワード、人物話題は表示名（displayName）。概念ラベル（恋愛等）は付けない。 */
   keyword: string;
+  /** "person" のとき人物話題。relationは表示しない（断定・contested時の表示を避ける）。 */
+  kind?: "keyword" | "person";
   conversationCount: number;
   memoryCount: number;
   firstDate: string | null;
@@ -41,6 +53,12 @@ export interface BroadRecallContext {
   intent: typeof BROAD_RECALL_INTENT;
   topics: BroadRecallTopic[];
   scope: { memoryCount: number; conversationCount: number };
+  /**
+   * Web検索を抑止するか。明示的な記憶内探索（kind="memory"）だけtrue。
+   * 創作要求単独（kind="creative"）はfalseで、外部情報が要る相談を邪魔しない。
+   * 旧payload（フィールド無し）は従来どおり抑止する。
+   */
+  suppressWebSearch?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -53,43 +71,92 @@ const PAST_SCOPE = /今まで|これまで|過去|以前|昔|蓄積|これまで
 const PAST_MATERIAL = /話してきた|話した|会話|内容|記録|記憶|日記|メモ/;
 /** 探して・考えて・アウトプットしてほしいという依頼 */
 const SEARCH_OR_CREATE = /探し|探して|振り返|思い出|見て|考え|選ん|選んで|教え|出して|作って|書いて|ネタ|テーマ|話題|アイデア/;
-/** ネタ・テーマ等の創作入口（過去全体の言及と組み合わさったときだけ広域想起） */
+/** ネタ・テーマ等の創作入口 */
 const CREATIVE_ENTRY = /ネタ|テーマ|話題|アイデア|題材/;
+/**
+ * 創作要求の形（「なんかアイデア出して」「noteのネタになりそうなテーマありそう？」）。
+ * オーナー判断（2026-12-20）で単独でも発火する。単なる言及（「アイデアが浮かんだ」）は拾わない。
+ */
+const CREATIVE_REQUEST = /(?:アイデア|ネタ|テーマ|話題|題材)[^。！!]*(?:出して|ください|ほしい|欲しい|ちょうだい|考えて|提案|ありそう|ある[？?かな]|ない[？?かな]|無かった|なかった|なりそう|探して|選んで)/;
+/** 「X以外／他には」型の広げ要求（直近に創作・想起の文脈があるときだけ再発火） */
+const EXPAND_REQUEST = /(?:以外|他に|ほか|別の|もっと)[^。！!]*(?:ない|無|ある|ほしい|欲しい|出して|考えて|？|\?|かな|っけ)/;
 /** 否定・中止（「過去の話はやめて」等は広域想起にしない） */
 const NEGATED = /やめて|しないで|探さない|思い出したくない|振り返らない|見ないで/;
 /**
  * 現在情報を求める語（needsWebSearch.ts の STRONG_TRIGGERS と同じ方向）。
  * 「以前話した車の最新価格を教えて」のような対象限定の現在情報要求は、過去全体の俯瞰ではなく
- * Web検索で答えるべき場面。広域想起にすると索引が付き、/api/chat が検索を抑止してしまうため除外する。
+ * Web検索で答えるべき場面。広域想起にすると索引が付き、検索を抑止してしまうため除外する。
  * ただし「記憶の中から最新のネタを探して」のように全体探索が明示されていれば広域想起のまま。
  */
 const CURRENT_INFO = /最新|価格|値段|在庫|営業|天気|発売|予約|いくら|相場|新型|新作|新製品|新モデル|リニューアル|発表され|公開され|リリースされ|開催され|もう出た|現行|販売中|開催日時|調べて|検索して|ぐぐって|ググって|確認してみて|見てみて/;
-const WHOLE_EXPLORATION = /(?:全体|の中から|の中を|ネタ|テーマ|アイデア|題材)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/;
 /**
  * 明示的な外部検索要求（「Webで調べて」等）。全体探索の言い回しが混ざっていても、
  * 外部で確認してほしいという明示要求を優先し、広域想起で検索を抑止しない。
  */
 const EXPLICIT_EXTERNAL_LOOKUP = /(?:web|ウェブ|ネット|インターネット|オンライン)で[^。？?！!]*(?:調べ|検索|確認|見て)/i;
 
+export type BroadRecallKind = "memory" | "creative";
+
+const normalizeText = (s: string) => (s ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
+
 /**
- * 発言が「蓄積した記憶全体から探して考えてほしい」場面らしいかを判定する。
- * - 現在発言に「過去全体への言及＋話してきた内容・記録＋探す/考える依頼」が揃う、または
- * - 現在発言が創作入口（ネタ・テーマ等）で、直近2発言（本人）に過去全体への言及がある、または
- * - 「記憶／記録の中から探して・考えて」型。
- * 単なる「noteのネタになりそうなテーマありそう？」（過去全体への言及なし）は発火しない。
+ * 明示的な記憶内探索の強い形か（検索抑止の対象）。
+ * 「今までの会話から」「記憶から」「過去に話した内容から」のように、蓄積全体を材料に
+ * することが明示されている形だけ。対象限定（「以前話した車の最新価格」）は含めない。
  */
-export function detectBroadRecallRequest(text: string, recentUserTexts: readonly string[] = []): boolean {
-  const t = (text ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
-  if (!t || NEGATED.test(t)) return false;
-  if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return false;
-  if (CURRENT_INFO.test(t) && !WHOLE_EXPLORATION.test(t)) return false;
-  if (/(?:記憶|記録|蓄積)(?:の中|から|を)[^。？?！!]*(?:探|考え|選|出|振り返|思い出)/.test(t)) return true;
-  if (PAST_SCOPE.test(t) && PAST_MATERIAL.test(t) && SEARCH_OR_CREATE.test(t)) return true;
-  if (CREATIVE_ENTRY.test(t) && SEARCH_OR_CREATE.test(t)) {
-    const recent = recentUserTexts.slice(-2).map((s) => (s ?? "").normalize("NFKC")).join(" ");
-    if (PAST_SCOPE.test(recent) && PAST_MATERIAL.test(recent)) return true;
-  }
+function isExplicitMemoryExploration(t: string): boolean {
+  // 全体を材料にすることが明示された形だけ（「〜から」）。「過去に話した車の最新価格を探して」の
+  // ような対象限定の現在情報要求を、過去言及＋探す動詞だけで記憶内探索にしない。
+  if (/(?:記憶|記録|蓄積)(?:の中から|から)[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
+  if (/(?:記憶|蓄積)を[^。？?！!]*(?:探|振り返|思い出)/.test(t)) return true;
+  if (/(?:今まで|これまで|過去|蓄積)[^。？?！!]*(?:内容|会話|こと|記録|記憶)から[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
   return false;
+}
+
+/**
+ * 発言が広域想起の場面らしいかを判定し、種別を返す。
+ * - "memory"：明示的な記憶内探索（過去全体＋記録＋探す/考える依頼、「記憶の中から探して」型）。
+ *   Web検索は抑止する。
+ * - "creative"：創作要求単独（「なんかアイデア出して」等）、または直近の創作・想起文脈での
+ *   「X以外／他には」型の広げ要求。索引は渡すがWeb検索は抑止しない。
+ * 明示外部検索要求・対象限定の現在情報要求・否定では発火しない。
+ */
+export function detectBroadRecallKind(text: string, recentUserTexts: readonly string[] = []): BroadRecallKind | null {
+  const t = normalizeText(text);
+  if (!t || NEGATED.test(t)) return null;
+  if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
+  if (isExplicitMemoryExploration(t)) return "memory";
+  if (CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) {
+    // 「流行りのネタ出して」等は索引を渡しつつWeb検索も併用する（抑止しない）。
+    // 創作要求の形でない現在情報要求（対象限定）は広域想起にしない。
+    return CREATIVE_REQUEST.test(t) ? "creative" : null;
+  }
+  if (PAST_SCOPE.test(t) && PAST_MATERIAL.test(t) && SEARCH_OR_CREATE.test(t)) return "memory";
+  const recent = recentUserTexts.slice(-2).map(normalizeText).join(" ");
+  // 創作入口＋直近の過去全体言及は記憶内探索として扱う（従来の発火形）。
+  if (CREATIVE_ENTRY.test(t) && SEARCH_OR_CREATE.test(t) && PAST_SCOPE.test(recent) && PAST_MATERIAL.test(recent)) return "memory";
+  if (CREATIVE_REQUEST.test(t)) return "creative";
+  if (EXPAND_REQUEST.test(t) && recent) {
+    if (isExplicitMemoryExploration(recent)) return "memory";
+    if (CREATIVE_ENTRY.test(recent) || CREATIVE_REQUEST.test(recent)) return "creative";
+  }
+  return null;
+}
+
+export function detectBroadRecallRequest(text: string, recentUserTexts: readonly string[] = []): boolean {
+  return detectBroadRecallKind(text, recentUserTexts) !== null;
+}
+
+/**
+ * 「車とガンダム以外」のように、発言中で除外対象として名指しされた語の集合。
+ * 索引側では該当話題を下位に回す（枠が余れば入る）。対象は索引候補との照合で決まるため、
+ * ここでは「以外」の前部分の文字列だけを返す。
+ */
+function exclusionSegment(text: string): string {
+  const t = normalizeText(text);
+  const idx = t.indexOf("以外");
+  return idx > 0 ? t.slice(0, idx) : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -105,11 +172,18 @@ const clip = (s: string, max: number) => {
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
 };
 
+/** 人物名とキーワードの重複照合用キー（敬称を除いた正規化。推測統合はしない）。 */
+function personNameKey(name: string): string {
+  return normalizeAnalyticsKeyword(name).replace(/(さん|くん|ちゃん|様|氏)$/, "");
+}
+
 /**
  * 広域想起の場面なら、話題の索引（最大10話題）を組み立てる。そうでなければnull
  * （通常ターンは材料が無く、プロンプトは従来とバイト同一）。
- * 並びは会話数の多い順を基本に、直近話題だけに寄らないよう期間の古い話題も混ぜる
- * （上位7件＋残り候補から lastDate の古い順に最大3件）。
+ *
+ * 枠配分：人物話題に下限枠（最大3、キーワード候補が多いときは2）を保証し、残りを
+ * キーワード話題で埋める。キーワード側は件数順を基本に、最後の1枠だけ期間の古い話題を
+ * 混ぜる（件数順の継続話題を落とさず、直近話題だけにも寄らない）。
  */
 export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
@@ -117,23 +191,28 @@ export function buildBroadRecallContext(
   recentUserTexts: readonly string[] = [],
   options: { excludeConversationId?: string; limit?: number; excludeRepresentative?: (memory: MemoryObject) => boolean } = {}
 ): BroadRecallContext | null {
-  if (!detectBroadRecallRequest(text, recentUserTexts)) return null;
+  const kind = detectBroadRecallKind(text, recentUserTexts);
+  if (kind === null) return null;
   const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? BROAD_RECALL_MAX_TOPICS)));
   const { results, scope } = computeKeywordRanking(memories, {
     limit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
+    // 一般語除外は切り捨て前に行う（候補枠を一般語に消費させない）
+    excludeKeywords: GENERIC_TOPICS,
   });
   // 代表Memory：その話題で最新の通常Memory（Reflection・現在の会話を除く。集計と同じ母集団）。
   // 訂正で打ち消された記録は代表にしない（訂正前の理由を根拠として渡さない）。
   // 遮断判定（excludeRepresentative）は要約を80字に切る**前**の全文で行う：
   // 切った後では、80字を超える遮断言明が最終検査の完全一致をすり抜けるため。
   const supersededIds = new Set(correctionIndexOf(memories).keys());
+  const eligible = (memory: MemoryObject) =>
+    !isReflection(memory) &&
+    !supersededIds.has(memory.id) &&
+    !(options.excludeRepresentative?.(memory) ?? false) &&
+    !(options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId);
   const representative = new Map<string, MemoryObject>();
   for (const memory of memories) {
-    if (isReflection(memory)) continue;
-    if (supersededIds.has(memory.id)) continue;
-    if (options.excludeRepresentative?.(memory)) continue;
-    if (options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId) continue;
+    if (!eligible(memory)) continue;
     for (const raw of memory.keywords ?? []) {
       if (typeof raw !== "string") continue;
       const key = normalizeAnalyticsKeyword(raw);
@@ -142,12 +221,12 @@ export function buildBroadRecallContext(
       if (!prev || String(memory.date ?? "") > String(prev.date ?? "")) representative.set(key, memory);
     }
   }
-  const candidates = results
-    .filter((row) => !GENERIC_TOPICS.has(normalizeAnalyticsKeyword(row.keyword)))
+  const keywordCandidates = results
     .map((row): BroadRecallTopic => {
       const rep = representative.get(normalizeAnalyticsKeyword(row.keyword));
       return {
         keyword: clip(row.keyword, KEYWORD_MAX),
+        kind: "keyword",
         conversationCount: row.conversationCount,
         memoryCount: row.memoryCount,
         firstDate: row.firstDate,
@@ -157,19 +236,92 @@ export function buildBroadRecallContext(
       };
     })
     .filter((topic) => topic.keyword.length > 0);
-  if (candidates.length === 0) {
-    return { intent: BROAD_RECALL_INTENT, topics: [], scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount } };
-  }
-  const headCount = Math.min(candidates.length, Math.max(1, limit - 3));
-  const head = candidates.slice(0, headCount);
-  const rest = candidates
-    .slice(headCount)
-    .sort((a, b) => String(a.lastDate ?? "9999") < String(b.lastDate ?? "9999") ? -1 : String(a.lastDate ?? "9999") > String(b.lastDate ?? "9999") ? 1 : b.conversationCount - a.conversationCount)
-    .slice(0, limit - head.length);
-  const topics = [...head, ...rest].sort(
-    (a, b) => b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "") .localeCompare(String(a.lastDate ?? ""))
+
+  // 人物話題：人物軸（personMentions）から。表示名・会話数・期間・代表要約だけを渡し、
+  // relationや概念ラベル（恋愛等）は付けない。表記ゆれ（咲さん／さきさん）は統合しない。
+  const personPool = memories.filter(
+    (memory) => !isReflection(memory) && !(options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId)
   );
-  return { intent: BROAD_RECALL_INTENT, topics, scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount } };
+  const byId = new Map(personPool.map((memory) => [memory.id, memory]));
+  const personCandidates: BroadRecallTopic[] = computePersonViews([...personPool])
+    .map((view): BroadRecallTopic | null => {
+      const own = view.memoryIds.map((id) => byId.get(id)).filter((m): m is MemoryObject => m !== undefined);
+      if (own.length === 0) return null;
+      const conversations = new Set(own.map((m) => (m.conversationId ? `c:${m.conversationId}` : `m:${m.id}`)));
+      const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
+      const rep = own.filter(eligible).sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
+      return {
+        keyword: clip(view.displayName, KEYWORD_MAX),
+        kind: "person",
+        conversationCount: conversations.size,
+        memoryCount: own.length,
+        firstDate: days[0] ?? null,
+        lastDate: days[days.length - 1] ?? null,
+        representativeSummary: rep ? clip(rep.summary ?? "", SUMMARY_MAX) : "",
+        representativeDate: rep && typeof rep.date === "string" ? jstDateOf(rep.date) : null,
+      };
+    })
+    .filter((topic): topic is BroadRecallTopic => topic !== null && topic.keyword.length > 0)
+    .sort((a, b) => b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? "")));
+
+  // キーワード側に人物と同名（敬称を除いて一致）がある場合は人物側に寄せて重複を消す。
+  const personKeys = new Set(personCandidates.map((t) => personNameKey(t.keyword)));
+  const dedupedKeywords = keywordCandidates.filter((t) => !personKeys.has(personNameKey(t.keyword)));
+
+  // 「X以外」で名指しされた話題は下位に回す（除外対象を索引の上位に出さない）。
+  const segment = exclusionSegment(text);
+  const demoted = (t: BroadRecallTopic) => segment.length > 0 && segment.includes(t.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
+  const byRank = (a: BroadRecallTopic, b: BroadRecallTopic) =>
+    b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? ""));
+  // 最終並びでも除外対象の下位化を保つ（件数順の再ソートで「X以外」が上位に戻らない）。
+  const byRankDemoted = (a: BroadRecallTopic, b: BroadRecallTopic) =>
+    Number(demoted(a)) - Number(demoted(b)) || byRank(a, b);
+  const keywordPool = [...dedupedKeywords.filter((t) => !demoted(t)), ...dedupedKeywords.filter(demoted)];
+  const personPoolRanked = [...personCandidates.filter((t) => !demoted(t)), ...personCandidates.filter(demoted)];
+
+  // 人物枠の予約は非除外の人物だけに行う。除外対象の人物を予約すると、
+  // 非除外のキーワード話題を押し出してしまう（「咲さん以外なんか無い？」）。
+  // 除外人物は、枠が埋まらないときの埋め合わせ（fillers）でのみ使う。
+  const reservablePersons = personPoolRanked.filter((t) => !demoted(t));
+  // 除外キーワードも先に選ばない。非除外の人物が予約枠を超える場合に、
+  // 除外キーワードが残りの非除外人物を押し出してしまう（「車以外なんか無い？」）。
+  // 除外キーワードは、枠が埋まらないときの埋め合わせ（fillers）でのみ使う。
+  const selectableKeywords = keywordPool.filter((t) => !demoted(t));
+  const personSlots = Math.min(
+    reservablePersons.length,
+    selectableKeywords.length >= 8 ? PERSON_SLOTS_MAX - 1 : PERSON_SLOTS_MAX,
+    Math.max(0, limit - 1)
+  );
+  const persons = reservablePersons.slice(0, personSlots);
+  const keywordSlots = Math.max(0, limit - persons.length);
+  let keywords: BroadRecallTopic[];
+  if (selectableKeywords.length <= keywordSlots) {
+    keywords = selectableKeywords;
+  } else if (keywordSlots === 0) {
+    keywords = [];
+  } else {
+    // 件数順で上位（枠-1）件を確保し、最後の1枠は残りから期間の古い話題を混ぜる。
+    const head = selectableKeywords.slice(0, keywordSlots - 1);
+    const rest = selectableKeywords
+      .slice(keywordSlots - 1)
+      // 多様性枠でも除外対象を優先しない（古い除外話題が代替話題を押し出さない）。
+      .sort((a, b) => Number(demoted(a)) - Number(demoted(b)) || String(a.lastDate ?? "9999").localeCompare(String(b.lastDate ?? "9999")) || byRank(a, b));
+    keywords = [...head, rest[0]];
+  }
+  // 人物・キーワードのどちらかが枠に満たない場合は、もう一方の残りで埋める。
+  let topics = [...keywords, ...persons];
+  if (topics.length < limit) {
+    const chosen = new Set(topics);
+    const fillers = [...keywordPool, ...personPoolRanked].filter((t) => !chosen.has(t)).sort(byRankDemoted);
+    topics = [...topics, ...fillers.slice(0, limit - topics.length)];
+  }
+  topics = topics.sort(byRankDemoted).slice(0, limit);
+  return {
+    intent: BROAD_RECALL_INTENT,
+    topics,
+    scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount },
+    suppressWebSearch: kind === "memory",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +359,7 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     if (rowConversations === null || rowMemories === null || rowConversations > rowMemories) continue;
     topics.push({
       keyword,
+      kind: row.kind === "person" ? "person" : "keyword",
       conversationCount: rowConversations,
       memoryCount: rowMemories,
       firstDate: asDate(row.firstDate),
@@ -216,5 +369,11 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     });
     if (topics.length >= BROAD_RECALL_MAX_TOPICS) break;
   }
-  return { intent: BROAD_RECALL_INTENT, topics, scope: { memoryCount, conversationCount } };
+  return {
+    intent: BROAD_RECALL_INTENT,
+    topics,
+    scope: { memoryCount, conversationCount },
+    // 明示的にfalseのときだけ検索を許可する（旧payload・不正値は従来どおり抑止側）。
+    suppressWebSearch: r.suppressWebSearch !== false,
+  };
 }
