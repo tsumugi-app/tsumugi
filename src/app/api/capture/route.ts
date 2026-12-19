@@ -3,7 +3,7 @@ import { computeEvidenceExcerpts } from "@/lib/evidenceExcerpt";
 import type { CaptureDebugAttempt } from "@/lib/captureDebug";
 import { PERSON_RELATIONS, type ConversationTurn, type MemoryType, type Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
 import type { AIProviderName } from "@/lib/ai/types";
 import { stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { captureContextLineForAiTurn } from "@/lib/recordAltProtection";
@@ -954,7 +954,7 @@ export async function POST(request: Request) {
     let response: { text: string };
     try {
       response = await provider.generateStructured({
-        model: resolveModel(providerName, resolveUserModel(request, providerName)),
+        model: resolveModel(providerName, resolveBackgroundModelOverride(request, providerName)),
         apiKey,
         systemInstruction,
         userContent: transcript + repairContext,
