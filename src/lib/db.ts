@@ -2576,6 +2576,51 @@ export async function readBackupDeviceSnapshot(): Promise<BackupDeviceSnapshot> 
 }
 
 /**
+ * 「控えから戻す」（空の状態への取り込み）専用：バックアップの端末データを、対象store全体を
+ * 1つのreadwrite transactionで置き換える。呼び出し側（vaultRestoreIntoEmpty.ts）が「この端末に
+ * 記録が無いこと」とZIPの中身の検証を済ませていることが前提で、ここでは併合・照合はしない
+ * （記録そのものは控えの時点のまま書き戻すだけ。Outbox・意思記録・削除記録・設定も同じ
+ * transactionで揃って戻るため、途中状態は残らない）。
+ * - 認証情報（APIキー等）と `preserveSettingKeys`（epoch等の端末固有の調整用キー）は、今の端末の
+ *   値を残す。控え側に同名キーがあっても使わない（認証情報は控えに含まれないのが正常）。
+ * - `dropSettingKeys` は控え側からも今の端末からも持ち込まない（旧端末の処理途中状態など）。
+ * - `handles`（保存先フォルダのhandle）には触れない。
+ */
+export async function replaceBackupDeviceStores(
+  stores: Record<BackupDeviceStore, { key: IDBValidKey; value: unknown }[]>,
+  options: { preserveSettingKeys: readonly string[]; dropSettingKeys: readonly string[] }
+): Promise<{ preservedCredentialKeys: number }> {
+  const db = await getDB();
+  const tx = db.transaction([...BACKUP_DEVICE_STORES], "readwrite");
+  let preservedCredentialKeys = 0;
+  try {
+    const settings = tx.objectStore("settings");
+    const [currentKeys, currentValues] = await Promise.all([settings.getAllKeys(), settings.getAll()]);
+    const preserve = new Set(options.preserveSettingKeys);
+    const drop = new Set(options.dropSettingKeys);
+    const kept = currentKeys
+      .map((key, i) => ({ key, value: currentValues[i] as unknown }))
+      .filter((row) => isCredentialSettingKey(row.key) || preserve.has(String(row.key)));
+    preservedCredentialKeys = kept.filter((row) => isCredentialSettingKey(row.key)).length;
+    const keptKeys = new Set(kept.map((row) => String(row.key)));
+    // keyPathを持つstoreは値の中のidがキーになる（明示キーを渡すと実ブラウザで例外になる）
+    const keyPathStores = new Set<BackupDeviceStore>(["conversations", "memoryObjects", "sources", "vaultOutbox", "vaultIdentity", "migrationJournal"]);
+    for (const name of BACKUP_DEVICE_STORES) {
+      const store = tx.objectStore(name);
+      for (const key of await store.getAllKeys()) await store.delete(key);
+      for (const row of stores[name]) {
+        if (name === "settings" && (isCredentialSettingKey(row.key) || drop.has(String(row.key)) || keptKeys.has(String(row.key)))) continue;
+        if (keyPathStores.has(name)) await store.put(row.value as never);
+        else await store.put(row.value as never, row.key as never);
+      }
+    }
+    for (const row of kept) await settings.put(row.value as never, row.key as never);
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return { preservedCredentialKeys };
+}
+
+/**
  * Projectionの比較ルールのversionごとに「held outboxを再評価済みか」を記録する（settingsの1キー。DB schema変更なし）。
  * ルールが変わらない限り、heldは毎起動では再試行されない。
  */
