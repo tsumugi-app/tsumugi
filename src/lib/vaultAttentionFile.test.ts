@@ -152,3 +152,40 @@ test("対象以外の記録・ファイルには触れない。vault-identity �
   const withIdentity = new Map(files); withIdentity.set(".tsumugi/vault-identity.json", "{}");
   assert.throws(() => buildAttentionFileDeletionPlan(withIdentity, ".tsumugi/vault-identity.json"), /protected-file/);
 });
+
+test("frontmatterが読めないファイルでも、id行と管理情報から後始末の対象を回収する（Codex P2）", async () => {
+  const day = "2026-09-24";
+  const path = `Memories/${day}.md`;
+  // frontmatterが閉じておらず parseFrontmatter が失敗する形。id行だけは残っている
+  const broken = "---\nid: m-broken\ntsumugi: true\ndate: 2026-09-24\nsummary: 架空\n本文が壊れている";
+  assert.deepEqual(ownedRecordIds(broken), []);
+  const key = dayFileRegistryKey(day);
+  const bucket = vaultRegistryBucketOf(key).toString(16).padStart(2, "0");
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/index.json": JSON.stringify({ "m-broken": path }),
+    [`.tsumugi/registry/${bucket}.json`]: JSON.stringify({
+      schemaVersion: 1, bucket: vaultRegistryBucketOf(key), records: { [key]: path },
+      files: { [path]: { recordType: "memory-day", memberIds: ["m-broken"], status: "ok", contentHash: hashVaultText(broken), size: broken.length, mtime: 0 } },
+    }),
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 2, month: "2026-09",
+      days: { [day]: { conversations: [], normalMemories: [{ id: "m-broken", types: ["event"], preview: "架空", createdAt: T }], reflections: [] } },
+    }),
+    ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 1, conversations: 0 } }, totalMemories: 1, totalConversations: 0 }),
+    [path]: broken,
+  };
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), path);
+  assert.deepEqual(plan.exclusiveIds, ["m-broken"]);
+  const after = await report(applyEdits(files, plan.edits), local([memory("m-broken")]));
+  assert.equal(after.report.counts.unknown, 0, JSON.stringify(after.report.groups));
+  assert.equal(after.plan.records.find((r) => r.recordId === "m-broken")?.classification, "local-only-safe");
+});
+
+test("他の記録の参照は書き換えない（端末側と食い違って競合に化けない。Codex P2）", () => {
+  const broken = memoryObjectToMarkdown(memory("gone-1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const conversation = "---\nid: c1\ntsumugi: true\nmemoryObjectIds: [gone-1]\n---\n\n# Conversation\n\n## Transcript\n\n**User:** 架空\n";
+  const files = new Map(Object.entries({ ...baseMeta, "Memories/2026-09-24.md": broken, "Conversations/c1.md": conversation }));
+  const plan = buildAttentionFileDeletionPlan(files, "Memories/2026-09-24.md");
+  assert.ok(!plan.edits.some((e) => e.path === "Conversations/c1.md"), "会話ファイルは編集しない");
+});

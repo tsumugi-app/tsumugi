@@ -4,7 +4,7 @@
  * 1件を削除して表示を消す。自動では絶対に削除しない。退避（脇へ移す）はしない。
  *
  * 削除で別の要確認に化けないための後始末を同じ操作に含める：
- * - そのファイルにだけあった記録への参照（index / registry / history / 他の記録の参照）を消す。
+ * - そのファイルにだけあった記録への管理情報の参照（index / registry / history）を消す。他の記録の本文・参照は触らない（端末側と食い違って競合に化けるため）。
  *   消さないと、端末に記録が残っている場合に trace-without-file（unknown）に化ける。
  * - registry の世代を無効化してから編集する（vaultDeletion と同じ作法）。
  * - 対象ファイル自体は最後に消す。途中で止まっても、対象が残っていれば同じ操作をやり直せる。
@@ -113,9 +113,6 @@ export interface AttentionFileDeletionPlan {
 export function buildAttentionFileDeletionPlan(
   files: ReadonlyMap<string, string>,
   targetPath: string,
-  /** この端末に残っている記録の id。残っている記録への参照は外さない（削除後に書き戻すため。
-   *  外すと、端末側の記録と保存先の記録で内容が違う「どちらを残すか」の確認に化ける） */
-  localIds: ReadonlySet<string> = new Set(),
 ): AttentionFileDeletionPlan {
   if (!safePath(targetPath)) fail("unsafe-path");
   const target = files.get(targetPath);
@@ -123,13 +120,31 @@ export function buildAttentionFileDeletionPlan(
   if (targetPath === ".tsumugi/vault-identity.json") fail("protected-file");
 
   const targetIds = new Set(targetPath.endsWith(".md") ? ownedRecordIds(target) : []);
+  // frontmatter 自体が壊れて読めない場合でも、id の行と管理情報の参照から記録の id を回収する。
+  // 回収できないと history 等の後始末が漏れ、痕跡だけが残って別の要確認に化ける。
+  if (targetPath.endsWith(".md")) {
+    for (const entry of target.split(MEMORY_ENTRY_SEPARATOR)) {
+      if (!/^tsumugi:\s*true\s*$/m.test(entry.slice(0, 1024))) continue;
+      const idLine = /^id:\s*"?([A-Za-z0-9][A-Za-z0-9._-]*)"?\s*$/m.exec(entry.slice(0, 1024));
+      if (idLine) targetIds.add(idLine[1]);
+    }
+    const legacyIndex = parseJsonObject(files.get(".tsumugi/index.json"));
+    if (legacyIndex) for (const [id, path] of Object.entries(legacyIndex)) if (path === targetPath) targetIds.add(id);
+    for (const [path, text] of files) {
+      if (!/^\.tsumugi\/registry\/[0-9a-f]{2}\.json$/.test(path)) continue;
+      const shard = parseJsonObject(text);
+      const row = shard && object(shard.files) ? shard.files[targetPath] : undefined;
+      if (object(row) && Array.isArray(row.memberIds)) {
+        for (const id of row.memberIds) if (typeof id === "string" && id) targetIds.add(id);
+      }
+    }
+  }
   const elsewhere = new Set<string>();
   for (const [path, text] of files) {
     if (path === targetPath || !path.endsWith(".md") || path.startsWith(".tsumugi/")) continue;
     for (const id of ownedRecordIds(text)) elsewhere.add(id);
   }
   const exclusiveIds = new Set([...targetIds].filter((id) => !elsewhere.has(id)));
-  const referenceIds = new Set([...exclusiveIds].filter((id) => !localIds.has(id)));
 
   const edits: AttentionFileEdit[] = [];
   const updateJson = (path: string, transform: (v: Record<string, unknown>) => void) => {
@@ -177,27 +192,6 @@ export function buildAttentionFileDeletionPlan(
         }
       });
     }
-    // 他の記録から、そのファイルにだけあった記録への参照を外す（frontmatter の該当行だけ書き換える）
-    if (referenceIds.size) {
-      for (const [path, text] of files) {
-        if (path === targetPath || !path.endsWith(".md") || path.startsWith(".tsumugi/")) continue;
-        const after = text.split(MEMORY_ENTRY_SEPARATOR).map((entry) => {
-          const fm = parseFrontmatter(entry)?.frontmatter;
-          if (fm?.tsumugi !== true) return entry;
-          let next = entry;
-          if (Array.isArray(fm.memoryObjectIds)) {
-            const kept = fm.memoryObjectIds.filter((id) => typeof id !== "string" || !referenceIds.has(id));
-            if (kept.length !== fm.memoryObjectIds.length) next = replaceFrontmatterLine(next, "memoryObjectIds", kept);
-          }
-          if (Array.isArray(fm.links)) {
-            const kept = fm.links.filter((l) => !(object(l) && typeof l.targetId === "string" && referenceIds.has(l.targetId)));
-            if (kept.length !== fm.links.length) next = replaceFrontmatterLine(next, "links", kept);
-          }
-          return next;
-        }).join(MEMORY_ENTRY_SEPARATOR);
-        if (after !== text) edits.push({ path, before: text, after });
-      }
-    }
   }
 
   // history：そのファイルにだけあった記録の行を消し、月の集計を作り直す。
@@ -236,16 +230,6 @@ export function buildAttentionFileDeletionPlan(
   // 対象ファイル自体は最後に消す
   edits.push({ path: targetPath, before: target, after: null });
   return { targetPath, exclusiveIds: [...exclusiveIds].sort(), targetIds: [...targetIds].sort(), edits };
-}
-
-function replaceFrontmatterLine(entry: string, key: string, value: unknown): string {
-  const lines = entry.split("\n");
-  const start = lines.findIndex((l) => l === "---");
-  if (start === -1) return entry;
-  for (let i = start + 1; i < lines.length && lines[i] !== "---"; i++) {
-    if (lines[i].startsWith(`${key}: `)) { lines[i] = `${key}: ${JSON.stringify(value)}`; return lines.join("\n"); }
-  }
-  return entry;
 }
 
 /** 関連ファイル一式を読む（Markdown と管理ファイル。修復用バックアップ等の保管物は対象外）。 */
@@ -367,8 +351,7 @@ export async function deleteAttentionFile(
       files.set(candidate.path, file.text);
     }
     if (hashVaultText(files.get(candidate.path)!) !== candidate.contentHash) fail("content-changed:" + candidate.path);
-    const localIds = new Set([...snapshot.conversations, ...snapshot.memories, ...snapshot.sources].map((r) => r.id));
-    const deletion = buildAttentionFileDeletionPlan(files, candidate.path, localIds);
+    const deletion = buildAttentionFileDeletionPlan(files, candidate.path);
     await applyEdits(root, deletion.edits);
     return { exclusiveIds: deletion.exclusiveIds, targetIds: deletion.targetIds };
   });
