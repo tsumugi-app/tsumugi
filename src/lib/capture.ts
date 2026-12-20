@@ -426,7 +426,10 @@ async function extractMemories(
   ai?: AiRequestOptions,
   // 由来の明示（入り口再編・単位3）。"note" のときサーバはメモ本文として扱い、
   // 前提・人物・話題イベントの形成指示を付けない（v1はMemory形成のみ）。
-  origin?: "note"
+  origin?: "note",
+  // ホーム前提質問への回答として始まった会話だけ：質問ID。サーバは前提候補を
+  // 積極検討する指示を添える（検証は従来どおり）。
+  homeQuestionId?: string
 ): Promise<ExtractionResult> {
   // an automatic run: no usable key at this moment, no request. The mark makes the server refuse too, so its own key is never used.
   // the AI the user chose, with its own key only; nothing is sent if the choice changed since the run began (`ai.provider`)
@@ -451,6 +454,7 @@ async function extractMemories(
     body: JSON.stringify({
       persona,
       ...(origin ? { origin } : {}),
+      ...(homeQuestionId ? { homeQuestion: homeQuestionId } : {}),
       turns,
       ...(debugId ? { captureDebug: true } : {}),
       existingMemories: existingMemoryObjects.map(toRef),
@@ -626,7 +630,7 @@ export async function captureConversation(
       const willPlan = prepareDeliveryWillPlan(options?.profileWill ?? [], [...ownMemoryObjects, ...relatedMemoryObjects]);
       relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
     }
-    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
+    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey }, undefined, conversation.homeQuestion?.id);
     // 保存時の拒否チェック（グループ単位）は未濾過の claim 文脈で行う。AI へ渡す関連情報は
     // 上の濾過ビューだが、濾過で claim が消えると、共有グループ経由で届くはずの拒否が
     // 保存時に届かず、拒否された前提が再保存される（再形成経路）。この文脈はローカルの

@@ -42,6 +42,7 @@ import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memory
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
 import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
 import { buildRecentNotesContext, detectExplicitNoteMention, type RecentNotesContext } from "./recentNotes";
+import { resolveHomePersonalQuestion } from "./homePersonalQuestion";
 import type { NoteOverlayState } from "./noteInvalidation";
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
 import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonContext } from "./personContext";
@@ -119,6 +120,8 @@ export interface ChatContextInput {
   onProfileSelectionExplanation?: (explanation: ProfileFactExplanation[]) => void;
   /** ホームのルールボタンで開始したターンだけ：発動する希望ルールの id */
   activatedPreferenceRuleId?: string;
+  /** ホームの前提質問への回答の初回ターンだけ：質問ID（場面行の配信用。2ターン目以降は渡さない） */
+  homeQuestionId?: string;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -166,6 +169,8 @@ export interface AssembledChatContext {
   preferenceRuleCandidate?: PreferenceRuleCandidate;
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
+  /** 前提質問への回答の初回ターンだけ：/api/chat へ渡す質問ID（無ければキー自体が無い） */
+  homeQuestionId?: string;
 }
 
 /**
@@ -241,17 +246,25 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
           state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
         )
       : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  // ホーム前提質問：回答の初回ターンだけ質問IDを載せる（場面行は /api/chat が
+  // カタログから組み立てる）。意思が読めない間・カテゴリが意思で遮断されている場合は
+  // 載せない（fail-closed。通常ターンはキー自体が無く従来とバイト同一）。
+  const homeQuestion = !failClosed && input.homeQuestionId ? resolveHomePersonalQuestion(input.homeQuestionId) : null;
+  const homeQuestionBlocked =
+    homeQuestion !== null && records.some((r) => r.status === "active" && r.category === homeQuestion.category);
+  const withHomeQuestion = (ctx: AssembledChatContext): AssembledChatContext =>
+    homeQuestion && !homeQuestionBlocked ? { ...ctx, homeQuestionId: homeQuestion.id } : ctx;
   // 希望ルール：意思が読めない間は発火・形成しない（fail-closed）。読み込み手段が無い
   // 場合（評価フィクスチャ）は従来どおり何も足さない。通常ターンはキー自体が無く、
   // /api/chat へのペイロードもプロンプトも従来とバイト同一になる。
-  if (failClosed || !sources.loadPreferenceRules) return assembled;
+  if (failClosed || !sources.loadPreferenceRules) return withHomeQuestion(assembled);
   let rulesState: PreferenceRulesState | null = null;
   try {
     rulesState = await sources.loadPreferenceRules();
   } catch {
     rulesState = null;
   }
-  if (!rulesState) return assembled;
+  if (!rulesState) return withHomeQuestion(assembled);
   const lines: string[] = [];
   let candidate: PreferenceRuleCandidate | undefined;
   let activatedDailyId: string | undefined;
@@ -292,13 +305,13 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       if (scene) lines.push(preferenceRuleDeliveryLine(scene, "scene"));
     }
   }
-  if (lines.length === 0 && !candidate && !activatedDailyId) return assembled;
-  return {
+  if (lines.length === 0 && !candidate && !activatedDailyId) return withHomeQuestion(assembled);
+  return withHomeQuestion({
     ...assembled,
     ...(lines.length > 0 ? { preferenceRuleLines: lines } : {}),
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
     ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
-  };
+  });
 }
 
 
@@ -827,6 +840,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),
+    ...(ctx.homeQuestionId ? { homeQuestion: ctx.homeQuestionId } : {}),
     ...(opts.generationId ? { debugGenerationId: opts.generationId } : {}),
     ...(opts.contextDedupe ? { contextDedupe: true } : {}),
   };

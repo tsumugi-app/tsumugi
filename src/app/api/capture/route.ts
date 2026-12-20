@@ -9,6 +9,7 @@ import { stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { captureContextLineForAiTurn } from "@/lib/recordAltProtection";
 import { finalizeEventTimeForMemory } from "@/lib/captureEventTime";
 import { PROFILE_LIMITS, draftsToCandidates, validateProfileCandidates, type ProfileDropReason } from "@/lib/profile";
+import { homeQuestionCaptureNote, resolveHomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentionCandidates,
@@ -887,7 +888,7 @@ export async function POST(request: Request) {
   // attemptExtraction()（下のクロージャ）で使うため、undefinedを含まない型として確定させる。
   const apiKey: string = resolvedApiKey;
 
-  const { persona, turns, existingMemories, relatedMemories, captureDebug, origin } = (await request.json()) as {
+  const { persona, turns, existingMemories, relatedMemories, captureDebug, origin, homeQuestion } = (await request.json()) as {
     captureDebug?: boolean;
     persona: Persona;
     turns: ConversationTurn[];
@@ -896,6 +897,8 @@ export async function POST(request: Request) {
     // 由来の明示（入り口再編・単位3）。"note" は「書き留める」メモ本文のCaptureで、
     // 会話ではない。前提・人物・話題イベントの形成指示は付けない（v1はMemory形成のみ）。
     origin?: string;
+    // ホーム前提質問への回答として始まった会話だけ：質問ID。前提候補の積極検討を指示する。
+    homeQuestion?: unknown;
   };
   const isNoteOrigin = origin === "note";
 
@@ -922,9 +925,10 @@ export async function POST(request: Request) {
   const topicEnabled = !isNoteOrigin && topicStateEnabled();
   const personFactsOn = !isNoteOrigin && personFactsEnabled();
 
+  const homeQuestionItem = profileEnabled ? resolveHomePersonalQuestion(homeQuestion) : null;
   const systemInstruction =
     SYSTEM_PROMPT +
-    (profileEnabled ? PROFILE_PROMPT_SECTION : "") +
+    (profileEnabled ? PROFILE_PROMPT_SECTION + (homeQuestionItem ? homeQuestionCaptureNote(homeQuestionItem) : "") : "") +
     (personEnabled ? PERSON_MENTIONS_PROMPT_SECTION : "") +
     (topicEnabled ? TOPIC_EVENTS_PROMPT_SECTION : "") +
     (personFactsOn ? PERSON_FACTS_PROMPT_SECTION : "");

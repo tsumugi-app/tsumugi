@@ -5,6 +5,8 @@
  * - 時々だけ出す：最後に表示した日から2日以上空け、日付で決まる間引きで毎回にはしない。
  *   無視して入口ボタンへ進める（回答は任意）。
  * - 回答は「話す」会話として送り、前提形成は既存CaptureのProfile抽出に乗せる。
+ *   回答であることは会話側（初回ターンの場面行）とCapture側（前提候補の積極検討）の
+ *   両方へ伝え、質問を重ねて長引かせない・雑談として形成0件に倒れないようにする。
  * - 現在の前提に同カテゴリ・同キーワードの事実がある項目、回答済み、意思で遮断された
  *   カテゴリの項目は出さない。
  * このモジュールは純粋関数だけを持つ（表示状態の保存は端末側）。
@@ -31,7 +33,7 @@ export const HOME_PERSONAL_QUESTIONS: readonly HomePersonalQuestion[] = [
   { id: "goal", question: "今、目指していることや、できるようになりたいことはある？", category: "goal", keywords: ["目標", "目指", "なりたい"] },
   { id: "project", question: "今、取り組んでいることや作っているものはある？", category: "project", keywords: ["取り組", "作って", "プロジェクト", "開発"] },
   { id: "drink", question: "よく飲むものは？コーヒー派、お茶派、それとも？", category: "preference", keywords: ["飲み物", "コーヒー", "お茶", "酒"] },
-  { id: "place", question: "落ち着く場所や、好きな場所はある？", category: "preference", keywords: ["場所", "落ち着く"] },
+  { id: "place", question: "好きな場所や、落ち着く場所はある？", category: "preference", keywords: ["場所", "落ち着く"] },
 ];
 
 /** 端末だけに持つ表示状態（ユーザーデータではない。lastPromptedMemoryIds と同じ扱い）。 */
@@ -110,4 +112,28 @@ export function selectHomePersonalQuestion(input: {
   );
   if (candidates.length === 0) return null;
   return candidates[ordinal % candidates.length];
+}
+
+/** 質問IDからカタログ項目を引く（会話・Capture・chat routeの共通解決）。未知IDはnull。 */
+export function resolveHomePersonalQuestion(id: unknown): HomePersonalQuestion | null {
+  if (typeof id !== "string") return null;
+  return HOME_PERSONAL_QUESTIONS.find((q) => q.id === id) ?? null;
+}
+
+/**
+ * 回答初回ターンだけに配信する場面行（/api/chat）。
+ * 前提を1つ知るための一問一答であり、短く受けて締める。本人が話を広げたら通常会話に戻る
+ * （2ターン目以降はこの行自体を配信しない）。
+ */
+export function buildHomeQuestionSection(question: HomePersonalQuestion | null): string {
+  if (!question) return "";
+  return `\n\n## ホームの前提質問への回答\n\n- これはホームで聞いた前提質問「${question.question}」への回答。短く受け取り、内容を言い直して確認したら締める。深掘りの質問は重ねない。本人が話を広げたら通常の会話に戻る。`;
+}
+
+/**
+ * Capture指示への追加（前提質問への回答であることの明示）。
+ * 根拠quote・逐語・意思遮断の既存検証はそのまま。推測形成はしない。
+ */
+export function homeQuestionCaptureNote(question: HomePersonalQuestion): string {
+  return `\n- この会話は、ホームの前提質問「${question.question}」への回答から始まっている。回答内容は前提（category=${question.category}）の候補として積極的に検討すること。短い回答でも、本人が明示した安定した前提であれば候補に入れる。ただし根拠は本人の発言だけであり、推測・言い換えによる事実の追加はしない。`;
 }

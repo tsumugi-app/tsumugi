@@ -182,6 +182,13 @@ export interface Conversation extends Identifiable, Timestamped {
    */
   promptedMemoryId?: ID;
   /**
+   * ホームの前提質問への回答として始まった会話の印（質問ID＋前提カテゴリ）。
+   * Captureで「前提質問への回答」として前提候補を積極検討させるために持つ。
+   * additiveな補助情報で、Vault Markdownへは書き出さない（promptedMemoryIdと同じ扱い）。
+   * 通常のConversationでは常にundefined。
+   */
+  homeQuestion?: { id: string; category: string };
+  /**
    * リアルタイム日記（一日につき一つの会話を、一時保存・再開しながら続ける）。未設定＝通常の日記・会話。
    * 終了日時（endedAt）が無い間は「書きかけ」で、会話の区切り・起動時の自動処理でMemoryを作らない（realtimeDiary.ts）。
    */
