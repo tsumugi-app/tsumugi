@@ -2,7 +2,10 @@
  * 自動評価基盤 E1：会話の画面が assembleChatContext（chatContextAssembly.ts）へ渡す、実際の読み込み先と試験設定の判定。
  * 切り出す前の ChatScreen が直接呼んでいた関数を、そのまま並べただけ（処理は変えていない）。
  */
-import { getAllConversations } from "./db";
+import { getAllConversations, getAllSources, readNoteInvalidationSnapshot } from "./db";
+import { isNoteSource } from "./noteSource";
+import { RECENT_NOTE_EXPLICIT_WINDOW_MS } from "./recentNotes";
+import { waitForPendingNoteCaptures } from "./noteCapture";
 import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadProfileWillState } from "./profileWillDevice";
 import { loadPreferenceRulesState } from "./preferenceRulesDevice";
@@ -26,6 +29,20 @@ export const deviceChatContextSources: ChatContextSources = {
   loadPreferenceRules: () => withVaultWorldRead(() => loadPreferenceRulesState()),
   synthesisContextForTurn: (memories, turn) => synthesisContextForTurn(memories, turn),
   recordSynthesisShown: (ids, conversationId) => recordSynthesisShown(ids, conversationId),
+  // 直近ノート配信：明示言及の窓（24時間）内のメモだけを材料にする（本文の全件読みを避ける）。
+  // 判定の本体（記憶するオフ・削除・話題一致・意思遮断）は recentNotes.ts / 組み立て側。
+  loadRecentNotes: () =>
+    withVaultWorldRead(async () => {
+      const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
+      const cutoff = Date.now() - RECENT_NOTE_EXPLICIT_WINDOW_MS;
+      return {
+        sources: (sources ?? []).filter(
+          (source) => isNoteSource(source) && Date.parse(source.updatedAt) >= cutoff
+        ),
+        overlay: gate.overlay,
+      };
+    }),
+  waitForPendingNoteCapture: (timeoutMs) => waitForPendingNoteCaptures(timeoutMs),
 };
 
 export const deviceChatContextFlags: ChatContextFlags = {

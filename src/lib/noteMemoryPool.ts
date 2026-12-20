@@ -10,6 +10,7 @@
 import { getAllMemoryObjects, getAllSources, readNoteInvalidationSnapshot } from "./db";
 import { filterUsableMemories, invalidatedNoteMaterialIds, isNoteDerivedMemory, isUsableMemory, suspendedNoteMemoryIds, usableNoteMemoryIds } from "./noteMemory";
 import { isNoteSourceConfirmed, noteMemoryWriteBackBlock, type NoteWriteBackBlockReason } from "./noteInvalidation";
+import { recentNoteProvenanceStillValid } from "./recentNotes";
 import type { MemoryObject } from "./types";
 
 export async function loadUsableMemoryPool(): Promise<MemoryObject[]> {
@@ -39,6 +40,18 @@ export async function invalidatedNoteMaterialNow(materialIds: Iterable<string>):
   if (ids.length === 0) return [];
   const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
   return invalidatedNoteMaterialIds(ids, usableNoteMemoryIds(sources ?? [], gate.overlay));
+}
+
+/**
+ * 直近ノート抜粋の由来が今も有効か（着地前確認）。組み立て後に編集・削除・
+ * 記憶するオフ・世代交代へ変わっていたら false（応答を保存しない）。
+ */
+export async function recentNoteProvenanceValidNow(
+  provenance: readonly { sourceId: string; contentHash: string }[] | undefined
+): Promise<boolean> {
+  if (!provenance || provenance.length === 0) return true;
+  const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
+  return recentNoteProvenanceStillValid(provenance, sources ?? [], gate.overlay);
 }
 
 /** 表示漏れ最終確認（単位4-5）：履歴等の既存表示から除外すべき利用停止 ID 集合。 */
