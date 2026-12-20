@@ -548,7 +548,10 @@ test("Memory write surface: only the reviewed production files write Memory reco
     "lib/vaultProductionMigration.ts": ["putMemoryObjectWithOutbox"],
   }, "a Memory write path was added or changed: review it (see the comment above this test) and update the list");
   // Reviewed (Memory Graph P0, owner request 2026-11-10): lib/personSheetRead.ts reads the store READ ONLY for the person sheet debug page (no version, readonly, getAll)
-  assert.deepEqual(storeUsers.sort(), ["components/ChatScreen.tsx", "lib/androidDiagnostics.ts", "lib/personSheetRead.ts", "lib/vaultRecovery.ts"],
+  // Reviewed (owner decision 2026-12-20, plan A): lib/vaultRestoreIntoEmpty.ts names the store only as a backup-store key
+  // (record-shape validation and the empty-device check over a snapshot); the write itself is db.replaceBackupDeviceStores,
+  // one transaction into a device verified empty inside the world-exclusive section, records exactly as backed up.
+  assert.deepEqual(storeUsers.sort(), ["components/ChatScreen.tsx", "lib/androidDiagnostics.ts", "lib/personSheetRead.ts", "lib/vaultRecovery.ts", "lib/vaultRestoreIntoEmpty.ts"],
     "a new file names the raw memoryObjects store: review it and update the list");
 });
 
@@ -589,6 +592,11 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   residual-risk-3 fix, their execution entries pass the same common gate — executeRestore refuses before
  *   planning, and the sync body shared by executeSync / executeSyncLocked refuses at its top, while any
  *   detached tail is in flight (never waits).
+ *   vaultRestoreIntoEmpty (owner decision 2026-12-20, plan A): restore a backup ZIP only into a device
+ *   and Vault with no records. Runs inside the world-exclusive + save-lock section and passes the
+ *   detached-write gate at entry (refuses while any tail is in flight); it writes only the backup's own
+ *   files (or removes provably-initial skeleton files the backup does not have), so no landing tail can
+ *   roll back an existing record — there are none, by the empty check inside the same section.
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */
@@ -627,6 +635,7 @@ test("Vault file write surface: every production file that writes Vault files di
     "lib/vaultProjection.ts": ["writeFileInDir"],
     "lib/vaultRecoveryApply.ts": ["removeEntry", "writeFileInDir"],
     "lib/vaultRecoveryArchive.ts": ["writeFileHandleContent"],
+    "lib/vaultRestoreIntoEmpty.ts": ["removeEntry", "writeFileHandleContent"],
     "lib/vaultWriter.ts": ["createWritable", "removeEntry", "writeFileHandleContent", "writeNewFileIndependently"],
   }, "a direct Vault writer was added or changed: it must pass the detached-write gate (vault.ts) inside its lock section, or be reviewed into this registry with its reason (see the comment above this test)");
 });
@@ -664,7 +673,7 @@ test("every db.ts function that writes the Memory store applies the lineage inva
   const reviewed = new Set(["updateMemoryRevisitPrompt", "addMemoryLinkDurably", "commitMemoryLinkRestoration", "commitMaintenanceRestore", "putMemoryProjectionOutcome", "markMemoryProjectionSynced",
     "writeProductionMigrationStateRaw", "deleteSource", "addMemoryObjectIfAbsentAndMarkSynced", "importMissingRecordsIfAbsent", "restoreIfNotNewer",
     "deleteMemoryByUser", "deleteConversationByUser", "deleteConversationWithMemoriesByUser", "listOutboxNeedingAttention", "acceptOutboxDivergence", "removeOrphanOutboxEntry", "removeMemoryInTx", "sanitizeTombstonedLinksInTx", "cleanReferencesToMissingMemoryInTx", "withoutDeletedLinksInTx", "sanitizeTombstonedMemoryRefsInTx", "sanitizeIncoming", "removeConversationInTx", "deleteAcceptedDivergenceInTx", "putConversation",
-    "requeueRecordForVault"]);   // restoreIfNotNewer is generic: its Memory wrapper is asserted below. requeueRecordForVault (auto repair) only reads the record and writes its Outbox entry
+    "requeueRecordForVault", "replaceBackupDeviceStores"]);   // restoreIfNotNewer is generic: its Memory wrapper is asserted below. requeueRecordForVault (auto repair) only reads the record and writes its Outbox entry. replaceBackupDeviceStores (owner decision 2026-12-20, plan A) replaces every backup store in ONE transaction with the verified backup snapshot, only into a device checked empty inside the world-exclusive section; records are written back exactly as backed up (never modified, never merged), with their Outbox/settings in the same transaction
   const missing: string[] = [];
   // New deletion wrapper only removes records and cleans stored references. It must never
   // become a replacement writer or accept a child owned by a different conversation.
