@@ -899,6 +899,27 @@ test("history: returning from a detail restores the list scroll position (day li
   await expect.poll(() => searchScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   const searchBoxFinal = await searchTarget.boundingBox();
   expect(Math.abs(searchBoxFinal!.y - searchBoxBefore!.y)).toBeLessThan(6);
+
+  // updating the same detail (記憶する toggle) must not jump back to the top
+  // (PR #146 Codex P2)
+  await searchTarget.click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("編集後の本文");
+  await dayScroll.evaluate((element) => { element.scrollTop = 120; });
+  await page.getByTestId("history-note-memorize-switch").click();
+  await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
+  await page.waitForTimeout(300);
+  expect(await dayScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+
+  // deleting a note opened from a scrolled list returns to the top, because
+  // the item is gone (PR #146 Codex P2)
+  await page.getByTestId("history-note-delete").click();
+  const dialog = page.getByTestId("note-delete-dialog");
+  await expect(dialog).toBeVisible();
+  await confirmNoteDelete(page);
+  await expect(dialog).toContainText("削除しました");
+  await page.getByTestId("note-delete-close").click();
+  await expect(results).toHaveCount(23);
+  await expect.poll(() => searchScroll.evaluate((element) => element.scrollTop)).toBe(0);
 });
 
 test("note panel: toggling 記憶する off during the first autosave persists to the Source (PR #128 P2)", async ({ page }) => {

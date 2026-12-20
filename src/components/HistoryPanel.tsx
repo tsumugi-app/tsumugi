@@ -1383,9 +1383,15 @@ export default function HistoryPanel({
   // 詳細を開いたら詳細の先頭から見せる（日付一覧と詳細は同じ容器のため、
   // 一覧をスクロールした位置のまま詳細の中ほどが表示されるのを防ぐ）。
   // 全文→詳細の戻りでも先頭へ。復元用の記録はここでは消さない。
+  // 依存は選択の同一性（id）だけにする。本文更新（記憶する切替・編集からの
+  // 戻り・Capture活動の読み直し）で同じ詳細を見ている間は位置を保つ
+  // （PR #146 Codex P2）。
+  const selectedConversationId = selectedConversation?.id;
+  const selectedMemoryId = selectedMemory?.id;
+  const selectedNoteId = selectedNote?.id;
   useLayoutEffect(() => {
     if (detailOpen || rawConversationView) dayScrollRef.current?.scrollTo({ top: 0 });
-  }, [detailOpen, rawConversationView, selectedConversation, selectedMemory, selectedNote]);
+  }, [detailOpen, rawConversationView, selectedConversationId, selectedMemoryId, selectedNoteId]);
   // 一覧へ戻った時点で、開いた項目が同じ画面内位置に来るよう復元する。
   // 読み込み中は一覧が確定していないため待つ。項目が無ければ一番上へ。
   useLayoutEffect(() => {
@@ -2120,6 +2126,11 @@ export default function HistoryPanel({
           onClose={(result) => {
             setNoteDeleteOpen(false);
             if (result.changed) {
+              // 削除した行を同期的に外してから詳細を閉じる。非同期の読み直しを
+              // 待つと、復元effectが古い行を見つけて位置を復元し、項目が消えた
+              // 場合の「一番上へ」が効かなくなる（PR #146 Codex P2）。
+              const deletedId = selectedNote.id;
+              setNoteRows((prev) => prev.filter((row) => row.source.id !== deletedId));
               setSelectedNote(null);
               onRequestVaultFlush?.();
               void reloadNoteRows();
