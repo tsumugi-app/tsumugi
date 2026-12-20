@@ -1189,7 +1189,17 @@ async function decideAndProjectSingleFileRegistry<T extends { id: string; create
   const files = read.state === "ok" && isObj(read.value.files) ? (read.value.files as Record<string, unknown>) : {};
   const currentPath = records[registryKey];
   const content = config.toMarkdown(canonical);
-  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: hashVaultText(content), memberIds: [registryKey], status: "ok" as const };
+  // 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合、Registryには
+  // 新形式直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違う
+  // hashを記録すると、最終検証が一致せず保留が解けなくなるため。
+  let expectedHash = hashVaultText(content);
+  if (!fileWritten) {
+    const physical = await readTextAt(env, path);
+    if (physical.state === "ok" && physical.text !== content && memoryRelatedLinksUpgradeForm(physical.text) === content) {
+      expectedHash = hashVaultText(physical.text.replace(/\r\n/g, "\n"));
+    }
+  }
+  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: expectedHash, memberIds: [registryKey], status: "ok" as const };
   const currentEntry = typeof currentPath === "string" ? files[currentPath] : undefined;
   const alreadyCorrect =
     currentPath === path &&
@@ -1258,7 +1268,11 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const expectedContent = config.toMarkdown(canonical);
   const markdownRead = await readTextAt(env, path);
-  if (markdownRead.state !== "ok" || markdownRead.text !== expectedContent) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
+  // 「関連：」表示セクションの無い旧形式ファイルは、セクションだけを付けた形が
+  // 期待内容と一致すれば同じ内容として検証を通す（no-opで残した実体を認める）。
+  const physicalMatches = markdownRead.state === "ok"
+    && (markdownRead.text === expectedContent || memoryRelatedLinksUpgradeForm(markdownRead.text) === expectedContent);
+  if (!physicalMatches) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
 
   const registryKey = config.registryKeyFor(canonical);
   const bucket = vaultRegistryBucketOf(registryKey);
@@ -1267,7 +1281,8 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
   const records = isObj(registryRead.value.records) ? registryRead.value.records : {};
   const files = isObj(registryRead.value.files) ? registryRead.value.files : {};
   const entry = records[registryKey] === path ? files[path] : undefined;
-  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(expectedContent)) return { ok: false, reason: "verify-registry-mismatch" };
+  // RegistryのcontentHashは実ファイル（LF正規化形）のhashであること
+  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(markdownRead.text.replace(/\r\n/g, "\n"))) return { ok: false, reason: "verify-registry-mismatch" };
 
   const indexRead = await readJsonAt(env, INDEX_PATH);
   if (indexRead.state !== "ok" || indexRead.value[canonical.id] !== path) return { ok: false, reason: "verify-index-mismatch" };

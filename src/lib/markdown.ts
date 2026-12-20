@@ -139,15 +139,19 @@ function relatedLinksSectionFor(memoryObject: MemoryObject): string {
  * parse時、本文末尾の「関連：」セクションを取り除く。取り除くのは、その記録自身の
  * frontmatter（キーワード・人物名）から生成されるセクションと**完全一致**する
  * 末尾だけ——似た形でも中身・順序・行が違えば手書きの本文としてそのまま残す。
+ * 比較はtrim前の本文末尾に対して行い、末尾の改行だけを許容する（最終行の末尾
+ * スペースのような手書きの痕跡があるものは、生成物と一致しないため残る）。
  * 限界：利用者が生成結果と寸分違わないセクションを手書きしていた場合、それは
  * 生成物として扱われ本文から外れる（保存し直すと同一セクションが再生成されるため
  * ファイルの見た目は変わらない）。
+ * 入力は`## Summary`以降の未trimテキスト。戻り値は従来どおりtrim済みの本文。
  */
-function stripGeneratedRelatedLinks(content: string, section: string): string {
-  if (!section) return content;
-  if (content === section) return "";
+function stripGeneratedRelatedLinks(summaryTail: string, section: string): string {
+  const core = summaryTail.replace(/\n+$/, "");
+  if (section && core === section) return "";
   const suffix = `\n\n${section}`;
-  return content.endsWith(suffix) ? content.slice(0, -suffix.length).trimEnd() : content;
+  if (section && core.endsWith(suffix)) return core.slice(0, -suffix.length).trim();
+  return summaryTail.trim();
 }
 
 /**
@@ -171,8 +175,8 @@ export function memoryRelatedLinksUpgradeForm(raw: string): string | null {
   // 付いているかは、本文（## Summary以降）の末尾が生成セクションと完全一致するかで見る。
   const summaryAt = normalized.indexOf("## Summary\n");
   if (summaryAt === -1) return null;
-  const bodyTail = normalized.slice(summaryAt + "## Summary\n".length).trim();
-  if (bodyTail === section || bodyTail.endsWith(`\n\n${section}`)) return null;
+  const bodyCore = normalized.slice(summaryAt + "## Summary\n".length).replace(/\n+$/, "");
+  if (bodyCore === section || bodyCore.endsWith(`\n\n${section}`)) return null;
   // serializerの形（本文＋"\n\n"＋セクション＋"\n"）に合わせる。旧形式は本文の後に
   // フレーミング改行1つで終わるため、末尾へ"\n"＋セクション＋"\n"を足すと一致する。
   return normalized.endsWith("\n") ? `${normalized}\n${section}\n` : `${normalized}\n\n${section}\n`;
@@ -430,13 +434,6 @@ function readDiarySection(body: string): string | undefined {
   if (start === -1 || end === -1 || end < start) return undefined;
   const text = unescapeDiaryText(body.slice(start + "## Diary\n\n".length, end)).trim();
   return text || undefined;
-}
-
-function extractAfterHeading(body: string, heading: string): string {
-  const marker = `## ${heading}\n`;
-  const index = body.indexOf(marker);
-  if (index === -1) return "";
-  return body.slice(index + marker.length).trim();
 }
 
 /**
@@ -700,7 +697,9 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const createdAt = asString(frontmatter.createdAt) ?? date;
   const updatedAt = asString(frontmatter.updatedAt) ?? createdAt;
 
-  const rawContent = extractAfterHeading(body, "Summary");
+  // `## Summary`以降の未trimテキスト（「関連：」生成セクションの完全一致判定に使う）
+  const summaryAt = body.indexOf("## Summary\n");
+  const rawContent = summaryAt === -1 ? "" : body.slice(summaryAt + "## Summary\n".length);
 
   const types = asStringArray(frontmatter.types) as MemoryType[];
   const source = (asString(frontmatter.source) ?? "import") as MemorySource;

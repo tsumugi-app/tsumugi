@@ -74,6 +74,10 @@ test("手書きの類似テキストは食べない：中身・順序・行が�
     `${base}\n${SECTION}\n次は水風呂も試す。\n`,
     // 見出しの形が違う
     `${base}\n関連\n- [[リュウ]]\n`,
+    // 最終行に末尾スペース（trimで消える差でも手書きとして残る）
+    `${base}\n${SECTION}  \n`,
+    // リンク行に末尾スペース
+    `${base}\n関連：\n- [[リュウ]] \n- [[銭湯]]\n- [[青じそイベント]]\n- [[サウナ]]\n`,
   ];
   for (const text of variants) {
     const parsed = md.parseMemoryObjectMarkdown(text)!;

@@ -34,6 +34,27 @@
   "+|| stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member));",
   "+// 「関連：」表示セクションの無い旧形式Memory（振り返り）は、セクションだけを",
   "+// 付けた形が期待内容と一致すれば同じ内容（形式の版の違いだけでconflictにしない）。",
-  "+if (memoryRelatedLinksUpgradeForm(read.text) === expectedContent) return { kind: \"no-op\", path, onDisk: parsed ?? canonical };"
+  "+if (memoryRelatedLinksUpgradeForm(read.text) === expectedContent) return { kind: \"no-op\", path, onDisk: parsed ?? canonical };",
+  "-const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: hashVaultText(content), memberIds: [registryKey], status: \"ok\" as const };",
+  "+// 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合、Registryには",
+  "+// 新形式直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違う",
+  "+// hashを記録すると、最終検証が一致せず保留が解けなくなるため。",
+  "+let expectedHash = hashVaultText(content);",
+  "+if (!fileWritten) {",
+  "+const physical = await readTextAt(env, path);",
+  "+if (physical.state === \"ok\" && physical.text !== content && memoryRelatedLinksUpgradeForm(physical.text) === content) {",
+  "+expectedHash = hashVaultText(physical.text.replace(/\\r\\n/g, \"\\n\"));",
+  "+}",
+  "+}",
+  "+const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: expectedHash, memberIds: [registryKey], status: \"ok\" as const };",
+  "-if (markdownRead.state !== \"ok\" || markdownRead.text !== expectedContent) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };",
+  "+// 「関連：」表示セクションの無い旧形式ファイルは、セクションだけを付けた形が",
+  "+// 期待内容と一致すれば同じ内容として検証を通す（no-opで残した実体を認める）。",
+  "+const physicalMatches = markdownRead.state === \"ok\"",
+  "+&& (markdownRead.text === expectedContent || memoryRelatedLinksUpgradeForm(markdownRead.text) === expectedContent);",
+  "+if (!physicalMatches) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };",
+  "-if (!isObj(entry) || entry.status !== \"ok\" || entry.contentHash !== hashVaultText(expectedContent)) return { ok: false, reason: \"verify-registry-mismatch\" };",
+  "+// RegistryのcontentHashは実ファイル（LF正規化形）のhashであること",
+  "+if (!isObj(entry) || entry.status !== \"ok\" || entry.contentHash !== hashVaultText(markdownRead.text.replace(/\\r\\n/g, \"\\n\"))) return { ok: false, reason: \"verify-registry-mismatch\" };"
  ]
 }

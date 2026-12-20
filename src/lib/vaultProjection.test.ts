@@ -1289,6 +1289,26 @@ test("Projection Reflection B: 既に同一内容が書かれている場合はn
   assert.equal(vault.writeCount, writesBefore, "既に正しいため何も書き込まれない");
 });
 
+test("Projection Reflection B2: 「関連：」セクションの無い旧形式ファイルはno-opのままdoneになり、Registry hashは実ファイルを指す", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-05-02";
+  const r = reflection("refl-b2-1", day, { keywords: ["銭湯"] });
+  const path = reflectionPath(r);
+  const legacy = markdownMod.memoryObjectToMarkdownWithoutRelatedLinks(r);
+  vault.put(path, legacy);
+  const entry = await seedReflectionCanonical(r);
+  const result = await projectionMod.reconcileReflectionOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "done", "形式の版の違いだけでpending/heldにならない");
+  assert.equal(vault.get(path), legacy, "旧形式ファイルは書き換えない");
+  const shard = JSON.parse(vault.get(shardPath(r.id))!);
+  assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(legacy), "Registry hashは実ファイルのhash");
+  // 再実行してもdoneのまま（保留が解けない状態にならない）
+  const second = await projectionMod.reconcileReflectionOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry.id))!);
+  assert.equal(second.status, "done");
+  assert.equal(vault.get(path), legacy);
+});
+
 test("Projection Reflection C: 正当な後継（summaryのみ変化、MemoryObjectとしてのlegitimate successor判定を再利用）はMarkdownが更新されてdoneになる", async () => {
   const vault = new FakeVault();
   seedVaultIdentityFile(vault);
