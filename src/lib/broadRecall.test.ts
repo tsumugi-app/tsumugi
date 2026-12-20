@@ -93,6 +93,53 @@ test("誤発火なし：通常相談・日常会話・否定では材料が付�
   assert.equal(detectBroadRecallRequest("これまで話したことからテーマを選んで"), true);
 });
 
+test("明示的な記憶探索の形：「記録の中を」「記録を振り返って」等もmemoryで発火する", () => {
+  // Codex再レビュー指摘（PR #141、対象は#140の検出器）の3例
+  for (const text of ["記録の中を探して", "記憶の中を探して考えてほしい", "記録を振り返って"]) {
+    assert.equal(detectBroadRecallKind(text), "memory", text);
+    assert.equal(buildBroadRecallContext(fixture(), text, [])?.suppressWebSearch, true, text);
+  }
+  // 自然な変形（の中を／の中から／を × 探す・振り返る・思い出す・考える・選ぶ・調べる）
+  for (const text of [
+    "記録の中から探して",
+    "記憶を振り返って",
+    "蓄積の中を探して",
+    "記録の中を探して考えて",
+    "蓄積の中を振り返って",
+    "記録の中を思い出して",
+    "記憶の中を選んで考えて",
+    "記録の中を調べて考えてほしい",
+    "記録を探して",
+    "記録を思い出して",
+    "蓄積を振り返って",
+  ]) {
+    assert.equal(detectBroadRecallKind(text), "memory", text);
+  }
+  // 誤発火なし：対象限定の現在情報要求・明示外部検索・否定・単なる言及
+  for (const text of [
+    "以前話した車の最新価格を探して",
+    "Webで調べて",
+    "記録は振り返らないで",
+    "探さないで",
+    "記録の中を探さないで",
+    "記録の中を探してほしくない",
+    "記録を振り返らなくていい",
+    "記録を付けた",
+    "記憶が曖昧",
+    "男子100mの最新の世界記録を探して",
+    "世界記録を探して",
+  ]) {
+    assert.equal(detectBroadRecallRequest(text, []), false, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
+  }
+});
+
+test("否定の範囲：検索側の否定では記憶探索を落とさない", () => {
+  assert.equal(detectBroadRecallKind("Web検索は必要ないので、今までの会話からアイデアを出して"), "memory");
+  assert.equal(detectBroadRecallRequest("記録の中を探してほしくない", []), false);
+  assert.equal(detectBroadRecallRequest("記録を振り返る必要はない", []), false);
+});
+
 test("isReflectiveQuery：「今まで」＋依頼形で枠が広がる", () => {
   assert.equal(isReflectiveQuery("今まで話してきた内容から探してみてほしい"), true);
   assert.equal(isReflectiveQuery("今日は疲れた"), false);

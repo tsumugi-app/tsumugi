@@ -83,6 +83,11 @@ const EXPAND_REQUEST = /(?:以外|他に|ほか|別の|もっと)[^。！!]*(?:�
 /** 否定・中止（「過去の話はやめて」等は広域想起にしない） */
 const NEGATED = /やめて|しないで|探さない|思い出したくない|振り返らない|見ないで/;
 /**
+ * 追加の否定は想起行為に付いた形だけに限定する。「Web検索は必要ないので、今までの会話から
+ * アイデアを出して」のように、否定が検索側に付き記憶探索を明示する発言を落とさないため。
+ */
+const NEGATED_SCOPED = /(?:探して|振り返って|思い出して|出して|考えて)(?:ほしくない|欲しくない)|(?:振り返ら|探さ|思い出さ)なくていい|(?:探す|振り返る|思い出す)必要(?:は)?ない/;
+/**
  * 現在情報を求める語（needsWebSearch.ts の STRONG_TRIGGERS と同じ方向）。
  * 「以前話した車の最新価格を教えて」のような対象限定の現在情報要求は、過去全体の俯瞰ではなく
  * Web検索で答えるべき場面。広域想起にすると索引が付き、検索を抑止してしまうため除外する。
@@ -105,10 +110,15 @@ const normalizeText = (s: string) => (s ?? "").normalize("NFKC").replace(/\s+/g,
  * することが明示されている形だけ。対象限定（「以前話した車の最新価格」）は含めない。
  */
 function isExplicitMemoryExploration(t: string): boolean {
-  // 全体を材料にすることが明示された形だけ（「〜から」）。「過去に話した車の最新価格を探して」の
-  // ような対象限定の現在情報要求を、過去言及＋探す動詞だけで記憶内探索にしない。
-  if (/(?:記憶|記録|蓄積)(?:の中から|から)[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
+  // 全体を材料にすることが明示された形だけ（「〜の中を／中から／から」「記録を振り返って」等）。
+  // 「過去に話した車の最新価格を探して」のような対象限定の現在情報要求を、過去言及＋探す動詞
+  // だけで記憶内探索にしない。単なる言及（「記録を付けた」「記憶が曖昧」）も拾わない。
+  if (/(?:記憶|記録|蓄積)(?:の中を|の中から|から)[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
   if (/(?:記憶|蓄積)を[^。？?！!]*(?:探|振り返|思い出)/.test(t)) return true;
+  if (/記録を[^。？?！!]*(?:振り返|思い出)/.test(t)) return true;
+  // 「記録を探して」は外部の記録（世界記録等）と紛れるため、現在情報の語が無い場合だけ。
+  // 世界記録・日本記録等の外部記録の名指しは対象外。
+  if (!CURRENT_INFO.test(t) && !/(?:世界|日本|自己|大会|最高|新)記録を/.test(t) && /記録を[^。？?！!]*探/.test(t)) return true;
   if (/(?:今まで|これまで|過去|蓄積)[^。？?！!]*(?:内容|会話|こと|記録|記憶)から[^。？?！!]*(?:探|考え|選|出|振り返|思い出|調べ)/.test(t)) return true;
   return false;
 }
@@ -123,7 +133,7 @@ function isExplicitMemoryExploration(t: string): boolean {
  */
 export function detectBroadRecallKind(text: string, recentUserTexts: readonly string[] = []): BroadRecallKind | null {
   const t = normalizeText(text);
-  if (!t || NEGATED.test(t)) return null;
+  if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t)) return null;
   if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
   // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
   if (isExplicitMemoryExploration(t)) return "memory";
