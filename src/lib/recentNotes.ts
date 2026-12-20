@@ -5,11 +5,17 @@
  * 書き留めた直後の「0歳児の次男に困っている」「さっき書き留めるで言ったけど」）。
  *
  * ここでは、発火ターンだけ「直近の書き留め」として本文抜粋を渡す：
- * - 明示言及：「さっき書き留め／メモに書いた」型の決定的検出（24時間以内のノート）
+ * - 明示言及：「さっき書き留め／メモに書いた」型の決定的検出（24時間以内のノート）。
+ *   「って書いた／書いたよ」等の弱い言及は、直近2時間以内のノートがある時だけ
+ *   明示扱いにする（手紙等への言及での誤発火を抑える。2026-12-20改善）。
  * - 直近性＋話題一致：更新から2時間以内のノートと、発言・直近ターンの内容語が重なる
  * 条件：「記憶する」オンのノートのみ（オフは明示的意思として絶対に渡さない）、
  * 削除マーカー・削除overlay除外、overlay破損時はfail-closedで渡さない。
  * 形成済みMemoryが既に配送されているノートは重複回避で外す（形成前・未形成中心）。
+ * ただし明示言及ターンでは重複回避を外す：本人が明示参照した場面では、要約が
+ * 一部配送されていても本文抜粋を正とする（実例：「さっき書いたことは？」で
+ * 抜粋が外れて本文が渡らなかった。2026-12-20改善）。明示経路の選定は
+ * 話題一致するノートを優先し、残り枠を新しい順で埋める。
  * 通常ターンはnullで、プロンプトは従来とバイト同一。保存形式変更・新規AI呼び出しは無い。
  *
  * 意思制御：呼び出し側が本文全文での遮断判定（excludeNote）を渡し、最終検査
@@ -58,16 +64,35 @@ export interface RecentNotesContext {
 
 /** 「書き留める／メモに書いた」への明示言及。単なる「メモ」という語の言及は拾わない。 */
 const EXPLICIT_NOTE_MENTION =
-  /書き留め|書き留めた|書きとめ|メモに書|メモで書|メモした|ノートに書|さっき書いた|先ほど書いた|書いたけど|書いたこと|書いておいた/;
+  /書き留め|書き留めた|書きとめ|メモに書|メモで書|メモした|ノートに書|さっき書いた|先ほど書いた|書いたけど|書いたこと|書いておいた|さっきのメモ|先ほどのメモ|メモの内容/;
+/**
+ * 弱い言及：「最近よく思うって書いた」「書いたよ」等。書き留めへの言及とは限らない
+ * （手紙・メール等でも使う）ため、直近ノートが実在する時だけ明示扱いにする。
+ */
+const WEAK_NOTE_MENTION = /って書いた|書いたよ|書いたんだけど|書いたやつ|書いたんだ|書いてたけど/;
 /** 否定・中止（「書き留めたことは見ないで」等は配信しない）。 */
 const NEGATED = /見ないで|読まないで|やめて|触れないで|思い出したくない/;
 
 const normalizeText = (s: string) => (s ?? "").normalize("NFKC").replace(/\s+/g, " ").trim();
 
-export function detectExplicitNoteMention(text: string): boolean {
+/**
+ * 明示言及の判定。弱い言及は options.hasRecentNote（直近2時間以内の配信可能な
+ * ノートがある）が真の時だけ明示扱いにする。呼び出し側がノート実在を確認できない
+ * 場面（形成待ちの判定等）では強い言及だけが真になる。
+ */
+export function detectExplicitNoteMention(
+  text: string,
+  options?: { hasRecentNote?: boolean }
+): boolean {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t)) return false;
-  return EXPLICIT_NOTE_MENTION.test(t);
+  if (EXPLICIT_NOTE_MENTION.test(t)) return true;
+  return options?.hasRecentNote === true && WEAK_NOTE_MENTION.test(t);
+}
+
+/** 強い言及か（24時間窓）。弱い言及だけの場合は直近2時間窓で扱う。 */
+function hasStrongNoteMention(text: string): boolean {
+  return EXPLICIT_NOTE_MENTION.test(normalizeText(text));
 }
 
 // ---------------------------------------------------------------------------
@@ -135,7 +160,7 @@ export interface RecentNotesOptions {
   nowMs: number;
   /** 直近の本人発言（現在の発言を除く）。話題一致の材料。 */
   recentUserTexts?: readonly string[];
-  /** 既に配送されているMemory id集合。形成済みで配送済みのノートは重複回避で外す。 */
+  /** 既に配送されているMemory id集合。形成済みで配送済みのノートは重複回避で外す（明示言及ターンを除く）。 */
   deliveredMemoryIds?: ReadonlySet<string>;
   /** 本文全文での遮断判定（意思制御）。trueのノートは選定前に外す。 */
   excludeNote?: (source: Source) => boolean;
@@ -156,13 +181,16 @@ export function buildRecentNotesContext(
   options: RecentNotesOptions
 ): RecentNotesContext | null {
   if (overlay === null) return null;
+  const normalized = normalizeText(text);
   // 「さっき書き留めた話は読まないで」型の明示拒否は、明示経路だけでなく
   // 話題一致経路でも渡さない（否定で明示判定が落ちて暗黙経路に回る迂回を塞ぐ）。
-  if (EXPLICIT_NOTE_MENTION.test(normalizeText(text)) && NEGATED.test(normalizeText(text))) return null;
-  const explicit = detectExplicitNoteMention(text);
+  // 弱い言及（「書いたやつは読まないで」）も同じ扱い。
+  if ((EXPLICIT_NOTE_MENTION.test(normalized) || WEAK_NOTE_MENTION.test(normalized)) && NEGATED.test(normalized)) return null;
   const limit = Math.min(RECENT_NOTES_MAX, Math.max(1, Math.floor(options.limit ?? RECENT_NOTES_MAX)));
   const userTexts = [text, ...(options.recentUserTexts ?? []).slice(-2)];
-  const candidates: Array<{ source: Source; updatedMs: number; pendingFormation: boolean ;}> = [];
+  // まず配信可能なノート（記憶するオン・削除/世代交代overlay除外・意思遮断除外）を集める。
+  // 弱い言及を明示扱いにするかは、直近ノートの実在で決めるため先に確定させる。
+  const eligible: Array<{ source: Source; updatedMs: number; ageMs: number }> = [];
   for (const source of sources) {
     if (!isNoteSource(source) || isNoteDeletionMarker(source)) continue;
     // 「記憶する」オフは明示的な意思表示。明示言及でも絶対に渡さない。
@@ -178,18 +206,44 @@ export function buildRecentNotesContext(
     if (!Number.isFinite(updatedMs)) continue;
     const ageMs = options.nowMs - updatedMs;
     if (ageMs < 0) continue;
+    if (options.excludeNote?.(source)) continue;
+    eligible.push({ source, updatedMs, ageMs });
+  }
+  const hasRecentNote = eligible.some(({ ageMs }) => ageMs <= RECENT_NOTE_TOPIC_WINDOW_MS);
+  const explicit = detectExplicitNoteMention(text, { hasRecentNote });
+  // 強い言及は24時間窓、弱い言及だけの場合は直近2時間窓（言及の根拠になった
+  // ノートの範囲に限定し、古い無関係ノートまで明示経路で渡さない）。
+  const explicitWindowMs = hasStrongNoteMention(text)
+    ? RECENT_NOTE_EXPLICIT_WINDOW_MS
+    : RECENT_NOTE_TOPIC_WINDOW_MS;
+  const candidates: Array<{
+    source: Source;
+    updatedMs: number;
+    pendingFormation: boolean;
+    topicMatch: boolean;
+    currentTopicMatch: boolean;
+  }> = [];
+  for (const { source, updatedMs, ageMs } of eligible) {
+    const topicMatch = noteTopicMatches(source.content, userTexts);
+    // 現在発言自体との一致は、直近ターンの話題一致と分けて扱う
+    // （話題を変えて新しいノートを書いた直後の明示言及で、古い会話話題に
+    // 一致する旧ノートが最新ノートを押し出さないため）。
+    const currentTopicMatch = noteTopicMatches(source.content, [text]);
     if (explicit) {
-      if (ageMs > RECENT_NOTE_EXPLICIT_WINDOW_MS) continue;
+      if (ageMs > explicitWindowMs) continue;
     } else {
       if (ageMs > RECENT_NOTE_TOPIC_WINDOW_MS) continue;
-      if (!noteTopicMatches(source.content, userTexts)) continue;
+      if (!topicMatch) continue;
     }
-    if (options.excludeNote?.(source)) continue;
     const state = readNoteCaptureState(source);
     const captured = isNoteCaptured(source);
     // 形成済みで、そのMemoryが既に配送されているノートは二重に渡さない。
     // 形成済みでも配送されていない（Retrievalで落ちた）場合は本文抜粋で補う。
+    // ただし明示言及ターンでは重複回避を外す：本人が明示参照した場面では、
+    // 要約の一部が配送されていても本文抜粋を正とする（二重配送の害より、
+    // 「さっき書いたことは？」に本文が渡らない害が大きい）。
     if (
+      !explicit &&
       captured &&
       options.deliveredMemoryIds &&
       state!.currentMemoryIds.length > 0 &&
@@ -197,10 +251,23 @@ export function buildRecentNotesContext(
     ) {
       continue;
     }
-    candidates.push({ source, updatedMs, pendingFormation: !captured });
+    candidates.push({ source, updatedMs, pendingFormation: !captured, topicMatch, currentTopicMatch });
   }
   if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.updatedMs - a.updatedMs);
+  // 明示経路の選定順：現在発言と話題一致するノート → 最新ノート →
+  // 直近ターンと話題一致するノート → 残りを新しい順。
+  // 現在発言に話題が無い明示言及（「さっき書いたことは？」）では、
+  // 古い会話話題に一致する旧ノートが、書いたばかりの最新ノートを
+  // 押し出さないよう最新ノートの枠を保証する。
+  // 話題一致経路は全候補が一致済みなので従来どおり新しい順。
+  if (explicit) {
+    const newestMs = Math.max(...candidates.map((c) => c.updatedMs));
+    const tier = (c: (typeof candidates)[number]) =>
+      c.currentTopicMatch ? 0 : c.updatedMs === newestMs ? 1 : c.topicMatch ? 2 : 3;
+    candidates.sort((a, b) => tier(a) - tier(b) || b.updatedMs - a.updatedMs);
+  } else {
+    candidates.sort((a, b) => b.updatedMs - a.updatedMs);
+  }
   const selected = candidates.slice(0, limit).filter(({ source }) => noteExcerpt(source.content, RECENT_NOTE_EXCERPT_MAX));
   if (selected.length === 0) return null;
   const notes = selected.map(({ source, pendingFormation }) => ({

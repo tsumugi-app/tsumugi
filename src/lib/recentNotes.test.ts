@@ -223,3 +223,117 @@ test("否定言及：読まないでと言われたノートは話題一致経�
     null
   );
 });
+
+test("実例2026-12-20 09:43：明示言及の言い回しで本文抜粋が渡る", () => {
+  const text = "最近よく思うのは、答えを急ぐより、相手がもう話してくれたことを受け取ることだ。";
+  const sources = [note(text, 5)];
+  const turns = [
+    "さっき書いたことは？",
+    "最近よく思う事って言って書いたけど",
+    "最近よく思うって書いた",
+  ];
+  const recent = ["最近よく思う事は？"];
+  for (const turn of turns) {
+    const ctx = buildRecentNotesContext(sources, emptyOverlay, turn, { nowMs: NOW, recentUserTexts: recent });
+    assert.ok(ctx, `「${turn}」で直近ノートが付く`);
+    assert.equal(ctx.explicit, true, `「${turn}」は明示言及として扱う`);
+    assert.ok(ctx.notes[0].excerpt.includes("答えを急ぐより"), "本文抜粋が渡る");
+    recent.push(turn);
+  }
+});
+
+test("明示言及では重複回避を外す：形成済み＋一部配送済みでも本文抜粋が渡る", () => {
+  const captured = withNoteCaptureState(note(NOTE_TEXT, 3), {
+    capturedHash: noteContentHash(NOTE_TEXT),
+    currentMemoryIds: ["M-note-1", "M-note-2"],
+  });
+  for (const delivered of [new Set(["M-note-1"]), new Set(["M-note-1", "M-note-2"])]) {
+    const ctx = buildRecentNotesContext([captured], emptyOverlay, "さっき書いたことは？", {
+      nowMs: NOW,
+      deliveredMemoryIds: delivered,
+    });
+    assert.ok(ctx, "明示言及では配送済みでも本文抜粋を渡す");
+    assert.ok(ctx.notes[0].excerpt.includes("朝4時半"));
+    assert.equal(ctx.notes[0].pendingFormation, false);
+  }
+  // 話題一致経路の重複回避は従来どおり
+  assert.equal(
+    buildRecentNotesContext([captured], emptyOverlay, "次男に困っている", {
+      nowMs: NOW,
+      deliveredMemoryIds: new Set(["M-note-1"]),
+    }),
+    null,
+    "話題一致経路では一部配送済みでも重複回避で外す"
+  );
+});
+
+test("明示言及の語彙拡張：弱い言及は直近ノートがある時だけ明示扱い", () => {
+  const sources = [note(NOTE_TEXT, 10)];
+  for (const turn of ["書いたよ", "書いたんだけど", "書いたやつ", "さっきのメモ", "メモの内容"]) {
+    const ctx = buildRecentNotesContext(sources, emptyOverlay, turn, { nowMs: NOW });
+    assert.ok(ctx, `「${turn}」で直近ノートが付く`);
+    assert.equal(ctx.explicit, true);
+  }
+  // 弱い言及単体では明示判定にならない（形成待ち判定の誤発火防止）
+  assert.equal(detectExplicitNoteMention("最近よく思うって書いた"), false);
+  assert.equal(detectExplicitNoteMention("最近よく思うって書いた", { hasRecentNote: true }), true);
+  assert.equal(detectExplicitNoteMention("さっきのメモ"), true);
+  // 直近ノートが無い／古い場合は弱い言及で付かない（手紙等への言及の誤発火防止）
+  assert.equal(buildRecentNotesContext([], emptyOverlay, "手紙を書いたよ", { nowMs: NOW }), null);
+  const old3h = [note(NOTE_TEXT, 180)];
+  assert.equal(
+    buildRecentNotesContext(old3h, emptyOverlay, "手紙を書いたよ", { nowMs: NOW }),
+    null,
+    "3時間前のノートしか無ければ弱い言及では明示経路に入らない"
+  );
+  // 記憶するオフしか無ければ弱い言及でも付かない
+  const off = withNoteMemorize(note(NOTE_TEXT, 10), false);
+  assert.equal(buildRecentNotesContext([off], emptyOverlay, "書いたよ", { nowMs: NOW }), null);
+});
+
+test("明示経路の選定：話題一致ノートを新しい無関係ノートより優先する", () => {
+  const sources = [
+    note("買い物リスト。牛乳と卵とパン。", 1, "note-new-1"),
+    note("会議の議題。予算と日程の確認。", 2, "note-new-2"),
+    note("旅行の候補。温泉と海鮮。", 3, "note-new-3"),
+    note(NOTE_TEXT, 10, "note-target"),
+  ];
+  const ctx = buildRecentNotesContext(sources, emptyOverlay, "さっき書いた次男のことは？", { nowMs: NOW });
+  assert.ok(ctx);
+  assert.equal(ctx.notes.length, 3, "上限3件");
+  assert.ok(ctx.notes[0].excerpt.includes("朝4時半"), "話題一致する対象ノートが先頭に入る");
+  assert.ok(
+    ctx.notes.some((n) => n.excerpt.includes("買い物リスト")),
+    "残り枠は新しい順で埋める"
+  );
+});
+
+test("明示経路の選定：古い会話話題の一致が最新ノートを押し出さない", () => {
+  // 話題を変えて新しいノートを書いた直後に「さっき書いたことは？」と聞く場面。
+  // 直近ターンは次男の話題で、旧ノート3件がそれに一致しても、
+  // 現在発言に話題が無い以上、最新ノートが枠に残らなければならない。
+  const sources = [
+    note("最近よく思う事。答えを急がないこと。", 1, "note-latest"),
+    note("次男の起床が早い。朝4時半。", 5, "note-old-1"),
+    note("次男の睡眠リズムを整えたい。", 8, "note-old-2"),
+    note("次男が泣き叫んで眠れない夜。", 12, "note-old-3"),
+  ];
+  const ctx = buildRecentNotesContext(sources, emptyOverlay, "さっき書いたことは？", {
+    nowMs: NOW,
+    recentUserTexts: ["0歳児の次男に困っている", "早く起きすぎ"],
+  });
+  assert.ok(ctx);
+  assert.ok(
+    ctx.notes.some((n) => n.excerpt.includes("最近よく思う事")),
+    "最新ノートが選定に残る"
+  );
+});
+
+test("否定言及：弱い言及の拒否も話題一致経路で渡さない", () => {
+  const sources = [note(NOTE_TEXT, 3)];
+  assert.equal(
+    buildRecentNotesContext(sources, emptyOverlay, "次男について書いたやつは読まないで", { nowMs: NOW }),
+    null
+  );
+  assert.equal(detectExplicitNoteMention("書いたやつは読まないで", { hasRecentNote: true }), false);
+});
