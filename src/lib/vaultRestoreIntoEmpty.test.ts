@@ -41,6 +41,10 @@ class MemVault {
   written: string[] = [];
   removed: string[] = [];
   failWrites = false;
+  /** このパスへの書き込みだけ失敗させる（新規作成直後なら空ファイルが残る） */
+  failWritePaths = new Set<string>();
+  /** このパスへは先頭部分だけ書いてから失敗させる（部分書き込みの残骸） */
+  partialWritePaths = new Set<string>();
   constructor(files: Record<string, string | Uint8Array> = {}) {
     for (const [p, v] of Object.entries(files)) this.put(p, typeof v === "string" ? bytes(v) : v);
   }
@@ -64,7 +68,11 @@ class MemVault {
         return {
           async write(d: Uint8Array) { buffer = new Uint8Array(d); },
           async close() {
-            if (self.failWrites) throw new Error("fictional write failure");
+            if (self.partialWritePaths.has(p)) {
+              self.put(p, buffer.subarray(0, Math.max(1, Math.floor(buffer.byteLength / 2))));
+              throw new Error("fictional partial write failure");
+            }
+            if (self.failWrites || self.failWritePaths.has(p)) throw new Error("fictional write failure");
             self.put(p, buffer); self.written.push(p);
           },
           async abort() { /* nothing written */ },
@@ -326,6 +334,48 @@ test("a failure while writing the Vault leaves the device empty, and the same ba
   const r = await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes);
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(device.stores.conversations.length, 1);
+});
+
+test("retry completes over residue of a failed attempt (empty and partially written files at paths the backup writes), while real records are still refused", async () => {
+  const zipBytes = await makeBackupZip();
+  const convPath = "Conversations/2026/10/2026-10-20-conv-1.md";
+  const memPath = "Memories/2026/10/2026-10-20.md";
+  // A write failure right after creating a new record file leaves an empty file behind;
+  // the retry with the same backup must complete instead of refusing as vault-not-empty.
+  const vault = new MemVault(FRESH_VAULT);
+  const device = new MemDevice(FRESH_SETTINGS);
+  vault.failWritePaths.add(convPath);
+  assert.deepEqual(await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes), { ok: false, reason: "write-failed" });
+  assert.equal(vault.files.get(convPath)?.byteLength, 0, "the newly created empty file remains");
+  assert.equal(device.stores.conversations.length, 0, "device untouched");
+  vault.failWritePaths.clear();
+  const retried = await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(new TextDecoder().decode(vault.files.get(convPath)), SOURCE_VAULT[convPath as keyof typeof SOURCE_VAULT]);
+  assert.equal(device.stores.conversations.length, 1);
+  // A partial write (only the head of the backup content landed) is residue too.
+  const vault2 = new MemVault(FRESH_VAULT);
+  const device2 = new MemDevice(FRESH_SETTINGS);
+  vault2.partialWritePaths.add(memPath);
+  assert.deepEqual(await restore.applyRestoreIntoEmpty(restoreEnv(vault2, device2), zipBytes), { ok: false, reason: "write-failed" });
+  const partial = vault2.files.get(memPath)!;
+  assert.ok(partial.byteLength > 0 && partial.byteLength < bytes(SOURCE_VAULT[memPath as keyof typeof SOURCE_VAULT]).byteLength, "partial content remains");
+  vault2.partialWritePaths.clear();
+  const retried2 = await restore.applyRestoreIntoEmpty(restoreEnv(vault2, device2), zipBytes);
+  assert.equal(retried2.ok, true, JSON.stringify(retried2));
+  assert.equal(new TextDecoder().decode(vault2.files.get(memPath)), SOURCE_VAULT[memPath as keyof typeof SOURCE_VAULT]);
+  // Real records are still refused: backup content with something appended is data, not residue,
+  // and an empty record file the backup does not write is not this restore's residue either.
+  const appended = new MemVault({ ...FRESH_VAULT, [memPath]: `${SOURCE_VAULT[memPath as keyof typeof SOURCE_VAULT]}後から書き足した記録\n` });
+  assert.deepEqual(
+    await restore.applyRestoreIntoEmpty(restoreEnv(appended, new MemDevice(FRESH_SETTINGS)), zipBytes),
+    { ok: false, reason: "vault-not-empty" });
+  assert.deepEqual(appended.written, []);
+  const foreignEmpty = new MemVault({ ...FRESH_VAULT, "Memories/2026/10/2026-10-22.md": new Uint8Array(0) });
+  assert.deepEqual(
+    await restore.applyRestoreIntoEmpty(restoreEnv(foreignEmpty, new MemDevice(FRESH_SETTINGS)), zipBytes),
+    { ok: false, reason: "vault-not-empty" });
+  assert.deepEqual(foreignEmpty.written, []);
 });
 
 test("busy / recovery-in-progress refuse before writing", async () => {
