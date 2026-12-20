@@ -1,0 +1,23 @@
+{
+ "review": "First-run UI (owner decision 2026-12-20): tapping anywhere on the launch screen proceeds (the Tsumugi-about link stays a link via stopPropagation); comment updated to match. Exact +/- lines of ChatScreen.tsx; no Memory / Vault / Outbox / sync / AI change.",
+ "lines": [
+  "+* 「Tsumugiについて」リンクだけは伝播を止め、リンクとして機能し続ける。",
+  "+* 画面全体のタップで進める形へ変更した（オーナー決定 2026-12-20）。",
+  "+* 進める操作は当初ロゴタップのみだったが、初回に押す場所が分からないため",
+  "+// 初回体験の最小改善（オーナー決定 2026-12-20）：ロゴを押すことが分からないため、",
+  "+// 機能し続ける。キーボード操作は従来どおりロゴボタン（フォーカスしてEnter）で進める。",
+  "+// 画面全体のタップで進める。「Tsumugiについて」リンクは伝播を止めてリンクとして",
+  "+<div",
+  "+>",
+  "+className=\"flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]\"",
+  "+event.stopPropagation();",
+  "+onAbout();",
+  "+onClick={(event) => {",
+  "+onClick={onProceed}",
+  "+}}",
+  "-* という既存の操作感をそのまま踏襲する（新しいジェスチャー・全画面タップ等は導入しない）。",
+  "-* 進める操作は、既存のロゴタップ（ChatScreen側のhandleGoToTop等）と同じ「ロゴをタップする」",
+  "-<div className=\"flex h-dvh w-full flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]\">",
+  "-onClick={onAbout}"
+ ]
+}
