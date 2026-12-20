@@ -100,5 +100,54 @@ for (const device of ["PC", "Android"] as const) {
       });
       expect(after).toBe(before);                                                         // the check did not overwrite the edited file
     });
+
+    test("an unreadable Vault file can be inspected and deleted from the warning, and the warning clears", async ({ page }) => {
+      test.setTimeout(180_000);
+      await seed(page, { project: true });
+      const brokenPath = await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory(); const found: [any, string][] = [];
+        const walk = async (d: any, prefix: string) => { for await (const [n, h] of d.entries()) { if (h.kind === "directory") { if (n !== ".tsumugi") await walk(h, prefix + n + "/"); } else if (n.endsWith(".md")) found.push([h, prefix + n]); } };
+        await walk(root, "");
+        for (const [h, p] of found) {
+          const text = await (await h.getFile()).text();
+          if (!text.includes("本文 架空の散歩の記録")) continue;
+          const w = await h.createWritable(); await w.write(text.replace("## Summary\n", "## 壊れた見出し\n")); await w.close();
+          return p;
+        }
+        return null;
+      });
+      expect(brokenPath).not.toBeNull();
+      await openSettings(page);
+      await expectVisible(page, ATTENTION);
+      const section = page.getByTestId("vault-attention-file");
+      await section.getByRole("button", { name: "内容を見る" }).click();
+      await expect(section).toContainText(brokenPath!, { timeout: 60_000 });
+      await expect(section).toContainText("形式が壊れて");
+      // cancel first: nothing is deleted
+      await section.getByRole("button", { name: "削除して表示を消す…" }).click();
+      await section.getByRole("button", { name: "やめる" }).click();
+      const stillThere = await page.evaluate(async (p: string) => {
+        const root = await navigator.storage.getDirectory();
+        const parts = p.split("/"); let dir: any = root;
+        for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
+        const text = await (await (await dir.getFileHandle(parts.at(-1)!)).getFile()).text();
+        return text.includes("壊れた見出し");
+      }, brokenPath!);
+      expect(stillThere).toBe(true);
+      // confirm: the file is deleted, the device record is written back, and the warning clears
+      await section.getByRole("button", { name: "削除して表示を消す…" }).click();
+      await section.getByRole("checkbox").check();
+      await section.getByRole("button", { name: "このファイルを削除する" }).click();
+      try { await expect(page.getByText(LATEST)).toBeVisible({ timeout: 90_000 }); }
+      catch { throw new Error(`latest never appeared. The screen said: ${await settingsText(page)}`); }
+      await expect(page.getByText(ATTENTION)).toHaveCount(0);
+      const restored = await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory(); let out = "";
+        const walk = async (d: any) => { for await (const [n, h] of d.entries()) { if (h.kind === "directory") { if (n !== ".tsumugi") await walk(h); } else if (n.endsWith(".md")) out += await (await h.getFile()).text(); } };
+        await walk(root); return out;
+      });
+      expect(restored).toContain("本文 架空の散歩の記録");
+      expect(restored).not.toContain("壊れた見出し");
+    });
   });
 }

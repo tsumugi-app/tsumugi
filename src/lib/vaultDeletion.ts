@@ -469,6 +469,15 @@ async function locked<T>(root: FileSystemDirectoryHandle, fn: (vaultId: string, 
   })); } finally { clearTimeout(timer); }
 }
 /**
+ * The same exclusive section (world-exclusive + save lock, permission, recovery-journal block, detached-write gate,
+ * epoch/world/identity/handle checks) for the one other user-confirmed Vault file deletion: removing a single
+ * unreadable file the user inspected from the save-state warning (vaultAttentionFile.ts). Nothing runs inside it
+ * except that deletion, which re-verifies the file it was shown before writing.
+ */
+export async function withVaultFileDeletionLock<T>(root: FileSystemDirectoryHandle, fn: (vaultId: string, epoch: number) => Promise<T>): Promise<T> {
+  return locked(root, fn, "readwrite");
+}
+/**
  * Read-only dry run for the FIRST confirmation screen, before anything has been deleted: builds the plan the engine would run for a record that is about to be
  * deleted (a prospective tombstone), under the same Vault / permission / world / identity checks, and writes nothing. It throws (and the caller deletes nothing)
  * when the Vault can not be verified, when ownership is unclear or when the metadata is malformed. The plan that is really executed is rebuilt from the real

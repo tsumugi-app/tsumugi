@@ -1,0 +1,154 @@
+/* eslint-disable @typescript-eslint/no-require-imports, @typescript-eslint/no-this-alias */
+/** 「要確認」クリア経路（vaultAttentionFile）の単体テスト。架空データのみ。 */
+import test from "node:test";
+import assert from "node:assert/strict";
+import type { MemoryObject } from "./types";
+import type { RecoveryLocalSnapshot } from "./vaultRecovery";
+
+const { buildAttentionFileDeletionPlan, ownedRecordIds, attentionFileReasonText } =
+  require("./vaultAttentionFile") as typeof import("./vaultAttentionFile");
+const { buildVaultRecoveryPlan } = require("./vaultRecovery") as typeof import("./vaultRecovery");
+const { classifyConsistency } = require("./vaultConsistency") as typeof import("./vaultConsistency");
+const { memoryObjectToMarkdown } = require("./markdown") as typeof import("./markdown");
+const { dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText } = require("./vault") as typeof import("./vault");
+
+const T = "2026-09-24T12:00:00.000Z";
+const meta = { id: "meta", source: "ai-capture", schemaVersion: "1", createdAt: T, updatedAt: T };
+const memory = (id = "m1"): MemoryObject => ({
+  id, date: T, content: "架空の本文", summary: "架空の要約", types: ["event"], conversationId: "c1",
+  keywords: [], links: [], themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [],
+  createdAt: T, updatedAt: T, metadata: { ...meta },
+} as MemoryObject);
+const local = (memories: MemoryObject[] = []): RecoveryLocalSnapshot => ({ conversations: [], memories, sources: [], sync: {} });
+const idle = { outbox: [], ledger: {} };
+
+class MemVault {
+  constructor(public files: Record<string, string>) {}
+  dir(prefix = ""): FileSystemDirectoryHandle {
+    const self = this;
+    return {
+      kind: "directory", name: prefix.split("/").pop() ?? "",
+      async getDirectoryHandle(name: string) {
+        const path = prefix ? `${prefix}/${name}` : name;
+        if (!Object.keys(self.files).some((k) => k.startsWith(path + "/"))) throw new DOMException("nf", "NotFoundError");
+        return self.dir(path);
+      },
+      async getFileHandle(name: string) {
+        const path = prefix ? `${prefix}/${name}` : name;
+        if (!(path in self.files)) throw new DOMException("nf", "NotFoundError");
+        return self.file(path);
+      },
+      async *entries() {
+        const children = new Map<string, string>();
+        for (const path of Object.keys(self.files)) {
+          if (prefix && !path.startsWith(prefix + "/")) continue;
+          const rel = prefix ? path.slice(prefix.length + 1) : path;
+          children.set(rel.split("/")[0], rel.includes("/") ? "directory" : "file");
+        }
+        for (const [name, kind] of children) {
+          const path = prefix ? `${prefix}/${name}` : name;
+          yield [name, kind === "directory" ? self.dir(path) : self.file(path)];
+        }
+      },
+      async removeEntry(name: string) { delete self.files[prefix ? `${prefix}/${name}` : name]; },
+    } as unknown as FileSystemDirectoryHandle;
+  }
+  file(path: string): FileSystemFileHandle {
+    const self = this;
+    return {
+      kind: "file", name: path.split("/").pop(),
+      async getFile() { return new File([self.files[path]], path.split("/").pop()!, { lastModified: Date.parse(T) }); },
+    } as unknown as FileSystemFileHandle;
+  }
+}
+
+async function report(files: Record<string, string>, snapshot: RecoveryLocalSnapshot) {
+  const plan = await buildVaultRecoveryPlan(new MemVault(files).dir(), snapshot);
+  return { plan, report: classifyConsistency({ plan, ops: [], held: [] }, idle, idle) };
+}
+const applyEdits = (files: Record<string, string>, edits: { path: string; after: string | null }[]) => {
+  const next = { ...files };
+  for (const e of edits) { if (e.after === null) delete next[e.path]; else next[e.path] = e.after; }
+  return next;
+};
+const baseMeta = {
+  ".tsumugi/registry-meta.json": JSON.stringify({ schemaVersion: 1, updatedAt: T, lastFullResyncAt: null, baselineEstablishedAt: "2026-01-01T00:00:00.000Z", registryGeneration: "g1" }),
+  ".tsumugi/registry-index.json": JSON.stringify({ schemaVersion: 1, builtAtGeneration: "g1", records: {} }),
+  ".tsumugi/index.json": "{}",
+  ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: {}, totalMemories: 0, totalConversations: 0 }),
+};
+
+test("読めない孤立ファイル：内容確認の材料が取れ、削除→再確認で clean になる", async () => {
+  const broken = memoryObjectToMarkdown(memory("orphan-1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const files = { ...baseMeta, "Memories/2026-09-24.md": broken };
+  const before = await report(files, local());
+  assert.equal(before.report.counts.unknown, 1);
+  assert.deepEqual(before.plan.issues.map((i) => i.path), ["Memories/2026-09-24.md"]);
+  assert.deepEqual(ownedRecordIds(broken), ["orphan-1"]);
+  assert.match(attentionFileReasonText("markdown-parse-or-shape-failure"), /形式が壊れて/);
+
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), "Memories/2026-09-24.md");
+  assert.deepEqual(plan.exclusiveIds, ["orphan-1"]);
+  assert.equal(plan.edits[plan.edits.length - 1].path, "Memories/2026-09-24.md", "対象は最後に消す");
+  const after = await report(applyEdits(files, plan.edits), local());
+  assert.equal(after.report.state, "clean", JSON.stringify(after.report.groups));
+});
+
+test("registry等が参照する読めないファイル：後始末つき削除で別の警告に化けない（負の対照つき）", async () => {
+  const day = "2026-09-24";
+  const path = `Memories/${day}.md`;
+  const broken = memoryObjectToMarkdown(memory("m1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const key = dayFileRegistryKey(day);
+  const bucket = vaultRegistryBucketOf(key).toString(16).padStart(2, "0");
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/registry-index.json": JSON.stringify({ schemaVersion: 1, builtAtGeneration: "g1", records: { [key]: { path, mtime: 0, size: broken.length, recordType: "memory-day" } } }),
+    ".tsumugi/index.json": JSON.stringify({ m1: path }),
+    [`.tsumugi/registry/${bucket}.json`]: JSON.stringify({
+      schemaVersion: 1, bucket: vaultRegistryBucketOf(key), records: { [key]: path },
+      files: { [path]: { recordType: "memory-day", memberIds: ["m1"], memberHashes: { m1: "x" }, status: "ok", contentHash: hashVaultText(broken), size: broken.length, mtime: 0 } },
+    }),
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 2, month: "2026-09",
+      days: { [day]: { conversations: [], normalMemories: [{ id: "m1", types: ["event"], preview: "架空", createdAt: T }], reflections: [] } },
+    }),
+    ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 1, conversations: 0 } }, totalMemories: 1, totalConversations: 0 }),
+    [path]: broken,
+  };
+  const before = await report(files, local([memory("m1")]));
+  assert.equal(before.report.counts.unknown, 1, JSON.stringify(before.report.groups));
+
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), path);
+  const after = await report(applyEdits(files, plan.edits), local([memory("m1")]));
+  assert.equal(after.report.counts.unknown, 0, `別の unknown に化けてはいけない: ${JSON.stringify(after.report.groups)}`);
+  assert.equal(after.plan.records.find((r) => r.recordId === "m1")?.classification, "local-only-safe",
+    "端末の記録は「直す」（local-only）で書き戻せる状態になる");
+
+  // 負の対照：後始末なしでファイルだけ消すと trace-without-file（unknown）に化ける
+  const naive = { ...files }; delete naive[path];
+  const naiveAfter = await report(naive, local([memory("m1")]));
+  const naiveRecord = naiveAfter.plan.records.find((r) => r.recordId === "m1");
+  assert.equal(naiveRecord?.classification, "unreadable / indeterminate",
+    "後始末を無効化すると、参照だけが残って読めない扱い（trace-without-file）になるはず");
+  assert.ok(naiveRecord?.reasons.includes("metadata-trace-without-confirmed-markdown"));
+});
+
+test("壊れた管理ファイル（registry断片）：削除で unknown が消え、作り直せる状態になる", async () => {
+  const files = { ...baseMeta, ".tsumugi/registry/0a.json": "{壊れたJSON" };
+  const before = await report(files, local());
+  assert.equal(before.report.counts.unknown, 1, JSON.stringify(before.report.groups));
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), ".tsumugi/registry/0a.json");
+  const after = await report(applyEdits(files, plan.edits), local());
+  assert.equal(after.report.counts.unknown, 0, JSON.stringify(after.report.groups));
+});
+
+test("対象以外の記録・ファイルには触れない。vault-identity は消せない", () => {
+  const healthy = memoryObjectToMarkdown(memory("keep-1"));
+  const broken = memoryObjectToMarkdown(memory("gone-1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const files = new Map(Object.entries({ ...baseMeta, "Memories/2026-09-24.md": broken, "Memories/2026-09-25.md": healthy }));
+  const plan = buildAttentionFileDeletionPlan(files, "Memories/2026-09-24.md");
+  assert.ok(!plan.edits.some((e) => e.path === "Memories/2026-09-25.md"), "健全なファイルは編集しない");
+  assert.throws(() => buildAttentionFileDeletionPlan(files, ".tsumugi/vault-identity.json"), /protected-file|target-missing/);
+  const withIdentity = new Map(files); withIdentity.set(".tsumugi/vault-identity.json", "{}");
+  assert.throws(() => buildAttentionFileDeletionPlan(withIdentity, ".tsumugi/vault-identity.json"), /protected-file/);
+});
