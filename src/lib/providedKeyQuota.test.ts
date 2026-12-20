@@ -74,12 +74,13 @@ test("案内文とハッシュ・日付キー", () => {
 });
 
 /** KV（Upstash REST pipeline）の簡易スタブ。trialは使い切り・期限切れ状態を返す。 */
-function stubKv(trial: { first: number; turns: number }) {
+function stubKv(trial: { first: number; turns: number }, seen?: (string | number)[][]) {
   const counters = new Map<string, number>();
   const original = globalThis.fetch;
   globalThis.fetch = (async (_url: unknown, init?: { body?: string }) => {
     const commands = JSON.parse(init?.body ?? "[]") as (string | number)[][];
-    const results = commands.map(([cmd, key, arg]) => {
+    seen?.push(...commands);
+    const results = commands.map(([cmd, key, , amount]) => {
       if (cmd === "HGETALL") return ["first", String(trial.first), "turns", String(trial.turns)];
       if (cmd === "INCR") {
         const next = (counters.get(String(key)) ?? 0) + 1;
@@ -87,7 +88,7 @@ function stubKv(trial: { first: number; turns: number }) {
         return next;
       }
       if (cmd === "HINCRBY") {
-        trial.turns += Number(arg) || 0;
+        trial.turns += Number(amount) || 0;
         return trial.turns;
       }
       return 1;
@@ -181,4 +182,66 @@ test("KV未設定時は招待コードの有無によらず従来動作（上限
     });
     assert.equal((await checkProvidedKeyQuota(req, "openai", "conversation", "chat")).response, null);
   });
+});
+
+test("入力上限はContent-Lengthが無くても実バイト数で効く", async () => {
+  const req = new Request("http://localhost/api/chat", {
+    method: "POST",
+    headers: { "X-Tsumugi-Anon-Device": "device-1" },
+    body: "x".repeat(262_145),
+  });
+  assert.equal(req.headers.get("content-length"), null);
+  const result = await checkProvidedKeyQuota(req, "openai", "conversation", "chat");
+  assert.equal(result.response?.status, 413);
+  // 上限内の本文は通し、route側で本文を読み直せる
+  const ok = new Request("http://localhost/api/chat", {
+    method: "POST",
+    headers: { "X-Tsumugi-Anon-Device": "device-1" },
+    body: JSON.stringify({ turns: [] }),
+  });
+  assert.equal((await checkProvidedKeyQuota(ok, "openai", "conversation", "chat")).response, null);
+  assert.deepEqual(await ok.json(), { turns: [] });
+});
+
+test("同時要求でも累計50ターンを超えて通らない", async () => {
+  const trial = { first: Date.now(), turns: TRIAL_TURN_LIMIT - 1 };
+  const restore = stubKv(trial);
+  try {
+    await withEnv({ UPSTASH_REDIS_REST_URL: "https://kv.example", UPSTASH_REDIS_REST_TOKEN: "t" }, async () => {
+      const make = () => new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "X-Tsumugi-Anon-Device": "device-1", "content-length": "100" },
+      });
+      const [a, b] = await Promise.all([
+        checkProvidedKeyQuota(make(), "openai", "conversation", "chat"),
+        checkProvidedKeyQuota(make(), "openai", "conversation", "chat"),
+      ]);
+      const allowed = [a, b].filter((r) => r.response === null);
+      const denied = [a, b].filter((r) => r.response?.status === 429);
+      assert.equal(allowed.length, 1);
+      assert.equal(denied.length, 1);
+      assert.equal(trial.turns, TRIAL_TURN_LIMIT);
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("試用記録にTTLを付けない（期限後に新規扱いへ戻らない）", async () => {
+  const seen: (string | number)[][] = [];
+  const restore = stubKv({ first: Date.now(), turns: 3 }, seen);
+  try {
+    await withEnv({ UPSTASH_REDIS_REST_URL: "https://kv.example", UPSTASH_REDIS_REST_TOKEN: "t" }, async () => {
+      const req = new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: { "X-Tsumugi-Anon-Device": "device-1", "content-length": "100" },
+      });
+      assert.equal((await checkProvidedKeyQuota(req, "openai", "conversation", "chat")).response, null);
+      const trialCommands = seen.filter(([, key]) => String(key).includes(":trial:"));
+      assert.ok(trialCommands.some(([cmd]) => cmd === "PERSIST"));
+      assert.ok(!trialCommands.some(([cmd]) => cmd === "EXPIRE"));
+    });
+  } finally {
+    restore();
+  }
 });

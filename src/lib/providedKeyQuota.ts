@@ -237,6 +237,33 @@ async function checkAbuseCaps(request: Request, hash: string, kind: QuotaKind, n
 }
 
 /**
+ * 入力の実バイト数を上限まで数える。Content-Lengthが無い要求（chunked等）や
+ * ヘッダーが実体より小さい要求でも上限が効くよう、cloneした本文を上限+1バイト
+ * までだけ読む（本文自体はroute側の読み取りに残る）。読めない場合はヘッダー値。
+ */
+async function actualInputBytes(request: Request, declared: number): Promise<number> {
+  if (declared > PROVIDED_INPUT_BYTE_LIMIT) return declared;
+  try {
+    const body = request.clone().body;
+    if (!body) return declared;
+    const reader = body.getReader();
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > PROVIDED_INPUT_BYTE_LIMIT) {
+        reader.releaseLock();
+        return total;
+      }
+    }
+    return total;
+  } catch {
+    return declared;
+  }
+}
+
+/**
  * 提供キー要求の上限検査。KV未設定・KV障害時は従来動作（通す）に倒れる。
  * 会話ターンは許可時に1つ数える。usageログは内容なしで1行残す。
  */
@@ -248,7 +275,8 @@ export async function checkProvidedKeyQuota(
 ): Promise<QuotaCheckResult> {
   if (!usesProvidedKey(request, provider)) return { provided: false, response: null };
 
-  const contentLength = Number(request.headers.get("content-length") ?? 0);
+  const declaredLength = Number(request.headers.get("content-length") ?? 0);
+  const contentLength = await actualInputBytes(request, Number.isFinite(declaredLength) ? declaredLength : 0);
   if (contentLength > PROVIDED_INPUT_BYTE_LIMIT) {
     return { provided: true, response: deny({ allowed: false, reason: "inputTooLarge" }) };
   }
@@ -280,9 +308,12 @@ export async function checkProvidedKeyQuota(
   if (!decision.allowed) return { provided: true, response: deny(decision) };
 
   const date = jstDateKey(now);
+  // 試用記録（初回時刻・ターン数）にはTTLを付けない。期限切れ・使い切り後に
+  // 記録が消えると、同じ端末が新規利用者として再び50ターンを受けてしまうため。
+  // 旧版が付けたTTLもPERSISTで外す。保存は匿名IDハッシュ＋数値2つだけ。
   const commands: KvCommand[] = [
     ["HSETNX", trialKey, "first", now],
-    ["EXPIRE", trialKey, (TRIAL_DAYS + 30) * 24 * 60 * 60],
+    ["PERSIST", trialKey],
   ];
   if (kind === "conversation") {
     const ip = ipHash(request);
@@ -298,11 +329,18 @@ export async function checkProvidedKeyQuota(
     if (!results) return { provided: true, response: null };
     const minuteCount = Number(results[2]) || 0;
     const dayCount = Number(results[4]) || 0;
+    // ターン予約はHINCRBYの戻り値で判定する。事前の読み取りだけでは、同時要求が
+    // 両方とも49ターンを読んで上限を超えて通ってしまう。予約できなかった分は戻す。
+    const turnsAfter = Number(results[6]) || 0;
+    if (turnsAfter > TRIAL_TURN_LIMIT) {
+      await kvPipeline([["HINCRBY", trialKey, "turns", -1]]);
+      return { provided: true, response: deny({ allowed: false, reason: "turns" }) };
+    }
     if (minuteCount > IP_MINUTE_LIMIT || dayCount > IP_DAY_LIMIT) {
       await kvPipeline([["HINCRBY", trialKey, "turns", -1]]);
       return { provided: true, response: deny({ allowed: false, reason: "ipRate" }) };
     }
-    return { provided: true, response: null, remainingTurns: Math.max(0, TRIAL_TURN_LIMIT - state.turns - 1) };
+    return { provided: true, response: null, remainingTurns: Math.max(0, TRIAL_TURN_LIMIT - turnsAfter) };
   }
 
   commands.push(
