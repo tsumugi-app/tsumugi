@@ -1189,10 +1189,12 @@ async function decideAndProjectSingleFileRegistry<T extends { id: string; create
   const files = read.state === "ok" && isObj(read.value.files) ? (read.value.files as Record<string, unknown>) : {};
   const currentPath = records[registryKey];
   const content = config.toMarkdown(canonical);
-  // 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合、Registryには
-  // 新形式直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違う
-  // hashを記録すると、最終検証が一致せず保留が解けなくなるため。
-  let expectedHash = hashVaultText(content);
+  // RegistryのcontentHashはLF正規化形のハッシュ（A-02の規則）。本文にCRLFを
+  // 含む記録でも、記録側と最終検証側で同じ正規化を使う。
+  // 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合は、新形式
+  // 直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違うhashを
+  // 記録すると、最終検証が一致せず保留が解けなくなるため。
+  let expectedHash = hashVaultText(content.replace(/\r\n/g, "\n"));
   if (!fileWritten) {
     const physical = await readTextAt(env, path);
     if (physical.state === "ok" && physical.text !== content && memoryRelatedLinksUpgradeForm(physical.text) === content) {

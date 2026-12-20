@@ -93,6 +93,16 @@ test("限界の明記：生成結果と寸分違わない手書きセクショ�
   assert.equal(md.memoryObjectToMarkdown(parsed), handwritten);
 });
 
+test("day-file読み取り：末尾スペースだけ違う手書きセクションは本文に残る", () => {
+  const legacy = md.memoryObjectToMarkdownWithoutRelatedLinks(memory("m1"));
+  const handwritten = `${legacy}\n${SECTION}  \n`;
+  const day = `${handwritten}${md.MEMORY_ENTRY_SEPARATOR}${md.memoryObjectToMarkdown(memory("m2"))}`;
+  const back = md.parseMemoryDayFile(day);
+  assert.equal(back.length, 2);
+  assert.ok(back[0].content.includes("関連："), `手書きが残る: ${JSON.stringify(back[0].content)}`);
+  assert.equal(back[1].content, memory("m2").content);
+});
+
 test("アップグレード形：新形式・名前なし・会話・資料では null", () => {
   assert.equal(md.memoryRelatedLinksUpgradeForm(md.memoryObjectToMarkdown(memory("m1"))), null);
   assert.equal(md.memoryRelatedLinksUpgradeForm(md.memoryObjectToMarkdown(memory("m2", { keywords: [], personMentions: [] }))), null);

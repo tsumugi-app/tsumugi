@@ -1309,6 +1309,19 @@ test("Projection Reflection B2: 「関連：」セクションの無い旧形式
   assert.equal(vault.get(path), legacy);
 });
 
+test("Projection Reflection B3: 本文にCRLFを含む記録でもRegistry hashの正規化が記録・検証で一致しdoneになる", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const day = "2026-05-02";
+  const r = reflection("refl-b3-1", day, { content: "一行目\r\n二行目" });
+  const entry = await seedReflectionCanonical(r);
+  const result = await projectionMod.reconcileReflectionOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "done");
+  const path = reflectionPath(r);
+  const shard = JSON.parse(vault.get(shardPath(r.id))!);
+  assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(vault.get(path)!.replace(/\r\n/g, "\n")));
+});
+
 test("Projection Reflection C: 正当な後継（summaryのみ変化、MemoryObjectとしてのlegitimate successor判定を再利用）はMarkdownが更新されてdoneになる", async () => {
   const vault = new FakeVault();
   seedVaultIdentityFile(vault);

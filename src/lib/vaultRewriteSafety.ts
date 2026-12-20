@@ -195,7 +195,7 @@ export function planDayFileMemberWrite(raw: string | null, canonical: MemoryObje
   // 場合は元のrawをそのまま返すのでCRLFファイルのバイトは変わらない。
   // write時は正規化後の形で書き戻る（内容は同一で、行末だけがLFへ揃う）。
   const segments = normalizeForCompare(raw).split(MEMORY_ENTRY_SEPARATOR);
-  const parsed = segments.map((segment) => (segment.trim().length > 0 ? parseMemoryObjectMarkdown(segment.trim()) : null));
+  const parsed = segments.map((segment) => (segment.trim().length > 0 ? parseMemoryObjectMarkdown(segment.replace(/^\s+/, "")) : null));
   const existing = parsed.filter((m): m is MemoryObject => m !== null);
   // 1件も読めない：このファイルは日別ファイルではないかもしれない（ユーザー自身のノート等）
   if (existing.length === 0) return { kind: "refuse", reason: "memory-dayfile-unreadable" };
@@ -210,7 +210,7 @@ export function planDayFileMemberWrite(raw: string | null, canonical: MemoryObje
     // 「関連：」表示セクションの無い旧形式segmentは、セクションだけを付けた
     // アップグレード形でも同じ証明を行う（形式の版の違いだけで更新を止めない。
     // 手書きの文はアップグレード形にも残るため従来どおり検出される）。
-    const segmentForms = [segments[index], memoryRelatedLinksUpgradeForm(segments[index].trim())].filter((form): form is string => form !== null);
+    const segmentForms = [segments[index], memoryRelatedLinksUpgradeForm(segments[index].replace(/^\s+/, ""))].filter((form): form is string => form !== null);
     const proven = segmentForms.some((form) => (evidence.isRegisteredVersion(onDisk) && sectionHasNothingForeign(form, onDisk)) || rewriteKeepsContent(form, entry, MEMORY_EVOLVING_KEYS, "same"));
     if (!proven) return { kind: "refuse", reason: "memory-member-edited-conflict" };
     next = segments.map((segment, i) => (i === index ? entry : segment));
@@ -238,7 +238,7 @@ export function planDayFileMemberWrite(raw: string | null, canonical: MemoryObje
 export function dayFileCanTakeMember(raw: string, memberId: string): boolean {
   if (raw.trim().length === 0) return true;
   const segments = normalizeForCompare(raw).split(MEMORY_ENTRY_SEPARATOR);
-  const parsed = segments.map((segment) => (segment.trim().length > 0 ? parseMemoryObjectMarkdown(segment.trim()) : null));
+  const parsed = segments.map((segment) => (segment.trim().length > 0 ? parseMemoryObjectMarkdown(segment.replace(/^\s+/, "")) : null));
   if (!parsed.some((m) => m !== null)) return false;
   return !segments.some((segment, i) => parsed[i] === null && segment.includes(memberId));
 }

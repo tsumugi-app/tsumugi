@@ -665,10 +665,13 @@ export function serializeMemoryDayFile(memoryObjects: MemoryObject[]): string {
  */
 export function parseMemoryDayFileWithDiagnostics(raw: string): { memories: MemoryObject[]; droppedEntries: number } {
   const normalized = raw.replace(/\r\n/g, "\n");
+  // 先頭の空白だけを取り除き、末尾は保持する：本文末尾の手書きテキスト
+  // （「関連：」生成セクションと末尾スペースだけ違うもの等）を、parse側の
+  // 完全一致判定より前にtrimで消してしまわないため。
   const blocks = normalized
     .split(MEMORY_ENTRY_SEPARATOR)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+    .map((entry) => entry.replace(/^\s+/, ""))
+    .filter((entry) => entry.trim().length > 0);
   const memories: MemoryObject[] = [];
   let droppedEntries = 0;
   for (const block of blocks) {
