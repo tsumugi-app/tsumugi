@@ -2145,6 +2145,12 @@ export default function HistoryPanel({
             setDeleteRequest(null);
             if (result.changed) {
               // 詳細画面は閉じる（削除した会話・記憶を表示し続けない）。一覧の読み直しは、ChatScreen側のrefreshTokenで行う。
+              // 削除した行は同期的に外す（メモ削除と同じ理由：復元effectが古い行で
+              // 位置を復元してしまうのを防ぐ。PR #146 Codex P2）。
+              setSearchConversations((prev) =>
+                prev ? prev.filter((conversation) => conversation.id !== result.conversationId) : prev
+              );
+              setConversationRows((prev) => prev.filter((row) => row.id !== result.conversationId));
               setSelectedMemory(null);
               setSelectedConversation(null);
               setSelectedNote(null);
