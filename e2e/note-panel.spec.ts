@@ -761,6 +761,57 @@ test("history search: keyword and kind chips find notes and conversations across
   await expect(page.getByTestId("history-note-detail")).toContainText("青岳の味噌汁メモ（架空）");
 });
 
+test("history search: focusing the search input collapses the calendar so results stay visible above the keyboard", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  await openNotes(page);
+  await page.getByTestId("note-editor").fill("青岳の味噌汁メモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("history-calendar")).toBeVisible();
+
+  // focusing the search input collapses the calendar and lifts the search bar
+  const input = page.getByTestId("history-search-input");
+  const calendarBox = await page.getByTestId("history-calendar").boundingBox();
+  await input.click();
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  const inputBox = await input.boundingBox();
+  expect(inputBox).not.toBeNull();
+  expect(calendarBox).not.toBeNull();
+  expect(inputBox!.y).toBeLessThan(calendarBox!.y + calendarBox!.height);
+
+  // results are visible while searching, and stay expanded after blur
+  await input.fill("味噌汁");
+  await expect(page.getByTestId("history-search-result")).toHaveCount(1);
+  await expect(page.getByTestId("history-search-result").first()).toBeVisible();
+  await page.getByText("これまでの記憶", { exact: true }).click();
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  await expect(page.getByTestId("history-search-result").first()).toBeVisible();
+
+  // the unified home / back navigation stays reachable, and × steps back
+  // out of search mode: keyword cleared, calendar returns, panel stays open
+  await expect(page.getByTestId("panel-home")).toBeVisible();
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByTestId("history-calendar")).toBeVisible();
+  await expect(input).toHaveValue("");
+
+  // an internal tap that does not transfer focus (Safari) keeps search mode;
+  // a real external blur with an empty keyword restores the calendar
+  await input.click();
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  await page.getByText("これまでの記憶", { exact: true }).click();
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  await input.click();
+  await page.waitForTimeout(600);
+  await input.evaluate((element) => (element as HTMLElement).blur());
+  await expect(page.getByTestId("history-calendar")).toBeVisible();
+});
+
 test("note panel: toggling 記憶する off during the first autosave persists to the Source (PR #128 P2)", async ({ page }) => {
   await seed(page);
   const bodies: any[] = [];

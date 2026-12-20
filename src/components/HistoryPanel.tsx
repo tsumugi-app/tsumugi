@@ -445,6 +445,16 @@ export default function HistoryPanel({
   /** 検索（2026-12-16決定）：キーワードと種類チップ。どちらか有効なら検索結果一覧を表示する。 */
   const [searchKeyword, setSearchKeyword] = useState("");
   const [searchKinds, setSearchKinds] = useState<ReadonlySet<HistorySearchKind>>(new Set());
+  /**
+   * 検索モード（カレンダーを畳んだ状態）。検索入力へのフォーカス、または
+   * キーワード／種類チップの有効化で入る。抜ける条件は下のcalendarCollapsed参照。
+   */
+  const [searchMode, setSearchMode] = useState(false);
+  const panelRootRef = useRef<HTMLDivElement>(null);
+  // Safariではボタンをタップしてもフォーカスが移らず、検索入力のblurで
+  // relatedTargetがnullになる。パネル内ポインタ操作の直後なら、パネル外へ
+  // 出たとは扱わない（カレンダー復帰のレイアウトずれでタップが外れるため）。
+  const pointerInsidePanelAtRef = useRef(0);
   /** 検索用に読み込んだ全期間の会話（端末内）。検索が有効な間だけ保持する。 */
   const [searchConversations, setSearchConversations] = useState<Conversation[] | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
@@ -533,6 +543,21 @@ export default function HistoryPanel({
   }, [vaultHandle, refreshToken, captureActivityVersion]);
 
   const searchActive = searchKeyword.trim() !== "" || searchKinds.size > 0;
+  /**
+   * 検索中はカレンダーを畳む（オーナー観測2026-12-20：スマホで検索入力を始めると
+   * キーボードで検索結果が見えない）。フォーカスした時点で畳むのは、入力が始まる
+   * 前からキーボードが結果領域を覆うため。種類チップだけの検索でも結果を広く
+   * 見せるため、検索が有効になったら検索モードへ入る。
+   *
+   * 抜ける条件：入力が空で、フォーカスがパネル外へ移ったとき。パネル内の
+   * カードやチップをタップした瞬間にカレンダーが戻ると、レイアウトがずれて
+   * タップが外れるため、パネル内へのフォーカス移動では戻さない。検索が
+   * 有効なままのときは、下部バーの×（一段戻る）で検索を終えてカレンダーを戻す。
+   */
+  const calendarCollapsed = searchMode;
+  useEffect(() => {
+    if (searchActive) setSearchMode(true);
+  }, [searchActive]);
   useEffect(() => {
     if (!searchActive) {
       setSearchConversations(null);
@@ -1448,7 +1473,7 @@ export default function HistoryPanel({
   }
 
   return (
-    <div className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+    <div ref={panelRootRef} onPointerDownCapture={() => { pointerInsidePanelAtRef.current = Date.now(); }} className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
       <div className="flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
         {/*
           レイアウト安定化（案B）：外枠の高さを固定（h-[85dvh]）＋overflow-hiddenにした
@@ -1468,7 +1493,8 @@ export default function HistoryPanel({
               保存先が接続されていません。書き留めたメモだけを表示しています。
             </p>
           )}
-          <>
+          {!calendarCollapsed && (
+          <div className="flex flex-col gap-2" data-testid="history-calendar">
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -1528,7 +1554,8 @@ export default function HistoryPanel({
                   </div>
                 ))}
               </div>
-          </>
+          </div>
+          )}
         </div>
 
         <div className="mt-3 flex shrink-0 flex-col gap-2">
@@ -1538,6 +1565,16 @@ export default function HistoryPanel({
             aria-label="記録を検索"
             value={searchKeyword}
             onChange={(event) => setSearchKeyword(event.target.value)}
+            onFocus={() => setSearchMode(true)}
+            onBlur={(event) => {
+              if (
+                !searchActive &&
+                !panelRootRef.current?.contains(event.relatedTarget as Node | null) &&
+                Date.now() - pointerInsidePanelAtRef.current > 500
+              ) {
+                setSearchMode(false);
+              }
+            }}
             placeholder="キーワードで検索"
             className="w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
           />
@@ -1964,7 +2001,12 @@ export default function HistoryPanel({
             setRawConversationView(false);
           } else if (selectedMemory) setSelectedMemory(null);
           else if (selectedNote) setSelectedNote(null);
-          else onClose();
+          else if (searchMode) {
+            // 検索モードから一段戻る：検索を終えてカレンダーを戻す（パネルは閉じない）
+            setSearchKeyword("");
+            setSearchKinds(new Set());
+            setSearchMode(false);
+          } else onClose();
         }}
       />
       {noteDeleteOpen && selectedNote && (
