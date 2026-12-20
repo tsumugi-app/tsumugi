@@ -889,7 +889,10 @@ test("history: returning from a detail restores the list scroll position (day li
   await expect(page.getByTestId("history-note-detail")).toContainText("スクロール復元メモ3");
   await page.getByTestId("history-note-edit").click();
   await expect(page.getByTestId("note-panel")).toBeVisible();
-  await page.getByTestId("note-editor").fill("スクロール復元メモ3（架空）\n編集後の本文");
+  // long enough that the detail itself overflows and can scroll
+  await page.getByTestId("note-editor").fill(
+    "スクロール復元メモ3（架空）\n編集後の本文\n" + "長い本文の行（架空）\n".repeat(80)
+  );
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
   await page.getByTestId("note-close").click();
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
@@ -905,6 +908,7 @@ test("history: returning from a detail restores the list scroll position (day li
   await searchTarget.click();
   await expect(page.getByTestId("history-note-detail")).toContainText("編集後の本文");
   await dayScroll.evaluate((element) => { element.scrollTop = 120; });
+  expect(await dayScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await page.getByTestId("history-note-memorize-switch").click();
   await expect(page.getByTestId("history-note-memorize-switch")).toHaveAttribute("aria-checked", "false");
   await page.waitForTimeout(300);
