@@ -16,7 +16,9 @@
  *   （本物の控えにはAPIキーは含まれない）。
  * - 順序は「保存先ファイル → 端末データ（1つのtransaction）」。端末データの置き換えが確定点で、
  *   途中で止まっても端末は空のまま（保存先には控えと同じファイルか、空・部分書き込みの残骸が
- *   残るだけ）なので、同じ控えでもう一度実行すれば続きから完結する。初期化してやり直すこともできる。
+ *   残るだけ）なので、同じ控えでもう一度実行すれば続きから完結する。再起動を挟んでも同じ
+ *   （起動時同期が立てる「読み取れなかった」目印は記録ではないため、空の判定を妨げない）。
+ *   初期化してやり直すこともできる。
  * - 端末固有の調整用キー（epoch等）と認証情報は今の端末のものを残す。旧端末の処理途中状態
  *   （Recovery journal）は持ち込まない。意思記録・削除記録・設定は控えの時点の状態をそのまま戻す。
  * - 実行は world lock の排他区間＋保存ロックの中（配線側）で、detached-write gate を入口で確認する。
@@ -191,6 +193,11 @@ export async function parseBackupForRestore(bytes: Uint8Array): Promise<RestoreP
 
 /** 設定値が「中身が無い」ことを証明できるか（読めない・形が違うものは証明できない＝中身あり扱い） */
 function settingValueIsProvablyEmpty(key: string, value: unknown): boolean {
+  // 「読み取れなかった」目印は記録そのものではなく、起動時同期が立てる fail-closed のフラグ。
+  // 取り込みの途中で再起動すると、保存先の識別子が控えのものに置き換わった状態で起動時同期が
+  // ペアリング確認に失敗し、この目印が立つ。目印自体は利用者の記録ではないため空を妨げない
+  // （本物の意思記録・希望ルールは profileWill:v1: 等の行と保存先ファイルの確認で従来どおり止まる）。
+  if ((key.startsWith("profileWillUnavailable:v1:") || key.startsWith("preferenceRulesUnavailable:v1:")) && value === "1") return true;
   if (typeof value !== "string" || value === "") return value === "";
   let parsed: unknown;
   try { parsed = JSON.parse(value); } catch { return false; }
@@ -216,8 +223,9 @@ function isUserDataSettingKey(key: string): boolean {
 /**
  * 「空」の定義（端末側）：会話・Memory・資料・保存待ち・保存状態の台帳がすべて0件で、
  * 意思記録・削除記録・希望ルール・人物情報に中身が無いこと。初回起動で書かれる初期値・
- * 接続状態・epoch・好みの設定（AIの選択等）は空を妨げない（取り込みで控えの設定に置き換わる。
- * 認証情報とepochは今の端末のものを残す）。
+ * 接続状態・epoch・好みの設定（AIの選択等）と、起動時同期の「読み取れなかった」目印
+ * （取り込み途中の再起動で立つフラグ。記録そのものではない）は空を妨げない
+ * （取り込みで控えの設定に置き換わる。認証情報とepochは今の端末のものを残す）。
  */
 export function isDeviceEmptyForRestore(snapshot: BackupDeviceSnapshot): boolean {
   const s = snapshot.stores;

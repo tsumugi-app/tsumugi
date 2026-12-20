@@ -255,6 +255,17 @@ test("empty check: initial settings do not block; any record, pending save, ledg
   assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS, { key: "preferenceRules:v1:x", value: JSON.stringify({ version: 1, rules: [{ id: "r" }] }) }])), false);
   assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS, { key: "people:v1:x", value: JSON.stringify({ people: [{ id: "p" }], pending: [] }) }])), false);
   assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS, { key: "tombstones:v1", value: "not json" }])), false, "unreadable user data fails closed");
+  // The startup sync's fail-closed flags are not records: an interrupted restore followed by a
+  // restart leaves them behind (pairing check fails against the backup's vault identity), and
+  // they must not block the retry. Any other value fails closed.
+  assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS,
+    { key: "profileWillUnavailable:v1:brand-new-vault", value: "1" },
+    { key: "preferenceRulesUnavailable:v1:brand-new-vault", value: "1" }])), true, "unavailable flags are not data");
+  assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS,
+    { key: "profileWillUnavailable:v1:brand-new-vault", value: "yes" }])), false, "an unknown flag value fails closed");
+  assert.equal(restore.isDeviceEmptyForRestore(empty([...FRESH_SETTINGS,
+    { key: "profileWillUnavailable:v1:brand-new-vault", value: "1" },
+    { key: "profileWill:v1:brand-new-vault", value: JSON.stringify({ version: 1, records: [{ id: "w" }] }) }])), false, "real will records still block even with the flag set");
   const withRecord = empty(); withRecord.stores.conversations.push({ key: "c", value: {} });
   assert.equal(restore.isDeviceEmptyForRestore(withRecord), false);
   const withLedger = empty(); withLedger.stores.vaultSyncState.push({ key: "memory:a", value: T });
@@ -376,6 +387,30 @@ test("retry completes over residue of a failed attempt (empty and partially writ
     await restore.applyRestoreIntoEmpty(restoreEnv(foreignEmpty, new MemDevice(FRESH_SETTINGS)), zipBytes),
     { ok: false, reason: "vault-not-empty" });
   assert.deepEqual(foreignEmpty.written, []);
+});
+
+test("retry after a restart completes: vault files already replaced, startup sync flags left behind, same backup finishes", async () => {
+  const zipBytes = await makeBackupZip();
+  const vault = new MemVault(FRESH_VAULT);
+  const device = new MemDevice(FRESH_SETTINGS);
+  // The restore stops after the Vault files (including vault-identity.json) are replaced but
+  // before the device transaction commits.
+  const interrupted = await restore.applyRestoreIntoEmpty(
+    restoreEnv(vault, device, { applyDevice: async () => { throw new Error("fictional interruption before the device commit"); } }),
+    zipBytes);
+  assert.deepEqual(interrupted, { ok: false, reason: "write-failed" });
+  assert.equal(device.stores.conversations.length, 0, "device still empty");
+  // On restart, the startup syncs cannot verify pairing against the backup's vault identity and
+  // persist their fail-closed flags under the fresh vault id.
+  device.stores.settings.push(
+    { key: "profileWillUnavailable:v1:brand-new-vault", value: "1" },
+    { key: "preferenceRulesUnavailable:v1:brand-new-vault", value: "1" });
+  const retried = await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(device.stores.conversations.length, 1);
+  const settings = new Map(device.stores.settings.map((row) => [row.key, row.value]));
+  assert.match(String(settings.get("profileWill:v1:fictional-vault")), /will-1/, "will record returns after the restart retry");
+  assert.equal(settings.has("profileWillUnavailable:v1:brand-new-vault"), false, "the stale flag is replaced by the backup settings");
 });
 
 test("busy / recovery-in-progress refuse before writing", async () => {

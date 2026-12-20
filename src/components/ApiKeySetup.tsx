@@ -282,7 +282,7 @@ export default function ApiKeySetup({
 
         <div className="flex flex-col gap-1.5 rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-xs leading-relaxed text-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-400">
           <p>・{info.accountNote}</p>
-          <p>・ここで入力したAPIキーはTsumugiのサーバーには送信・保存されず、このブラウザにのみ保存されます</p>
+          <p>・ここで入力したAPIキーはこのブラウザにのみ保存されます。会話の生成のたびに、キーと会話の内容はTsumugiのサーバーを経由してAI提供者へ送られますが、運営が保持することはありません</p>
           <p>・自分のAPIキーを設定した場合、その利用料金・クォータはあなたのアカウントに紐づきます</p>
         </div>
 
@@ -430,8 +430,9 @@ export default function ApiKeySetup({
             <div className="flex flex-col gap-1">
               <p className="text-stone-800 dark:text-stone-100">安全に使うために</p>
               <p>
-                ここで入力したあなた自身のAPIキーは、このブラウザのIndexedDBにのみ保存され、
-                Tsumugiのサーバーには送信・保存されません。ただし、APIキーが流出すると
+                ここで入力したあなた自身のAPIキーは、このブラウザのIndexedDBにのみ保存されます。
+                会話の生成のたびに、キーと会話の内容はTsumugiのサーバーを経由してAI提供者へ
+                送られますが、運営が保持することはありません。ただし、APIキーが流出すると
                 第三者があなたのアカウントでAPIを利用できてしまうため、他人と共有したり、
                 公開されるノート・リポジトリなどに貼り付けたりしないよう注意してください。
               </p>
