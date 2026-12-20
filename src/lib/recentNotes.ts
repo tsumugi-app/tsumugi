@@ -216,9 +216,19 @@ export function buildRecentNotesContext(
   const explicitWindowMs = hasStrongNoteMention(text)
     ? RECENT_NOTE_EXPLICIT_WINDOW_MS
     : RECENT_NOTE_TOPIC_WINDOW_MS;
-  const candidates: Array<{ source: Source; updatedMs: number; pendingFormation: boolean; topicMatch: boolean }> = [];
+  const candidates: Array<{
+    source: Source;
+    updatedMs: number;
+    pendingFormation: boolean;
+    topicMatch: boolean;
+    currentTopicMatch: boolean;
+  }> = [];
   for (const { source, updatedMs, ageMs } of eligible) {
     const topicMatch = noteTopicMatches(source.content, userTexts);
+    // 現在発言自体との一致は、直近ターンの話題一致と分けて扱う
+    // （話題を変えて新しいノートを書いた直後の明示言及で、古い会話話題に
+    // 一致する旧ノートが最新ノートを押し出さないため）。
+    const currentTopicMatch = noteTopicMatches(source.content, [text]);
     if (explicit) {
       if (ageMs > explicitWindowMs) continue;
     } else {
@@ -241,19 +251,23 @@ export function buildRecentNotesContext(
     ) {
       continue;
     }
-    candidates.push({ source, updatedMs, pendingFormation: !captured, topicMatch });
+    candidates.push({ source, updatedMs, pendingFormation: !captured, topicMatch, currentTopicMatch });
   }
   if (candidates.length === 0) return null;
-  // 明示経路では話題一致するノートを優先し、残り枠を新しい順で埋める
-  // （新しい無関係ノート3件に対象ノートが押し出されるのを防ぐ）。
+  // 明示経路の選定順：現在発言と話題一致するノート → 最新ノート →
+  // 直近ターンと話題一致するノート → 残りを新しい順。
+  // 現在発言に話題が無い明示言及（「さっき書いたことは？」）では、
+  // 古い会話話題に一致する旧ノートが、書いたばかりの最新ノートを
+  // 押し出さないよう最新ノートの枠を保証する。
   // 話題一致経路は全候補が一致済みなので従来どおり新しい順。
-  candidates.sort((a, b) =>
-    explicit && a.topicMatch !== b.topicMatch
-      ? a.topicMatch
-        ? -1
-        : 1
-      : b.updatedMs - a.updatedMs
-  );
+  if (explicit) {
+    const newestMs = Math.max(...candidates.map((c) => c.updatedMs));
+    const tier = (c: (typeof candidates)[number]) =>
+      c.currentTopicMatch ? 0 : c.updatedMs === newestMs ? 1 : c.topicMatch ? 2 : 3;
+    candidates.sort((a, b) => tier(a) - tier(b) || b.updatedMs - a.updatedMs);
+  } else {
+    candidates.sort((a, b) => b.updatedMs - a.updatedMs);
+  }
   const selected = candidates.slice(0, limit).filter(({ source }) => noteExcerpt(source.content, RECENT_NOTE_EXCERPT_MAX));
   if (selected.length === 0) return null;
   const notes = selected.map(({ source, pendingFormation }) => ({

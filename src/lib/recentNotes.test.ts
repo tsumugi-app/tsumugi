@@ -308,6 +308,27 @@ test("明示経路の選定：話題一致ノートを新しい無関係ノー�
   );
 });
 
+test("明示経路の選定：古い会話話題の一致が最新ノートを押し出さない", () => {
+  // 話題を変えて新しいノートを書いた直後に「さっき書いたことは？」と聞く場面。
+  // 直近ターンは次男の話題で、旧ノート3件がそれに一致しても、
+  // 現在発言に話題が無い以上、最新ノートが枠に残らなければならない。
+  const sources = [
+    note("最近よく思う事。答えを急がないこと。", 1, "note-latest"),
+    note("次男の起床が早い。朝4時半。", 5, "note-old-1"),
+    note("次男の睡眠リズムを整えたい。", 8, "note-old-2"),
+    note("次男が泣き叫んで眠れない夜。", 12, "note-old-3"),
+  ];
+  const ctx = buildRecentNotesContext(sources, emptyOverlay, "さっき書いたことは？", {
+    nowMs: NOW,
+    recentUserTexts: ["0歳児の次男に困っている", "早く起きすぎ"],
+  });
+  assert.ok(ctx);
+  assert.ok(
+    ctx.notes.some((n) => n.excerpt.includes("最近よく思う事")),
+    "最新ノートが選定に残る"
+  );
+});
+
 test("否定言及：弱い言及の拒否も話題一致経路で渡さない", () => {
   const sources = [note(NOTE_TEXT, 3)];
   assert.equal(
