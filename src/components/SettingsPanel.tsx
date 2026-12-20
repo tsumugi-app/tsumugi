@@ -7,6 +7,7 @@ import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
 import RecoveryMemoryDiagnosticPanel from "./RecoveryMemoryDiagnosticPanel";
 import VaultBackupSection from "./VaultBackupSection";
+import VaultRestoreIntoEmptySection from "./VaultRestoreIntoEmptySection";
 import VaultConflictSection from "./VaultConflictSection";
 import type {
   DataActionFeedback,
@@ -1494,6 +1495,12 @@ export default function SettingsPanel({
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <p className="text-sm text-stone-500 dark:text-stone-400">データ</p>
 
+          {/* バックアップ案内（短い版＋控えから戻す案内。オーナー決定 2026-12-20 案A） */}
+          <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
+            <p>あなたの会話と記憶は、この端末の中にだけ保存されています。運営側には残りません。そのため、端末をなくしたり、ブラウザのデータを消したりすると、記録も一緒に消えてしまいます。設定の「データ」からバックアップを作って、端末の外（クラウドやパソコンなど）に置いておくことをおすすめします。</p>
+            <p>新しい端末では、設定の「データ」から、書き出しておいた控えを選ぶと、記録を戻すことができます。戻るのは控えを作った時点の状態です。それより後に消したものや、使わないでほしいと伝えた内容も、控えの時点の状態に戻ります。</p>
+          </div>
+
           {incompleteDeletions.length > 0 && (
             <div role="alert" className="flex flex-col gap-2 rounded-2xl border border-amber-400/70 p-3 text-xs text-stone-600 dark:text-stone-300">
               <p>削除を完了する必要があります（{incompleteDeletions.length} 件）。削除が途中で止まっています。データは安全に保護されていて、削除した内容が戻ることはありません。</p>
@@ -1514,6 +1521,15 @@ export default function SettingsPanel({
           {vaultStatus === "connected" && vaultHandle && (
             <VaultBackupSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled} />
           )}
+
+          {/* 控えから戻す（空の状態への取り込み）：記録がまだ無い端末にだけ、控えを取り込む */}
+          {vaultStatus === "connected" && vaultHandle ? (
+            <VaultRestoreIntoEmptySection root={vaultHandle} disabled={vaultActionsDisabled} />
+          ) : vaultBackend === "file-system-access" && vaultStatus === "not-connected" ? (
+            <p className="text-[11px] text-stone-400 dark:text-stone-500">
+              控えから戻す場合は、先に新しい空のフォルダを保存先として接続してください。接続すると、ここから控えファイルを選べます。
+            </p>
+          ) : null}
 
           {vaultBackend === "opfs" && (
           <>
