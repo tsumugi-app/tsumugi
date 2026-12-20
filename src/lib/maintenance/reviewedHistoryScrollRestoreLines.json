@@ -1,0 +1,17 @@
+{
+ "review": "History scroll restore (owner observation 2026-12-20): returning from a history detail restores the selected list position, and editing a note from history overlays 書き留める without unmounting history (month/search/scroll/detail kept; note rows reload on close). Exact +/- lines of ChatScreen.tsx; display/wiring only, no Memory / Vault / Outbox / sync / AI change.",
+ "lines": [
+  "+/** 履歴の上に重ねた書き留めるを閉じたとき、履歴のメモ行・メモ詳細だけを読み直させるカウンタ。 */",
+  "+// 履歴の上から戻る場合は、編集結果でメモ詳細・一覧を読み直す",
+  "+// 履歴を閉じずに書き留めるを上に重ねる（オーナー観測2026-12-20：",
+  "+// 編集のたびに履歴が初期状態へ戻ると、その次、その次と見ていけない）。",
+  "+// 閉じれば月・選択日・検索・スクロール位置・開いていたメモ詳細が残る。",
+  "+<div className={`fixed inset-0 ${historyOpen ? \"z-50\" : \"z-40\"}`}>",
+  "+const [historyNoteReloadToken, setHistoryNoteReloadToken] = useState(0);",
+  "+if (historyOpen) setHistoryNoteReloadToken((token) => token + 1);",
+  "+noteReloadToken={historyNoteReloadToken}",
+  "-<div className=\"fixed inset-0 z-40\">",
+  "-setHistoryInitialMemoryId(undefined);",
+  "-setHistoryOpen(false);"
+ ]
+}

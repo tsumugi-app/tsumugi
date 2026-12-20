@@ -51,8 +51,14 @@ async function openNotes(page: Page) {
 
 /** open a note from calendar/history (today) into the NotePanel editor */
 async function openNoteFromHistory(page: Page, text: string) {
-  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
-  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  // editing a note from history overlays the editor and returns to history,
+  // so history may already be open (on the note detail) here
+  if (await page.getByTestId("history-note-detail").count()) {
+    await page.getByTestId("panel-close").first().click();
+  } else if ((await page.getByText("これまでの記憶", { exact: true }).count()) === 0) {
+    const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+    await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  }
   await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
   await page.getByTestId("history-note-card").filter({ hasText: text }).first().click();
   await expect(page.getByTestId("history-note-detail")).toBeVisible();
@@ -666,7 +672,8 @@ test("unit 5: notes appear in the calendar/history for their day, open to the fu
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
 
   // delete the other note from the calendar detail; its marker must not appear in history
-  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  // (closing the editor returns to the history detail, so step back to the list)
+  await page.getByTestId("panel-close").first().click();
   await page.getByTestId("history-note-card").filter({ hasText: "夜のメモ" }).first().click();
   await page.getByTestId("history-note-delete").click();
   await confirmNoteDelete(page);
@@ -810,6 +817,88 @@ test("history search: focusing the search input collapses the calendar so result
   await page.waitForTimeout(600);
   await input.evaluate((element) => (element as HTMLElement).blur());
   await expect(page.getByTestId("history-calendar")).toBeVisible();
+});
+
+test("history: returning from a detail restores the list scroll position (day list, search, and note edit overlay)", async ({ page }) => {
+  await seed(page);
+  await fakeApi(page);
+  // 24 notes today, directly in IndexedDB, so both lists scroll
+  await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const tx = db.transaction("sources", "readwrite");
+    const store = tx.objectStore("sources");
+    for (let i = 1; i <= 24; i++) {
+      const at = new Date(Date.now() - (24 - i) * 1000).toISOString();
+      store.put({
+        id: `scroll-note-${String(i).padStart(2, "0")}`,
+        sourceType: "note",
+        title: `スクロール復元メモ${i}（架空）`,
+        content: `スクロール復元メモ${i}（架空）\n本文${i}`,
+        sourceDetail: { format: "note/1" },
+        createdAt: at,
+        updatedAt: at,
+      });
+    }
+    await new Promise<void>((res, rej) => { tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+    db.close();
+  });
+  await openApp(page);
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  const cards = page.getByTestId("history-note-card");
+  await expect(cards).toHaveCount(24);
+
+  // day list: scroll down, open a lower card, × returns to the same place
+  const dayScroll = page.getByTestId("history-day-scroll");
+  await dayScroll.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  const dayTarget = cards.filter({ hasText: "スクロール復元メモ22" }).first();
+  const dayBoxBefore = await dayTarget.boundingBox();
+  const dayScrollBefore = await dayScroll.evaluate((element) => element.scrollTop);
+  expect(dayScrollBefore).toBeGreaterThan(0);
+  await dayTarget.click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("スクロール復元メモ22");
+  await page.getByTestId("panel-close").first().click();
+  await expect(cards).toHaveCount(24);
+  await expect.poll(() => dayScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const dayBoxAfter = await dayTarget.boundingBox();
+  expect(Math.abs(dayBoxAfter!.y - dayBoxBefore!.y)).toBeLessThan(6);
+  await expect(cards.filter({ hasText: "スクロール復元メモ23" }).first()).toBeVisible();
+
+  // search results: same restoration, calendar stays collapsed
+  await page.getByTestId("history-search-input").fill("スクロール復元メモ");
+  const results = page.getByTestId("history-search-result");
+  await expect(results).toHaveCount(24);
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  const searchScroll = page.getByTestId("history-search-results");
+  await searchScroll.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  const searchTarget = results.filter({ hasText: "スクロール復元メモ3" }).first();
+  const searchBoxBefore = await searchTarget.boundingBox();
+  await searchTarget.click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("スクロール復元メモ3");
+  await page.getByTestId("panel-close").first().click();
+  await expect(results).toHaveCount(24);
+  await expect(page.getByTestId("history-calendar")).toHaveCount(0);
+  await expect.poll(() => searchScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const searchBoxAfter = await searchTarget.boundingBox();
+  expect(Math.abs(searchBoxAfter!.y - searchBoxBefore!.y)).toBeLessThan(6);
+
+  // editing from the detail overlays the editor; closing returns to the
+  // same detail (with the edit), and × returns to the same search position
+  await searchTarget.click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("スクロール復元メモ3");
+  await page.getByTestId("history-note-edit").click();
+  await expect(page.getByTestId("note-panel")).toBeVisible();
+  await page.getByTestId("note-editor").fill("スクロール復元メモ3（架空）\n編集後の本文");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  await expect(page.getByTestId("history-note-detail")).toContainText("編集後の本文");
+  await page.getByTestId("panel-close").first().click();
+  await expect(results).toHaveCount(24);
+  await expect.poll(() => searchScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+  const searchBoxFinal = await searchTarget.boundingBox();
+  expect(Math.abs(searchBoxFinal!.y - searchBoxBefore!.y)).toBeLessThan(6);
 });
 
 test("note panel: toggling 記憶する off during the first autosave persists to the Source (PR #128 P2)", async ({ page }) => {

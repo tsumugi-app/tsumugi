@@ -842,6 +842,8 @@ export default function ChatScreen() {
    * 追加せずに済む。
    */
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  /** 履歴の上に重ねた書き留めるを閉じたとき、履歴のメモ行・メモ詳細だけを読み直させるカウンタ。 */
+  const [historyNoteReloadToken, setHistoryNoteReloadToken] = useState(0);
   const bumpHistoryRefreshToken = () => setHistoryRefreshToken((token) => token + 1);
   /**
    * カレンダー（History）から会話が削除された（途中まで進んだ場合も含む）。削除した会話に由来する表示用のstate（今日のCapture結果・
@@ -7387,12 +7389,14 @@ export default function ChatScreen() {
             vaultHandle={vaultHandle}
             initialMemoryId={historyInitialMemoryId}
             refreshToken={historyRefreshToken}
+            noteReloadToken={historyNoteReloadToken}
             sessionCapturedMemories={sessionCapturedMemories}
             onRetryReflection={(conversationId) => handleRetryReflection(conversationId)}
             onConversationDeleted={handleHistoryConversationDeleted}
             onOpenNote={(noteId) => {
-              setHistoryOpen(false);
-              setHistoryInitialMemoryId(undefined);
+              // 履歴を閉じずに書き留めるを上に重ねる（オーナー観測2026-12-20：
+              // 編集のたびに履歴が初期状態へ戻ると、その次、その次と見ていけない）。
+              // 閉じれば月・選択日・検索・スクロール位置・開いていたメモ詳細が残る。
               setNoteInitialId(noteId);
               setNoteOpen(true);
             }}
@@ -7422,12 +7426,14 @@ export default function ChatScreen() {
       )}
 
       {noteOpen && (
-        <div className="fixed inset-0 z-40">
+        <div className={`fixed inset-0 ${historyOpen ? "z-50" : "z-40"}`}>
           <NotePanel
             initialNoteId={noteInitialId}
             onClose={() => {
               setNoteOpen(false);
               setNoteInitialId(undefined);
+              // 履歴の上から戻る場合は、編集結果でメモ詳細・一覧を読み直す
+              if (historyOpen) setHistoryNoteReloadToken((token) => token + 1);
             }}
             onHome={goHomeFromPanels}
             saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}

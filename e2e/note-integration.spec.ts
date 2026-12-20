@@ -282,6 +282,7 @@ test("integration A: note -> capture -> chat payload -> calendar/history -> edit
   await expect.poll(async () => (await idbState(page)).memories.map((m) => m.summary), { timeout: 90_000 }).toEqual(["青岳新世代の要約"]);
   await page.getByTestId("note-close").click();
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
+  await closeHistory(page); // closing the editor returns to history now
 
   // conversation again: only the new generation is in the payload, the old one is gone
   const payload2 = await sendChat(page, ai, `${KEYWORD}の続きを話そう（架空）`);
@@ -613,6 +614,7 @@ test("integration D2: with an unsynced local edit, the other-device deletion war
   await expect(page.getByTestId("note-editor")).toHaveValue("伝播競合メモ（架空）\n競合する本文\n未同期の追記（架空）");
   await expect(page.getByTestId("note-deleted-overlay-warning")).toHaveCount(0);
   await page.getByTestId("note-close").click();
+  await closeHistory(page); // closing the editor returns to history now
 
   // and the old summary does not come back in conversation
   const payload3 = await sendChat(page, ai, `${KEYWORD}の話を続けよう（架空）`, true);

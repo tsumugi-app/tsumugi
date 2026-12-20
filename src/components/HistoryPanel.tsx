@@ -3,7 +3,7 @@
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { isSupersededTurn } from "@/lib/aiReplyOutcome";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { decodeTime } from "ulid";
 import { formatDiaryStarted, formatDiaryTime } from "@/lib/realtimeDiary";
 import DeleteConversationDialog, { type DeleteRequest } from "@/components/DeleteConversationDialog";
@@ -295,6 +295,7 @@ export default function HistoryPanel({
   vaultHandle,
   initialMemoryId,
   refreshToken,
+  noteReloadToken,
   sessionCapturedMemories = [],
   onRetryReflection,
   onConversationDeleted,
@@ -320,6 +321,12 @@ export default function HistoryPanel({
    * インクリメントされるカウンタ。渡された場合、現在表示中の月・日を読み直すきっかけに
    * 使う（値自体に意味は無い）。 */
   refreshToken?: number;
+  /**
+   * 履歴の上に重ねた書き留める（メモ詳細の「編集する」）を閉じたときに
+   * インクリメントされるカウンタ。メモ行と開いているメモ詳細だけを
+   * 読み直す（refreshTokenと違い、選択状態・検索・スクロール位置は残す）。
+   */
+  noteReloadToken?: number;
   /**
    * 「今日」だけの安全な例外的マージ用（Step 1で検討した設計の、必要最小限の実装）。
    * Vault write（`awaitVaultSync=false`）が完了する前でも、ユーザー操作の完了と
@@ -455,6 +462,34 @@ export default function HistoryPanel({
   // relatedTargetがnullになる。パネル内ポインタ操作の直後なら、パネル外へ
   // 出たとは扱わない（カレンダー復帰のレイアウトずれでタップが外れるため）。
   const pointerInsidePanelAtRef = useRef(0);
+  /**
+   * 一覧→詳細→戻るで選択した場所へ戻るためのスクロール復元（オーナー観測
+   * 2026-12-20：戻ると一番上に戻ってしまい、その次、その次と見ていけない）。
+   * 検索結果一覧と日付一覧は別のスクロール容器で、詳細表示中は一覧が
+   * アンマウントされる／内容が差し替わって位置が失われるため、開いた項目と
+   * その画面内位置（容器上端からの距離）を記録し、一覧へ戻った時点で同じ
+   * 位置へ合わせる。項目が削除・伝播で消えていたら一番上へ戻す。
+   */
+  const searchScrollRef = useRef<HTMLDivElement>(null);
+  const dayScrollRef = useRef<HTMLDivElement>(null);
+  const pendingListRestoreRef = useRef<{
+    container: "search" | "day";
+    itemKey: string;
+    itemOffset: number;
+  } | null>(null);
+  const captureListScroll = (
+    container: "search" | "day",
+    itemKey: string,
+    event: React.MouseEvent<HTMLButtonElement>
+  ) => {
+    const scrollElement = container === "search" ? searchScrollRef.current : dayScrollRef.current;
+    if (!scrollElement) return;
+    pendingListRestoreRef.current = {
+      container,
+      itemKey,
+      itemOffset: event.currentTarget.getBoundingClientRect().top - scrollElement.getBoundingClientRect().top,
+    };
+  };
   /** 検索用に読み込んだ全期間の会話（端末内）。検索が有効な間だけ保持する。 */
   const [searchConversations, setSearchConversations] = useState<Conversation[] | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
@@ -540,7 +575,7 @@ export default function HistoryPanel({
   useEffect(() => {
     void reloadNoteRows();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vaultHandle, refreshToken, captureActivityVersion]);
+  }, [vaultHandle, refreshToken, captureActivityVersion, noteReloadToken]);
 
   const searchActive = searchKeyword.trim() !== "" || searchKinds.size > 0;
   /**
@@ -1344,6 +1379,58 @@ export default function HistoryPanel({
     [noteRows, selectedDay]
   );
 
+  const detailOpen = !!(selectedNote || selectedConversation || selectedMemory || detailUnavailable);
+  // 詳細を開いたら詳細の先頭から見せる（日付一覧と詳細は同じ容器のため、
+  // 一覧をスクロールした位置のまま詳細の中ほどが表示されるのを防ぐ）。
+  // 全文→詳細の戻りでも先頭へ。復元用の記録はここでは消さない。
+  useLayoutEffect(() => {
+    if (detailOpen || rawConversationView) dayScrollRef.current?.scrollTo({ top: 0 });
+  }, [detailOpen, rawConversationView, selectedConversation, selectedMemory, selectedNote]);
+  // 一覧へ戻った時点で、開いた項目が同じ画面内位置に来るよう復元する。
+  // 読み込み中は一覧が確定していないため待つ。項目が無ければ一番上へ。
+  useLayoutEffect(() => {
+    const pending = pendingListRestoreRef.current;
+    if (!pending || detailOpen || rawConversationView) return;
+    if (pending.container === "search") {
+      if (!searchActive || searchConversations === null) return;
+      const container = searchScrollRef.current;
+      if (!container) return;
+      const item = container.querySelector<HTMLElement>(`[data-history-item-key="${pending.itemKey}"]`);
+      if (item) {
+        container.scrollTop +=
+          item.getBoundingClientRect().top - container.getBoundingClientRect().top - pending.itemOffset;
+      } else {
+        container.scrollTop = 0;
+      }
+      pendingListRestoreRef.current = null;
+      return;
+    }
+    if (searchActive || monthLoading || dayLoading || detailLoading) return;
+    const container = dayScrollRef.current;
+    if (!container) return;
+    const item = container.querySelector<HTMLElement>(`[data-history-item-key="${pending.itemKey}"]`);
+    if (item) {
+      container.scrollTop +=
+        item.getBoundingClientRect().top - container.getBoundingClientRect().top - pending.itemOffset;
+    } else {
+      container.scrollTop = 0;
+    }
+    pendingListRestoreRef.current = null;
+  }, [
+    detailOpen,
+    rawConversationView,
+    searchActive,
+    searchConversations,
+    searchResults,
+    monthLoading,
+    dayLoading,
+    detailLoading,
+    conversationRows,
+    selectedDayNoteRows,
+    calendarCollapsed,
+  ]);
+
+
   /**
    * カレンダーのマス目1日分（Logical Date）に記録があるかどうか（丸印の表示用）。
    * JST日付モデル Phase 1：Logical Date `day`自身のStorage Bucketに加え、前日の
@@ -1439,6 +1526,7 @@ export default function HistoryPanel({
    * クリアする。
    */
   function goToMonth(delta: number) {
+    pendingListRestoreRef.current = null;
     const next = addMonths(viewYear, viewMonth, delta);
     setViewYear(next.year);
     setViewMonth(next.month);
@@ -1451,6 +1539,7 @@ export default function HistoryPanel({
   }
 
   function selectDay(day: string) {
+    pendingListRestoreRef.current = null;
     setSelectedDay(day);
     setSelectedMemory(null);
     setSelectedConversation(null);
@@ -1602,7 +1691,7 @@ export default function HistoryPanel({
         </div>
 
         {searchActive && !selectedNote && !selectedConversation && !selectedMemory ? (
-          <div className="mt-3 min-h-0 flex-1 overflow-y-auto" data-testid="history-search-results">
+          <div ref={searchScrollRef} className="mt-3 min-h-0 flex-1 overflow-y-auto" data-testid="history-search-results">
             <div className="flex flex-col gap-2 border-t border-black/5 pt-3 dark:border-white/10">
               {searchConversations === null ? (
                 <p className="text-sm text-stone-400 dark:text-stone-500">読み込んでいます…</p>
@@ -1615,7 +1704,11 @@ export default function HistoryPanel({
                       key={`${result.kind}-${result.id}`}
                       type="button"
                       data-testid="history-search-result"
-                      onClick={() => openSearchResult(result)}
+                      data-history-item-key={`search:${result.kind}:${result.id}`}
+                      onClick={(event) => {
+                        captureListScroll("search", `search:${result.kind}:${result.id}`, event);
+                        openSearchResult(result);
+                      }}
                       className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                     >
                       <span className="flex items-center justify-between gap-2">
@@ -1642,7 +1735,7 @@ export default function HistoryPanel({
             </div>
           </div>
         ) : selectedDay && (
-          <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
+          <div ref={dayScrollRef} className="mt-3 min-h-0 flex-1 overflow-y-auto" data-testid="history-day-scroll">
             <div className="flex flex-col gap-3 border-t border-black/5 pt-3 dark:border-white/10">
               <p className="text-xs text-stone-400 dark:text-stone-500">{selectedDay}</p>
 
@@ -1969,7 +2062,11 @@ export default function HistoryPanel({
                           row={row}
                           full={conversationFullById.get(row.id)}
                           loading={!row.full && !fetchedConversationById.has(row.id)}
-                          onClick={() => void openConversationRow(row)}
+                          itemKey={`day:conversation:${row.id}`}
+                          onClick={(event) => {
+                            captureListScroll("day", `day:conversation:${row.id}`, event);
+                            void openConversationRow(row);
+                          }}
                         />
                       ))}
                     </div>
@@ -1978,7 +2075,15 @@ export default function HistoryPanel({
                     <div className="flex flex-col gap-2">
                       <p className="text-xs text-stone-400 dark:text-stone-500">書き留める</p>
                       {selectedDayNoteRows.map((row) => (
-                        <NoteCard key={row.id} row={row} onClick={() => setSelectedNote(row.source)} />
+                        <NoteCard
+                          key={row.id}
+                          row={row}
+                          itemKey={`day:note:${row.id}`}
+                          onClick={(event) => {
+                            captureListScroll("day", `day:note:${row.id}`, event);
+                            setSelectedNote(row.source);
+                          }}
+                        />
                       ))}
                     </div>
                   )}
@@ -2054,12 +2159,14 @@ function ConversationCard({
   row,
   full,
   loading,
+  itemKey,
   onClick,
 }: {
   row: ConversationRow;
   full: Conversation | undefined;
   loading: boolean;
-  onClick: () => void;
+  itemKey?: string;
+  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
   // リアルタイム日記は端末のローカル時刻で（対象日と違う暦日に始めたものは月日も）。通常の会話は日本時間のまま
   const diaryDate = full?.realtimeDiary?.date ?? row.diaryDate;
@@ -2072,6 +2179,7 @@ function ConversationCard({
   return (
     <button
       type="button"
+      data-history-item-key={itemKey}
       onClick={onClick}
       className={`flex flex-col gap-1.5 rounded-2xl border border-l-[3px] px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 ${
         accent
@@ -2101,11 +2209,20 @@ function ConversationCard({
  * 種類（書き留める）・記録時刻・本文の書き出しだけを出す。書き出しは
  * 表示用の省略であり、保存原文は詳細でそのまま確認できる。
  */
-function NoteCard({ row, onClick }: { row: NoteHistoryRow; onClick: () => void }) {
+function NoteCard({
+  row,
+  itemKey,
+  onClick,
+}: {
+  row: NoteHistoryRow;
+  itemKey?: string;
+  onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
   return (
     <button
       type="button"
       data-testid="history-note-card"
+      data-history-item-key={itemKey}
       onClick={onClick}
       className="flex flex-col gap-1.5 rounded-2xl border border-l-[3px] border-stone-300/70 border-l-stone-400/40 px-4 py-3 text-left transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:border-l-stone-500/40 dark:hover:border-stone-400 dark:hover:bg-stone-900"
     >
