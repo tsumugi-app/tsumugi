@@ -9,7 +9,7 @@
  * 日別ファイルは丸ごと書き直さない：対象の記録の部分だけを置き換える・足す。他の部分（他の記録・手書きの追記・読めない部分）は1バイトも変えない。
  * このモジュールはファイルに触れない（読み書きは呼び出し側）。
  */
-import { MEMORY_ENTRY_SEPARATOR, legacyTranscriptUpgradeForm, memoryObjectToMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown } from "./markdown";
+import { MEMORY_ENTRY_SEPARATOR, legacyTranscriptUpgradeForm, memoryObjectToMarkdown, memoryRelatedLinksUpgradeForm, parseMemoryDayFile, parseMemoryObjectMarkdown } from "./markdown";
 import { requestBoundedVaultLock } from "./vaultSaveLock";
 import type { Conversation, MemoryObject } from "./types";
 
@@ -130,6 +130,12 @@ function serializedKeepsEverything(section: string, serialized: string): boolean
  * 項目・手書きの文はアップグレード後の形にもそのまま残り、従来どおり検出される。
  * ガードの条件そのものは緩めていない（比較対象の片方を、形式の版に合わせて
  * そろえているだけであり、証明の要求水準は変えていない）。
+ *
+ * Memory本文末尾の「関連：」表示セクションも同じ扱い：セクションの無い旧形式
+ * Memory（振り返りの単一ファイル）では、新形式の直列化結果にだけセクションが
+ * 付くため、素の比較では「元の内容が残っていない」と誤判定される。そこで
+ * `memoryRelatedLinksUpgradeForm`（その記録自身のfrontmatterから生成した
+ * セクションだけを付けた形）でも同じ厳密な比較を行う。
  */
 export function singleFileRewriteIsSafe(current: string, next: string, opts: { hash: (text: string) => string; registeredHash: unknown; evolvingKeys: ReadonlySet<string>; body: "same" | "extends"; reserialized: string }): boolean {
   // 登録済み版の判定（原則(1)）は、Registryの規則に合わせてLF正規化形のハッシュで
@@ -144,10 +150,18 @@ export function singleFileRewriteIsSafe(current: string, next: string, opts: { h
   const registeredHashOfCurrent = opts.hash(normalizeForCompare(current));
   if (typeof opts.registeredHash === "string" && registeredHashOfCurrent === opts.registeredHash && serializedKeepsEverything(current, opts.reserialized)) return true;
   if (rewriteKeepsContent(current, next, opts.evolvingKeys, opts.body)) return true;
-  const upgraded = legacyTranscriptUpgradeForm(current);
-  if (upgraded === null) return false;
-  if (typeof opts.registeredHash === "string" && registeredHashOfCurrent === opts.registeredHash && serializedKeepsEverything(upgraded, opts.reserialized)) return true;
-  return rewriteKeepsContent(upgraded, next, opts.evolvingKeys, opts.body);
+  // 形式アップグレードだけを先回りして適用した形でも同じ厳密な比較を行う
+  // （旧形式transcriptのescape、`legacyTranscriptUpgradeForm`／Memory本文末尾の
+  // 「関連：」表示セクション、`memoryRelatedLinksUpgradeForm`）。どちらもparseの
+  // 観点で無損失であり、変換が触れるのは形式由来の部分だけなので、手書きの文・
+  // 知らない項目はアップグレード後の形にもそのまま残り、従来どおり検出される。
+  // ガードの条件そのものは緩めていない。
+  for (const upgraded of [legacyTranscriptUpgradeForm(current), memoryRelatedLinksUpgradeForm(current)]) {
+    if (upgraded === null) continue;
+    if (typeof opts.registeredHash === "string" && registeredHashOfCurrent === opts.registeredHash && serializedKeepsEverything(upgraded, opts.reserialized)) return true;
+    if (rewriteKeepsContent(upgraded, next, opts.evolvingKeys, opts.body)) return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -193,7 +207,11 @@ export function planDayFileMemberWrite(raw: string | null, canonical: MemoryObje
     const onDisk = parsed[index] as MemoryObject;
     if (evidence.isSame(onDisk, canonical)) return { kind: "no-op", content: raw, members: byCreatedAt(existing) };
     if (!evidence.isSuccessor(onDisk, canonical)) return { kind: "refuse", reason: "memory-member-conflict" };
-    const proven = (evidence.isRegisteredVersion(onDisk) && sectionHasNothingForeign(segments[index], onDisk)) || rewriteKeepsContent(segments[index], entry, MEMORY_EVOLVING_KEYS, "same");
+    // 「関連：」表示セクションの無い旧形式segmentは、セクションだけを付けた
+    // アップグレード形でも同じ証明を行う（形式の版の違いだけで更新を止めない。
+    // 手書きの文はアップグレード形にも残るため従来どおり検出される）。
+    const segmentForms = [segments[index], memoryRelatedLinksUpgradeForm(segments[index].trim())].filter((form): form is string => form !== null);
+    const proven = segmentForms.some((form) => (evidence.isRegisteredVersion(onDisk) && sectionHasNothingForeign(form, onDisk)) || rewriteKeepsContent(form, entry, MEMORY_EVOLVING_KEYS, "same"));
     if (!proven) return { kind: "refuse", reason: "memory-member-edited-conflict" };
     next = segments.map((segment, i) => (i === index ? entry : segment));
     verdict = "update";

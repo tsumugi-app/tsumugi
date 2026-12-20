@@ -11,7 +11,7 @@ import { isRecoveryBlockingNormalWrites } from "./vaultRecoveryJournal";
 import { withVaultSaveLock } from "./vaultSaveLock";
 import { writeFileHandleContent } from "./vaultWriter";
 import type { MemoryObject, Source } from "./types";
-import { parseFrontmatter, parseMemoryDayFile, memoryObjectToMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
+import { parseFrontmatter, parseMemoryDayFile, memoryObjectToMarkdown, memoryObjectToMarkdownWithoutRelatedLinks, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
 import { isNoteDeletionMarker, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, NOTE_CURRENT_MEMORY_IDS_KEY, NOTE_DELETED_AT_KEY, NOTE_DELETION_MARKER_TITLE, NOTE_FORMAT, NOTE_FORMAT_KEY } from "./noteSource";
 import { computeMonthAggregate, fileNameFor, getVaultBackend, hashVaultText, dayFileRegistryKey, vaultRegistryBucketOf, hasAnyDetachedVaultWriteInFlightAnyTab, type HistoryMonthIndex } from "./vault";
 
@@ -223,7 +223,8 @@ function withoutDeletedReferences(entry: Entry, ids: Set<string>): Entry {
 const survivingMemberHashes = (prior: unknown, before: string | undefined, members: MemoryObject[]): Record<string, string> => {
   const known = object(prior) ? prior : {};
   const hashOf = (m: MemoryObject) => hashVaultText(memoryObjectToMarkdown(m));
-  const proven = new Set((typeof before === "string" ? parseMemoryDayFile(before) : []).filter((m) => known[m.id] === hashOf(m)).map((m) => m.id));
+  // 「関連：」表示セクション導入前に記録されたhash（セクション無しの形）も同じ版として証明に使う
+  const proven = new Set((typeof before === "string" ? parseMemoryDayFile(before) : []).filter((m) => known[m.id] === hashOf(m) || known[m.id] === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(m))).map((m) => m.id));
   return Object.fromEntries(members.flatMap((m) => (proven.has(m.id) ? [[m.id, hashOf(m)]] : typeof known[m.id] === "string" ? [[m.id, known[m.id] as string]] : [])));
 };
 

@@ -97,6 +97,88 @@ function memorySourceDetailForMarkdown(memoryObject: MemoryObject): Record<strin
 }
 
 export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
+  return serializeMemoryObject(memoryObject, true);
+}
+
+/**
+ * 「関連：」セクションを付けない旧形式の直列化。**ファイルへ書くためには使わない。**
+ * この機能より前に書かれたファイル・Registryのmember hashを「Tsumugiが書いた版」として
+ * 認識するためだけの比較用（`memberHashMatches`等の二形受け入れ。sourceType正規化の
+ * 二形受け入れと同じ考え方）。
+ */
+export function memoryObjectToMarkdownWithoutRelatedLinks(memoryObject: MemoryObject): string {
+  return serializeMemoryObject(memoryObject, false);
+}
+
+/**
+ * Memory本文末尾の「関連：」wikiリンク一覧（表示専用）。
+ * 中身は人物名（personMentionsのdisplayName、記録順）→キーワード（記録順）で、
+ * 重複は除く。`[[`・`]]`・`|`・改行を含む名前や空の名前は、壊れたリンクや
+ * Obsidianの別名リンクに化けるため表示から外す（frontmatterの値自体は変えない）。
+ * 表示できる名前が無ければ空文字列（セクションを付けない）。
+ */
+export function memoryRelatedLinksSection(keywords: readonly string[], personNames: readonly string[]): string {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const raw of [...personNames, ...keywords]) {
+    if (typeof raw !== "string") continue;
+    const name = raw.trim();
+    if (!name || /[\[\]|]|[\r\n]/.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  if (names.length === 0) return "";
+  return `関連：\n${names.map((name) => `- [[${name}]]`).join("\n")}`;
+}
+
+function relatedLinksSectionFor(memoryObject: MemoryObject): string {
+  return memoryRelatedLinksSection(memoryObject.keywords, (memoryObject.personMentions ?? []).map((mention) => mention.displayName));
+}
+
+/**
+ * parse時、本文末尾の「関連：」セクションを取り除く。取り除くのは、その記録自身の
+ * frontmatter（キーワード・人物名）から生成されるセクションと**完全一致**する
+ * 末尾だけ——似た形でも中身・順序・行が違えば手書きの本文としてそのまま残す。
+ * 限界：利用者が生成結果と寸分違わないセクションを手書きしていた場合、それは
+ * 生成物として扱われ本文から外れる（保存し直すと同一セクションが再生成されるため
+ * ファイルの見た目は変わらない）。
+ */
+function stripGeneratedRelatedLinks(content: string, section: string): string {
+  if (!section) return content;
+  if (content === section) return "";
+  const suffix = `\n\n${section}`;
+  return content.endsWith(suffix) ? content.slice(0, -suffix.length).trimEnd() : content;
+}
+
+/**
+ * 「関連：」セクションの無い旧形式Memoryテキストへ、セクションだけを先回りして
+ * 付けた形を返す。**比較専用**（`legacyTranscriptUpgradeForm`と同じ位置づけ）：
+ * 旧形式ファイルと新形式の直列化結果を比べる書き込みガードが、形式の版の違い
+ * だけで「内容が違う」と誤判定しないために使う。セクションはその記録自身の
+ * frontmatterから生成するため、手書きの文・知らない項目はアップグレード後の形にも
+ * そのまま残り、従来どおり検出できる。
+ *
+ * 対象は「Memoryとして読める・表示できる名前がある・まだセクションが付いていない」
+ * テキストだけ。それ以外（会話・資料・新形式・名前が無い）では null を返す。
+ */
+export function memoryRelatedLinksUpgradeForm(raw: string): string | null {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  const parsed = parseMemoryObjectMarkdown(normalized);
+  if (!parsed) return null;
+  const section = relatedLinksSectionFor(parsed);
+  if (!section) return null;
+  // parse後のcontentは生成セクション除去済み。生テキスト側に既にセクションが
+  // 付いているかは、本文（## Summary以降）の末尾が生成セクションと完全一致するかで見る。
+  const summaryAt = normalized.indexOf("## Summary\n");
+  if (summaryAt === -1) return null;
+  const bodyTail = normalized.slice(summaryAt + "## Summary\n".length).trim();
+  if (bodyTail === section || bodyTail.endsWith(`\n\n${section}`)) return null;
+  // serializerの形（本文＋"\n\n"＋セクション＋"\n"）に合わせる。旧形式は本文の後に
+  // フレーミング改行1つで終わるため、末尾へ"\n"＋セクション＋"\n"を足すと一致する。
+  return normalized.endsWith("\n") ? `${normalized}\n${section}\n` : `${normalized}\n\n${section}\n`;
+}
+
+function serializeMemoryObject(memoryObject: MemoryObject, relatedLinks: boolean): string {
   const datePart = memoryObject.date.slice(0, 10);
   const frontmatter = toFrontmatter({
     id: memoryObject.id,
@@ -138,7 +220,10 @@ export function memoryObjectToMarkdown(memoryObject: MemoryObject): string {
     updatedAt: memoryObject.updatedAt,
   });
 
-  const body = `# ${datePart}\n\n## Summary\n${memoryObject.content}\n`;
+  const section = relatedLinks ? relatedLinksSectionFor(memoryObject) : "";
+  const body = section
+    ? `# ${datePart}\n\n## Summary\n${memoryObject.content}\n\n${section}\n`
+    : `# ${datePart}\n\n## Summary\n${memoryObject.content}\n`;
 
   return `${frontmatter}\n${body}`;
 }
@@ -615,8 +700,7 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const createdAt = asString(frontmatter.createdAt) ?? date;
   const updatedAt = asString(frontmatter.updatedAt) ?? createdAt;
 
-  const content = extractAfterHeading(body, "Summary");
-  const summary = asString(frontmatter.summary) || content;
+  const rawContent = extractAfterHeading(body, "Summary");
 
   const types = asStringArray(frontmatter.types) as MemoryType[];
   const source = (asString(frontmatter.source) ?? "import") as MemorySource;
@@ -637,6 +721,14 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
   const eventTime = eventTimePrecision ? rawEventTime : undefined;
   const profileClaims = parseProfileClaims(frontmatter.profile);
   const personMentions = parsePersonMentions(frontmatter.person);
+  const keywords = asStringArray(frontmatter.keywords);
+  // 本文末尾の「関連：」表示セクションは、生成物と完全一致する場合だけ取り除く
+  // （`stripGeneratedRelatedLinks`参照。本文テキストには混ざらない）。
+  const content = stripGeneratedRelatedLinks(
+    rawContent,
+    memoryRelatedLinksSection(keywords, personMentions.map((mention) => mention.displayName))
+  );
+  const summary = asString(frontmatter.summary) || content;
   const personFactClaims = parsePersonFactClaims(frontmatter.personFacts);
   const topicEvents = parseTopicEvents(frontmatter.topicEvents);
   const evidenceQuotes = parseEvidenceQuotes(frontmatter.evidence);
@@ -662,7 +754,7 @@ export function parseMemoryObjectMarkdown(raw: string): MemoryObject | null {
     ...(statedAt ? { statedAt } : {}),
     content,
     summary,
-    keywords: asStringArray(frontmatter.keywords),
+    keywords,
     themeIds: [],
     personIds: [],
     emotionIds: [],

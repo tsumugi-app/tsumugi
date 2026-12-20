@@ -41,6 +41,7 @@
     "test:vault-consistency": "tsc -p tsconfig.vault-consistency.json && node --test .test-out/lib/vaultConsistency.test.js",
     "test:vault-backup": "tsc -p tsconfig.vault-backup.json && node --test .test-out/lib/vaultBackup.test.js",
     "test:vault-restore-empty": "tsc -p tsconfig.vault-restore-empty.json && node --test .test-out/lib/vaultRestoreIntoEmpty.test.js",
+    "test:memory-related-links": "tsc -p tsconfig.memory-related-links.json && node --test .test-out/lib/memoryRelatedLinks.test.js",
     "test:vault-unreadable-diagnostics": "tsc -p tsconfig.vault-unreadable-diagnostics.json && node --test .test-out/lib/vaultUnreadableDiagnostics.test.js",
     "test:people-classifier": "tsc -p tsconfig.people-classifier.json && node --test .test-out/lib/vaultPeopleClassifier.test.js",
     "test:storage-p1": "tsc -p tsconfig.storage-p1.json && node --test .test-out/lib/storageP1Fixes.test.js",

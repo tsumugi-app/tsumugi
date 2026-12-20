@@ -32,6 +32,8 @@ import {
   conversationToMarkdown,
   parseConversationMarkdown,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
+  memoryRelatedLinksUpgradeForm,
   parseMemoryObjectMarkdown,
   parseMemoryDayFile,
   sourceToMarkdown,
@@ -703,9 +705,15 @@ function memoryEntryMarkdown(m: MemoryObject): string {
   return memoryObjectToMarkdown({ ...m, metadata: { ...m.metadata, sourceType: normalizedSourceType(m.metadata.source, m.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } });
 }
 
-/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている */
+/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている。
+ * 本文末尾の「関連：」表示セクション導入前に書かれたhash（セクション無しの形）も同じ記録の版として受け入れる。 */
 function memberHashMatches(stored: unknown, member: MemoryObject): boolean {
-  return typeof stored === "string" && (stored === hashVaultText(memoryEntryMarkdown(member)) || stored === hashVaultText(memoryObjectToMarkdown(member)));
+  if (typeof stored !== "string") return false;
+  const normalized = { ...member, metadata: { ...member.metadata, sourceType: normalizedSourceType(member.metadata.source, member.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } };
+  return stored === hashVaultText(memoryEntryMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(normalized))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member));
 }
 
 export function isMemorySame(onDisk: MemoryObject, canonical: MemoryObject): boolean {
@@ -1136,6 +1144,9 @@ async function decideSingleFileMarkdown<T extends { id: string; createdAt: strin
   }
   const parsed = config.parseMarkdown(read.text);
   if (read.text === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
+  // 「関連：」表示セクションの無い旧形式Memory（振り返り）は、セクションだけを
+  // 付けた形が期待内容と一致すれば同じ内容（形式の版の違いだけでconflictにしない）。
+  if (memoryRelatedLinksUpgradeForm(read.text) === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
   if (!parsed) throw new ProjectionConflictError(`${config.recordType}-markdown-unreadable`);
   if (config.overwriteRefused && await config.overwriteRefused(parsed, canonical)) {
     throw new ProjectionConflictError(`${config.recordType}-markdown-conflict`);
