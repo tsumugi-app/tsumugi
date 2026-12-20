@@ -1,6 +1,7 @@
 import type { Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 
 export const runtime = "nodejs";
 
@@ -135,6 +136,9 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "reflect");
+  if (quota.response) return quota.response;
+
 
   const { persona, summary, content, keywords } = (await request.json()) as {
     persona: Persona;

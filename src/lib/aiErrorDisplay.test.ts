@@ -187,6 +187,7 @@ test("chatErrorResponse: every kind maps to its status and message", () => {
     auth: 401,
     billing: 402,
     rateLimit: 429,
+    quota: 429,
     invalidRequest: 400,
     server: 502,
     network: 502,

@@ -4,6 +4,7 @@ import type { CaptureDebugAttempt } from "@/lib/captureDebug";
 import { PERSON_RELATIONS, type ConversationTurn, type MemoryType, type Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import type { AIProviderName } from "@/lib/ai/types";
 import { stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { captureContextLineForAiTurn } from "@/lib/recordAltProtection";
@@ -887,6 +888,9 @@ export async function POST(request: Request) {
   }
   // attemptExtraction()（下のクロージャ）で使うため、undefinedを含まない型として確定させる。
   const apiKey: string = resolvedApiKey;
+
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "capture");
+  if (quota.response) return quota.response;
 
   const { persona, turns, existingMemories, relatedMemories, captureDebug, origin, homeQuestion } = (await request.json()) as {
     captureDebug?: boolean;

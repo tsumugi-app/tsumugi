@@ -1,6 +1,7 @@
 import type { LinkAxis } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { jstDateOf } from "@/lib/dateModel";
 
 export const runtime = "nodejs";
@@ -110,6 +111,9 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "connect");
+  if (quota.response) return quota.response;
+
 
   const { newMemory, candidates } = (await request.json()) as {
     newMemory: { summary: string; content: string; keywords: string[] };

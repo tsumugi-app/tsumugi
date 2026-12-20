@@ -1,4 +1,5 @@
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { buildRevisitPromptRecord } from "@/lib/revisitPromptSafety";
 
 export const runtime = "nodejs";
@@ -73,6 +74,9 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "prompt");
+  if (quota.response) return quota.response;
+
 
   const { summary, content, keywords, date, eventTime, eventTimePrecision } = (await request.json()) as {
     summary: string;
