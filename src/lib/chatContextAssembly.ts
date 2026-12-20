@@ -823,7 +823,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.explicitSearchContext ? { explicitSearch: ctx.explicitSearchContext } : {}),
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
     ...(ctx.broadRecallContext ? { broadRecall: ctx.broadRecallContext } : {}),
-    ...(ctx.recentNotesContext ? { recentNotes: ctx.recentNotesContext } : {}),
+    ...(ctx.recentNotesContext ? { recentNotes: { intent: ctx.recentNotesContext.intent, explicit: ctx.recentNotesContext.explicit, notes: ctx.recentNotesContext.notes } } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),

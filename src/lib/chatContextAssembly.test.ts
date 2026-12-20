@@ -506,7 +506,7 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   // 単位4-5：組み立て自体は1か所（assembleOnce）。fetch直前に材料集合の変化を
   // 検知した場合だけ、同じ組み立てをもう1回呼ぶ（上限1回の再組み立て）。
   assert.equal(screen.split("assembleChatContext(").length - 1, 1);
-  assert.equal(screen.split("await assembleOnce()").length - 1, 2);
+  assert.equal(screen.split("await assembleOnce()").length - 1, 3, "初回＋材料集合変化時の再組み立て＋直近ノート由来無効化時の再組み立て");
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
   assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId }"), "the screen passes the real clock");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);

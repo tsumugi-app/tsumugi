@@ -10,6 +10,7 @@ import {
   buildRecentNotesContext,
   detectExplicitNoteMention,
   noteTopicMatches,
+  recentNoteProvenanceStillValid,
   sanitizeRecentNotesContext,
   waitForPromisesWithTimeout,
 } from "./recentNotes";
@@ -168,4 +169,45 @@ test("形成実行中の待機：上限で進み、完了すれば早く返る",
   await waitForPromisesWithTimeout([Promise.resolve("captured")], 5000);
   await waitForPromisesWithTimeout([], 5000);
   await waitForPromisesWithTimeout([Promise.reject(new Error("failed"))], 5000);
+});
+
+test("世代交代overlay：新世代未反映の旧本文は渡さず、一致する本文だけ通す", () => {
+  const old = note(NOTE_TEXT, 3);
+  const newHash = noteContentHash("次男が朝5時に起きてしまう。新しい本文。");
+  const superseded = {
+    vaultId: null, epoch: 0,
+    entries: { "note-1": { kind: "superseded", vaultUpdatedAt: new Date(NOW).toISOString(), currentMemoryIds: ["m-new"], capturedHash: newHash } },
+  } as never;
+  assert.equal(
+    buildRecentNotesContext([old], superseded, "さっき書き留めるで言ったけど", { nowMs: NOW }),
+    null,
+    "旧世代の本文は抜粋で再導入しない"
+  );
+  const matching = {
+    vaultId: null, epoch: 0,
+    entries: { "note-1": { kind: "superseded", vaultUpdatedAt: new Date(NOW).toISOString(), currentMemoryIds: ["m-new"], capturedHash: noteContentHash(NOTE_TEXT) } },
+  } as never;
+  assert.ok(buildRecentNotesContext([old], matching, "さっき書き留めるで言ったけど", { nowMs: NOW }), "本文が新世代と一致すれば通る");
+});
+
+test("由来の着地前確認：編集・削除・記憶するオフ・世代交代で無効になる", () => {
+  const src = note(NOTE_TEXT, 3);
+  const ctx = buildRecentNotesContext([src], emptyOverlay, "さっき書き留めるで言ったけど", { nowMs: NOW });
+  assert.ok(ctx?.provenance?.length === 1, "由来が付く");
+  const prov = ctx.provenance;
+  assert.equal(recentNoteProvenanceStillValid(prov, [src], emptyOverlay), true, " unchanged は有効");
+  const edited = note("次男が朝5時に起きてしまう。編集後の本文。", 1);
+  assert.equal(recentNoteProvenanceStillValid(prov, [edited], emptyOverlay), false, "編集で無効");
+  const marker = makeNoteDeletionMarker(src, new Date(NOW).toISOString());
+  assert.equal(recentNoteProvenanceStillValid(prov, [marker], emptyOverlay), false, "削除で無効");
+  const off = withNoteMemorize(src, false);
+  assert.equal(recentNoteProvenanceStillValid(prov, [off], emptyOverlay), false, "記憶するオフで無効");
+  assert.equal(recentNoteProvenanceStillValid(prov, [], emptyOverlay), false, "消滅で無効");
+  const superseded = {
+    vaultId: null, epoch: 0,
+    entries: { "note-1": { kind: "superseded", vaultUpdatedAt: new Date(NOW).toISOString(), currentMemoryIds: ["m-new"], capturedHash: noteContentHash("別の本文") } },
+  } as never;
+  assert.equal(recentNoteProvenanceStillValid(prov, [src], superseded), false, "世代交代で無効");
+  assert.equal(recentNoteProvenanceStillValid(prov, [src], null), false, "overlay破損はfail-closed");
+  assert.equal(recentNoteProvenanceStillValid(undefined, [src], emptyOverlay), true, "由来なしは従来どおり");
 });

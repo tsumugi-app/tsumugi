@@ -17,7 +17,7 @@
  * 全文で判定するのは、切った後では上限を超える遮断言明が完全一致をすり抜けるため
  * （広域想起の代表要約と同じ作法）。
  */
-import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, noteExcerpt, readNoteCaptureState } from "./noteSource";
+import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, noteContentHash, noteExcerpt, readNoteCaptureState } from "./noteSource";
 import type { NoteOverlayState } from "./noteInvalidation";
 import type { Source } from "./types";
 
@@ -44,6 +44,12 @@ export interface RecentNotesContext {
   /** 明示言及で発火したか（falseは直近性＋話題一致）。 */
   explicit: boolean;
   notes: RecentNoteEntry[];
+  /**
+   * 端末内だけの由来（Source ID＋本文ハッシュ）。送信ペイロードには含めない
+   * （chatContextRequestFields が外す）。応答生成中に編集・削除・記憶するオフへ
+   * 変わったノート材料に依存する応答を保存しない着地前確認に使う。
+   */
+  provenance?: Array<{ sourceId: string; contentHash: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,7 +165,12 @@ export function buildRecentNotesContext(
     // 「記憶する」オフは明示的な意思表示。明示言及でも絶対に渡さない。
     if (!isNoteMemorizeEnabled(source)) continue;
     if (!source.content.trim()) continue;
-    if (overlay?.entries[source.id]?.kind === "deleted") continue;
+    const overlayEntry = overlay?.entries[source.id];
+    if (overlayEntry?.kind === "deleted") continue;
+    // 世代交代 overlay：別端末の新世代が未反映でローカル本文が旧世代のままなら、
+    // 通常プールが減算している旧本文を抜粋で再導入しない。本文が新世代の
+    // capturedHash と一致する場合だけ通す。
+    if (overlayEntry?.kind === "superseded" && noteContentHash(source.content) !== overlayEntry.capturedHash) continue;
     const updatedMs = Date.parse(source.updatedAt);
     if (!Number.isFinite(updatedMs)) continue;
     const ageMs = options.nowMs - updatedMs;
@@ -187,13 +198,40 @@ export function buildRecentNotesContext(
   }
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.updatedMs - a.updatedMs);
-  const notes = candidates.slice(0, limit).map(({ source, pendingFormation }) => ({
+  const selected = candidates.slice(0, limit).filter(({ source }) => noteExcerpt(source.content, RECENT_NOTE_EXCERPT_MAX));
+  if (selected.length === 0) return null;
+  const notes = selected.map(({ source, pendingFormation }) => ({
     writtenAt: source.updatedAt,
     excerpt: noteExcerpt(source.content, RECENT_NOTE_EXCERPT_MAX),
     pendingFormation,
   }));
-  if (notes.length === 0 || notes.every((n) => !n.excerpt)) return null;
-  return { intent: RECENT_NOTES_INTENT, explicit, notes: notes.filter((n) => n.excerpt) };
+  const provenance = selected.map(({ source }) => ({ sourceId: source.id, contentHash: noteContentHash(source.content) }));
+  return { intent: RECENT_NOTES_INTENT, explicit, notes, provenance };
+}
+
+/**
+ * 由来が今も有効か（着地前確認）。組み立て後に編集（ハッシュ不一致）・削除
+ * （マーカー化・削除overlay・消滅）・記憶するオフ・世代交代（新世代未反映）へ
+ * 変わったノートが1件でもあれば false。overlay破損（null）も false。
+ */
+export function recentNoteProvenanceStillValid(
+  provenance: readonly { sourceId: string; contentHash: string }[] | undefined,
+  sources: readonly Source[],
+  overlay: NoteOverlayState | null | undefined
+): boolean {
+  if (!provenance || provenance.length === 0) return true;
+  if (overlay === null) return false;
+  const byId = new Map(sources.map((source) => [source.id, source]));
+  for (const item of provenance) {
+    const source = byId.get(item.sourceId);
+    if (!source || !isNoteSource(source) || isNoteDeletionMarker(source)) return false;
+    if (!isNoteMemorizeEnabled(source)) return false;
+    if (noteContentHash(source.content) !== item.contentHash) return false;
+    const entry = overlay?.entries[source.id];
+    if (entry?.kind === "deleted") return false;
+    if (entry?.kind === "superseded" && entry.capturedHash !== item.contentHash) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------

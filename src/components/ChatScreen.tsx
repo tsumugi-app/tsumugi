@@ -218,7 +218,7 @@ import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
 import NotePanel from "./NotePanel";
 import AboutPanel from "./AboutPanel";
-import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds } from "@/lib/noteMemoryPool";
+import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds, recentNoteProvenanceValidNow } from "@/lib/noteMemoryPool";
 import { isNoteDerivedMemory, noteIdSetChanged } from "@/lib/noteMemory";
 import {
   computeLeafColorProgress,
@@ -5592,6 +5592,10 @@ export default function ChatScreen() {
         }
         // 組み立て中に有効化されて材料に入り得た分も保存前検査の対象に含める
         noteMaterialIds = new Set([...noteMaterialIds, ...currentNoteIds]);
+        // 直近ノート抜粋の由来が組み立て中に無効化されていたら1回だけ再組み立てする
+        if (!(await recentNoteProvenanceValidNow(assembled.recentNotesContext?.provenance))) {
+          assembled = await assembleOnce();
+        }
       }
       const {
         recentUserTurnsTexts,
@@ -5830,7 +5834,10 @@ export default function ChatScreen() {
         setSendStatus("noteInvalidated");
         saveConversationFile(updated);
       };
-      if ((await invalidatedNoteMaterialNow(noteMaterialIds)).length > 0) {
+      if (
+        (await invalidatedNoteMaterialNow(noteMaterialIds)).length > 0 ||
+        !(await recentNoteProvenanceValidNow(assembled.recentNotesContext?.provenance))
+      ) {
         discardForInvalidatedNoteMaterial();
         return;
       }
