@@ -34,6 +34,20 @@ export default function AboutPanel({
               <p className="text-sm leading-relaxed text-stone-600 dark:text-stone-300">
                 {section.body}
               </p>
+              {section.subsections && (
+                <div className="mt-3 flex flex-col gap-3 border-l border-stone-200 pl-4 dark:border-stone-700">
+                  {section.subsections.map((subsection) => (
+                    <section key={subsection.heading}>
+                      <h3 className="pb-1 text-sm font-medium text-stone-800 dark:text-stone-100">
+                        {subsection.heading}
+                      </h3>
+                      <p className="text-sm leading-relaxed text-stone-600 dark:text-stone-300">
+                        {subsection.body}
+                      </p>
+                    </section>
+                  ))}
+                </div>
+              )}
             </section>
           ))}
         </div>

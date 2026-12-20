@@ -243,3 +243,21 @@ test("navigation unification: panels show home + ×, history detail backs out wi
   await page.getByTestId("conversation-close").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
+
+test("launch screen: tapping anywhere proceeds, the about link still opens the about panel", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(BASE);
+  // the about link is a link, not a proceed tap
+  await page.getByTestId("about-open-launch").click();
+  await expect(page.getByTestId("about-panel")).toBeVisible();
+  // the three entries are grouped under 使い方, not parallel to the other sections
+  await expect(page.getByRole("heading", { name: "使い方", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "話す", level: 3 })).toBeVisible();
+  await expect(page.getByText("区切らずに画面を閉じると、その会話は記憶にならないことがあります")).toBeVisible();
+  await page.getByTestId("panel-close").click();
+  // tapping a corner of the launch screen (away from the logo) proceeds home
+  await page.mouse.click(24, 60);
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+});

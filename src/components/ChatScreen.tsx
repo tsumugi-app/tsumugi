@@ -7517,8 +7517,9 @@ export default function ChatScreen() {
  * 起動導線専用の最小コンポーネント。TreePanel自体は変更していない
  * （見出し・閉じるボタン・静かな一文を持つ、独立した画面として維持）。
  *
- * 進める操作は、既存のロゴタップ（ChatScreen側のhandleGoToTop等）と同じ「ロゴをタップする」
- * という既存の操作感をそのまま踏襲する（新しいジェスチャー・全画面タップ等は導入しない）。
+ * 進める操作は当初ロゴタップのみだったが、初回に押す場所が分からないため
+ * 画面全体のタップで進める形へ変更した（オーナー決定 2026-12-20）。
+ * 「Tsumugiについて」リンクだけは伝播を止め、リンクとして機能し続ける。
  *
  * 画像アセット（public/tree/配下、public/tree/leaves/配下）はこの実装時点ではまだ
  * リポジトリに存在しないため、読み込みに失敗した場合（onError）はそれぞれ静かに
@@ -7576,7 +7577,13 @@ function LaunchTreeScreen({
   }, [leafCount]);
 
   return (
-    <div className="flex h-dvh w-full flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]">
+    // 初回体験の最小改善（オーナー決定 2026-12-20）：ロゴを押すことが分からないため、
+    // 画面全体のタップで進める。「Tsumugiについて」リンクは伝播を止めてリンクとして
+    // 機能し続ける。キーボード操作は従来どおりロゴボタン（フォーカスしてEnter）で進める。
+    <div
+      onClick={onProceed}
+      className="flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
+    >
       {imagePath && !imageFailed && (
         /*
           6段階の画像は「同じ一本の木」に見える必要があるため、実際の画像ファイルの
@@ -7647,7 +7654,10 @@ function LaunchTreeScreen({
             下部ナビとは競合しない範囲の余白にとどめる。 */}
         <button
           type="button"
-          onClick={onAbout}
+          onClick={(event) => {
+            event.stopPropagation();
+            onAbout();
+          }}
           data-testid="about-open-launch"
           className="mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
         >

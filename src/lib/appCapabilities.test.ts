@@ -54,13 +54,29 @@ test("自己説明資料: 未実装をできると書かない・要約と整合
   // 未実装・標準OFFは「まだない／まだできない」としてのみ現れる
   assert.ok(APP_SELF_DESCRIPTION.includes("インポート（書き出したデータの復元）はまだない"));
   assert.ok(APP_SELF_DESCRIPTION.includes("自発的に検索して話題を持ち込む機能はない"));
-  const summaryText = CAPABILITIES_SUMMARY.lead + CAPABILITIES_SUMMARY.sections.map((s) => s.heading + s.body).join("");
+  const flatten = (sections: typeof CAPABILITIES_SUMMARY.sections): string =>
+    sections.map((s) => s.heading + s.body + (s.subsections ? flatten(s.subsections) : "")).join("");
+  const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
   assert.ok(summaryText.includes("戻す機能はまだありません"));
   // 入口3つが両方にある
   for (const entry of ["話す", "書き留める", "リアルタイム日記"]) {
     assert.ok(APP_SELF_DESCRIPTION.includes(entry), entry);
     assert.ok(summaryText.includes(entry), entry);
   }
+  // 入口3つは他の説明と並列ではなく「使い方」の小見出しとして区切られている
+  const usage = CAPABILITIES_SUMMARY.sections.find((s) => s.heading === "使い方");
+  assert.ok(usage, "使い方セクションがある");
+  assert.deepEqual(
+    usage.subsections?.map((s) => s.heading),
+    ["話す", "書き留める", "リアルタイム日記"],
+  );
+  for (const entry of ["話す", "書き留める", "リアルタイム日記"]) {
+    assert.ok(
+      !CAPABILITIES_SUMMARY.sections.some((s) => s.heading === entry),
+      `${entry}が最上位見出しに並んでいない`,
+    );
+  }
+  assert.ok(APP_SELF_DESCRIPTION.includes("使い方（入口は3つです）："));
   // データ所有の核が両方にある
   assert.ok(APP_SELF_DESCRIPTION.includes("運営は保持しない"));
   assert.ok(summaryText.includes("運営は保持しません"));
