@@ -156,6 +156,9 @@ export function buildRecentNotesContext(
   options: RecentNotesOptions
 ): RecentNotesContext | null {
   if (overlay === null) return null;
+  // 「さっき書き留めた話は読まないで」型の明示拒否は、明示経路だけでなく
+  // 話題一致経路でも渡さない（否定で明示判定が落ちて暗黙経路に回る迂回を塞ぐ）。
+  if (EXPLICIT_NOTE_MENTION.test(normalizeText(text)) && NEGATED.test(normalizeText(text))) return null;
   const explicit = detectExplicitNoteMention(text);
   const limit = Math.min(RECENT_NOTES_MAX, Math.max(1, Math.floor(options.limit ?? RECENT_NOTES_MAX)));
   const userTexts = [text, ...(options.recentUserTexts ?? []).slice(-2)];

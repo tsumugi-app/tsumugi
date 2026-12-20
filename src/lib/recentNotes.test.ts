@@ -211,3 +211,15 @@ test("由来の着地前確認：編集・削除・記憶するオフ・世代�
   assert.equal(recentNoteProvenanceStillValid(prov, [src], null), false, "overlay破損はfail-closed");
   assert.equal(recentNoteProvenanceStillValid(undefined, [src], emptyOverlay), true, "由来なしは従来どおり");
 });
+
+test("否定言及：読まないでと言われたノートは話題一致経路でも渡さない", () => {
+  const sources = [note(NOTE_TEXT, 3)];
+  assert.equal(
+    buildRecentNotesContext(sources, emptyOverlay, "さっき書き留めた次男の話は読まないで", { nowMs: NOW }),
+    null
+  );
+  assert.equal(
+    buildRecentNotesContext(sources, emptyOverlay, "書き留めたことは見ないで。次男の話", { nowMs: NOW }),
+    null
+  );
+});
