@@ -256,6 +256,14 @@ test("launch screen: tapping anywhere proceeds, the about link still opens the a
   await expect(page.getByRole("heading", { name: "使い方", level: 2 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "話す", level: 3 })).toBeVisible();
   await expect(page.getByText("区切らずに画面を閉じると、その会話は記憶にならないことがあります")).toBeVisible();
+  // the about panel is the beta page: beta form, API key, constraints, feedback placeholder
+  await expect(page.getByText("ベータ版のご案内")).toBeVisible();
+  for (const heading of ["ベータ版の形", "自分のAPIキーについて", "データはあなたのもの", "既知の制約", "フィードバック"]) {
+    await page.getByRole("heading", { name: heading, level: 2 }).scrollIntoViewIfNeeded();
+    await expect(page.getByRole("heading", { name: heading, level: 2 })).toBeVisible();
+  }
+  await expect(page.getByText("累計50ターン・14日間")).toBeVisible();
+  await expect(page.getByText("窓口は準備中です")).toBeVisible();
   await page.getByTestId("panel-close").click();
   // tapping a corner of the launch screen (away from the logo) proceeds home
   await page.mouse.click(24, 60);
