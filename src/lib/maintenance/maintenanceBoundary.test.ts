@@ -447,6 +447,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (entryUnit5(chatDiff[i])) chatDiff.splice(i, 1); // entryUnit5-reviewed lines are pre-approved (history note edit wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (conversationCandidate(chatDiff[i])) chatDiff.splice(i, 1); // conversationCandidate-reviewed lines are pre-approved (citation-list display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (appCapabilities(chatDiff[i])) chatDiff.splice(i, 1); // appCapabilities-reviewed lines are pre-approved (「Tsumugiについて」panel entry)
+  // Reviewed (history scroll restore, owner observation 2026-12-20): editing a note from history
+  // overlays 書き留める without unmounting history, so month/search/scroll/detail survive; wiring only.
+  // Exact added / removed lines only (never a pattern)
+  const historyScrollRestoreLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHistoryScrollRestoreLines.json"), "utf8")).lines);
+  const historyScrollRestore = (l: string) => historyScrollRestoreLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (historyScrollRestore(chatDiff[i])) chatDiff.splice(i, 1); // historyScrollRestore-reviewed lines are pre-approved (history note edit overlay wiring)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
