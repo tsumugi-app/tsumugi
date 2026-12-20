@@ -52,12 +52,12 @@ test("発火しない: 通常会話（質量追加ゼロ）", () => {
 
 test("自己説明資料: 未実装をできると書かない・要約と整合", () => {
   // 未実装・標準OFFは「まだない／まだできない」としてのみ現れる
-  assert.ok(APP_SELF_DESCRIPTION.includes("インポート（書き出したデータの復元）はまだない"));
+  assert.ok(APP_SELF_DESCRIPTION.includes("記録がまだ無い端末にだけ戻せる"));
   assert.ok(APP_SELF_DESCRIPTION.includes("自発的に検索して話題を持ち込む機能はない"));
   const flatten = (sections: typeof CAPABILITIES_SUMMARY.sections): string =>
     sections.map((s) => s.heading + s.body + (s.subsections ? flatten(s.subsections) : "")).join("");
   const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
-  assert.ok(summaryText.includes("戻す機能はまだありません"));
+  assert.ok(summaryText.includes("控えから戻す"));
   // 入口3つが両方にある
   for (const entry of ["話す", "書き留める", "リアルタイム日記"]) {
     assert.ok(APP_SELF_DESCRIPTION.includes(entry), entry);
@@ -80,6 +80,31 @@ test("自己説明資料: 未実装をできると書かない・要約と整合
   // データ所有の核が両方にある
   assert.ok(APP_SELF_DESCRIPTION.includes("運営は保持しない"));
   assert.ok(summaryText.includes("運営は保持しません"));
+});
+
+test("ベータ版ページ: ベータの形・APIキー・制約・窓口が要約と自己説明で整合", () => {
+  const headings = CAPABILITIES_SUMMARY.sections.map((s) => s.heading);
+  for (const heading of ["ベータ版の形", "自分のAPIキーについて", "データはあなたのもの", "既知の制約", "フィードバック"]) {
+    assert.ok(headings.includes(heading), heading);
+  }
+  const flatten = (sections: typeof CAPABILITIES_SUMMARY.sections): string =>
+    sections.map((s) => s.heading + s.body + (s.subsections ? flatten(s.subsections) : "")).join("");
+  const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
+  // 無料体験の範囲と、その後の続け方
+  assert.ok(summaryText.includes("累計50ターン・14日間"));
+  assert.ok(APP_SELF_DESCRIPTION.includes("累計50ターン・14日間"));
+  assert.ok(summaryText.includes("自分のAPIキーを設定すれば"));
+  // キーの扱いは「サーバーを通らない」とは書かず、経由するが保持しないと書く
+  assert.ok(summaryText.includes("サーバーを経由してAI提供者へ送られますが、運営が保持することはありません"));
+  assert.ok(!summaryText.includes("サーバーには送信・保存されず"));
+  // モデル選択は自分のキーの場合だけ
+  assert.ok(summaryText.includes("選べるのは、自分のキーを使う場合だけ"));
+  // 復元は空の端末への取り込みのみ、フィードバック窓口は準備中
+  assert.ok(summaryText.includes("控えから戻す"));
+  assert.ok(summaryText.includes("窓口は準備中です"));
+  assert.ok(APP_SELF_DESCRIPTION.includes("フィードバック窓口は準備中"));
+  // Web検索は「必ず」ではない
+  assert.ok(summaryText.includes("必ず検索するわけではありません"));
 });
 
 test("場面ブロック: 歯止めの指示を含む", () => {

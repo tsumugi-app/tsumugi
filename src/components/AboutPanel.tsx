@@ -1,8 +1,9 @@
 "use client";
 
 /**
- * 「Tsumugiについて」（オーナー指示 2026-12-18）。
- * 起動画面の木とロゴの下／ホーム入口の下の小さなリンクから開く、できることの要約表示。
+ * 「Tsumugiについて」＝ベータ版の説明ページ（オーナー指示 2026-12-18／2026-12-20）。
+ * 起動画面の木とロゴの下の小さなリンクから開く。使い方・ベータの形・APIキー・
+ * データ所有・既知の制約まで、初めての人が1ページで読める形にする。
  * 文面の正本は lib/appCapabilities.ts（自己説明資料と共通）。
  * 開閉状態はChatScreen側、ここはonClose/onHomeを受けるだけ（既存パネルと同じ流儀）。
  */
@@ -18,8 +19,9 @@ export default function AboutPanel({
 }) {
   return (
     <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]" data-testid="about-panel">
-      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+      <div className="mx-auto flex w-full max-w-md shrink-0 flex-col px-5 pt-8 pb-4">
         <p className="text-lg text-stone-800 dark:text-stone-100">Tsumugiについて</p>
+        <p className="pt-1 text-xs text-stone-500 dark:text-stone-400">ベータ版のご案内</p>
       </div>
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-5">
@@ -31,7 +33,7 @@ export default function AboutPanel({
               <h2 className="pb-1 text-sm font-medium text-stone-800 dark:text-stone-100">
                 {section.heading}
               </h2>
-              <p className="text-sm leading-relaxed text-stone-600 dark:text-stone-300">
+              <p className="text-sm leading-relaxed whitespace-pre-line text-stone-600 dark:text-stone-300">
                 {section.body}
               </p>
               {section.subsections && (
@@ -41,7 +43,7 @@ export default function AboutPanel({
                       <h3 className="pb-1 text-sm font-medium text-stone-800 dark:text-stone-100">
                         {subsection.heading}
                       </h3>
-                      <p className="text-sm leading-relaxed text-stone-600 dark:text-stone-300">
+                      <p className="text-sm leading-relaxed whitespace-pre-line text-stone-600 dark:text-stone-300">
                         {subsection.body}
                       </p>
                     </section>
