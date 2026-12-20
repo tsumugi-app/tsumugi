@@ -134,7 +134,7 @@ import {
   markPreferenceRuleDoneOnDevice,
   saveHomeQuestionState,
 } from "@/lib/preferenceRulesDevice";
-import { revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
+import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
@@ -5956,7 +5956,7 @@ export default function ChatScreen() {
     const current = latestConversationRef.current;
     const turns = current.endedAt ? null : retryableTurns(current.turns);
     if (!turns) return;
-    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id), pendingHomeQuestionRef.current?.conversationId === current.id ? pendingHomeQuestionRef.current.questionId : undefined);
+    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id), retryHomeQuestionId(pendingHomeQuestionRef.current, current));
   }
 
   /** ホーム画面から、途中で止まった応答で終わった会話を開き直す。最新の記録を読み直してから開く。 */

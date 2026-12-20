@@ -137,3 +137,19 @@ export function buildHomeQuestionSection(question: HomePersonalQuestion | null):
 export function homeQuestionCaptureNote(question: HomePersonalQuestion): string {
   return `\n- この会話は、ホームの前提質問「${question.question}」への回答から始まっている。回答内容は前提（category=${question.category}）の候補として積極的に検討すること。短い回答でも、本人が明示した安定した前提であれば候補に入れる。ただし根拠は本人の発言だけであり、推測・言い換えによる事実の追加はしない。`;
 }
+
+/**
+ * 再試行時に場面行を渡す質問ID。保持中（pending）が同じ会話ならそれを、
+ * 再読み込みで保持が消えた場合は、保存済み会話の印から復元する。
+ * 復元は回答の初回ターン（本人発言が1件だけ）の再試行に限る。
+ * 2ターン目以降は通常会話に戻すため、印があっても渡さない。
+ */
+export function retryHomeQuestionId(
+  pending: { conversationId: string; questionId: string } | null,
+  conversation: { id: string; homeQuestion?: { id: string; category: string }; turns: readonly { role: string }[] }
+): string | undefined {
+  if (pending?.conversationId === conversation.id) return pending.questionId;
+  if (!conversation.homeQuestion) return undefined;
+  if (conversation.turns.filter((t) => t.role === "user").length !== 1) return undefined;
+  return resolveHomePersonalQuestion(conversation.homeQuestion.id)?.id;
+}

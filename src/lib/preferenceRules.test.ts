@@ -24,7 +24,7 @@ import {
   setPreferenceRuleEnabled,
   type PreferenceRulesState,
 } from "./preferenceRules";
-import { HOME_PERSONAL_QUESTIONS, buildHomeQuestionSection, homeQuestionCaptureNote, resolveHomePersonalQuestion, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomeQuestionState } from "./homePersonalQuestion";
+import { HOME_PERSONAL_QUESTIONS, buildHomeQuestionSection, homeQuestionCaptureNote, resolveHomePersonalQuestion, retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomeQuestionState } from "./homePersonalQuestion";
 import type { ProfileFact } from "./profile";
 import type { ProfileWillRecord } from "./profileWill";
 
@@ -354,6 +354,20 @@ test("日付境界：読み込んだ日付と今日が違えばホームボタ�
   const done = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
   assert.equal(homeRuleButtons(done, "2026-12-19").length, 0);
   assert.equal(homeRuleButtons(done, "2026-12-20").length, 1);
+});
+
+test("ホーム質問：再読み込み後の再試行でも場面行を復元する（初回ターンのみ）", () => {
+  const first = { id: "conv-1", homeQuestion: { id: "place", category: "preference" }, turns: [{ role: "ai" }, { role: "user" }, { role: "ai" }] };
+  // 保持が消えた（再読み込み）状態でも、保存済みの印から復元する
+  assert.equal(retryHomeQuestionId(null, first), "place");
+  // 保持中ならそれを使う
+  assert.equal(retryHomeQuestionId({ conversationId: "conv-1", questionId: "place" }, first), "place");
+  // 2ターン目以降は通常会話に戻す
+  const second = { ...first, turns: [...first.turns, { role: "user" }] };
+  assert.equal(retryHomeQuestionId(null, second), undefined);
+  // 印が無い・未知IDは渡さない
+  assert.equal(retryHomeQuestionId(null, { id: "conv-2", turns: [{ role: "user" }] }), undefined);
+  assert.equal(retryHomeQuestionId(null, { id: "conv-3", homeQuestion: { id: "unknown", category: "preference" }, turns: [{ role: "user" }] }), undefined);
 });
 
 test("ホーム質問：場面行とCapture注記（回答初回ターンの短縮・前提候補の積極検討）", () => {
