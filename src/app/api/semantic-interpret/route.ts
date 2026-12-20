@@ -1,5 +1,6 @@
 import type { Fact } from "@/lib/factExtraction";
 import { resolveApiKey, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { interpretFact } from "@/lib/semanticInterpretation";
 
 export const runtime = "nodejs";
@@ -16,6 +17,9 @@ export async function POST(request: Request) {
   if (!apiKey) {
     return Response.json({ error: "APIキーが設定されていません。" }, { status: 401 });
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "semantic-interpret");
+  if (quota.response) return quota.response;
+
 
   const { fact } = (await request.json()) as { fact: Fact };
   if (!fact || !fact.id || !fact.subject || !fact.evidence || fact.evidence.length === 0) {

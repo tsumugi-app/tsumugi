@@ -40,6 +40,65 @@ export const AI_MODEL_HEADER = "X-AI-Model";
 export const USER_KEY_ONLY_HEADER = "X-Tsumugi-User-Key-Only";
 
 /**
+ * 端末匿名ID（提供キー無料体験の上限管理用）。端末で生成してlocalStorageに置き、
+ * AI要求に付ける。個人を特定する情報は含まない。サーバーはハッシュ化して
+ * 使用量だけを保持する（providedKeyQuota.ts）。
+ */
+export const ANON_DEVICE_HEADER = "X-Tsumugi-Anon-Device";
+const ANON_DEVICE_STORAGE_KEY = "tsumugi-anon-device-id";
+
+/**
+ * 招待コード（提供キー無料体験の上限対象外）。知り合い等の招待を受けた利用者が
+ * 設定で入力し、この端末のlocalStorageにだけ保存する。AI要求にヘッダーで付け、
+ * サーバー側が環境変数のコード一覧と照合する（providedKeyQuota.ts）。
+ * クライアントの自己申告だけでは無制限にならない。
+ */
+export const INVITE_CODE_HEADER = "X-Tsumugi-Invite-Code";
+const INVITE_CODE_STORAGE_KEY = "tsumugi-invite-code";
+
+export function storedInviteCode(): string | undefined {
+  try {
+    if (typeof localStorage === "undefined") return undefined;
+    const code = localStorage.getItem(INVITE_CODE_STORAGE_KEY)?.trim();
+    return code && isSafeApiKeyHeaderValue(code) ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function saveInviteCode(code: string): void {
+  try {
+    localStorage.setItem(INVITE_CODE_STORAGE_KEY, code.trim());
+  } catch {
+    // 保存できなくても、その場の確認結果の表示は妨げない
+  }
+}
+
+export function clearInviteCode(): void {
+  try {
+    localStorage.removeItem(INVITE_CODE_STORAGE_KEY);
+  } catch {
+    // 同上
+  }
+}
+
+export function anonDeviceId(): string | undefined {
+  try {
+    if (typeof localStorage === "undefined") return undefined;
+    let id = localStorage.getItem(ANON_DEVICE_STORAGE_KEY);
+    if (!id) {
+      id = typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      localStorage.setItem(ANON_DEVICE_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Beta修正：APIキーをHTTPヘッダー値としてfetch()へ渡す前の検証。
  * ブラウザのFetch API（Headers）はヘッダー値をByteString（ISO-8859-1範囲）としてしか
  * 扱えないため、キーの途中に不可視Unicode文字（ゼロ幅スペース等、copy-paste由来で
@@ -85,9 +144,13 @@ export class AiSelectionChangedError extends Error {
 export function aiRequestHeaders(provider: AIProviderName, key: string | undefined, requireUserKey = false, model?: string): Record<string, string> {
   const trimmedModel = model?.trim();
   const modelHeader: Record<string, string> = trimmedModel && isSafeApiKeyHeaderValue(trimmedModel) ? { [AI_MODEL_HEADER]: trimmedModel } : {};
+  const anon = anonDeviceId();
+  const anonHeader: Record<string, string> = anon ? { [ANON_DEVICE_HEADER]: anon } : {};
+  const invite = storedInviteCode();
+  const inviteHeader: Record<string, string> = invite ? { [INVITE_CODE_HEADER]: invite } : {};
   if (requireUserKey) {
     if (!isUsableUserKey(key)) throw new NoUserKeyError();
-    return { [AI_PROVIDER_HEADER]: provider, [API_KEY_HEADER_BY_PROVIDER[provider]]: key, [USER_KEY_ONLY_HEADER]: "1", ...modelHeader };
+    return { [AI_PROVIDER_HEADER]: provider, [API_KEY_HEADER_BY_PROVIDER[provider]]: key, [USER_KEY_ONLY_HEADER]: "1", ...modelHeader, ...anonHeader, ...inviteHeader };
   }
-  return { [AI_PROVIDER_HEADER]: provider, ...(key ? { [API_KEY_HEADER_BY_PROVIDER[provider]]: key } : {}), ...modelHeader };
+  return { [AI_PROVIDER_HEADER]: provider, ...(key ? { [API_KEY_HEADER_BY_PROVIDER[provider]]: key } : {}), ...modelHeader, ...anonHeader, ...inviteHeader };
 }

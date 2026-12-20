@@ -4,6 +4,7 @@
  * - "auth"：APIキー・権限の問題
  * - "billing"：プリペイド残高・利用可能額の不足
  * - "rateLimit"：利用上限・レート制限（一時的なもの）
+ * - "quota"：提供キー無料体験の上限到達（自分のキー設定で解消）
  * - "invalidRequest"：リクエスト内容の問題
  * - "server"：AIサービス側の障害
  * - "network"：通信エラー（HTTP応答が無い失敗）
@@ -17,6 +18,7 @@ export type AIErrorType =
   | "auth"
   | "billing"
   | "rateLimit"
+  | "quota"
   | "invalidRequest"
   | "server"
   | "network"
@@ -26,6 +28,7 @@ const AI_ERROR_TYPES: readonly AIErrorType[] = [
   "auth",
   "billing",
   "rateLimit",
+  "quota",
   "invalidRequest",
   "server",
   "network",

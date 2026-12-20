@@ -18,6 +18,7 @@ export const CHAT_ERROR_MESSAGES: Record<AIErrorType, string> = {
   billing:
     "APIのプリペイド残高・利用可能額が不足しています。ご利用のAIサービスの請求・クレジットをご確認ください。",
   rateLimit: "APIの利用上限・レート制限に達しています。しばらく時間を置いてからもう一度お試しください。",
+  quota: "無料体験の会話回数を使い切りました。記録はそのまま残っています。自分のAPIキーを設定するか、招待コードをお持ちの場合は設定から入力すると、制限なく続けられます。",
   invalidRequest: "送信内容に問題があり、応答できませんでした。",
   server: "AIサービス側で障害が発生しています。しばらく時間を置いてからもう一度お試しください。",
   network: "通信エラーが発生しました。接続を確認してからもう一度お試しください。",
@@ -28,6 +29,7 @@ const CHAT_ERROR_STATUSES: Record<AIErrorType, number> = {
   auth: 401,
   billing: 402,
   rateLimit: 429,
+  quota: 429,
   invalidRequest: 400,
   server: 502,
   network: 502,
@@ -57,6 +59,8 @@ export function apiKeyTestErrorResponse(
       };
     case "rateLimit":
       return { status: 429, message: "APIの利用制限に達しています。しばらく時間を置いて再度お試しください。" };
+    case "quota":
+      return { status: 429, message: "無料体験の会話回数を使い切りました。自分のAPIキーを設定するか、招待コードをお持ちの場合は設定から入力すると、制限なく続けられます。" };
     case "invalidRequest":
       return { status: 400, message: "リクエストの内容に問題があります。" };
     case "server":
@@ -73,6 +77,7 @@ export type ChatSendErrorStatus =
   | "authError"
   | "billingError"
   | "rateLimitError"
+  | "quotaError"
   | "invalidRequestError"
   | "serverError"
   | "networkError"
@@ -82,6 +87,7 @@ const CHAT_SEND_ERROR_STATUSES: Record<AIErrorType, ChatSendErrorStatus> = {
   auth: "authError",
   billing: "billingError",
   rateLimit: "rateLimitError",
+  quota: "quotaError",
   invalidRequest: "invalidRequestError",
   server: "serverError",
   network: "networkError",
@@ -98,6 +104,7 @@ export const CHAT_SEND_ERROR_TEXT: Record<ChatSendErrorStatus, string> = {
   authError: CHAT_ERROR_MESSAGES.auth,
   billingError: CHAT_ERROR_MESSAGES.billing,
   rateLimitError: CHAT_ERROR_MESSAGES.rateLimit,
+  quotaError: CHAT_ERROR_MESSAGES.quota,
   invalidRequestError: CHAT_ERROR_MESSAGES.invalidRequest,
   serverError: CHAT_ERROR_MESSAGES.server,
   networkError: CHAT_ERROR_MESSAGES.network,

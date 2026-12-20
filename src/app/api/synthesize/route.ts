@@ -1,4 +1,5 @@
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { renderClustersForModel, SYNTHESIS_LIMITS, validateSynthesisItems, type SynthesisCluster, type SynthesisEvidence } from "@/lib/memorySynthesis";
 import { renderReactionChecksForModel, renderRejectedForModel, SYNTHESIS_S1_INSTRUCTIONS, SYNTHESIS_S1_SCHEMA, SYNTHESIS_SYSTEM_PROMPT } from "@/lib/memorySynthesisPrompt";
 import { gateS1Items, keywordThemeId, SYNTHESIS_S1_LIMITS, textSimilarity, validateReactions, type ReactionCheck } from "@/lib/synthesisModel";
@@ -88,6 +89,8 @@ export async function POST(request: Request) {
   if (!providerName) return Response.json({ error: "利用するAIが指定されていません。" }, { status: 400 });
   const apiKey = resolveApiKey(request, providerName);
   if (!apiKey) return Response.json({ error: "APIキーが設定されていません。" }, { status: 401 });
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "synthesize");
+  if (quota.response) return quota.response;
 
   let body: Record<string, unknown>;
   try {

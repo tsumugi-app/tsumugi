@@ -1,5 +1,6 @@
 import type { AISchema } from "@/lib/ai/schema";
 import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota, PROVIDED_OUTPUT_TOKEN_LIMIT } from "@/lib/providedKeyQuota";
 
 export const runtime = "nodejs";
 
@@ -55,6 +56,8 @@ export async function POST(request: Request) {
   if (!providerName) return Response.json({ error: "利用するAIが指定されていません。" }, { status: 400 });
   const apiKey = resolveApiKey(request, providerName);
   if (!apiKey) return Response.json({ error: "APIキーが設定されていません。" }, { status: 401 });
+  const quota = await checkProvidedKeyQuota(request, providerName, "conversation", "diary");
+  if (quota.response) return quota.response;
 
   let body: { date?: unknown; turns?: unknown };
   try {
@@ -81,7 +84,7 @@ export async function POST(request: Request) {
       apiKey,
       systemInstruction: SYSTEM_PROMPT,
       userContent,
-      maxOutputTokens: 4000,
+      maxOutputTokens: quota.provided ? PROVIDED_OUTPUT_TOKEN_LIMIT : 4000,
       providerOptions: { gemini: { thinkingBudget: 512 } },
       schema: DIARY_SCHEMA,
     });

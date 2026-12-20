@@ -1,5 +1,6 @@
 import type { ConversationTurn } from "@/lib/types";
 import { resolveApiKey, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { buildFact, checkSubjectMentions } from "@/lib/factExtraction";
 
 export const runtime = "nodejs";
@@ -16,6 +17,9 @@ export async function POST(request: Request) {
   if (!apiKey) {
     return Response.json({ error: "APIキーが設定されていません。" }, { status: 401 });
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "fact-extract");
+  if (quota.response) return quota.response;
+
 
   const { subject, turns } = (await request.json()) as {
     subject: string;

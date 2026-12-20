@@ -124,7 +124,7 @@ import {
   withStartupSharedLock,
   withVaultWorldRead,
 } from "@/lib/vaultWorldLock";
-import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
 import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
 import {
@@ -5704,6 +5704,9 @@ export default function ChatScreen() {
           [AI_PROVIDER_HEADER]: chatProvider,
           ...(storedApiKey ? { [API_KEY_HEADER_BY_PROVIDER[chatProvider]]: storedApiKey } : {}),
           ...(storedModel && isSafeApiKeyHeaderValue(storedModel) ? { [AI_MODEL_HEADER]: storedModel } : {}),
+          // 提供キー無料体験の上限管理用（端末匿名ID。個人特定情報は含まない）
+          ...(anonDeviceId() ? { [ANON_DEVICE_HEADER]: anonDeviceId() as string } : {}),
+          ...(storedInviteCode() ? { [INVITE_CODE_HEADER]: storedInviteCode() as string } : {}),
         },
         body: JSON.stringify({
           persona: activePersona,

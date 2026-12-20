@@ -39,6 +39,7 @@ import {
   resolveRequestedProvider,
   resolveUserModel,
 } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota, PROVIDED_OUTPUT_TOKEN_LIMIT } from "@/lib/providedKeyQuota";
 
 export const runtime = "nodejs";
 
@@ -943,6 +944,9 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "conversation", "chat");
+  if (quota.response) return quota.response;
+
 
   const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, memoryTimeline, personContext, preferenceRules, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
@@ -1241,7 +1245,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // thinkingとレスポンス本文は同じmaxOutputTokensの枠を共有するため、
       // thinkingBudget（最大768）を差し引いても本文に十分な余裕が残る値にする。
       // 実機で「6行程度の日記」でも途中で切れる不具合があったため引き上げた。
-      maxOutputTokens: 4096,
+      // 提供キーでは1回あたり原価の天井として出力上限を下げる（自分のキーは従来値）。
+      maxOutputTokens: quota.provided ? PROVIDED_OUTPUT_TOKEN_LIMIT : 4096,
       providerOptions: { gemini: { thinkingBudget } },
       // provider非依存の要求フラグ（types.ts参照）。「GeminiならGoogle Search、OpenAIなら
       // OpenAI Web Search」のようなprovider分岐はここには作らない。各providerがこの
@@ -1280,7 +1285,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
           provider: providerName,
           model: resolveModel(providerName, resolveUserModel(request, providerName)),
           thinkingBudget,
-          maxOutputTokens: 4096,
+          // 提供キーでは1回あたり原価の天井として出力上限を下げる（自分のキーは従来値）。
+      maxOutputTokens: quota.provided ? PROVIDED_OUTPUT_TOKEN_LIMIT : 4096,
           searchNeeded,
         },
         serverAccepted: {

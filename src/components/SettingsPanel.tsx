@@ -2,6 +2,7 @@
 
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import AutoCaptureSettings from "./AutoCaptureSettings";
+import InviteCodeSettings from "./InviteCodeSettings";
 import RealtimeDiaryAutoSettings from "./RealtimeDiaryAutoSettings";
 import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
@@ -346,6 +347,8 @@ export default function SettingsPanel({
             </div>
           </div>
         </section>
+
+        <InviteCodeSettings />
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <div className="flex items-center justify-between gap-4">
