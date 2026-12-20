@@ -126,10 +126,18 @@ test("明示的な記憶探索の形：「記録の中を」「記録を振り�
     "記録を振り返らなくていい",
     "記録を付けた",
     "記憶が曖昧",
+    "男子100mの最新の世界記録を探して",
+    "世界記録を探して",
   ]) {
     assert.equal(detectBroadRecallRequest(text, []), false, text);
     assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
   }
+});
+
+test("否定の範囲：検索側の否定では記憶探索を落とさない", () => {
+  assert.equal(detectBroadRecallKind("Web検索は必要ないので、今までの会話からアイデアを出して"), "memory");
+  assert.equal(detectBroadRecallRequest("記録の中を探してほしくない", []), false);
+  assert.equal(detectBroadRecallRequest("記録を振り返る必要はない", []), false);
 });
 
 test("isReflectiveQuery：「今まで」＋依頼形で枠が広がる", () => {
