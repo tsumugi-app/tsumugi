@@ -1113,3 +1113,15 @@ test("trigger: 長男・次男・長女・次女の発言で household の前提
   const none = selectProfileContext(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
   assert.equal(none.relevant.length, 0);
 });
+
+test("G1: 「車の中が落ち着く」は好みとして保存される（ホーム前提質問の回答）", () => {
+  const r = run({ ...base, category: "preference", statement: "車の中が落ち着く", key: "落ち着く場所", quote: "車の中が落ち着く" }, "車の中が落ち着く。");
+  assert.equal(r.drafts.length, 1);
+});
+
+test("G1: 「安心する／ほっとする」も好みの手がかりになる", () => {
+  const a = run({ ...base, category: "preference", statement: "自宅の書斎にいると安心する", key: "安心する場所", quote: "自宅の書斎にいると安心する" }, "自宅の書斎にいると安心する。");
+  assert.equal(a.drafts.length, 1);
+  const b = run({ ...base, category: "preference", statement: "風呂に入るとほっとする", key: "ほっとする時間", quote: "風呂に入るとほっとする" }, "風呂に入るとほっとする。");
+  assert.equal(b.drafts.length, 1);
+});

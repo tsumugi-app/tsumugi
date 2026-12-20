@@ -197,6 +197,17 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // settings keys), no will-control weakening, normal turns byte-identical.
   const preferenceRulesLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPreferenceRulesLines.json"), "utf8")).lines);
   const preferenceRules = (l: string) => preferenceRulesLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (home personal question premise formation, owner direction 2026-12-20): the
+  // answer's first turn carries the question id so the chat route renders a short scene
+  // line (receive briefly, restate, close; no deepening questions), the conversation keeps
+  // an additive homeQuestion mark (not written to Markdown, preserved in Vault merge) so
+  // Capture actively considers premise candidates, and the capture route appends that
+  // note to the profile prompt section. Exact added / removed lines of ChatScreen.tsx,
+  // the chat route, the capture route, capture.ts and vault.ts only (never a pattern);
+  // normal turns byte-identical, no storage format break, no will-control weakening.
+  const homeQuestionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHomeQuestionLines.json"), "utf8")).lines);
+  const homeQuestion = (l: string) => homeQuestionLines.has(l[0] + l.slice(1).trim());
+  const homeQuestionRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => homeQuestion(l) || personBasicFacts(l) || profilePremise(l) || modelSelection(l) || profileObservability(l) || evidenceSelection(l) || evidenceExcerpt(l) || recordStage1(l) || recordAltProtection(l) || entryUnit3(l));
   const profilePremiseRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => profilePremise(l) || modelSelection(l));
   // Reviewed (Profile drop-reason observability, Codex fix round on PR #83): the capture route may pass the server gate's existing
   // aggregate profileStats (counts and drop reasons only) through the opt-in captureDebug payload, so server-side gate rejections
@@ -223,7 +234,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -324,7 +335,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(homeQuestion(l) || recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -335,6 +346,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (entryUnit3(captureDiff[i])) captureDiff.splice(i, 1); // entryUnit3-reviewed lines are pre-approved (note Capture origin generalisation)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (entryUnit4(captureDiff[i])) captureDiff.splice(i, 1); // entryUnit4-reviewed lines are pre-approved (unit 4-5 related-candidate landing check)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (personBasicFacts(captureDiff[i])) captureDiff.splice(i, 1); // personBasicFacts-reviewed lines are pre-approved (basic-facts formation in Capture)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (homeQuestion(captureDiff[i])) captureDiff.splice(i, 1); // homeQuestion-reviewed lines are pre-approved (premise-question id passed to extraction)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
@@ -351,6 +363,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const memorySynthesisChat = /memorySynthesis|MemorySynthesis|Memory Synthesis|synthesisContextForTurn|synthesisTurn|recordSynthesisShown|runSynthesisAfterSession|synthesisChat/;
   const startupIoChat = /waitUntilIdle|const waited|const idle = waited|waited === "cancelled"|^-\s+let idle = false;|^-\s+for \(let attempt|attempt === 0|if \(generation !== vaultGenerationRef\.current\) return;|idle = true; break;|^-\s+\}\s*$/;
   const chatDiff = git("diff", "-U0", ...range, "--", "src/components/ChatScreen.tsx").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (homeQuestion(chatDiff[i])) chatDiff.splice(i, 1); // homeQuestion-reviewed lines are pre-approved (premise-question answer wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (preferenceRules(chatDiff[i])) chatDiff.splice(i, 1); // preferenceRules-reviewed lines are pre-approved (hope rules + home personal question)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (recentNotes(chatDiff[i])) chatDiff.splice(i, 1); // recentNotes-reviewed lines are pre-approved (recent-note provenance invalidation check in ChatScreen)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (issue69(chatDiff[i])) chatDiff.splice(i, 1); // issue69-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's uiScrollHome version (clean merge)
@@ -484,7 +497,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of vault.ts only (never a pattern)
   const provenanceCompatLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProvenanceCompatLines.json"), "utf8")).lines);
   const provenanceCompat = (l: string) => provenanceCompatLines.has(l[0] + l.slice(1).trim());
-  for (const l of vaultDiff) assert.ok(entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
+  for (const l of vaultDiff) assert.ok(homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
 });
 
 /**

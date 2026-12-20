@@ -7028,6 +7028,7 @@ export function mergeConversationForApply(f: Conversation, l: Conversation): Con
     ...(preservedRecordDrafts !== undefined ? { preservedRecordDrafts } : { preservedRecordDrafts: undefined }),
     realtimeDiary: f.realtimeDiary?.text ? { ...l.realtimeDiary, ...f.realtimeDiary } : (l.realtimeDiary ?? f.realtimeDiary),
     promptedMemoryId: l.promptedMemoryId,
+    homeQuestion: l.homeQuestion,
     metadata: {
       ...l.metadata,
       source: f.metadata.source,

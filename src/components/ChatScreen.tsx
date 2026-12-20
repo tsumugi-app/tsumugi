@@ -134,7 +134,7 @@ import {
   markPreferenceRuleDoneOnDevice,
   saveHomeQuestionState,
 } from "@/lib/preferenceRulesDevice";
-import { revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
+import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
@@ -980,6 +980,8 @@ export default function ChatScreen() {
   const homePreferenceDateRef = useRef<string | null>(null);
   /** ルールボタンで発動し、応答がまだ正常保存されていない送信。再試行でも同じルールを渡す。 */
   const pendingRuleActivationRef = useRef<PendingPreferenceRuleActivation | null>(null);
+  /** 前提質問への回答で、応答がまだ正常保存されていない送信。再試行でも場面行を渡す（初回ターンのみ）。 */
+  const pendingHomeQuestionRef = useRef<{ conversationId: string; questionId: string } | null>(null);
   /** setConversationを呼ぶ箇所では必ず同時に更新する、常に最新のconversationを指すref。 */
   const latestConversationRef = useRef(conversation);
   /** 会話を書き込む途中の処理（送信・会話の区切りの保存）。保存先の変更を取り込む前に終わりを待つ。 */
@@ -5454,7 +5456,7 @@ export default function ChatScreen() {
    * 読む必要はない（`input`自体がもうChatScreenには存在しない。ChatInputが送信成功後に
    * 自分のローカルstateをクリアする）。
    */
-  async function handleSend(overrideText?: string, overridePersona?: Persona, overrideEntryType?: ConversationEntryKind, retryTurns?: ConversationTurn[], activatedPreferenceRuleId?: string) {
+  async function handleSend(overrideText?: string, overridePersona?: Persona, overrideEntryType?: ConversationEntryKind, retryTurns?: ConversationTurn[], activatedPreferenceRuleId?: string, homeQuestionId?: string) {
     const text = (overrideText ?? "").trim();
     // Vault境界の安全性：切替処理中・stale判定中は新規の送信を開始させない。
     if (!text || busy || sendInFlightRef.current || isVaultSwitchingRef.current || crossTabStale) return;
@@ -5528,6 +5530,13 @@ export default function ChatScreen() {
     } else if (!retryTurns && pendingRuleActivationRef.current?.conversationId === baseConversation.id) {
       pendingRuleActivationRef.current = null;
     }
+    // ホーム前提質問：回答の初回ターンだけ場面行を配信する。失敗・中断後の再試行でも
+    // 同じ質問を渡し、同じ会話で別の発言を送ったら保持を解く（2ターン目以降は通常会話）。
+    if (homeQuestionId) {
+      pendingHomeQuestionRef.current = { conversationId: baseConversation.id, questionId: homeQuestionId };
+    } else if (!retryTurns && pendingHomeQuestionRef.current?.conversationId === baseConversation.id) {
+      pendingHomeQuestionRef.current = null;
+    }
 
     const userTurn: ConversationTurn = {
       role: "user",
@@ -5578,7 +5587,7 @@ export default function ChatScreen() {
       const sendVaultGeneration = vaultGenerationRef.current;
       let noteMaterialIds = await loadUsableNoteMemoryIds();
       const assembleOnce = () => assembleChatContext(
-        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5903,6 +5912,9 @@ export default function ChatScreen() {
       if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
         pendingRuleActivationRef.current = null;
       }
+      if (!interrupted && pendingHomeQuestionRef.current?.conversationId === updated.id) {
+        pendingHomeQuestionRef.current = null;
+      }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
       if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {
@@ -5944,7 +5956,7 @@ export default function ChatScreen() {
     const current = latestConversationRef.current;
     const turns = current.endedAt ? null : retryableTurns(current.turns);
     if (!turns) return;
-    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id));
+    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id), retryHomeQuestionId(pendingHomeQuestionRef.current, current));
   }
 
   /** ホーム画面から、途中で止まった応答で終わった会話を開き直す。最新の記録を読み直してから開く。 */
@@ -6181,7 +6193,9 @@ export default function ChatScreen() {
   /**
    * ホームのパーソナル質問への回答。既存のhandleSend()をそのまま再利用する
    * （新しい送信ロジックは作らない）。質問文をAI発言として先に置き、「話す」会話として
-   * 送ることで、回答は既存Captureの前提（Profile）形成に乗る。回答済みの質問は再出題しない。
+   * 送る。質問IDは初回ターンの場面行（短く受けて締める）と、会話の印
+   * （homeQuestion。Captureで前提候補を積極検討させる）の両方に渡す。
+   * 回答済みの質問は再出題しない。
    */
   async function handleHomeQuestionSend() {
     const text = homeQuestionInput.trim();
@@ -6192,7 +6206,7 @@ export default function ChatScreen() {
       content: question.question,
       timestamp: new Date().toISOString(),
     };
-    const fresh = createConversation("analyst", "conversation");
+    const fresh: Conversation = { ...createConversation("analyst", "conversation"), homeQuestion: { id: question.id, category: question.category } };
     const updated: Conversation = appendTurn(fresh, questionTurn);
     setConversation(updated);
     latestConversationRef.current = updated;
@@ -6207,7 +6221,7 @@ export default function ChatScreen() {
         answeredIds: state.answeredIds.includes(question.id) ? state.answeredIds : [...state.answeredIds, question.id],
       })
     );
-    void handleSend(text, "analyst", "conversation");
+    void handleSend(text, "analyst", "conversation", undefined, undefined, question.id);
   }
 
   /**

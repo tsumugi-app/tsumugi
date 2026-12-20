@@ -508,7 +508,7 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   assert.equal(screen.split("assembleChatContext(").length - 1, 1);
   assert.equal(screen.split("await assembleOnce()").length - 1, 3, "初回＋材料集合変化時の再組み立て＋直近ノート由来無効化時の再組み立て");
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
-  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId }"), "the screen passes the real clock");
+  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId, homeQuestionId }"), "the screen passes the real clock");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
   for (const gone of ["retrieveRelevantMemories(", "buildRecentConversationPayload(", "selectPersonContextsForTurn(", "safeSelectTimelineForTurn(", "synthesisContextForTurn(", "memoryGraphEnabled()", "memoryTimelineEnabled()", "memorySynthesisEnabled()"]) {
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);
@@ -665,6 +665,41 @@ test("person basic facts: a resolved person delivers age with as-of even when no
       f
     );
     assert.equal(plain.personViewContext, null);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("home question: only the answer turn carries the question id; blocked category and unknown id carry nothing", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    pool = world();
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [
+      { role: "ai", content: "好きな場所や、落ち着く場所はある？", timestamp: "2026-10-25T12:00:00.000Z" },
+      { role: "user", content: "車の中が落ち着く。", timestamp: "2026-10-25T12:00:10.000Z" },
+    ];
+    const input = { text: "車の中が落ち着く。", turns, conversationId: "conv-now", persona: "analyst" as Persona, now: () => Date.now() };
+    const plain = await asm.assembleChatContext(input, sources, f);
+    assert.ok(!("homeQuestionId" in plain), "normal turn has no home question key");
+    assert.ok(!("homeQuestion" in asm.chatContextRequestFields(plain, { contextDedupe: false })));
+    const answer = await asm.assembleChatContext({ ...input, homeQuestionId: "place" }, sources, f);
+    assert.equal(answer.homeQuestionId, "place");
+    const fields = asm.chatContextRequestFields(answer, { contextDedupe: false });
+    assert.equal(fields.homeQuestion, "place");
+    const p = await prompt(bodyOf("analyst", turns, fields));
+    assert.ok(p.systemInstruction.includes("ホームの前提質問への回答"), "the scene line reaches the prompt");
+    assert.ok(p.systemInstruction.includes("深掘りの質問は重ねない"));
+    const pPlain = await prompt(bodyOf("analyst", turns, asm.chatContextRequestFields(plain, { contextDedupe: false })));
+    assert.ok(!pPlain.systemInstruction.includes("ホームの前提質問への回答"), "normal turn prompt is unchanged");
+    const unknown = await asm.assembleChatContext({ ...input, homeQuestionId: "nope" }, sources, f);
+    assert.ok(!("homeQuestionId" in unknown), "unknown id carries nothing");
+    const blockedWill = [{ id: "w-cat", kind: "refuse-use", slot: "preference:place", category: "preference", anchorTerms: ["落ち着く場所"], createdAt: "2026-10-20T00:00:00.000Z", updatedAt: "2026-10-20T00:00:00.000Z", status: "active" }] as unknown as import("./profileWill").ProfileWillRecord[];
+    const blocked = await asm.assembleChatContext({ ...input, homeQuestionId: "place" }, { ...sources, loadProfileWill: async () => blockedWill }, f);
+    assert.ok(!("homeQuestionId" in blocked), "a will-blocked category carries no scene line");
   } finally {
     mock.timers.reset();
   }
