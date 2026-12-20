@@ -352,6 +352,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const startupIoChat = /waitUntilIdle|const waited|const idle = waited|waited === "cancelled"|^-\s+let idle = false;|^-\s+for \(let attempt|attempt === 0|if \(generation !== vaultGenerationRef\.current\) return;|idle = true; break;|^-\s+\}\s*$/;
   const chatDiff = git("diff", "-U0", ...range, "--", "src/components/ChatScreen.tsx").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = chatDiff.length - 1; i >= 0; i--) if (preferenceRules(chatDiff[i])) chatDiff.splice(i, 1); // preferenceRules-reviewed lines are pre-approved (hope rules + home personal question)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (recentNotes(chatDiff[i])) chatDiff.splice(i, 1); // recentNotes-reviewed lines are pre-approved (recent-note provenance invalidation check in ChatScreen)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (issue69(chatDiff[i])) chatDiff.splice(i, 1); // issue69-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's uiScrollHome version (clean merge)
   // The second reviewed change: the calendar's "delete this conversation" callback (handleHistoryConversationDeleted + the HistoryPanel prop). It only tidies React display state
   // (today's captured Memories, the last ended conversation's Memories, the "question from the past", an open conversation that was just deleted) and bumps the History refresh token.
