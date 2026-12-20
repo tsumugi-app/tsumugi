@@ -635,9 +635,9 @@ function buildBroadRecallSection(ctx: BroadRecallContext | null): string {
     return `${header}\n索引に載せられる話題はまだ無い。無いことを、保存されているMemoryの範囲で事実として伝える。話題を補って作らない。`;
   }
   const lines = ctx.topics
-    .map((t) => `- ${t.keyword}（${t.conversationCount}会話、${t.firstDate ?? "?"}〜${t.lastDate ?? "?"}）${t.representativeSummary ? `代表: ${t.representativeSummary}` : ""}`)
+    .map((t) => `- ${t.kind === "person" ? `人物：${t.keyword}` : t.keyword}（${t.conversationCount}会話、${t.firstDate ?? "?"}〜${t.lastDate ?? "?"}）${t.representativeSummary ? `代表: ${t.representativeSummary}` : ""}`)
     .join("\n");
-  return `${header}\n${lines}\n\nこの索引への回答のルール：\n- これは話題の索引であり、ここに無い話題が存在しないことにはならない。「話していない」「記録にない」と断定しない。\n- 代表要約の範囲を超えて、過去の発言・出来事の細部を語らない。細部が必要なら、索引を入口に話題を絞って聞き返すか、要約の範囲で提案する。\n- 直前の話題だけに狭めず、複数の話題を横断して候補・視点・つながりを出す。解釈・提案は述べてよいが、記録に基づく事実とは区別する。\n- 内部のMemory ID・実装の説明は出さない。`;
+  return `${header}\n${lines}\n\nこの索引への回答のルール：\n- これは話題の索引の上位の抜粋であり、全話題の一覧ではない。ここに無い話題が存在しないことにはならない。「確認できる話題は○つ」「話していない」「記録にない」のように列挙・断定しない。\n- 人物話題は表示名と代表要約だけが材料であり、関係の種類や気持ちを断定しない。\n- 代表要約の範囲を超えて、過去の発言・出来事の細部を語らない。細部が必要なら、索引を入口に話題を絞って聞き返すか、要約の範囲で提案する。\n- 直前の話題だけに狭めず、複数の話題を横断して候補・視点・つながりを出す。解釈・提案は述べてよいが、記録に基づく事実とは区別する。\n- 内部のMemory ID・実装の説明は出さない。`;
 }
 
 function buildRetrievedMemoriesSection(memories: RetrievedMemory[]): string {
@@ -995,8 +995,12 @@ export async function POST(request: Request) {
   const sanitizedMemoryAnalytics = sanitizeMemoryAnalyticsContext(memoryAnalytics);
   const sanitizedBroadRecall = sanitizeBroadRecallContext(broadRecall);
   const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);
-  const searchNeeded = searchState.searchable && sanitizedMemoryAnalytics === null && sanitizedBroadRecall === null;
-  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null && sanitizedBroadRecall === null;
+  // 広域想起でも、創作要求単独（suppressWebSearch=false）では検索を抑止しない（外部情報が要る創作相談を邪魔しない）。
+  const broadRecallSuppressesSearch = sanitizedBroadRecall !== null && sanitizedBroadRecall.suppressWebSearch !== false;
+  // 「流行りの」等の創作要求は、索引とWeb検索を併用する（検索判定の語彙に無いためここで有効化）。
+  const creativeTrendSearch = sanitizedBroadRecall !== null && sanitizedBroadRecall.suppressWebSearch === false && /流行|トレンド/.test(latestUserMessage);
+  const searchNeeded = (searchState.searchable || creativeTrendSearch) && sanitizedMemoryAnalytics === null && !broadRecallSuppressesSearch;
+  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null && !broadRecallSuppressesSearch;
 
   // Test 31：今回生成するAIターンが、明示的な記録依頼への応答かどうかを、
   // ユーザー発言の時点で確定させる。この結果はisRecordTurnとしてレスポンス

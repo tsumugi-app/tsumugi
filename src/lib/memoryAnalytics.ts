@@ -90,7 +90,7 @@ interface Accumulator {
  */
 export function computeKeywordRanking(
   memories: readonly MemoryObject[],
-  options: { limit?: number; excludeConversationId?: string } = {}
+  options: { limit?: number; excludeConversationId?: string; excludeKeywords?: ReadonlySet<string> } = {}
 ): { results: MemoryAnalyticsRow[]; scope: MemoryAnalyticsScope } {
   const limit = clampLimit(options.limit ?? MEMORY_ANALYTICS_DEFAULT_LIMIT);
   let excludedReflectionCount = 0;
@@ -122,6 +122,8 @@ export function computeKeywordRanking(
       if (typeof raw !== "string") continue;
       const key = normalizeAnalyticsKeyword(raw);
       if (!key) continue;
+      // 除外語は切り捨て（limit）の前に外す：一般語が候補枠を消費しない（広域想起の索引用）。
+      if (options.excludeKeywords?.has(key)) continue;
       const surfaces = seenInMemory.get(key) ?? new Set<string>();
       surfaces.add(raw.trim());
       seenInMemory.set(key, surfaces);
