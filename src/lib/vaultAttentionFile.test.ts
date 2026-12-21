@@ -189,3 +189,43 @@ test("他の記録の参照は書き換えない（端末側と食い違って�
   const plan = buildAttentionFileDeletionPlan(files, "Memories/2026-09-24.md");
   assert.ok(!plan.edits.some((e) => e.path === "Conversations/c1.md"), "会話ファイルは編集しない");
 });
+
+test("隠しアーカイブのコピーは生きた記録として数えない（Codex P2）", async () => {
+  const broken = memoryObjectToMarkdown(memory("m1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const archived = memoryObjectToMarkdown(memory("m1"));
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 2, month: "2026-09",
+      days: { "2026-09-24": { conversations: [], normalMemories: [{ id: "m1", types: ["event"], preview: "架空", createdAt: T }], reflections: [] } },
+    }),
+    "Memories/2026-09-24.md": broken,
+    ".tsumugi-archive/Memories/2026-09-24.md": archived,
+  };
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), "Memories/2026-09-24.md");
+  assert.deepEqual(plan.exclusiveIds, ["m1"], "アーカイブのコピーがあっても後始末の対象になる");
+  assert.ok(!plan.edits.some((e) => e.path.startsWith(".tsumugi-archive/")), "アーカイブは書き換えない");
+  const after = await report(applyEdits(files, plan.edits), local([memory("m1")]));
+  assert.equal(after.report.counts.unknown, 0, JSON.stringify(after.report.groups));
+});
+
+test("v1 historyの件数を作り直し、痕跡として残らない（Codex P2）", async () => {
+  const broken = memoryObjectToMarkdown(memory("m1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 1, month: "2026-09",
+      days: { "2026-09-24": { conversationIds: [], reflectionIds: [], normalMemoryCount: 1, memoryCount: 1 } },
+    }),
+    ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 1, conversations: 0 } }, totalMemories: 1, totalConversations: 0 }),
+    "Memories/2026-09-24.md": broken,
+  };
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), "Memories/2026-09-24.md");
+  const afterFiles = applyEdits(files, plan.edits);
+  const history = JSON.parse(afterFiles[".tsumugi/history/2026-09.json"]);
+  assert.equal(history.days["2026-09-24"].normalMemoryCount, 0);
+  assert.equal(history.days["2026-09-24"].memoryCount, 0);
+  const after = await report(afterFiles, local([memory("m1")]));
+  assert.equal(after.report.counts.unknown, 0, JSON.stringify(after.report.groups));
+  assert.equal(after.plan.records.find((r) => r.recordId === "m1")?.classification, "local-only-safe");
+});

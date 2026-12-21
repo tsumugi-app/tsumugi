@@ -140,9 +140,21 @@ export function buildAttentionFileDeletionPlan(
     }
   }
   const elsewhere = new Set<string>();
+  // 残る通常Memoryの日ごとの件数（v1 history の件数を作り直すため）
+  const remainingMemoriesByDay = new Map<string, Set<string>>();
   for (const [path, text] of files) {
-    if (path === targetPath || !path.endsWith(".md") || path.startsWith(".tsumugi/")) continue;
+    // 隠しディレクトリ（.tsumugi-archive 等の保管物）は生きた記録ではない（Recovery走査と同じ境界）
+    if (path === targetPath || !path.endsWith(".md") || path.split("/").some((seg) => seg.startsWith("."))) continue;
     for (const id of ownedRecordIds(text)) elsewhere.add(id);
+    for (const entry of text.split(MEMORY_ENTRY_SEPARATOR)) {
+      const fm = parseFrontmatter(entry)?.frontmatter;
+      if (fm?.tsumugi !== true || typeof fm.id !== "string" || typeof fm.date !== "string") continue;
+      if (fm.type === "person" || typeof fm.sourceType === "string") continue;
+      const day = fm.date.slice(0, 10);
+      const set = remainingMemoriesByDay.get(day) ?? new Set<string>();
+      set.add(fm.id);
+      remainingMemoriesByDay.set(day, set);
+    }
   }
   const exclusiveIds = new Set([...targetIds].filter((id) => !elsewhere.has(id)));
 
@@ -197,6 +209,16 @@ export function buildAttentionFileDeletionPlan(
   // history：そのファイルにだけあった記録の行を消し、月の集計を作り直す。
   // 対象自体が history の月ファイルなら、その月の集計を meta から外す（「直す」が作り直す）。
   const aggregates = new Map<string, { memories: number; conversations: number }>();
+  // 対象ファイルにあった記録の日（v1 history の件数を作り直す日）
+  const targetDays = new Set<string>();
+  const pathDay = /(\d{4}-\d{2}-\d{2})\.md$/.exec(targetPath)?.[1];
+  if (pathDay) targetDays.add(pathDay);
+  for (const entry of target.split(MEMORY_ENTRY_SEPARATOR)) {
+    const fm = parseFrontmatter(entry)?.frontmatter;
+    if (typeof fm?.date === "string") targetDays.add(fm.date.slice(0, 10));
+    const dateLine = /^date:\s*"?(\d{4}-\d{2}-\d{2})/m.exec(entry.slice(0, 1024));
+    if (dateLine) targetDays.add(dateLine[1]);
+  }
   const targetHistoryMonth = /^\.tsumugi\/history\/(\d{4}-\d{2})\.json$/.exec(targetPath)?.[1];
   if (exclusiveIds.size) {
     for (const path of files.keys()) {
@@ -204,13 +226,20 @@ export function buildAttentionFileDeletionPlan(
       if (!month || path === targetPath) continue;
       updateJson(path, (v) => {
         if (!object(v.days)) return;
-        for (const row of Object.values(v.days)) {
+        for (const [day, row] of Object.entries(v.days)) {
           if (!object(row)) continue;
           for (const key of ["conversations", "normalMemories", "reflections"]) {
             if (Array.isArray(row[key])) row[key] = row[key].filter((r) => !(object(r) && typeof r.id === "string" && exclusiveIds.has(r.id)));
           }
           if (Array.isArray(row.conversationIds)) row.conversationIds = row.conversationIds.filter((id) => typeof id !== "string" || !exclusiveIds.has(id));
           if (Array.isArray(row.reflectionIds)) row.reflectionIds = row.reflectionIds.filter((id) => typeof id !== "string" || !exclusiveIds.has(id));
+          // v1形式は件数だけを持つ。消えた記録の日は、残っている通常Memoryの件数で作り直す
+          // （古い件数が残ると痕跡として扱われ、別の要確認に化ける）
+          if (!Array.isArray(row.conversations) && typeof row.normalMemoryCount === "number" && targetDays.has(day)) {
+            const remaining = remainingMemoriesByDay.get(day)?.size ?? 0;
+            row.normalMemoryCount = remaining;
+            row.memoryCount = remaining + (Array.isArray(row.reflectionIds) ? row.reflectionIds.length : 0);
+          }
         }
         try { aggregates.set(month, computeMonthAggregate(v as unknown as HistoryMonthIndex)); } catch { /* 集計できない形は触らない */ }
       });
@@ -236,7 +265,7 @@ export function buildAttentionFileDeletionPlan(
 async function inventory(root: FileSystemDirectoryHandle): Promise<Map<string, string>> {
   const files = new Map<string, string>();
   const relevant = (p: string) =>
-    (p.endsWith(".md") && !p.startsWith(".tsumugi/")) ||
+    (p.endsWith(".md") && !p.split("/").some((seg) => seg.startsWith("."))) ||
     /^\.tsumugi\/[^/]+\.json$/.test(p) ||
     /^\.tsumugi\/(registry|history)\/[^/]+$/.test(p);
   const walk = async (dir: FileSystemDirectoryHandle, prefix: string, depth: number): Promise<void> => {
