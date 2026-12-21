@@ -141,7 +141,7 @@ const SOURCE_VAULT = {
   "Memories/2026/10/2026-10-20.md": "---\nid: mem-1\n---\n本文 架空の記録ひとつ\n",
   ".tsumugi/vault-identity.json": JSON.stringify({ vaultId: "fictional-vault", createdAt: T }),
   ".tsumugi/schema-version.json": JSON.stringify({ schemaVersion: "0.1" }, null, 2),
-  ".tsumugi/index.json": "{}",
+  ".tsumugi/index.json": JSON.stringify({ "memory:mem-1": "Memories/2026/10/2026-10-20.md" }),
   ".tsumugi/profile-will.json": JSON.stringify({ version: 1, records: [{ id: "will-1" }] }),
   ".tsumugi/registry-meta.json": JSON.stringify({ schemaVersion: 1, updatedAt: T, lastFullResyncAt: T, baselineEstablishedAt: "2026-01-01T00:00:00.000Z" }),
   ".tsumugi/registry/0a.json": JSON.stringify({ records: { "memory:mem-1": "Memories/2026/10/2026-10-20.md" }, files: {} }),
@@ -411,6 +411,33 @@ test("retry after a restart completes: vault files already replaced, startup syn
   const settings = new Map(device.stores.settings.map((row) => [row.key, row.value]));
   assert.match(String(settings.get("profileWill:v1:fictional-vault")), /will-1/, "will record returns after the restart retry");
   assert.equal(settings.has("profileWillUnavailable:v1:brand-new-vault"), false, "the stale flag is replaced by the backup settings");
+});
+
+test("interrupted while writing a skeleton JSON, then restart: the partial file is residue and the same backup completes on retry", async () => {
+  const zipBytes = await makeBackupZip();
+  const vault = new MemVault(FRESH_VAULT);
+  const device = new MemDevice(FRESH_SETTINGS);
+  // The restore is cut off halfway through .tsumugi/index.json (in-place OPFS write).
+  // On restart this partial JSON makes the Vault unconnectable (metadata-corrupt), so the
+  // Settings entry must still be shown; the retry itself must accept the partial file as
+  // this restore's own residue (a strict prefix of the backup content) and complete.
+  vault.partialWritePaths.add(".tsumugi/index.json");
+  assert.deepEqual(await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes), { ok: false, reason: "write-failed" });
+  const partial = vault.files.get(".tsumugi/index.json")!;
+  assert.throws(() => JSON.parse(new TextDecoder().decode(partial)), "the partial skeleton JSON no longer parses (restart sees metadata-corrupt)");
+  assert.equal(device.stores.conversations.length, 0, "device still empty");
+  vault.partialWritePaths.clear();
+  const retried = await restore.applyRestoreIntoEmpty(restoreEnv(vault, device), zipBytes);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(new TextDecoder().decode(vault.files.get(".tsumugi/index.json")), SOURCE_VAULT[".tsumugi/index.json"]);
+  assert.equal(device.stores.conversations.length, 1);
+  // Negative control: a broken skeleton JSON that is NOT a prefix of the backup content is
+  // not provably this restore's residue, so it is never overwritten.
+  const foreign = new MemVault({ ...FRESH_VAULT, ".tsumugi/index.json": "{\"someone-else\":" });
+  assert.deepEqual(
+    await restore.applyRestoreIntoEmpty(restoreEnv(foreign, new MemDevice(FRESH_SETTINGS)), zipBytes),
+    { ok: false, reason: "vault-not-empty" });
+  assert.deepEqual(foreign.written, []);
 });
 
 test("busy / recovery-in-progress refuse before writing", async () => {

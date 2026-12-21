@@ -33,6 +33,35 @@ type State =
 
 const button = "shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-600 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-600/60 dark:text-stone-300 dark:hover:bg-white/5";
 
+/**
+ * OPFSで保存先の管理ファイルが壊れているとき（vaultStatus === "metadata-corrupt"）の入口。
+ * 控えから戻す途中で止まると、書きかけの管理ファイルが残り、再起動後は保存先に接続できない
+ * 状態になる。そのままだと「控えから戻す」自体が画面から消え、同じ控えでやり直せないため、
+ * この状態でも入口だけは出す。取り込めるかどうかは通常と同じ確認（端末が空であること、
+ * 保存先に残っているのが骨組み・控えと同じ内容・書きかけの残骸だけであること）で決まり、
+ * 本物の記録がある場合は従来どおり拒否される。保存先はOPFSのルートを直接取る
+ * （接続できていないため、画面側にhandleが無い）。
+ */
+export function VaultRestoreIntoEmptyOpfsSection({ disabled }: { disabled: boolean }) {
+  const [root, setRoot] = useState<FileSystemDirectoryHandle | null>(null);
+  useEffect(() => {
+    let alive = true;
+    navigator.storage?.getDirectory()
+      .then((dir) => { if (alive) setRoot(dir); })
+      .catch(() => { /* 取れなければ入口を出さない（従来の表示のまま） */ });
+    return () => { alive = false; };
+  }, []);
+  if (!root) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
+        前回、控えから戻す途中で止まってしまった場合は、同じ控えファイルをもう一度選ぶと、続きから戻すことができます。
+      </p>
+      <VaultRestoreIntoEmptySection root={root} disabled={disabled} />
+    </div>
+  );
+}
+
 export default function VaultRestoreIntoEmptySection({ root, disabled }: { root: FileSystemDirectoryHandle; disabled: boolean }) {
   const [stored, setState] = useState<State>({ kind: "idle" });
   const [storedRoot, setStoredRoot] = useState(root);
