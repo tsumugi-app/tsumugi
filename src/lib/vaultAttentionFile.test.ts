@@ -229,3 +229,31 @@ test("v1 historyの件数を作り直し、痕跡として残らない（Codex P
   assert.equal(after.report.counts.unknown, 0, JSON.stringify(after.report.groups));
   assert.equal(after.plan.records.find((r) => r.recordId === "m1")?.classification, "local-only-safe");
 });
+
+test("v1 history件数：sourceTypeを持つ通常Memoryは数え、振り返りは数えない（Codex P2 3巡目）", () => {
+  const broken = memoryObjectToMarkdown(memory("m1")).replace("## Summary\n", "## 壊れた見出し\n");
+  // メモ由来の通常Memory（metadata.sourceType = "note"）が別ファイルに残る
+  const noteMemory = { ...memory("m-note"), metadata: { ...meta, sourceType: "note" } } as MemoryObject;
+  const noteMemory2 = { ...memory("m-note2"), metadata: { ...meta, sourceType: "note" } } as MemoryObject;
+  // 振り返り（source: system-generated、sourceTypeなし）も別ファイルに残る
+  const reflection = { ...memory("r1"), metadata: { ...meta, source: "system-generated" } } as MemoryObject;
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 1, month: "2026-09",
+      days: { "2026-09-24": { conversationIds: [], reflectionIds: ["r1"], normalMemoryCount: 3, memoryCount: 4 } },
+    }),
+    ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 4, conversations: 0 } }, totalMemories: 4, totalConversations: 0 }),
+    "Memories/2026-09-24.md": broken,
+    "Memories/note-m-note.md": memoryObjectToMarkdown(noteMemory),
+    "Memories/note-m-note2.md": memoryObjectToMarkdown(noteMemory2),
+    "Memories/reflection-r1.md": memoryObjectToMarkdown(reflection),
+  };
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), "Memories/2026-09-24.md");
+  const afterFiles = applyEdits(files, plan.edits);
+  const history = JSON.parse(afterFiles[".tsumugi/history/2026-09.json"]);
+  assert.equal(history.days["2026-09-24"].normalMemoryCount, 2,
+    "残る通常Memoryはメモ由来の2件（sourceTypeで除外しない・振り返りは数えない）");
+  assert.equal(history.days["2026-09-24"].memoryCount, 3, "通常2件＋振り返り1件");
+  assert.deepEqual(history.days["2026-09-24"].reflectionIds, ["r1"], "振り返りの参照は残す");
+});

@@ -149,7 +149,9 @@ export function buildAttentionFileDeletionPlan(
     for (const entry of text.split(MEMORY_ENTRY_SEPARATOR)) {
       const fm = parseFrontmatter(entry)?.frontmatter;
       if (fm?.tsumugi !== true || typeof fm.id !== "string" || typeof fm.date !== "string") continue;
-      if (fm.type === "person" || typeof fm.sourceType === "string") continue;
+      // 通常Memoryの判定は vaultDeletion の残存件数と同じ：振り返り（system-generated）と
+      // 人物シートだけを除く。sourceType はメモ由来等の通常Memoryにも付くため除外条件にしない。
+      if (fm.type === "person" || fm.source === "system-generated") continue;
       const day = fm.date.slice(0, 10);
       const set = remainingMemoriesByDay.get(day) ?? new Set<string>();
       set.add(fm.id);
