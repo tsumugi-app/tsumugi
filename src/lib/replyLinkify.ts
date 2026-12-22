@@ -1,10 +1,16 @@
 /**
- * AI応答テキストのリンク化（表示専用）。
+ * AI応答テキストの表示用分解（表示専用）。
  *
  * 会話画面は応答をプレーンテキスト（whitespace-pre-wrap）で表示するため、Web検索の
  * 引用URLなどが裸のURLのまま長い文字列として出ていた。ここでは応答テキストを
  * 「通常テキスト」と「リンク」のセグメント列に分解し、描画側（ReplyText）が
  * リンクだけを <a> にする。保存データ・プロンプト・AI呼び出しには一切触れない。
+ *
+ * あわせて最小限のMarkdown表示に対応する（オーナー決定 2026-12-22）：
+ * - 太字 **...**（***...*** も太字として扱う）。セグメントの bold フラグで表す。
+ * - 表ブロック（ヘッダ行＋区切り行 |---|---:|）。parseReplyBlocks が切り出し、
+ *   描画側が <table> にする。セル内もリンク化・太字が効く。
+ * 見出し・箇条書き・斜体（*...*）等は従来どおりプレーンテキストのまま。
  *
  * 安全性：
  * - リンク化するのは http / https のURLだけ。javascript: / data: 等は通常テキスト。
@@ -21,8 +27,8 @@
  */
 
 export type ReplyTextSegment =
-  | { kind: "text"; text: string }
-  | { kind: "link"; text: string; href: string };
+  | { kind: "text"; text: string; bold?: boolean }
+  | { kind: "link"; text: string; href: string; bold?: boolean };
 
 const HTTP_SCHEME = /^https?:\/\//i;
 
@@ -163,6 +169,39 @@ export function splitReplyText(text: string): ReplyTextSegment[] {
       continue;
     }
     const ch = text[i];
+    // 太字 **...** / ***...***（開きの直後・閉じの直前が空白のもの、段落を跨ぐものは対象外。
+    // 閉じが見つからなければ記号のまま通常テキスト。コード内は上のフェンス・下の
+    // インラインコード処理が先に消費するため、ここには来ない）
+    if (ch === "*") {
+      let run = 0;
+      while (text[i + run] === "*") run++;
+      const marker = run === 2 || run === 3 ? "*".repeat(run) : null;
+      const after = text[i + run];
+      let handled = false;
+      if (marker && after && !/\s/.test(after)) {
+        let searchFrom = i + run;
+        for (;;) {
+          const close = text.indexOf(marker, searchFrom);
+          if (close < 0) break;
+          const content = text.slice(i + run, close);
+          if (content && !/\s$/.test(content) && !/\n\s*\n/.test(content)) {
+            flush();
+            for (const inner of splitReplyText(content)) {
+              segments.push({ ...inner, bold: true });
+            }
+            i = close + run;
+            handled = true;
+            break;
+          }
+          searchFrom = close + 1;
+        }
+      }
+      if (!handled) {
+        buffer += "*".repeat(run);
+        i += run;
+      }
+      continue;
+    }
     // インラインコード（同じ長さのバッククォート列で閉じる）
     if (ch === "`") {
       const run = backtickRun(text, i);
@@ -182,7 +221,14 @@ export function splitReplyText(text: string): ReplyTextSegment[] {
       const link = parseMarkdownLink(text, i);
       if (link) {
         if (HTTP_SCHEME.test(link.dest)) {
-          pushLink(link.label || link.dest, link.dest);
+          // ラベル全体が太字 [**...**](URL) なら太字リンクとして出す
+          const boldLabel = /^\*\*([^\s*](?:[^*]*[^\s*])?)\*\*$/.exec(link.label);
+          if (boldLabel) {
+            flush();
+            segments.push({ kind: "link", text: boldLabel[1], href: link.dest, bold: true });
+          } else {
+            pushLink(link.label || link.dest, link.dest);
+          }
         } else {
           buffer += text.slice(i, link.end);
         }
@@ -221,4 +267,116 @@ export function splitReplyText(text: string): ReplyTextSegment[] {
   }
   flush();
   return segments;
+}
+
+/** 表の列配置（区切り行の :--- / :---: / ---: に対応。指定なしは null）。 */
+export type ReplyTableAlign = "left" | "center" | "right" | null;
+
+export type ReplyBlock =
+  | { kind: "text"; text: string }
+  | { kind: "table"; header: string[]; aligns: ReplyTableAlign[]; rows: string[][] };
+
+/**
+ * 表の1行をセル列に分ける。行頭・行末のパイプは省略可。\| はセル内の | として残す。
+ * パイプを含まない行は null（表の行ではない）。
+ */
+function splitTableRow(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const cells: string[] = [];
+  let cell = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed[i];
+    if (c === "\\" && trimmed[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (c === "|") {
+      cells.push(cell);
+      cell = "";
+    } else {
+      cell += c;
+    }
+  }
+  cells.push(cell);
+  // 行頭・行末のパイプが生む空セルを落とす
+  if (cells.length > 1 && cells[0].trim() === "" && trimmed.startsWith("|")) cells.shift();
+  if (cells.length > 1 && cells[cells.length - 1].trim() === "" && trimmed.endsWith("|") && !trimmed.endsWith("\\|")) cells.pop();
+  return cells.map((c) => c.trim());
+}
+
+/** 区切り行（|---|---:| 等）なら列配置の列を返す。そうでなければ null。 */
+function parseTableDelimiter(line: string): ReplyTableAlign[] | null {
+  const cells = splitTableRow(line);
+  if (!cells || cells.length === 0) return null;
+  const aligns: ReplyTableAlign[] = [];
+  for (const cell of cells) {
+    const m = /^(:?)-+(:?)$/.exec(cell);
+    if (!m) return null;
+    aligns.push(m[1] && m[2] ? "center" : m[2] ? "right" : m[1] ? "left" : null);
+  }
+  return aligns;
+}
+
+/**
+ * 応答テキストを「通常テキスト」と「表」のブロック列に分ける（表示専用）。
+ *
+ * 表として認めるのは、パイプを含むヘッダ行の直後に、同じ列数の区切り行
+ * （|---|---:| 等）が続く場合だけ。本文行はパイプを含む非空行が続く範囲で、
+ * 列数はヘッダに合わせて不足を空セル・超過を切り捨てで揃える（GFMと同じ）。
+ * コードフェンス内は表にしない。ストリーミング途中で区切り行が未完成の間は
+ * 表にならず、通常テキストとしてそのまま出る（揃った時点で表に切り替わる）。
+ * 表らしくない | を含む通常文は、区切り行が続かない限り表にならない。
+ */
+export function parseReplyBlocks(text: string): ReplyBlock[] {
+  const lines = text.split("\n");
+  const blocks: ReplyBlock[] = [];
+  let buffer: string[] = [];
+  const flush = () => {
+    if (buffer.length > 0) {
+      blocks.push({ kind: "text", text: buffer.join("\n") });
+      buffer = [];
+    }
+  };
+
+  let fenceLength = 0; // コードフェンス内なら開きフェンスのバッククォート数
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = /^ {0,3}(`{3,})/.exec(line);
+    if (fenceLength > 0) {
+      buffer.push(line);
+      if (fence && fence[1].length >= fenceLength && /^ {0,3}`{3,} *$/.test(line)) fenceLength = 0;
+      i++;
+      continue;
+    }
+    if (fence && !line.slice(fence[0].length).includes("`")) {
+      fenceLength = fence[1].length;
+      buffer.push(line);
+      i++;
+      continue;
+    }
+    // 表の開始判定: ヘッダ行（インデント3つまで、パイプ必須）＋同列数の区切り行
+    const header = /^ {0,3}\S/.test(line) ? splitTableRow(line) : null;
+    const aligns = header && i + 1 < lines.length ? parseTableDelimiter(lines[i + 1]) : null;
+    if (header && aligns && header.length === aligns.length && header.some((c) => c !== "")) {
+      flush();
+      const rows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() !== "") {
+        const row = splitTableRow(lines[j]);
+        if (!row) break;
+        const cells = row.slice(0, header.length);
+        while (cells.length < header.length) cells.push("");
+        rows.push(cells);
+        j++;
+      }
+      blocks.push({ kind: "table", header, aligns, rows });
+      i = j;
+      continue;
+    }
+    buffer.push(line);
+    i++;
+  }
+  flush();
+  return blocks;
 }
