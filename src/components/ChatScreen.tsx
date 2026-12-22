@@ -2875,7 +2875,8 @@ export default function ChatScreen() {
       (async () => {
         try {
           const state = await readRecoveryState({ store: dbRecoveryJournalStore, readWorld: () => createRecoveryApplyEnv(vaultHandle).readWorld() });
-          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "interrupted" } : current));
+          // 早期反映した確定済み正常（clean）よりも中断journalの検出を優先する。
+          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" || current.kind === "clean" ? { kind: "interrupted" } : current));
         } catch (error) {
           if (handleStaleVaultTabError(error)) return;
           console.error("[Tsumugi] recovery state check failed", error);
