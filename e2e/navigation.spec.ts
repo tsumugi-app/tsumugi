@@ -269,3 +269,51 @@ test("launch screen: tapping anywhere proceeds, the about link still opens the a
   await page.mouse.click(24, 60);
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
+
+// Line breaks in the user's own message (owner observation 2026-12-22): a multi-line
+// message must stay multi-line in the bubble after sending, and in the history full text.
+test("multi-line user message keeps its line breaks in the bubble and in history", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await seed(page);
+  await fakeApi(page);
+  await openApp(page);
+  await page.getByRole("button", { name: "話す", exact: true }).click();
+  const text = "一行目の話（架空）\n二行目の話（架空）\n\n四行目の話（架空）";
+  await page.locator("footer textarea").fill(text);
+  await page.locator("footer").getByRole("button", { name: "送る" }).click();
+  await expect(page.getByText("返答1の終わり")).toBeVisible({ timeout: 30_000 });
+  // the saved turn keeps the line breaks verbatim
+  await expect.poll(() => conversationsWith(page, text)).toBe(1);
+  // the bubble renders them as line breaks (not collapsed into one line)
+  const bubble = await page.evaluate(() => {
+    const el = Array.from(document.querySelectorAll("main div")).find(
+      (d) => d.children.length === 0 && d.textContent?.includes("一行目の話") && d.textContent?.includes("四行目の話"),
+    );
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    return { whiteSpace: getComputedStyle(el).whiteSpace, height: rect.height, text: el.textContent };
+  });
+  expect(bubble).not.toBeNull();
+  expect(bubble!.text).toBe(text);
+  expect(bubble!.whiteSpace).toBe("pre-wrap");
+  expect(bubble!.height).toBeGreaterThan(60); // four lines incl. the blank line, not one joined line
+
+  // history full text shows the same line breaks
+  await page.getByRole("button", { name: "ホームへ戻る" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /一行目の話/ }).first().click();
+  await page.getByRole("button", { name: "会話全文を見る" }).click();
+  const historyBubble = await page.evaluate(() => {
+    const el = Array.from(document.querySelectorAll("div")).find(
+      (d) => d.children.length === 0 && d.textContent?.includes("一行目の話") && d.textContent?.includes("四行目の話"),
+    );
+    if (!el) return null;
+    return { whiteSpace: getComputedStyle(el).whiteSpace, height: el.getBoundingClientRect().height };
+  });
+  expect(historyBubble).not.toBeNull();
+  expect(historyBubble!.whiteSpace).toBe("pre-wrap");
+  expect(historyBubble!.height).toBeGreaterThan(60);
+});
