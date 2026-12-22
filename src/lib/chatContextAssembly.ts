@@ -331,7 +331,8 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         ? prepareDeliveryWillPlan(records, memories)
         : null;
       preferenceRuleHistory = buildRuleHistoryContext(firedRule, {
-        memories,
+        // Memory単位の意思遮断（targetRecordIds等）も適用する。テキスト判定だけでは漏れる
+        memories: plan ? memoryPoolDeliveryView(memories, plan) : memories,
         conversations,
         excludeConversationId: input.conversationId,
         deliveredMemoryIds: new Set(assembled.retrievedMemories.map((m) => m.id)),

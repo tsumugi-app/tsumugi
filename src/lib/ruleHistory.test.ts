@@ -239,3 +239,30 @@ test("sanitize: メモだけの文脈も通し、長さを抑える", () => {
   assert.ok(ctx!.memo!.length <= 600);
   assert.equal(sanitizeRuleHistoryContext({ ruleTitle: "体重", items: [] }), null);
 });
+
+test("物語系：別の物語ルールの本文と混在話題の事実回答は材料に入らない", () => {
+  const storyRule: PreferenceRule = {
+    ...rule, id: "r-story-a", kind: "scene", title: "ミオの物語",
+    instruction: "ミオの物語の続きを書いてほしい", triggerTerms: ["ミオ"],
+  };
+  const mixed = conv("c-mixed", [
+    ["ミオの物語の続きを書いて", "2026-12-20T12:00:00.000Z"],
+    ["ミオは霧の灯台へ向かい、灯台守の老人と失くした鍵の話をしたのだった。", "2026-12-20T12:00:10.000Z"],
+    ["ところで明日の天気は？", "2026-12-20T12:01:00.000Z"],
+    ["明日は晴れで、最高気温は12度の見込みです。洗濯物もよく乾くでしょう。", "2026-12-20T12:01:10.000Z"],
+    ["続きを書いて", "2026-12-20T12:02:00.000Z"],
+    ["ミオは鍵を手に、港町の時計台へ急いだ。鐘の音が霧の中に響いていた。", "2026-12-20T12:02:10.000Z"],
+  ]);
+  const other = conv("c-other", [
+    ["タロウの物語の続きを書いて", "2026-12-19T12:00:00.000Z"],
+    ["タロウは山の小屋で、雪に閉ざされた一夜を過ごすことになったのだった。", "2026-12-19T12:00:10.000Z"],
+  ]);
+  const ctx = buildRuleHistoryContext(storyRule, {
+    memories: [], conversations: [mixed, other], excludeConversationId: "c-today",
+  });
+  assert.ok(ctx!.items.every((i) => i.excerpt.includes("ミオ")));
+  assert.ok(!ctx!.items.some((i) => i.excerpt.includes("天気") || i.excerpt.includes("タロウ")));
+  const materials = collectRuleMemoMaterials(storyRule, { memories: [], conversations: [mixed, other] });
+  assert.equal(materials.length, 2);
+  assert.ok(materials.every((m) => m.excerpt.includes("ミオ")));
+});

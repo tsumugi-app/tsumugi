@@ -46,6 +46,37 @@ export function isStoryRule(rule: Partial<Pick<PreferenceRule, "instruction">>):
   return /物語|お話|ストーリー/.test(rule.instruction ?? "");
 }
 
+
+/**
+ * 物語系の材料は、このルールへの依頼（タイトル・トリガー語。区別できる語が無い
+ * ルールだけ物語一般語）直後のAI発言に限る。会話全体を材料にすると、別の物語
+ * ルールの本文や、混在した話題への事実回答まであらすじに混ざる（Codex P2）。
+ * 「続き」は同じ会話で既にこのルールの物語が始まっている場合だけ数える。
+ */
+function storyMaterialTurns(
+  rule: Pick<PreferenceRule, "title" | "triggerTerms">,
+  conversation: Conversation
+): Conversation["turns"] {
+  const genericOnly = rule.triggerTerms.length === 0 && /物語|お話|ストーリー/.test(rule.title);
+  const requestMatches = (text: string) =>
+    (rule.title.length >= 2 && text.includes(rule.title)) ||
+    rule.triggerTerms.some((t) => t.length >= 2 && text.includes(t)) ||
+    (genericOnly && /物語|お話|ストーリー/.test(text));
+  const collected: Conversation["turns"] = [];
+  let started = false;
+  let pending = false;
+  for (const turn of conversation.turns) {
+    if (turn.role === "user") {
+      pending = requestMatches(turn.content) || (started && /続き/.test(turn.content));
+      if (pending) started = true;
+    } else if (turn.role === "ai") {
+      if (pending && turn.content.trim().length >= 30) collected.push(turn);
+      pending = false;
+    }
+  }
+  return collected;
+}
+
 function dateLabel(iso: string | undefined): string | null {
   if (!iso) return null;
   const ms = Date.parse(iso);
@@ -93,14 +124,13 @@ export function buildRuleHistoryContext(
   for (const conversation of input.conversations) {
     if (conversation.id === input.excludeConversationId) continue;
     const userTurns = conversation.turns.filter((t) => t.role === "user" && t.content.trim());
+    // 物語系の生材料は、このルールへの依頼直後の物語本文（AI発言）だけ。
+    // 創作であり事実ではない（配信文で明示）
+    const materialTurns = story ? storyMaterialTurns(rule, conversation) : userTurns;
     const conversationMatches = story
-      ? userTurns.some((t) => /物語|お話|ストーリー/.test(t.content))
+      ? materialTurns.length > 0
       : userTurns.some((t) => ruleSceneMatchesText(rule, t.content));
     if (!conversationMatches) continue;
-    // 物語系の生材料は過去の物語本文（AI発言）。創作であり事実ではない（配信文で明示）
-    const materialTurns = story
-      ? conversation.turns.filter((t) => t.role === "ai" && t.content.trim().length >= 30)
-      : userTurns;
     for (const turn of materialTurns) {
       if (!story && !ruleSceneMatchesText(rule, turn.content)) continue;
       // ルール発動文そのものは報告ではないので履歴に入れない
@@ -218,13 +248,13 @@ export function collectRuleMemoMaterials(
   const items: Array<RuleHistoryItem & { sortMs: number }> = [];
   for (const conversation of input.conversations) {
     const userTurns = conversation.turns.filter((t) => t.role === "user" && t.content.trim());
+    const turns = story
+      ? storyMaterialTurns(rule, conversation)
+      : userTurns.filter((t) => ruleSceneMatchesText(rule, t.content));
     const matches = story
-      ? userTurns.some((t) => /物語|お話|ストーリー/.test(t.content))
+      ? turns.length > 0
       : rule.triggerTerms.length > 0 && userTurns.some((t) => ruleSceneMatchesText(rule, t.content));
     if (!matches) continue;
-    const turns = story
-      ? conversation.turns.filter((t) => t.role === "ai" && t.content.trim().length >= 30)
-      : userTurns.filter((t) => ruleSceneMatchesText(rule, t.content));
     for (const turn of turns) {
       if (/のルールでお願いします$/.test(turn.content.trim())) continue;
       if (input.excludeText?.(turn.content)) continue;

@@ -12,7 +12,7 @@ import { ruleBlockedByWill } from "./preferenceRules";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
 import { collectRuleMemoMaterials } from "./ruleHistory";
 import { selectedAiHeaders } from "./selectedAi";
-import { prepareDeliveryWillPlan, textContainsBlockedClaim, topicTextBlocked } from "./willDelivery";
+import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim, topicTextBlocked } from "./willDelivery";
 
 async function generateAndSave(ruleId: string, conversationId: string | undefined, rebuild: boolean): Promise<boolean> {
   const [state, willRecords] = await Promise.all([loadPreferenceRulesState(), loadProfileWillRecordsStrict()]);
@@ -26,7 +26,12 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
   const excludeText = plan
     ? (text: string) => textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan)
     : undefined;
-  const materials = collectRuleMemoMaterials(rule, { memories, conversations, excludeText });
+  // Memory単位の意思遮断（targetRecordIds等）も適用し、遮断内容をメモへ残さない
+  const materials = collectRuleMemoMaterials(rule, {
+    memories: plan ? memoryPoolDeliveryView(memories, plan) : memories,
+    conversations,
+    excludeText,
+  });
   if (materials.length === 0) return false;
   // 既存メモが遮断対象に触れる場合は材料に含めない（作り直しでは常に含めない）
   const previousMemo = !rebuild && rule.historyMemo && !excludeText?.(rule.historyMemo.text)
