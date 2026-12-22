@@ -33,6 +33,8 @@ import {
   memoryPoolDeliveryView,
   prepareDeliveryWillPlan,
   provisionalWillRecordsFromTurns,
+  textContainsBlockedClaim,
+  topicTextBlocked,
   willReadStateIsFailClosed,
   type WillReadState,
 } from "./willDelivery";
@@ -64,6 +66,7 @@ import {
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
+import { buildRuleHistoryContext, type RuleHistoryContext } from "./ruleHistory";
 import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory, Source } from "./types";
 
 /** 端末の保存領域を読む部分（会話の画面は chatContextSources.ts の実物、テストは架空のデータ） */
@@ -165,10 +168,14 @@ export interface AssembledChatContext {
   deliveryTurns?: ConversationTurn[];
   /** 希望ルールが発火・形成・ボタン発動したターンだけ：/api/chat へ渡す1行（無ければキー自体が無い） */
   preferenceRuleLines?: string[];
+  /** ルール発火ターンだけ：直近の同種報告（ruleHistory.ts。無ければキー自体が無い） */
+  preferenceRuleHistory?: RuleHistoryContext;
   /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
   preferenceRuleCandidate?: PreferenceRuleCandidate;
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
+  /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
+  preferenceRuleFiredId?: string;
   /** 前提質問への回答の初回ターンだけ：/api/chat へ渡す質問ID（無ければキー自体が無い） */
   homeQuestionId?: string;
 }
@@ -273,7 +280,9 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         (r) => r.id === input.activatedPreferenceRuleId && r.status === "active" && r.enabled && !ruleBlockedByWill(r, records)
       )
     : undefined;
+  let firedRule: typeof activated;
   if (activated) {
+    firedRule = activated;
     lines.push(preferenceRuleDeliveryLine(activated, "activated"));
     if (activated.kind === "daily") activatedDailyId = activated.id;
   } else {
@@ -302,13 +311,47 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     }
     if (lines.length === 0) {
       const scene = selectSceneRule(input.text, rulesState.rules, records);
-      if (scene) lines.push(preferenceRuleDeliveryLine(scene, "scene"));
+      if (scene) {
+        firedRule = scene;
+        lines.push(preferenceRuleDeliveryLine(scene, "scene"));
+      }
     }
   }
   if (lines.length === 0 && !candidate && !activatedDailyId) return withHomeQuestion(assembled);
+  // ルール履歴：発火ターンだけ直近の同種報告を添える（昨日の報告と繋げるため）。
+  // 読み込み失敗時は履歴なしで従来どおり（ルール本文の配信は止めない）。
+  let preferenceRuleHistory: RuleHistoryContext | null = null;
+  if (firedRule) {
+    try {
+      const [memories, conversations] = await Promise.all([
+        sources.loadMemories(),
+        sources.loadConversations(),
+      ]);
+      const plan = records.some((r) => r.status === "active")
+        ? prepareDeliveryWillPlan(records, memories)
+        : null;
+      preferenceRuleHistory = buildRuleHistoryContext(firedRule, {
+        memories,
+        conversations,
+        excludeConversationId: input.conversationId,
+        deliveredMemoryIds: new Set(assembled.retrievedMemories.map((m) => m.id)),
+        ...(plan
+          ? {
+              excludeText: (text: string) =>
+                textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan),
+            }
+          : {}),
+      });
+    } catch (historyError) {
+      if (historyError instanceof StaleVaultTabError) throw historyError;
+      console.error("Failed to build rule history context", historyError);
+    }
+  }
   return withHomeQuestion({
     ...assembled,
     ...(lines.length > 0 ? { preferenceRuleLines: lines } : {}),
+    ...(preferenceRuleHistory ? { preferenceRuleHistory } : {}),
+    ...(firedRule ? { preferenceRuleFiredId: firedRule.id } : {}),
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
     ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
   });
@@ -840,6 +883,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),
+    ...(ctx.preferenceRuleHistory ? { preferenceRuleHistory: ctx.preferenceRuleHistory } : {}),
     ...(ctx.homeQuestionId ? { homeQuestion: ctx.homeQuestionId } : {}),
     ...(opts.generationId ? { debugGenerationId: opts.generationId } : {}),
     ...(opts.contextDedupe ? { contextDedupe: true } : {}),

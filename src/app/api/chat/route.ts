@@ -12,6 +12,7 @@ import { decideSearchState } from "@/lib/needsWebSearch";
 import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
 import { buildAppSelfDescriptionSection } from "@/lib/appCapabilities";
 import { buildPreferenceRuleSection, sanitizePreferenceRuleLines } from "@/lib/preferenceRules";
+import { buildRuleHistorySection, sanitizeRuleHistoryContext } from "@/lib/ruleHistory";
 import { buildHomeQuestionSection, resolveHomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
@@ -948,7 +949,7 @@ export async function POST(request: Request) {
   if (quota.response) return quota.response;
 
 
-  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, memoryTimeline, personContext, preferenceRules, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
+  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, memoryTimeline, personContext, preferenceRules, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
     conversationVoiceMode?: unknown;
     persona: Persona;
@@ -988,6 +989,8 @@ export async function POST(request: Request) {
     contextDedupe?: unknown;
     /** 希望ルール（optional）。発火・形成・ボタン発動のターンだけクライアントが1行渡す。無ければ従来とバイト単位で同じプロンプト。 */
     preferenceRules?: unknown;
+    /** ルール履歴（optional）。ルール発火ターンだけクライアントが渡す直近の同種報告。無ければ従来とバイト単位で同じプロンプト。 */
+    preferenceRuleHistory?: unknown;
     /** ホーム前提質問（optional）。回答の初回ターンだけクライアントが質問IDを渡す。場面行はカタログから組み立てる。無ければ従来とバイト単位で同じプロンプト。 */
     homeQuestion?: unknown;
   };
@@ -1177,7 +1180,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       webSearchInstruction,
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
       buildAppSelfDescriptionSection(latestUserMessage),
-      buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)),
+      buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)) +
+      buildRuleHistorySection(sanitizeRuleHistoryContext(preferenceRuleHistory)),
       buildHomeQuestionSection(resolveHomePersonalQuestion(homeQuestion)),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",

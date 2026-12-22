@@ -1,0 +1,61 @@
+/**
+ * ルール経緯メモの端末側更新。ルールが発火した会話の応答保存後に呼ばれる（区切り）。
+ * 同じ会話では1回だけ。失敗・意思が読めない・遮断時は静かに何もしない
+ * （会話・保存を止めない）。作り直し（rebuild）は元の記録だけから再生成する。
+ */
+"use client";
+
+import { getAllConversations } from "./db";
+import { loadUsableMemoryPool } from "./noteMemoryPool";
+import { loadPreferenceRulesState, saveRuleHistoryMemoOnDevice } from "./preferenceRulesDevice";
+import { ruleBlockedByWill } from "./preferenceRules";
+import { loadProfileWillRecordsStrict } from "./profileWillDevice";
+import { collectRuleMemoMaterials } from "./ruleHistory";
+import { selectedAiHeaders } from "./selectedAi";
+import { prepareDeliveryWillPlan, textContainsBlockedClaim, topicTextBlocked } from "./willDelivery";
+
+async function generateAndSave(ruleId: string, conversationId: string | undefined, rebuild: boolean): Promise<boolean> {
+  const [state, willRecords] = await Promise.all([loadPreferenceRulesState(), loadProfileWillRecordsStrict()]);
+  if (!state || willRecords === null) return false; // 意思が読めない間は更新しない
+  const rule = state.rules.find((r) => r.id === ruleId && r.status === "active" && r.enabled);
+  if (!rule || ruleBlockedByWill(rule, willRecords)) return false;
+  if (!rebuild && conversationId && rule.historyMemo?.lastConversationId === conversationId) return false;
+
+  const [memories, conversations] = await Promise.all([loadUsableMemoryPool(), getAllConversations()]);
+  const plan = willRecords.some((r) => r.status === "active") ? prepareDeliveryWillPlan(willRecords, memories) : null;
+  const excludeText = plan
+    ? (text: string) => textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan)
+    : undefined;
+  const materials = collectRuleMemoMaterials(rule, { memories, conversations, excludeText });
+  if (materials.length === 0) return false;
+  // 既存メモが遮断対象に触れる場合は材料に含めない（作り直しでは常に含めない）
+  const previousMemo = !rebuild && rule.historyMemo && !excludeText?.(rule.historyMemo.text)
+    ? rule.historyMemo.text : undefined;
+
+  const { headers } = await selectedAiHeaders();
+  const res = await fetch("/api/rule-memo", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ ruleTitle: rule.title, instruction: rule.instruction, previousMemo, materials }),
+  });
+  if (!res.ok) return false;
+  const data = (await res.json().catch(() => null)) as { memo?: unknown } | null;
+  const memo = typeof data?.memo === "string" ? data.memo.trim() : "";
+  if (!memo || excludeText?.(memo)) return false;
+  await saveRuleHistoryMemoOnDevice(ruleId, {
+    text: memo,
+    updatedAt: new Date().toISOString(),
+    ...(conversationId ? { lastConversationId: conversationId } : {}),
+  });
+  return true;
+}
+
+/** ルール発火ターンの応答保存後。例外を投げない。 */
+export async function updateRuleMemoAfterTurn(ruleId: string, conversationId: string): Promise<void> {
+  try { await generateAndSave(ruleId, conversationId, false); } catch { /* 静かに諦める */ }
+}
+
+/** 経緯メモを元の記録から作り直す（内部用）。例外を投げない。 */
+export async function rebuildRuleHistoryMemo(ruleId: string): Promise<boolean> {
+  try { return await generateAndSave(ruleId, undefined, true); } catch { return false; }
+}
