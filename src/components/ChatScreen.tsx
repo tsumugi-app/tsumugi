@@ -134,6 +134,7 @@ import {
   markPreferenceRuleDoneOnDevice,
   saveHomeQuestionState,
 } from "@/lib/preferenceRulesDevice";
+import { updateRuleMemoAfterTurn } from "@/lib/ruleMemoDevice";
 import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
@@ -5932,7 +5933,7 @@ export default function ChatScreen() {
       }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
-      if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {
+      if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId || assembled.preferenceRuleFiredId)) {
         // 送信時点のVaultに束縛する。応答待ちの間に別タブでVaultが切り替わったら
         // 旧会話の希望を新Vaultへ書かない（世代確認＋Vault-world保護＋切替待ち追跡）。
         void trackMemoryTask(
@@ -5943,6 +5944,10 @@ export default function ChatScreen() {
             }
             if (assembled.preferenceRuleActivatedDailyId) {
               await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
+            }
+            // 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）
+            if (assembled.preferenceRuleFiredId) {
+              await updateRuleMemoAfterTurn(assembled.preferenceRuleFiredId, updated.id).catch(() => undefined);
             }
           })
             .then(() => refreshHomePreference(false))
