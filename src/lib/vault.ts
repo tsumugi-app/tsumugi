@@ -3193,17 +3193,41 @@ export async function collectAllMarkdownFiles(
   dir: FileSystemDirectoryHandle,
   prefix = ""
 ): Promise<VaultFileEntry[]> {
-  const entries: VaultFileEntry[] = [];
-  for await (const [name, handle] of dir.entries()) {
-    if (name.startsWith(HIDDEN_PREFIX)) continue;
-    const path = prefix ? `${prefix}/${name}` : name;
-    if (handle.kind === "directory") {
-      entries.push(...(await collectAllMarkdownFiles(handle, path)));
-      continue;
+  // 読み込み時間対応：列挙で対象を集めてから、本文読みを16件バッチで並行化する。
+  // 起動時bootstrapのmigrationが毎回この全読みを通るため、直列読みが設定画面の
+  // 「最新の状態です」表示までの待ちを支配していた。結果の順序は列挙順のまま。
+  // 読み取り失敗は列挙順で最初のエラーを投げる（従来の即時throwと同じ結論）。
+  const targets: { path: string; handle: FileSystemFileHandle }[] = [];
+  const walk = async (current: FileSystemDirectoryHandle, currentPrefix: string): Promise<void> => {
+    for await (const [name, handle] of current.entries()) {
+      if (name.startsWith(HIDDEN_PREFIX)) continue;
+      const path = currentPrefix ? `${currentPrefix}/${name}` : name;
+      if (handle.kind === "directory") {
+        await walk(handle, path);
+        continue;
+      }
+      if (!name.endsWith(".md")) continue;
+      targets.push({ path, handle: handle as FileSystemFileHandle });
     }
-    if (!name.endsWith(".md")) continue;
-    const file = await handle.getFile();
-    entries.push({ path, content: await file.text() });
+  };
+  await walk(dir, prefix);
+  const entries: VaultFileEntry[] = new Array(targets.length);
+  const READ_BATCH = 16;
+  for (let start = 0; start < targets.length; start += READ_BATCH) {
+    const batch = targets.slice(start, start + READ_BATCH);
+    const outcomes = await Promise.all(batch.map(async (target) => {
+      try {
+        const file = await target.handle.getFile();
+        return { entry: { path: target.path, content: await file.text() } as VaultFileEntry };
+      } catch (error) {
+        return { error };
+      }
+    }));
+    for (let i = 0; i < outcomes.length; i++) {
+      const outcome = outcomes[i];
+      if ("error" in outcome) throw outcome.error;
+      entries[start + i] = outcome.entry;
+    }
   }
   return entries;
 }
@@ -6551,8 +6575,13 @@ export async function performVaultLightCheckDiscovery(
   root: FileSystemDirectoryHandle
 ): Promise<VaultLightCheckDiscoveryResult> {
   const snapshot = await buildVaultRegistrySnapshot(root);
-  const level1 = await discoverLevel1MetadataCandidates(root, snapshot);
-  const level2 = await performLevel2PathWalk(root, snapshot);
+  // 読み込み時間対応：Level 1（既知pathのmetadata確認）とLevel 2（path列挙）は
+  // どちらもsnapshotだけに依存する読み取り専用処理のため並行に走らせる。
+  // 判定・候補の順序は従来と同一。
+  const [level1, level2] = await Promise.all([
+    discoverLevel1MetadataCandidates(root, snapshot),
+    performLevel2PathWalk(root, snapshot),
+  ]);
 
   const metadataChangedCandidates = level1.candidates.filter((c) => c.reason === "metadata-changed");
   const missingPathCandidates = level1.candidates.filter((c) => c.reason === "path-missing");

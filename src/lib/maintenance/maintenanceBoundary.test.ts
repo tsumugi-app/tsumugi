@@ -492,6 +492,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (newlineInput(chatDiff[i])) chatDiff.splice(i, 1); // newlineInput-reviewed lines are pre-approved (user bubble line-break display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (providedKeyQuota(chatDiff[i])) chatDiff.splice(i, 1); // providedKeyQuota-reviewed lines are pre-approved (anon device + invite code headers)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (ruleHistory(chatDiff[i])) chatDiff.splice(i, 1); // ruleHistory-reviewed lines are pre-approved (background memo update wiring)
+  // Reviewed (settings loading time): a confirmed-clean recovery marker for the same build/vault is
+  // reflected before startup bootstrap finishes, so Settings does not wait for the full-file read;
+  // the post-bootstrap background check still runs and can overturn it. Exact lines only.
+  const settingsLoadingLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSettingsLoadingLines.json"), "utf8")).lines);
+  const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
