@@ -152,7 +152,7 @@ test("sanitize は形・件数・長さを守り、不正は null", () => {
 test("経緯メモ＋直近生報告が一緒に渡り、比較は義務にしない", () => {
   const withMemo: PreferenceRule = {
     ...rule,
-    historyMemo: { text: "11月74.5kgから少しずつ下がり、12月は74kg前後。ラーメンの翌日は一時的に増えやすい。", updatedAt: "2026-12-20T00:00:00.000Z" },
+    historyMemo: { text: "11月74.5kgから少しずつ下がり、12月は74kg前後。ラーメンの翌日は一時的に増えやすい。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
   };
   const yesterday = conv("c-y", [
     ["74.1キロ。昼はそば", "2026-12-20T12:00:00.000Z"],
@@ -171,7 +171,7 @@ test("経緯メモ＋直近生報告が一緒に渡り、比較は義務にし�
 test("意思遮断に触れる経緯メモは配信しない", () => {
   const withMemo: PreferenceRule = {
     ...rule,
-    historyMemo: { text: "秘密の話題の経緯", updatedAt: "2026-12-20T00:00:00.000Z" },
+    historyMemo: { text: "秘密の話題の経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
   };
   const ctx = buildRuleHistoryContext(withMemo, {
     memories: [], conversations: [], excludeConversationId: "c-today",
@@ -184,7 +184,7 @@ test("物語系：過去の物語本文があらすじ材料になり、事実Me
   const storyRule: PreferenceRule = {
     ...rule, id: "r-story", kind: "daily", title: "今日の物語",
     instruction: "毎日、短い物語を聞かせてほしい", triggerTerms: [],
-    historyMemo: { text: "主人公ミオが港町を出て、灯台守と出会った。", updatedAt: "2026-12-20T00:00:00.000Z" },
+    historyMemo: { text: "主人公ミオが港町を出て、灯台守と出会った。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
   };
   const past = conv("c-story", [
     ["今日の物語を聞かせて", "2026-12-20T12:00:00.000Z"],
@@ -265,4 +265,33 @@ test("物語系：別の物語ルールの本文と混在話題の事実回答�
   const materials = collectRuleMemoMaterials(storyRule, { memories: [], conversations: [mixed, other] });
   assert.equal(materials.length, 2);
   assert.ok(materials.every((m) => m.excerpt.includes("ミオ")));
+});
+
+test("材料Memoryが無効化された経緯メモ・由来未記録のメモは配信しない", () => {
+  const withMemo: PreferenceRule = {
+    ...rule,
+    historyMemo: {
+      text: "ノート由来の経緯", updatedAt: "2026-12-20T00:00:00.000Z",
+      sourceMemoryIds: ["m-note"],
+    },
+  };
+  // 材料が利用可能プールに残っている間は配信する
+  const ok = buildRuleHistoryContext(withMemo, {
+    memories: [mem("m-note", "体重74.5kgだった", "2026-11-20T00:00:00.000Z")],
+    conversations: [], excludeConversationId: "c-today",
+  });
+  assert.equal(ok?.memo, "ノート由来の経緯");
+  // ノート編集・削除・記憶するOFFで材料がプールから消えたら、メモも出さない
+  const stale = buildRuleHistoryContext(withMemo, {
+    memories: [], conversations: [], excludeConversationId: "c-today",
+  });
+  assert.equal(stale, null);
+  // 由来未記録（旧形式）のメモも使わない
+  const legacy: PreferenceRule = {
+    ...rule,
+    historyMemo: { text: "由来不明の経緯", updatedAt: "2026-12-20T00:00:00.000Z" },
+  };
+  assert.equal(buildRuleHistoryContext(legacy, {
+    memories: [], conversations: [], excludeConversationId: "c-today",
+  }), null);
 });

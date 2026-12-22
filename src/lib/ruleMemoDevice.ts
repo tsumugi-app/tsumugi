@@ -10,7 +10,7 @@ import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadPreferenceRulesState, saveRuleHistoryMemoOnDevice } from "./preferenceRulesDevice";
 import { ruleBlockedByWill } from "./preferenceRules";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
-import { collectRuleMemoMaterials } from "./ruleHistory";
+import { collectRuleMemoMaterialsWithProvenance, ruleHistoryMemoStillValid } from "./ruleHistory";
 import { selectedAiHeaders } from "./selectedAi";
 import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim, topicTextBlocked } from "./willDelivery";
 
@@ -27,15 +27,21 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
     ? (text: string) => textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan)
     : undefined;
   // Memory単位の意思遮断（targetRecordIds等）も適用し、遮断内容をメモへ残さない
-  const materials = collectRuleMemoMaterials(rule, {
-    memories: plan ? memoryPoolDeliveryView(memories, plan) : memories,
+  const usableMemories = plan ? memoryPoolDeliveryView(memories, plan) : memories;
+  const { items: materials, sourceMemoryIds } = collectRuleMemoMaterialsWithProvenance(rule, {
+    memories: usableMemories,
     conversations,
     excludeText,
   });
   if (materials.length === 0) return false;
-  // 既存メモが遮断対象に触れる場合は材料に含めない（作り直しでは常に含めない）
-  const previousMemo = !rebuild && rule.historyMemo && !excludeText?.(rule.historyMemo.text)
-    ? rule.historyMemo.text : undefined;
+  // 既存メモは、遮断対象に触れず、材料Memoryが全て今も利用可能な場合だけ土台にする。
+  // 材料が無効化されたメモを土台にすると、消えた内容が更新のたびに残り続ける。
+  const previousUsable =
+    !rebuild &&
+    rule.historyMemo &&
+    ruleHistoryMemoStillValid(rule.historyMemo, new Set(usableMemories.map((m) => m.id))) &&
+    !excludeText?.(rule.historyMemo.text);
+  const previousMemo = previousUsable ? rule.historyMemo!.text : undefined;
 
   const { headers } = await selectedAiHeaders();
   const res = await fetch("/api/rule-memo", {
@@ -50,6 +56,10 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
   await saveRuleHistoryMemoOnDevice(ruleId, {
     text: memo,
     updatedAt: new Date().toISOString(),
+    // 由来: 今回の材料＋土台にした既存メモの材料（無効化でメモごと止まるように）
+    sourceMemoryIds: [
+      ...new Set([...sourceMemoryIds, ...(previousUsable ? rule.historyMemo!.sourceMemoryIds! : [])]),
+    ],
     ...(conversationId ? { lastConversationId: conversationId } : {}),
   });
   return true;

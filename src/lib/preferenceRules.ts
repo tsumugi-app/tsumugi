@@ -23,6 +23,11 @@ export interface RuleHistoryMemo {
   updatedAt: string;
   /** 最後に取り込んだ会話（同じ会話で何度も更新しないための目印） */
   lastConversationId?: string;
+  /**
+   * 材料にしたMemoryのID（由来）。材料が利用停止（ノート編集・削除・記憶するOFF等）
+   * になったメモは配信・再利用しない。未記録（旧形式）のメモも由来不明として使わない。
+   */
+  sourceMemoryIds?: string[];
 }
 
 export interface PreferenceRule {
@@ -479,10 +484,12 @@ function parseRule(raw: unknown): PreferenceRule | null {
     const m = r.historyMemo as Record<string, unknown> | null;
     if (typeof m !== "object" || m === null || typeof m.text !== "string" || !m.text.trim() || !isValidIso(m.updatedAt)) return null;
     if (m.lastConversationId !== undefined && typeof m.lastConversationId !== "string") return null;
+    if (m.sourceMemoryIds !== undefined && (!Array.isArray(m.sourceMemoryIds) || !m.sourceMemoryIds.every((x) => typeof x === "string"))) return null;
     historyMemo = {
       text: m.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax),
       updatedAt: m.updatedAt,
       ...(typeof m.lastConversationId === "string" ? { lastConversationId: m.lastConversationId } : {}),
+      ...(Array.isArray(m.sourceMemoryIds) ? { sourceMemoryIds: [...new Set(m.sourceMemoryIds as string[])].slice(0, 64) } : {}),
     };
   }
   return {
