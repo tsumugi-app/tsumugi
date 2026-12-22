@@ -506,6 +506,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // the boundary; classification, counts and write paths are unchanged. Exact added / removed lines of vault.ts only (never a pattern)
   const vaultDiagnosticsLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultDiagnosticsLines.json"), "utf8")).lines);
   const vaultDiagnostics = (l: string) => vaultDiagnosticsLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (loading time): light-check Level 1 / registry snapshot shard reads / Level 2 walk / note-source
+  // confirmation lookups parallelised in batches of 16. Classification, order of candidates, partial-failure
+  // semantics and write paths are unchanged. Exact added / removed lines of vault.ts only (never a pattern)
+  const loadingTimeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedLoadingTimeLines.json"), "utf8")).lines);
+  const loadingTime = (l: string) => loadingTimeLines.has(l[0] + l.slice(1).trim());
   // Reviewed (People classifier fix, owner approval 2026-11-23): the resync / light-check classifier recognises the People file type via the
   // dedicated parser; a healthy People file is classified as valid and never registered, a broken one is unreadable with a fixed-shape reason.
   // Exact added / removed lines of vault.ts only (never a pattern).
@@ -536,7 +541,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of vault.ts only (never a pattern)
   const provenanceCompatLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProvenanceCompatLines.json"), "utf8")).lines);
   const provenanceCompat = (l: string) => provenanceCompatLines.has(l[0] + l.slice(1).trim());
-  for (const l of vaultDiff) assert.ok(homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
+  for (const l of vaultDiff) assert.ok(loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
 });
 
 /**
