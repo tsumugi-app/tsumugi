@@ -329,3 +329,27 @@ test("材料会話が削除された経緯メモは配信しない", () => {
   });
   assert.equal(stale, null);
 });
+
+test("物語本文は160字で切れず、あらすじ材料と配信に展開・結末まで入る", () => {
+  const storyRule: PreferenceRule = {
+    ...rule,
+    id: "r-story",
+    title: "星の物語",
+    instruction: "毎回、星の物語の続きを書いてほしい",
+    triggerTerms: ["星の物語"],
+  };
+  const body = "始まり。" + "星空の描写が続く。".repeat(60) + "結末で少女は星に名前を付けた。";
+  const past = conv("c-story", [
+    ["星の物語の続きを書いて", "2026-12-20T12:00:00.000Z"],
+    [body, "2026-12-20T12:00:10.000Z"],
+  ]);
+  const materials = collectRuleMemoMaterials(storyRule, { memories: [], conversations: [past] });
+  assert.equal(materials.length, 1);
+  assert.ok(materials[0].excerpt.includes("結末で少女は星に名前を付けた"));
+  const ctx = buildRuleHistoryContext(storyRule, {
+    memories: [], conversations: [past], excludeConversationId: "c-today",
+  });
+  assert.ok((ctx?.items[0].excerpt.length ?? 0) > 160);
+  const sanitized = sanitizeRuleHistoryContext(ctx);
+  assert.ok((sanitized?.items[0].excerpt.length ?? 0) > 160);
+});

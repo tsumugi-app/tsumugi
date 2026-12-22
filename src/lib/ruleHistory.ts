@@ -25,6 +25,10 @@ export const RULE_HISTORY_LIMITS = {
   excerptMax: 160,
   /** サーバー側再検証：1行の上限 */
   lineMax: 700,
+  /** 物語本文の配信抜粋上限（冒頭160字では続きの材料にならない） */
+  storyExcerptMax: 600,
+  /** 経緯メモ生成の材料1件の上限（あらすじに展開・結末まで入れるため配信より長く取る） */
+  memoMaterialExcerptMax: 2400,
 } as const;
 
 export interface RuleHistoryItem {
@@ -99,11 +103,9 @@ function dateLabel(iso: string | undefined): string | null {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-function excerptOf(text: string): string {
+function excerptOf(text: string, max: number = RULE_HISTORY_LIMITS.excerptMax): string {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > RULE_HISTORY_LIMITS.excerptMax
-    ? flat.slice(0, RULE_HISTORY_LIMITS.excerptMax) + "…"
-    : flat;
+  return flat.length > max ? flat.slice(0, max) + "…" : flat;
 }
 
 /**
@@ -165,7 +167,7 @@ export function buildRuleHistoryContext(
       if (!date) continue;
       candidates.push({
         date,
-        excerpt: excerptOf(turn.content),
+        excerpt: excerptOf(turn.content, story ? RULE_HISTORY_LIMITS.storyExcerptMax : RULE_HISTORY_LIMITS.excerptMax),
         source: "conversation",
         sortMs: Date.parse(iso),
       });
@@ -224,7 +226,7 @@ export function sanitizeRuleHistoryContext(input: unknown): RuleHistoryContext |
     if (typeof item.excerpt !== "string" || !item.excerpt.trim()) continue;
     items.push({
       date: item.date,
-      excerpt: item.excerpt.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, RULE_HISTORY_LIMITS.excerptMax),
+      excerpt: item.excerpt.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, RULE_HISTORY_LIMITS.storyExcerptMax),
       source: item.source === "memory" ? "memory" : "conversation",
     });
   }
@@ -252,7 +254,7 @@ export function buildRuleHistorySection(context: RuleHistoryContext | null): str
     "",
     "今回の話は、上の経緯と繋げて理解する。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化や理由を作らない。古い記録より直近を優先する。物語のあらすじは創作の続き材料であり、本人の事実ではない。",
   ].join("\n");
-  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + 300);
+  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + RULE_HISTORY_LIMITS.storyExcerptMax * RULE_HISTORY_LIMITS.maxItems + 300);
 }
 
 // ---------------------------------------------------------------------------
@@ -297,7 +299,7 @@ export function collectRuleMemoMaterialsWithProvenance(
       const iso = turn.timestamp ?? conversation.endedAt ?? conversation.startedAt;
       const date = dateLabel(iso);
       if (!date) continue;
-      items.push({ date, excerpt: excerptOf(turn.content), source: "conversation", sortMs: Date.parse(iso), conversationId: conversation.id });
+      items.push({ date, excerpt: excerptOf(turn.content, story ? RULE_HISTORY_LIMITS.memoMaterialExcerptMax : RULE_HISTORY_LIMITS.excerptMax), source: "conversation", sortMs: Date.parse(iso), conversationId: conversation.id });
     }
   }
   if (!story) {
