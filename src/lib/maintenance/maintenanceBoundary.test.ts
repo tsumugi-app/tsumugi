@@ -484,6 +484,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const historyScrollRestoreLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHistoryScrollRestoreLines.json"), "utf8")).lines);
   const historyScrollRestore = (l: string) => historyScrollRestoreLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (historyScrollRestore(chatDiff[i])) chatDiff.splice(i, 1); // historyScrollRestore-reviewed lines are pre-approved (history note edit overlay wiring)
+  // Reviewed (newline display fix, owner observation 2026-12-22): the user's own message bubble
+  // gains whitespace-pre-wrap break-words so typed line breaks stay visible; display only.
+  // Exact added / removed lines only (never a pattern)
+  const newlineInputLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNewlineInputLines.json"), "utf8")).lines);
+  const newlineInput = (l: string) => newlineInputLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (newlineInput(chatDiff[i])) chatDiff.splice(i, 1); // newlineInput-reviewed lines are pre-approved (user bubble line-break display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (providedKeyQuota(chatDiff[i])) chatDiff.splice(i, 1); // providedKeyQuota-reviewed lines are pre-approved (anon device + invite code headers)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (ruleHistory(chatDiff[i])) chatDiff.splice(i, 1); // ruleHistory-reviewed lines are pre-approved (background memo update wiring)
   for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
