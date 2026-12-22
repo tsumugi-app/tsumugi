@@ -28,7 +28,7 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
     : undefined;
   // Memory単位の意思遮断（targetRecordIds等）も適用し、遮断内容をメモへ残さない
   const usableMemories = plan ? memoryPoolDeliveryView(memories, plan) : memories;
-  const { items: materials, sourceMemoryIds } = collectRuleMemoMaterialsWithProvenance(rule, {
+  const { items: materials, sourceMemoryIds, sourceConversationIds } = collectRuleMemoMaterialsWithProvenance(rule, {
     memories: usableMemories,
     conversations,
     excludeText,
@@ -41,7 +41,12 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
     rule.historyMemo &&
     // 由来IDが上限を超える場合は土台にせず、今回の材料だけで作り直す
     new Set([...sourceMemoryIds, ...(rule.historyMemo.sourceMemoryIds ?? [])]).size <= 64 &&
-    ruleHistoryMemoStillValid(rule.historyMemo, new Set(usableMemories.map((m) => m.id))) &&
+    new Set([...sourceConversationIds, ...(rule.historyMemo.sourceConversationIds ?? [])]).size <= 64 &&
+    ruleHistoryMemoStillValid(
+      rule.historyMemo,
+      new Set(usableMemories.map((m) => m.id)),
+      new Set(conversations.map((c) => c.id))
+    ) &&
     !excludeText?.(rule.historyMemo.text);
   const previousMemo = previousUsable ? rule.historyMemo!.text : undefined;
 
@@ -61,6 +66,9 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
     // 由来: 今回の材料＋土台にした既存メモの材料（無効化でメモごと止まるように）
     sourceMemoryIds: [
       ...new Set([...sourceMemoryIds, ...(previousUsable ? rule.historyMemo!.sourceMemoryIds! : [])]),
+    ],
+    sourceConversationIds: [
+      ...new Set([...sourceConversationIds, ...(previousUsable ? rule.historyMemo!.sourceConversationIds! : [])]),
     ],
     ...(conversationId ? { lastConversationId: conversationId } : {}),
   });

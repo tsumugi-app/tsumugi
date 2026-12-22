@@ -152,7 +152,7 @@ test("sanitize は形・件数・長さを守り、不正は null", () => {
 test("経緯メモ＋直近生報告が一緒に渡り、比較は義務にしない", () => {
   const withMemo: PreferenceRule = {
     ...rule,
-    historyMemo: { text: "11月74.5kgから少しずつ下がり、12月は74kg前後。ラーメンの翌日は一時的に増えやすい。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
+    historyMemo: { text: "11月74.5kgから少しずつ下がり、12月は74kg前後。ラーメンの翌日は一時的に増えやすい。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [], sourceConversationIds: [] },
   };
   const yesterday = conv("c-y", [
     ["74.1キロ。昼はそば", "2026-12-20T12:00:00.000Z"],
@@ -171,7 +171,7 @@ test("経緯メモ＋直近生報告が一緒に渡り、比較は義務にし�
 test("意思遮断に触れる経緯メモは配信しない", () => {
   const withMemo: PreferenceRule = {
     ...rule,
-    historyMemo: { text: "秘密の話題の経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
+    historyMemo: { text: "秘密の話題の経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [], sourceConversationIds: [] },
   };
   const ctx = buildRuleHistoryContext(withMemo, {
     memories: [], conversations: [], excludeConversationId: "c-today",
@@ -184,7 +184,7 @@ test("物語系：過去の物語本文があらすじ材料になり、事実Me
   const storyRule: PreferenceRule = {
     ...rule, id: "r-story", kind: "daily", title: "今日の物語",
     instruction: "毎日、短い物語を聞かせてほしい", triggerTerms: [],
-    historyMemo: { text: "主人公ミオが港町を出て、灯台守と出会った。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [] },
+    historyMemo: { text: "主人公ミオが港町を出て、灯台守と出会った。", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: [], sourceConversationIds: [] },
   };
   const past = conv("c-story", [
     ["今日の物語を聞かせて", "2026-12-20T12:00:00.000Z"],
@@ -272,7 +272,7 @@ test("材料Memoryが無効化された経緯メモ・由来未記録のメモ�
     ...rule,
     historyMemo: {
       text: "ノート由来の経緯", updatedAt: "2026-12-20T00:00:00.000Z",
-      sourceMemoryIds: ["m-note"],
+      sourceMemoryIds: ["m-note"], sourceConversationIds: [],
     },
   };
   // 材料が利用可能プールに残っている間は配信する
@@ -309,4 +309,23 @@ test("由来IDが上限を超えたメモは切り捨てずメモごと無効化
     rules: [{ ...rule, historyMemo: { text: "経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: ids.slice(0, 64) } }],
   });
   assert.equal(parsePreferenceRulesStateStrict(okRaw)?.rules[0].historyMemo?.sourceMemoryIds?.length, 64);
+});
+
+test("材料会話が削除された経緯メモは配信しない", () => {
+  const withMemo: PreferenceRule = {
+    ...rule,
+    historyMemo: {
+      text: "会話由来の経緯", updatedAt: "2026-12-20T00:00:00.000Z",
+      sourceMemoryIds: [], sourceConversationIds: ["c-past"],
+    },
+  };
+  const past = conv("c-past", [["74.1キロ", "2026-12-20T12:00:00.000Z"], ["了解", "2026-12-20T12:00:10.000Z"]]);
+  const ok = buildRuleHistoryContext(withMemo, {
+    memories: [], conversations: [past], excludeConversationId: "c-today",
+  });
+  assert.equal(ok?.memo, "会話由来の経緯");
+  const stale = buildRuleHistoryContext(withMemo, {
+    memories: [], conversations: [], excludeConversationId: "c-today",
+  });
+  assert.equal(stale, null);
 });

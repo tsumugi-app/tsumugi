@@ -47,11 +47,14 @@ export interface RuleHistoryContext {
  * true。由来未記録（旧形式）のメモは、無効化された材料を含み得るため使わない。
  */
 export function ruleHistoryMemoStillValid(
-  memo: { sourceMemoryIds?: string[] } | undefined,
-  usableMemoryIds: ReadonlySet<string>
+  memo: { sourceMemoryIds?: string[]; sourceConversationIds?: string[] } | undefined,
+  usableMemoryIds: ReadonlySet<string>,
+  existingConversationIds?: ReadonlySet<string>
 ): boolean {
-  if (!memo || !Array.isArray(memo.sourceMemoryIds)) return false;
-  return memo.sourceMemoryIds.every((id) => usableMemoryIds.has(id));
+  if (!memo || !Array.isArray(memo.sourceMemoryIds) || !Array.isArray(memo.sourceConversationIds)) return false;
+  if (!memo.sourceMemoryIds.every((id) => usableMemoryIds.has(id))) return false;
+  if (existingConversationIds && !memo.sourceConversationIds.every((id) => existingConversationIds.has(id))) return false;
+  return true;
 }
 
 export function isStoryRule(rule: Partial<Pick<PreferenceRule, "instruction">>): boolean {
@@ -127,7 +130,11 @@ export function buildRuleHistoryContext(
   const memoText = rule.historyMemo?.text.trim();
   const memo =
     memoText &&
-    ruleHistoryMemoStillValid(rule.historyMemo, new Set(input.memories.map((m) => m.id))) &&
+    ruleHistoryMemoStillValid(
+      rule.historyMemo,
+      new Set(input.memories.map((m) => m.id)),
+      new Set(input.conversations.map((c) => c.id))
+    ) &&
     !input.excludeText?.(memoText)
       ? memoText
       : undefined;
@@ -272,9 +279,9 @@ export function collectRuleMemoMaterialsWithProvenance(
     conversations: readonly Conversation[];
     excludeText?: (text: string) => boolean;
   }
-): { items: RuleHistoryItem[]; sourceMemoryIds: string[] } {
+): { items: RuleHistoryItem[]; sourceMemoryIds: string[]; sourceConversationIds: string[] } {
   const story = isStoryRule(rule);
-  const items: Array<RuleHistoryItem & { sortMs: number; memoryId?: string }> = [];
+  const items: Array<RuleHistoryItem & { sortMs: number; memoryId?: string; conversationId?: string }> = [];
   for (const conversation of input.conversations) {
     const userTurns = conversation.turns.filter((t) => t.role === "user" && t.content.trim());
     const turns = story
@@ -290,7 +297,7 @@ export function collectRuleMemoMaterialsWithProvenance(
       const iso = turn.timestamp ?? conversation.endedAt ?? conversation.startedAt;
       const date = dateLabel(iso);
       if (!date) continue;
-      items.push({ date, excerpt: excerptOf(turn.content), source: "conversation", sortMs: Date.parse(iso) });
+      items.push({ date, excerpt: excerptOf(turn.content), source: "conversation", sortMs: Date.parse(iso), conversationId: conversation.id });
     }
   }
   if (!story) {
@@ -314,6 +321,7 @@ export function collectRuleMemoMaterialsWithProvenance(
   return {
     items: picked.map(({ date, excerpt, source }) => ({ date, excerpt, source })),
     sourceMemoryIds: [...new Set(picked.flatMap((i) => (i.memoryId ? [i.memoryId] : [])))],
+    sourceConversationIds: [...new Set(picked.flatMap((i) => (i.conversationId ? [i.conversationId] : [])))],
   };
 }
 

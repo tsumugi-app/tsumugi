@@ -28,6 +28,8 @@ export interface RuleHistoryMemo {
    * になったメモは配信・再利用しない。未記録（旧形式）のメモも由来不明として使わない。
    */
   sourceMemoryIds?: string[];
+  /** 材料にした会話のID（由来）。会話が削除されたメモは配信・再利用しない。 */
+  sourceConversationIds?: string[];
 }
 
 export interface PreferenceRule {
@@ -485,15 +487,18 @@ function parseRule(raw: unknown): PreferenceRule | null {
     if (typeof m !== "object" || m === null || typeof m.text !== "string" || !m.text.trim() || !isValidIso(m.updatedAt)) return null;
     if (m.lastConversationId !== undefined && typeof m.lastConversationId !== "string") return null;
     if (m.sourceMemoryIds !== undefined && (!Array.isArray(m.sourceMemoryIds) || !m.sourceMemoryIds.every((x) => typeof x === "string"))) return null;
+    if (m.sourceConversationIds !== undefined && (!Array.isArray(m.sourceConversationIds) || !m.sourceConversationIds.every((x) => typeof x === "string"))) return null;
     // 由来IDが上限を超えたメモは、切り捨てて由来を落とすのではなくメモごと無効化する
     // （落とした材料が無効化されてもメモが残ってしまうため）
     const sourceIds = Array.isArray(m.sourceMemoryIds) ? [...new Set(m.sourceMemoryIds as string[])] : undefined;
-    if (!sourceIds || sourceIds.length <= 64) {
+    const sourceConvIds = Array.isArray(m.sourceConversationIds) ? [...new Set(m.sourceConversationIds as string[])] : undefined;
+    if ((!sourceIds || sourceIds.length <= 64) && (!sourceConvIds || sourceConvIds.length <= 64)) {
       historyMemo = {
         text: m.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax),
         updatedAt: m.updatedAt,
         ...(typeof m.lastConversationId === "string" ? { lastConversationId: m.lastConversationId } : {}),
         ...(sourceIds ? { sourceMemoryIds: sourceIds } : {}),
+        ...(sourceConvIds ? { sourceConversationIds: sourceConvIds } : {}),
       };
     }
   }
