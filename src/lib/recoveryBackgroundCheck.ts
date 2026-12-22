@@ -54,6 +54,23 @@ export const hasRecoveryAnomaly = (plan: RecoveryPlanLike): boolean => !isRecove
 /** 確定した結果だけを記録する：正常（clean）か、保存待ち以外の不整合（attention）。 */
 export const reportIsRecordable = (report: ConsistencyReport): boolean => report.state === "clean" || report.state === "attention";
 
+/**
+ * 走査せずに「正常と確定済み」と言えるか（`runBackgroundRecoveryCheck`のskip条件と同一）。
+ * 起動時bootstrap（全ファイル読み）が終わる前でも、同じビルド・同じVaultで正常と
+ * 確定済みで保留保存も無ければ、設定画面の「最新の状態です」をbootstrap完了まで
+ * 待たせないための早期判定。bootstrap後の通常確認は従来どおり必ず走り、保留が
+ * 生じていれば走査して表示を覆す。判定できなければfalse（安全側）。
+ */
+export async function hasConfirmedCleanMarker<P>(deps: RecoveryBackgroundDeps<P>): Promise<boolean> {
+  try {
+    const worldKey = await deps.worldKey();
+    const marker = await deps.readMarker(worldKey);
+    return !!marker && marker.build === deps.build && marker.clean && !(await deps.hasHeldSaves?.());
+  } catch {
+    return false;
+  }
+}
+
 export async function runBackgroundRecoveryCheck<P>(deps: RecoveryBackgroundDeps<P>, force = false): Promise<RecoveryBackgroundResult<P>> {
   try {
     const worldKey = await deps.worldKey();
