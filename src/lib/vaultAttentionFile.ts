@@ -278,6 +278,9 @@ async function inventory(root: FileSystemDirectoryHandle): Promise<Map<string, s
     (p.endsWith(".md") && !p.split("/").some((seg) => seg.startsWith("."))) ||
     /^\.tsumugi\/[^/]+\.json$/.test(p) ||
     /^\.tsumugi\/(registry|history)\/[^/]+$/.test(p);
+  // 列挙順は保ち、読み取りだけを小さなバッチで並行化する（OPFS の
+  // 1ファイルごとの待ち時間が支配的なため。vaultRecovery の走査と同じ理由）。
+  const targets: { path: string; handle: FileSystemFileHandle }[] = [];
   const walk = async (dir: FileSystemDirectoryHandle, prefix: string, depth: number): Promise<void> => {
     if (depth > 32) return;
     for await (const [name, handle] of dir.entries()) {
@@ -286,11 +289,19 @@ async function inventory(root: FileSystemDirectoryHandle): Promise<Map<string, s
         if (path === ".tsumugi/repair-backup" || path === ".tsumugi/conflict-versions") continue;
         await walk(handle as FileSystemDirectoryHandle, path, depth + 1);
       } else if (relevant(path)) {
-        try { files.set(path, await (await (handle as FileSystemFileHandle).getFile()).text()); } catch { /* 読めないものは計画に含めない */ }
+        targets.push({ path, handle: handle as FileSystemFileHandle });
       }
     }
   };
   await walk(root, "", 0);
+  const READ_BATCH = 16;
+  for (let start = 0; start < targets.length; start += READ_BATCH) {
+    const batch = targets.slice(start, start + READ_BATCH);
+    const texts = await Promise.all(batch.map(async (t) => {
+      try { return await (await t.handle.getFile()).text(); } catch { return null; /* 読めないものは計画に含めない */ }
+    }));
+    batch.forEach((t, i) => { if (texts[i] !== null) files.set(t.path, texts[i]!); });
+  }
   return files;
 }
 

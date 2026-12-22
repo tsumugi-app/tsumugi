@@ -7,6 +7,7 @@ import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 const { buildVaultRecoveryPlan, readRecoveryJson, readRecoveryLocalSnapshot } = require("./vaultRecovery") as typeof import("./vaultRecovery");
 const { conversationToMarkdown, memoryObjectToMarkdown, parseConversationMarkdown, sourceToMarkdown } = require("./markdown") as typeof import("./markdown");
 const { conversationsSemanticEqual, vaultRegistryBucketOf, hashVaultText } = require("./vault") as typeof import("./vault");
+const { makeNoteDeletionMarker, isNoteDeletionMarker } = require("./noteSource") as typeof import("./noteSource");
 const T = "2026-09-24T12:00:00.000Z";
 const meta = { id: "meta", source: "ai-capture", schemaVersion: "1", createdAt: T, updatedAt: T };
 const conversation = (id = "c1"): Conversation => ({ id, persona: "companion", status: "captured", startedAt: T, endedAt: T,
@@ -585,4 +586,33 @@ test("旧形式のMarkdown：turnTimesの無いファイル、空の発言の無
   // 発言の無い会話
   const none = { ...conversation(), turns: [] } as Conversation;
   assert.deepEqual(parseConversationMarkdown(conversationToMarkdown(none))!.turns, []);
+});
+
+test("空本文の記録（削除済みメモ等）は読めないファイルにならない", async () => {
+  // 削除済みメモ（書き留める）のマーカー：本文が空で、シリアライズ結果は
+  // `## Content` の直後に空行だけが続く。走査側の trim で見出し直後の改行が
+  // 消え、種別判定（`## Content\n` の有無）に落ちて unreadable になっていた。
+  // カレンダー（履歴）画面からの削除が作る形そのもの
+  const deletedNote = makeNoteDeletionMarker({
+    id: "s-deleted-note", sourceType: "note", title: "架空のメモ", content: "架空の本文",
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt: T,
+  } as Source, T);
+  assert.equal(isNoteDeletionMarker(deletedNote), true);
+  const emptyMemory = { ...memory("m-empty"), content: "", summary: "" } as MemoryObject;
+  const emptyConversation = { ...conversation("c-empty"), turns: [] } as Conversation;
+  const v = new ReadOnlyVault({
+    "Sources/2026-09-24-s-deleted-note.md": sourceToMarkdown(deletedNote),
+    "Memories/2026-09-24.md": memoryObjectToMarkdown(emptyMemory),
+    "Conversations/c-empty.md": conversationToMarkdown(emptyConversation),
+  });
+  const p = await plan(v, { conversations: [emptyConversation], memories: [emptyMemory], sources: [deletedNote], sync: {} });
+  assert.deepEqual(p.issues.filter(i => i.error === "markdown-parse-or-shape-failure"), [],
+    "empty-body records must not be reported as unreadable files");
+  for (const id of ["s-deleted-note", "m-empty", "c-empty"]) {
+    const rec = p.records.find(r => r.recordId === id);
+    assert.ok(rec, `${id} record present`);
+    assert.equal(rec!.vaultMarkdownExists, true, `${id} observed in vault`);
+    assert.equal(rec!.semanticEqual, true, `${id} semantically equal`);
+  }
 });
