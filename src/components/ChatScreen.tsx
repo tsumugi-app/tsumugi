@@ -4295,6 +4295,16 @@ export default function ChatScreen() {
     void startRecoveryBackgroundCheck(vaultHandle, true);
   }
 
+  // 読めないファイルを本人が削除した後：整合性を再確認し、起動時に測った「外部で変更」の表示も測り直す
+  // （アプリ自身の削除を、外部の変更として言い続けないため。競合解決の後と同じ作法）。
+  function handleAttentionFileDeleted() {
+    if (!vaultHandle) return;
+    vaultLightCheckDiscoveryRef.current = null;
+    setVaultLightCheckStatus({ kind: "idle" });
+    void handleCheckVaultStatus();
+    handleRecheckRecovery();
+  }
+
   /**
    * 競合解決の実行と、その結果テキストの保持（Issue #70でSettingsPanelから引き上げ）。
    * 結果はここで保持し、通常の設定画面（再チェック完了までの一時表示）と
@@ -7339,6 +7349,7 @@ export default function ChatScreen() {
             autoRepairOutcomeAt={autoRepairOutcomeAt}
             vaultStatusCheckedAt={vaultStatusCheckedAt}
             onRecheckRecovery={handleRecheckRecovery}
+            onAttentionFileDeleted={handleAttentionFileDeleted}
             legacyHeldCleanupStatus={legacyHeldCleanupStatus}
             onRunLegacyHeldCleanup={() => void handleRunLegacyHeldCleanup()}
             vaultHoldReasons={vaultHoldReasons}

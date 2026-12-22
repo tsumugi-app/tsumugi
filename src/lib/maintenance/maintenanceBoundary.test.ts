@@ -181,6 +181,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // no write path changes. Exact added / removed lines only (never a pattern)
   const vaultManagementPanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultManagementPanelLines.json"), "utf8")).lines);
   const vaultManagementPanel = (l: string) => vaultManagementPanelLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (attention clear path, owner decision 2026-12-21): after the user deletes an unreadable
+  // Vault file from the save-state warning, ChatScreen re-runs the consistency check and re-measures
+  // the external-change display (same pattern as after conflict resolution). Exact added lines of
+  // ChatScreen.tsx only (never a pattern); the deletion lives in lib/vaultAttentionFile.ts.
+  const attentionClearPathLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAttentionClearPathLines.json"), "utf8")).lines);
+  const attentionClearPath = (l: string) => attentionClearPathLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts
   // explicitly stated basic facts (age / birth / grade / affiliation) with verbatim validation, the chat
   // route renders them with their as-of month in the person section, and vaultProjection refuses a
@@ -396,6 +402,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (recordAltProtection(chatDiff[i])) chatDiff.splice(i, 1); // recordAltProtection-reviewed lines are pre-approved (missing-provenance note for free-text record-like turns) // provenanceMethodA-reviewed lines are pre-approved (body-hash check and missing-provenance display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profileObservability(chatDiff[i])) chatDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (the debug-only selection explanation plumbing)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (attentionClearPath(chatDiff[i])) chatDiff.splice(i, 1); // attentionClearPath-reviewed lines are pre-approved
   // Reviewed (settings copy plain language, owner request 2026-12-06): copy-only wording changes in ChatScreen — the
   // unsupported-format banner (「バージョン」→「形式」) and the user-repair error message (「修復する」→「直す」).
   // No behaviour change. Exact added / removed lines only (never a pattern)
@@ -610,6 +617,11 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   detached-write gate at entry (refuses while any tail is in flight); it writes only the backup's own
  *   files (or removes provably-initial skeleton files the backup does not have), so no landing tail can
  *   roll back an existing record — there are none, by the empty check inside the same section.
+ *   vaultAttentionFile (owner decision 2026-12-21): deletes ONE unreadable Vault file the user inspected
+ *   from the save-state warning, plus the reference cleanup that keeps the warning from turning into
+ *   another one. Runs inside vaultDeletion's exclusive section (world-exclusive + save lock, detached-write
+ *   gate at entry, identity/handle checks), re-verifies the issue and the exact content shown before
+ *   writing, applies compare-before-write edits with the target file last, and never deletes automatically.
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */
@@ -630,6 +642,7 @@ test("Vault file write surface: every production file that writes Vault files di
   walk(SRC);
   assert.deepEqual(writers, {
     "components/VaultBackupSection.tsx": ["createWritable"],
+    "lib/vaultAttentionFile.ts": ["removeEntry", "writeFileHandleContent"],
     "lib/dataWipe.ts": ["removeEntry"],
     "lib/maintenance/restoreGuard.ts": ["createWritable", "removeEntry"],
     "lib/maintenance/vaultGuard.ts": ["createWritable"],
