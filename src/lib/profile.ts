@@ -119,7 +119,11 @@ function slotKeyPart(slot: string): string {
 /**
  * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、単一値カテゴリ
  * （residence / occupation）を除く多値カテゴリでは、キー部分の類似度が
- * SAME_SLOT_SIMILARITY 以上なら統合する。household は事実ごとに slot を分ける
+ * SAME_SLOT_SIMILARITY 以上なら統合する。単一値カテゴリは事実ごとに slot を分けるが
+ * （residence:東京 と residence:大阪 は別の前提）、類似度では広げない
+ * （京都⊂東京都のような部分文字列の誤統合で別の事実まで意思が届くのを避ける。
+ * 表記ゆれは slot 導出時の正規化で寄せる。singleFactSlot 参照）。
+ * household は事実ごとに slot を分ける
  * （household:child:長男 と household:child:次男 は別の前提）ため、同じ relation の
  * 中でのみキー類似度で統合する。旧形式の固定 slot（household:child 等、キー無し）は
  * 同一 slot 同士でのみ統合し、新形式の個別事実とは統合しない（旧 claim の実効 slot は
@@ -395,9 +399,29 @@ export function householdFactKey(relation: HouseholdRelation, statement: string,
   return k || HOUSEHOLD_GENERIC_KEY[relation];
 }
 
-function buildSlot(category: string, key: string | undefined, relation: HouseholdRelation | undefined, statement?: string): string | null {
-  if (category === "residence") return "residence:primary";
-  if (category === "occupation") return "occupation:primary";
+/**
+ * 住まい・職業の事実 slot：単一の固定枠（residence:primary）に押し込まず、事実（値）ごとに分ける。
+ * 現在の居住地「東京」と転居予定「大阪」、現在の職業と予定の職業が並んで前提に持て、
+ * 削除・撤回・利用拒否は選んだ事実だけに届く。値が無い言明（職業の終了等）は言明から導出する。
+ */
+function singleFactSlot(category: string, value: string | undefined, statement: string): string {
+  let k = normalizeKey(value ?? statement);
+  // 居住地の行政接尾辞の表記ゆれ（東京／東京都、大阪／大阪府、名古屋／名古屋市）は同じ事実に寄せる。
+  // 残りが1文字になる場合（京都→京）は寄せない（別の事実と混ざるため）。
+  if (category === "residence" && value !== undefined) {
+    const stripped = k.replace(/(都|府|県|市)$/, "");
+    if (stripped.length >= 2) k = stripped;
+  }
+  return k ? `${category}:${k}` : `${category}:primary`;
+}
+
+/** 旧形式の固定 slot（事実を特定しない）。意思記録ではカテゴリ全体への意思として扱う。 */
+export function isLegacyPrimarySlot(slot: string): boolean {
+  return slot === "residence:primary" || slot === "occupation:primary";
+}
+
+function buildSlot(category: string, key: string | undefined, relation: HouseholdRelation | undefined, statement?: string, value?: string): string | null {
+  if (category === "residence" || category === "occupation") return singleFactSlot(category, value, statement ?? "");
   if (category === "household") {
     if (!relation) return null;
     if (relation === "other") {
@@ -412,11 +436,14 @@ function buildSlot(category: string, key: string | undefined, relation: Househol
 }
 
 /**
- * 保存済み claim の実効 slot。旧形式の固定 slot（household:child 等）は、言明中の
- * 役割語から事実ごとの slot を導出する（データ書き換えなしの互換）。新形式と
- * household 以外はそのまま返す。
+ * 保存済み claim の実効 slot。旧形式の固定 slot（household:child、residence:primary 等）は、
+ * 言明中の役割語・値から事実ごとの slot を導出する（データ書き換えなしの互換）。
+ * 新形式はそのまま返す。
  */
-export function effectiveProfileSlot(claim: Pick<ProfileClaim, "category" | "slot" | "statement">): string {
+export function effectiveProfileSlot(claim: Pick<ProfileClaim, "category" | "slot" | "statement" | "value">): string {
+  if ((claim.category === "residence" || claim.category === "occupation") && isLegacyPrimarySlot(claim.slot)) {
+    return singleFactSlot(claim.category, claim.value, claim.statement);
+  }
   if (claim.category !== "household") return claim.slot;
   const m = claim.slot.match(/^household:(partner|child|parent|sibling|pet)$/);
   if (!m) return claim.slot;
@@ -630,7 +657,7 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
     }
 
     // 10. slot（決定的に付与）
-    const slot = buildSlot(category, key, relation, statement);
+    const slot = buildSlot(category, key, relation, statement, value);
     if (!slot) {
       drop("shape");
       continue;
@@ -947,8 +974,12 @@ function findByValue(holders: Holder[], claim: ProfileClaim): Holder | undefined
   return holders.find((h) => sameValue(h.rep.claim, claim));
 }
 
-/** 単一値のslot（居住・職業）。current更新は、tense・change・validFrom・statedAtから決定的に決める。曖昧なら既存currentを消さない。 */
-function resolveSingle(slot: string, category: ProfileCategory, entries: Entry[]): ProfileFact[] {
+/**
+ * 単一値カテゴリ（居住・職業）の解決。現在値の更新はカテゴリ単位で決める
+ * （tense・change・validFrom・statedAtから決定的に。曖昧なら既存currentを消さない）が、
+ * 出てくる事実の識別（slot）は事実ごとに分ける（現在の東京と予定の大阪は別の前提）。
+ */
+function resolveSingle(category: ProfileCategory, entries: Entry[]): ProfileFact[] {
   let current: Holder | null = null;
   const superseded: Holder[] = [];
   const formers: Holder[] = [];
@@ -1061,10 +1092,12 @@ function resolveSingle(slot: string, category: ProfileCategory, entries: Entry[]
 
   const pendingCount = [...pending.values()].reduce((n, g) => n + g.length, 0);
   const facts: ProfileFact[] = [];
-  if (current) facts.push(factOf(slot, category, current, pendingCount));
-  for (const h of planned) facts.push(factOf(slot, category, h, 0));
-  for (const h of formers) facts.push(factOf(slot, category, h, 0));
-  for (const h of superseded) facts.push(factOf(slot, category, h, 0));
+  // 事実の slot は代表 claim の実効 slot（事実ごと）。解決の単位（カテゴリ）と識別の単位を分ける。
+  const factSlotOf = (h: Holder) => effectiveProfileSlot(h.rep.claim);
+  if (current) facts.push(factOf(factSlotOf(current), category, current, pendingCount));
+  for (const h of planned) facts.push(factOf(factSlotOf(h), category, h, 0));
+  for (const h of formers) facts.push(factOf(factSlotOf(h), category, h, 0));
+  for (const h of superseded) facts.push(factOf(factSlotOf(h), category, h, 0));
   return facts;
 }
 
@@ -1142,7 +1175,11 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
   const canonicalBySlot = assignCanonicalSlots(entries.map((e) => ({ slot: e.claim.slot, category: e.claim.category })));
   const groups = new Map<string, { category: ProfileCategory; entries: Entry[] }>();
   for (const e of entries) {
-    const slot = canonicalBySlot.get(e.claim.slot) ?? e.claim.slot;
+    // 単一値カテゴリは現在値の解決をカテゴリ単位で行うため、事実 slot が分かれていても
+    // 解決のグループは1つにまとめる（事実の識別は resolveSingle が代表 claim から付ける）。
+    const slot = SINGLE_VALUED.includes(e.claim.category)
+      ? `${e.claim.category}:primary`
+      : canonicalBySlot.get(e.claim.slot) ?? e.claim.slot;
     const g = groups.get(slot) ?? { category: e.claim.category, entries: [] };
     g.entries.push(e);
     groups.set(slot, g);
@@ -1150,7 +1187,7 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
 
   const facts: ProfileFact[] = [];
   for (const [slot, g] of groups) {
-    facts.push(...(SINGLE_VALUED.includes(g.category) ? resolveSingle(slot, g.category, g.entries) : resolveMulti(slot, g.category, g.entries)));
+    facts.push(...(SINGLE_VALUED.includes(g.category) ? resolveSingle(g.category, g.entries) : resolveMulti(slot, g.category, g.entries)));
   }
   return facts;
 }
@@ -1553,6 +1590,10 @@ export function sanitizeProfileContext(raw: unknown): ProfileContext {
  * outbox 経由で行う。削除だけでは再形成で復活しうるため、呼び出し側は合わせて
  * 撤回（retract）の意思記録を残すこと（再抽出でも復活させない既存機構）。
  * 対象は根拠 claim id の一致、または実効 slot の一致（旧形式 claim 含む）。
+ * 住まい・職業は事実ごとに slot が分かれるため、同じカテゴリの別の事実
+ * （現在の東京に対する転居予定の大阪など）は消えない。同じ事実の表記ゆれ
+ * （東京／東京都）は slot 導出時の正規化で同じ slot になるため一緒に消える。
+ * 類似度では広げない（京都⊂東京都のような誤統合で別の事実を消さない）。
  */
 export function removeProfileFactClaims(
   memories: readonly MemoryObject[],

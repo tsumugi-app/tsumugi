@@ -84,7 +84,8 @@
     "test:preference-rules": "tsc -p tsconfig.preference-rules.json && node --test .test-out/lib/preferenceRules.test.js",
     "test:broad-recall": "tsc -p tsconfig.broad-recall.json && node --test .test-out/lib/broadRecall.test.js",
     "test:recent-notes": "tsc -p tsconfig.recent-notes.json && node --test .test-out/lib/recentNotes.test.js",
-    "test:rule-history": "tsc -p tsconfig.rule-history.json && node --test .test-out/lib/ruleHistory.test.js"
+    "test:rule-history": "tsc -p tsconfig.rule-history.json && node --test .test-out/lib/ruleHistory.test.js",
+    "test:settings-loading": "tsc -p tsconfig.settings-loading.json && node --test .test-out/lib/settingsLoading.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",

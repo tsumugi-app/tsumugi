@@ -21,7 +21,17 @@ import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
 import { deleteProfileFact } from "@/lib/profileDeleteDevice";
 import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, loadProfileWillState, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
+import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import type { WillReadState } from "@/lib/willDelivery";
+
+/** 別タブで保存先が切り替わっていた場合の操作中止を、黙って握りつぶさず伝える。 */
+function alertIfStaleVaultTab(error: unknown): boolean {
+  if (error instanceof Error && (error.name === "StaleVaultTabError" || error.name === "IncompleteVaultWorldError")) {
+    window.alert("保存先が別のタブで切り替わっているため、操作を中止しました。画面を再読み込みして、内容を確認してから操作してください。");
+    return true;
+  }
+  return false;
+}
 
 const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-profile": "個人の前提として保存しない",
@@ -61,13 +71,18 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
   }, [reload]);
 
   const refuseUse = async (fact: ProfileFact) => {
-    await addProfileWillRecord({
-      kind: "refuse-use",
-      slot: fact.slot,
-      category: fact.category,
-      // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
-      anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
-    }).catch(() => undefined);
+    // 削除と同じく世代確認付き共有ロックの中で記録する（古いタブの操作を切り替え先へ届けない）
+    await withVaultWorldRead(() =>
+      addProfileWillRecord({
+        kind: "refuse-use",
+        slot: fact.slot,
+        category: fact.category,
+        // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
+        anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
+      })
+    ).catch((error: unknown) => {
+      alertIfStaleVaultTab(error);
+    });
     void reload();
   };
 
@@ -79,8 +94,10 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
     if (!window.confirm(`「${label}」を前提から消します。\n\n会話やメモの記録そのものは消えませんが、この事実は前提として再び作られなくなります。よろしいですか？`)) return;
     try {
       await deleteProfileFact(fact);
-    } catch {
-      // 失敗しても意思記録が残っていれば前提としては出ない（表示は reload で実態に合わせる）
+    } catch (error) {
+      // 世代不一致で止まった場合はその旨を伝える。それ以外の失敗は、意思記録が
+      // 残っていれば前提としては出ない（表示は reload で実態に合わせる）
+      alertIfStaleVaultTab(error);
     }
     void reload();
   };
@@ -111,7 +128,7 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
           )}
           {loaded && facts.length === 0 && willState?.status !== "unreadable" && willState?.status !== "partially-unreadable" && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
           {facts.map((fact) => (
-            <div key={`${fact.slot}:${fact.status}`} className="flex items-center justify-between gap-2">
+            <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="flex items-center justify-between gap-2">
               <span className="text-sm text-stone-700 dark:text-stone-300">
                 {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
               </span>

@@ -1224,3 +1224,103 @@ test("削除：旧形式 claim「妻がいる」へ実効 slot の撤回が届�
   const legacyYounger = hhClaim("household:child", "次男がいる", TS, "convW2");
   assert.deepEqual(applyWillToClaims([legacyWife, legacyYounger], [rec]).map((c) => c.statement), ["次男がいる"]);
 });
+
+// ---- 前提の形（2026-12-22 Codex P1/P2）：住まい・職業も事実ごとに分かれ、削除は選んだ事実だけに届く ----
+
+import { deleteProfileFact } from "./profileDeleteDevice";
+
+test("形：住まいは事実ごとに slot が分かれる（現在の東京と転居予定の大阪が並ぶ）", () => {
+  const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR1");
+  const osakaPlan = resClaim("大阪", "大阪へ引っ越す予定である", "2026-11-21T10:00:00.000Z", "convR1", { tense: "planned" });
+  // 旧形式 claim（residence:primary）は値から事実ごとの実効 slot に読み替えられる
+  assert.equal(effectiveProfileSlot(tokyo), "residence:東京");
+  assert.equal(effectiveProfileSlot(osakaPlan), "residence:大阪");
+  const facts = computeProfileFacts([mem("mr1", [tokyo]), mem("mr2", [osakaPlan])]);
+  assert.equal(facts.find((f) => f.status === "current")?.slot, "residence:東京");
+  assert.equal(facts.find((f) => f.status === "planned")?.slot, "residence:大阪");
+  // 新規 draft も事実ごとの slot で保存される
+  const draft = run({ ...base, category: "residence", statement: "岐阜に住んでいる", value: "岐阜", quote: "岐阜に住んでいる" }, "岐阜に住んでいる。");
+  assert.equal(draft.drafts[0]?.slot, "residence:岐阜");
+});
+
+test("削除：転居予定の大阪だけ消しても現在の東京は残り、撤回も大阪だけに届く（Codex P2）", () => {
+  const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR2");
+  const osakaPlan = resClaim("大阪", "大阪へ引っ越す予定である", "2026-11-21T10:00:00.000Z", "convR2", { tense: "planned" });
+  const kyotoFormer = resClaim("京都", "京都に住んでいた", "2026-11-01T10:00:00.000Z", "convR0", { tense: "former" });
+  const memories = [mem("mr3", [tokyo]), mem("mr4", [osakaPlan]), mem("mr5", [kyotoFormer])];
+  const fact = computeProfileFacts(memories).find((f) => f.status === "planned")!;
+  const updated = removeProfileFactClaims(memories, fact, "2026-12-22T10:00:00.000Z");
+  // 物理削除は大阪の claim のある Memory だけ
+  assert.deepEqual(updated.map((m) => m.id), ["mr4"]);
+  const rest = computeProfileFacts(memories.map((m) => updated.find((u) => u.id === m.id) ?? m));
+  assert.deepEqual(rest.map((f) => `${f.status}:${f.statement}`).sort(), ["current:東京に住んでいる", "former:京都に住んでいた"]);
+  // 撤回の意思は大阪の再形成だけを止め、東京・将来の別の居住地は止めない
+  const rec = willRecord({ kind: "retract", slot: fact.slot, category: "residence", anchorTerms: ["大阪"] });
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:大阪", category: "residence", statement: "大阪に住んでいる", value: "大阪" }), true);
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:primary", category: "residence", statement: "大阪に住んでいる", value: "大阪" }), true);
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:東京", category: "residence", statement: "東京に住んでいる", value: "東京" }), false);
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:京都", category: "residence", statement: "京都に住んでいる", value: "京都" }), false);
+  assert.deepEqual(applyWillToClaims([tokyo, osakaPlan], [rec]).map((c) => c.statement), ["東京に住んでいる"]);
+});
+
+test("形・削除：職業も事実ごとに分かれ、予定の職業だけ消しても現在の職業は残る", () => {
+  const current = occClaim("製造業で品質管理の仕事をしている", TS, "convO1");
+  const planned: ProfileClaim = {
+    id: "cl-occ-plan", category: "occupation", slot: "occupation:primary", value: "看護師",
+    statement: "看護師として働く予定である", tense: "planned", change: "none", stated: "explicit",
+    quote: "看護師として働く予定である", statedAt: "2026-11-21T10:00:00.000Z",
+    sourceConversationId: "convO1", recordedAt: "2026-11-21T10:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+  };
+  assert.equal(effectiveProfileSlot(current), "occupation:品質管理");
+  assert.equal(effectiveProfileSlot(planned), "occupation:看護師");
+  const memories = [mem("mo1", [current]), mem("mo2", [planned])];
+  const facts = computeProfileFacts(memories);
+  assert.equal(facts.find((f) => f.status === "current")?.slot, "occupation:品質管理");
+  const fact = facts.find((f) => f.status === "planned")!;
+  const updated = removeProfileFactClaims(memories, fact, "2026-12-22T10:00:00.000Z");
+  assert.deepEqual(updated.map((m) => m.id), ["mo2"]);
+  const rec = willRecord({ kind: "retract", slot: fact.slot, category: "occupation", anchorTerms: ["看護師"] });
+  assert.equal(draftBlockedByWill([rec], { slot: "occupation:看護師", category: "occupation", statement: "看護師として勤務している", value: "看護師" }), true);
+  assert.equal(draftBlockedByWill([rec], { slot: "occupation:品質管理", category: "occupation", statement: "製造業で品質管理の仕事をしている", value: "品質管理" }), false);
+  assert.deepEqual(applyWillToClaims([current, planned], [rec]).map((c) => c.statement), ["製造業で品質管理の仕事をしている"]);
+  // 新規 draft も事実ごとの slot
+  const draft = run({ ...base, category: "occupation", statement: "病院で看護師として勤務している", value: "看護師", quote: "病院で看護師として勤務している" }, "病院で看護師として勤務している。夜勤もある。");
+  assert.equal(draft.drafts[0]?.slot, "occupation:看護師");
+});
+
+test("意思：旧形式の residence:primary / occupation:primary の記録はカテゴリ全体に届く（意味を狭めない）", () => {
+  const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR3");
+  const osaka = resClaim("大阪", "大阪に住んでいる", TS, "convR3");
+  const recRes = willRecord({ kind: "refuse-profile", slot: "residence:primary", category: "residence", anchorTerms: ["住所"] });
+  assert.equal(draftBlockedByWill([recRes], { slot: "residence:東京", category: "residence", statement: "東京に住んでいる", value: "東京" }), true);
+  assert.equal(draftBlockedByWill([recRes], { slot: "residence:大阪", category: "residence", statement: "大阪に住んでいる", value: "大阪" }), true);
+  assert.equal(applyWillToClaims([tokyo, osaka], [recRes]).length, 0);
+  const plan = prepareWillApplication([recRes], [tokyo, osaka]);
+  assert.equal(filterClaimsWithWillPlan([tokyo, osaka], plan).length, 0);
+  const occ = occClaim("製造業で品質管理の仕事をしている", TS, "convO2");
+  const recOcc = willRecord({ kind: "refuse-profile", slot: "occupation:primary", category: "occupation", anchorTerms: ["仕事"] });
+  assert.equal(draftBlockedByWill([recOcc], { slot: "occupation:品質管理", category: "occupation", statement: "製造業で品質管理の仕事をしている", value: "品質管理" }), true);
+  assert.equal(applyWillToClaims([occ], [recOcc]).length, 0);
+});
+
+test("削除：表記ゆれ（東京都／東京）は同じ事実として消え、別の事実（京都）は残る", () => {
+  const tokyoTo = resClaim("東京都", "東京都に住んでいる", TS, "convR4");
+  const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR5");
+  const kyoto = resClaim("京都", "京都に住んでいた", "2026-11-01T10:00:00.000Z", "convR0", { tense: "former" });
+  const fact = computeProfileFacts([mem("mr6", [tokyoTo])]).find((f) => f.status === "current")!;
+  const memories = [mem("mr6", [tokyoTo]), mem("mr7", [tokyo]), mem("mr8", [kyoto])];
+  const updated = removeProfileFactClaims(memories, fact, "2026-12-22T10:00:00.000Z");
+  assert.deepEqual(updated.map((m) => m.id).sort(), ["mr6", "mr7"]);
+  // 撤回も表記ゆれの再形成に届き、別の事実には届かない（anchor 無しで slot 照合だけを見る）
+  const rec = willRecord({ kind: "retract", slot: fact.slot, category: "residence", anchorTerms: [] });
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:東京", category: "residence", statement: "東京に住んでいる", value: "東京" }), true);
+  assert.equal(draftBlockedByWill([rec], { slot: "residence:京都", category: "residence", statement: "京都に住んでいる", value: "京都" }), false);
+});
+
+test("削除：保存先の世代が確認できないタブでは削除を実行しない（Codex P1）", async () => {
+  const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR6");
+  const fact = computeProfileFacts([mem("mr9", [tokyo])]).find((f) => f.status === "current")!;
+  // このテスト環境ではタブの Vault 世代が未確定（別タブで切り替えた古いタブと同じ状態）。
+  // 撤回記録・読み取り・書き戻しのどれも始める前に、共有ロックの世代確認で止まること。
+  await assert.rejects(deleteProfileFact(fact), (e: unknown) => e instanceof Error && e.name === "StaleVaultTabError");
+});

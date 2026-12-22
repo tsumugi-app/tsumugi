@@ -354,7 +354,7 @@ export interface ProfileClaim {
   /** ULID。Tsumugiが採番する（LLMは採番しない）。 */
   id: ID;
   category: ProfileCategory;
-  /** Tsumugiが決定的に作る、同一対象の識別キー（例："residence:primary"、"household:child:長男"、"project:レンタカー事業"）。 */
+  /** Tsumugiが決定的に作る、同一対象の識別キー（例："residence:千葉"、"household:child:長男"、"project:レンタカー事業"。旧形式の固定枠 residence:primary 等は読み取り時に事実ごとへ読み替える）。 */
   slot: string;
   /** 比較用の短い値（residence:"千葉"、occupation:"A社 営業"）。 */
   value?: string;

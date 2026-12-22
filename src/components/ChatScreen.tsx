@@ -160,7 +160,7 @@ import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserV
 import { conflictOutcomeText, resolveConflict, resolveNoteDeletedConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
-import { APP_BUILD_ID, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
+import { APP_BUILD_ID, hasConfirmedCleanMarker, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
 import { checkVaultConsistency } from "@/lib/vaultConsistencyCheck";
 import { runProductionVaultAutoRepair } from "@/lib/vaultAutoRepairRun";
 import type { AutoRepairOutcome } from "@/lib/vaultAutoRepair";
@@ -2699,6 +2699,16 @@ export default function ChatScreen() {
   useEffect(() => {
     if (vaultStatus !== "connected" || !vaultHandle || startupSaveFoundationBootstrapRanRef.current) return;
     startupSaveFoundationBootstrapRanRef.current = true;
+    // 読み込み時間対応：同じビルド・同じVaultで「正常」と確定済みなら、bootstrap
+    // （全ファイル読み）の完了を待たずにその確定を先に表示へ反映する。bootstrap後の
+    // 通常確認は下のchainで従来どおり必ず走り、保留が生じていれば走査して覆す。
+    const earlyGeneration = vaultGenerationRef.current;
+    void hasConfirmedCleanMarker(productionRecoveryBackgroundDeps(() => checkVaultConsistency(vaultHandle, () => earlyGeneration !== vaultGenerationRef.current)))
+      .then((confirmed) => {
+        if (!confirmed || earlyGeneration !== vaultGenerationRef.current) return;
+        setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "clean" } : current));
+      })
+      .catch(() => undefined);
     void trackMemoryTask(
       withVaultWorldRead(() => runProductionBootstrapOnce(vaultHandle))
         .catch((error) => {
@@ -2865,7 +2875,8 @@ export default function ChatScreen() {
       (async () => {
         try {
           const state = await readRecoveryState({ store: dbRecoveryJournalStore, readWorld: () => createRecoveryApplyEnv(vaultHandle).readWorld() });
-          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "interrupted" } : current));
+          // 早期反映した確定済み正常（clean）よりも中断journalの検出を優先する。
+          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" || current.kind === "clean" ? { kind: "interrupted" } : current));
         } catch (error) {
           if (handleStaleVaultTabError(error)) return;
           console.error("[Tsumugi] recovery state check failed", error);

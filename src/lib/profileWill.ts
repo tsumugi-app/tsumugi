@@ -27,7 +27,7 @@
 // 旧形式 claim の実効 slot 導出（effectiveProfileSlot）も共有する：パネル表示・意思記録は実効 slot
 // （例：household:partner:配偶者）で行われるため、照合対象の旧形式 claim（household:partner、
 // 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「使わない」「消す」が効かなくなる。
-import { assignCanonicalSlots, effectiveProfileSlot, slotsMergeTogether } from "./profile";
+import { assignCanonicalSlots, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether } from "./profile";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
 
@@ -260,6 +260,10 @@ export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTa
   // 旧形式の固定 slot の記録（household:child 等）は、その relation の個別事実すべてに届く
   // （当時の拒否は子ども全体への拒否だったため、意味を狭めない）。
   if (record.slot && targetSlot.startsWith(`${record.slot}:`)) return true;
+  // 旧形式の住まい・職業の記録（residence:primary 等）も、そのカテゴリの事実すべてに届く
+  // （当時の拒否・撤回は住まい／職業全体へのものだったため、意味を狭めない。
+  // 話題語からの単独拒否「住所のことは覚えないで」もこの形で記録される）。
+  if (record.slot && isLegacyPrimarySlot(record.slot) && targetSlot.startsWith(`${record.slot.split(":")[0]}:`)) return true;
   // 個別事実の記録（household:child:長男）は、旧形式 claim（household:child）には
   // 言明・key にその事実キーが現れる場合だけ届く（次男の旧 claim まで消さない）。
   // 実効 slot で一致する分は上で拾えるため、ここは言明に役割語が無く key だけに
@@ -331,7 +335,13 @@ function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, 
     // canonicalBySlot のキーは実効 slot のため、個別事実の記録（household:partner:配偶者）は
     // 旧形式 claim（household:partner「妻がいる」）のグループにも一致で届く。別の事実の
     // グループ（household:child:次男 等）には届かない。
-    if (record.slot === slot || slotsMergeTogether(record.slot, slot) || slot.startsWith(`${record.slot}:`)) targets.add(canonical);
+    if (
+      record.slot === slot ||
+      slotsMergeTogether(record.slot, slot) ||
+      slot.startsWith(`${record.slot}:`) ||
+      // 旧形式の住まい・職業の記録はカテゴリ全体を対象にする（意味を狭めない）
+      (isLegacyPrimarySlot(record.slot) && slot.startsWith(`${record.slot.split(":")[0]}:`))
+    ) targets.add(canonical);
   }
   return targets;
 }
