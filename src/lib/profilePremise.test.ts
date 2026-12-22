@@ -1350,3 +1350,46 @@ test("削除：保存先の世代が確認できないタブでは削除を実�
   // 撤回記録・読み取り・書き戻しのどれも始める前に、共有ロックの世代確認で止まること。
   await assert.rejects(deleteProfileFact(fact), (e: unknown) => e instanceof Error && e.name === "StaleVaultTabError");
 });
+
+test("削除根拠：東京都の後に京都の current が来ても根拠は混ざらず、京都だけ消せる（Codex P2）", () => {
+  const tokyoTo = resClaim("東京都", "東京都に住んでいる", "2026-11-20T10:00:00.000Z", "convR8");
+  const kyoto = resClaim("京都", "京都に住んでいる", "2026-11-21T10:00:00.000Z", "convR9");
+  const memories = [mem("mr10", [tokyoTo]), mem("mr11", [kyoto])];
+  const facts = computeProfileFacts(memories);
+  // 部分包含（京都⊂東京都）の類似度で同じ値として統合しない：
+  // 現在値は東京都のまま係争中になり、京都は未昇格（pending）として数えられる
+  const current = facts.find((f) => f.status === "current")!;
+  assert.equal(current.slot, "residence:東京");
+  assert.equal(current.statement, "東京都に住んでいる");
+  assert.deepEqual(current.evidence.map((e) => e.claimId), [tokyoTo.id]);
+  assert.equal(current.pendingCount, 1);
+  // 根拠に別事実の claim が混ざった fact を渡されても、物理削除は選んだ事実だけ
+  const mixedFact = {
+    slot: "residence:京都",
+    evidence: [
+      { claimId: kyoto.id, memoryId: "mr11", conversationId: "convR9", statedAt: kyoto.statedAt, quote: kyoto.quote },
+      { claimId: tokyoTo.id, memoryId: "mr10", conversationId: "convR8", statedAt: tokyoTo.statedAt, quote: tokyoTo.quote },
+    ],
+  };
+  const updated = removeProfileFactClaims(memories, mixedFact, "2026-12-23T10:00:00.000Z");
+  assert.deepEqual(updated.map((m) => m.id), ["mr11"]);
+  // 転居予定（京都）が先にあり、後から東京都の current が来ても予定は消えない
+  const kyotoPlan = resClaim("京都", "京都へ引っ越す予定である", "2026-11-19T10:00:00.000Z", "convR8", { tense: "planned" });
+  const facts2 = computeProfileFacts([mem("mr12", [kyotoPlan]), mem("mr13", [tokyoTo])]);
+  assert.equal(facts2.find((f) => f.status === "planned")?.slot, "residence:京都");
+  assert.equal(facts2.find((f) => f.status === "current")?.slot, "residence:東京");
+  // 職業も同じ：看護師の後に准看護師が来ても同じ値として統合しない
+  const nurse: ProfileClaim = {
+    ...occClaim("看護師として勤務している", "2026-11-20T10:00:00.000Z", "convO3"),
+    slot: "occupation:看護師", value: "看護師",
+  };
+  const assistantNurse: ProfileClaim = {
+    ...nurse, id: "cl-occ-assistant", slot: "occupation:准看護師", value: "准看護師", statement: "准看護師として勤務している",
+    quote: "准看護師として勤務している", statedAt: "2026-11-21T10:00:00.000Z", sourceConversationId: "convO4",
+  };
+  const occFacts = computeProfileFacts([mem("mo3", [nurse]), mem("mo4", [assistantNurse])]);
+  const occCurrent = occFacts.find((f) => f.status === "current")!;
+  assert.equal(occCurrent.slot, "occupation:看護師");
+  assert.deepEqual(occCurrent.evidence.map((e) => e.claimId), [nurse.id]);
+  assert.equal(occCurrent.pendingCount, 1);
+});

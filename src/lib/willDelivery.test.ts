@@ -581,3 +581,36 @@ test("2a 再送（retry）経路：拒否対象の過去文脈が再配送され
   assert.deepEqual(out.deliveryTurns?.map((t) => t.content), ["公園の話をしよう"]);
   assert.ok(!JSON.stringify(out.deliveryTurns).includes(TOPIC_CANARY));
 });
+
+test("前提範囲：新形式 household slot（household:partner:配偶者等）でも関係表示・基本事実が遮断される（Codex P2）", () => {
+  const spouseMemory = memory({
+    id: "mem-spouse",
+    summary: "家族の話をした",
+    profileClaims: [claim({ id: "claim-spouse", slot: "household:partner:配偶者", value: undefined, statement: "妻がいる" })],
+    personMentions: [{ groupingKey: "person-spouse", displayName: "妻", relation: "spouse", assertion: "explicit", quote: "妻が", statedAt: "2026-01-01T00:00:00.000Z", sourceConversationId: "conv-old", recordedAt: "2026-01-01T00:00:00.000Z" } as never],
+    personFactClaims: [{ id: "fact-spouse", groupingKey: "person-spouse", displayName: "妻", relation: "spouse", kind: "age", value: "40歳", quote: "妻は40歳", statedAt: "2026-01-01T00:00:00.000Z", sourceConversationId: "conv-old", recordedAt: "2026-01-01T00:00:00.000Z" } as never],
+  });
+  for (const kind of ["refuse-use", "retract"] as const) {
+    const rec = willRecord({ kind, slot: "household:partner:配偶者", anchorTerms: ["妻"] });
+    const plan = wd.prepareDeliveryWillPlan([rec], [spouseMemory]);
+    assert.ok(plan.blockedRelations.has("spouse"), `${kind}: spouse が遮断関係に入る`);
+    const view = wd.memoryPoolDeliveryView([spouseMemory], plan);
+    assert.equal(view[0].personMentions?.length ?? 0, 0, `${kind}: 配偶者の mention が配送されない`);
+    assert.equal(view[0].personFactClaims?.length ?? 0, 0, `${kind}: 配偶者の基本事実が配送されない`);
+    assert.equal(view[0].profileClaims?.length ?? 0, 0, `${kind}: 配偶者の前提 claim が配送されない`);
+  }
+  // 個別事実の新形式（長男）・旧形式（household:child）も同じく関係で引ける
+  const elderPlan = wd.prepareDeliveryWillPlan(
+    [willRecord({ kind: "refuse-use", slot: "household:child:長男", anchorTerms: ["長男"] })],
+    []
+  );
+  assert.ok(elderPlan.blockedRelations.has("child"));
+  const legacyPlan = wd.prepareDeliveryWillPlan([willRecord()], []);
+  assert.ok(legacyPlan.blockedRelations.has("child"));
+  // 遮断 claim 側の slot が新形式でも関係が引ける（記録に slot が無い経路）
+  const blockedClaimPlan = wd.prepareDeliveryWillPlan(
+    [willRecord({ kind: "refuse-use", slot: undefined, anchorTerms: ["妻がいる"] })],
+    [spouseMemory]
+  );
+  assert.ok(blockedClaimPlan.blockedRelations.has("spouse"));
+});

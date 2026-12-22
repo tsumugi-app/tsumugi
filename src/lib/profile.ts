@@ -903,6 +903,11 @@ function valueKeyOf(c: ProfileClaim): string {
 }
 
 function sameValue(a: ProfileClaim, b: ProfileClaim): boolean {
+  // 単一値カテゴリ（住まい・職業）は事実ごとの実効 slot の一致だけで同じ値とする。
+  // 類似度（部分包含で1になる）で広げると、京都⊂東京都・看護師⊂准看護師のような
+  // 別の事実が同じ holder に混ざり、根拠（evidence）経由で削除まで巻き込む。
+  // 表記ゆれ（東京／東京都、京都／京都市）は slot 導出時の正規化で寄る。
+  if (SINGLE_VALUED.includes(a.category)) return effectiveProfileSlot(a) === effectiveProfileSlot(b);
   const ka = valueKeyOf(a);
   const kb = valueKeyOf(b);
   return keySimilarity(ka, kb) >= SAME_SLOT_SIMILARITY;
@@ -1050,18 +1055,19 @@ function resolveSingle(category: ProfileCategory, entries: Entry[]): ProfileFact
         } else {
           current.contested = true; // 実効日が既存の根拠より前＝順序が矛盾する言明。既存currentは保持する
           current.contestedAt = c.statedAt;
-          const group = pending.get(valueKeyOf(c)) ?? [];
+          const group = pending.get(effectiveProfileSlot(c)) ?? [];
           group.push(entry);
-          pending.set(valueKeyOf(c), group);
+          pending.set(effectiveProfileSlot(c), group);
         }
         continue;
       }
-      // 値が違うだけのcurrent（change: none）は、即上書きしない
-      const key = valueKeyOf(c);
-      const matched = [...pending.keys()].find((k) => keySimilarity(k, key) >= SAME_SLOT_SIMILARITY) ?? key;
-      const group = pending.get(matched) ?? [];
+      // 値が違うだけのcurrent（change: none）は、即上書きしない。
+      // 未昇格の束ねも事実ごとの実効 slot 単位（類似度で束ねると京都と東京都の
+      // 言明が混ざって昇格条件を満たしてしまう）
+      const key = effectiveProfileSlot(c);
+      const group = pending.get(key) ?? [];
       group.push(entry);
-      pending.set(matched, group);
+      pending.set(key, group);
       const beforePromote = current;
       tryPromote();
       // 置換が確定しない間は、旧値を「確定した現在の前提」として扱わない（係争中にする。どちらの値も配送しない）
@@ -1601,11 +1607,20 @@ export function removeProfileFactClaims(
   now: string
 ): MemoryObject[] {
   const evidenceIds = new Set(fact.evidence.map((e) => e.claimId));
+  // 住まい・職業は事実ごとの slot が識別子。根拠に別事実の claim が混ざっていても
+  // （過去の統合で evidence に入った等）、値を持つ別 slot の claim は物理削除しない。
+  // 値の無い終了言明など slot で事実を特定できない根拠は、従来どおり根拠として消す。
+  const factIsSingleFact =
+    SINGLE_VALUED.includes(fact.slot.split(":")[0]) && !isLegacyPrimarySlot(fact.slot);
   const updated: MemoryObject[] = [];
   for (const memory of memories) {
     const claims = memory.profileClaims ?? [];
     if (claims.length === 0) continue;
-    const kept = claims.filter((c) => !evidenceIds.has(c.id) && effectiveProfileSlot(c) !== fact.slot);
+    const kept = claims.filter((c) => {
+      if (effectiveProfileSlot(c) === fact.slot) return false;
+      if (!evidenceIds.has(c.id)) return true;
+      return factIsSingleFact && c.value !== undefined;
+    });
     if (kept.length === claims.length) continue;
     const base = Date.parse(memory.updatedAt);
     const at = new Date(Math.max(Date.parse(now), Number.isFinite(base) ? base + 1 : 0)).toISOString();
