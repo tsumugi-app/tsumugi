@@ -24,7 +24,10 @@
  */
 
 // slot の統合判定とグループ化だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
-import { assignCanonicalSlots, slotsMergeTogether } from "./profile";
+// 旧形式 claim の実効 slot 導出（effectiveProfileSlot）も共有する：パネル表示・意思記録は実効 slot
+// （例：household:partner:配偶者）で行われるため、照合対象の旧形式 claim（household:partner、
+// 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「使わない」「消す」が効かなくなる。
+import { assignCanonicalSlots, effectiveProfileSlot, slotsMergeTogether } from "./profile";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
 
@@ -248,13 +251,19 @@ export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTa
   if (record.status !== "active") return false;
   // 話題範囲記録は前提範囲の照合には使わない（既存記録の意味を遡及拡大しない。anchor も無視する）
   if (record.kind === "refuse-delivery") return false;
-  if (record.slot && record.slot === target.slot) return true;
-  if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
+  // 対象 claim にも実効 slot の正規化を適用する（旧形式 household:partner「妻がいる」→
+  // household:partner:配偶者）。パネルは実効 slot で表示し意思もその slot で記録するため、
+  // 生の slot のままでは言明に「配偶者」の文字列が無い旧 claim に記録が届かない。
+  const targetSlot = effectiveProfileSlot(target);
+  if (record.slot && record.slot === targetSlot) return true;
+  if (record.slot && slotsMergeTogether(record.slot, targetSlot)) return true;
   // 旧形式の固定 slot の記録（household:child 等）は、その relation の個別事実すべてに届く
   // （当時の拒否は子ども全体への拒否だったため、意味を狭めない）。
-  if (record.slot && target.slot.startsWith(`${record.slot}:`)) return true;
+  if (record.slot && targetSlot.startsWith(`${record.slot}:`)) return true;
   // 個別事実の記録（household:child:長男）は、旧形式 claim（household:child）には
-  // 言明にその事実キーが現れる場合だけ届く（次男の旧 claim まで消さない）。
+  // 言明・key にその事実キーが現れる場合だけ届く（次男の旧 claim まで消さない）。
+  // 実効 slot で一致する分は上で拾えるため、ここは言明に役割語が無く key だけに
+  // 事実キーが残っている旧 claim 向けの受け皿。
   if (record.slot && record.slot.startsWith(`${target.slot}:`)) {
     const factKey = record.slot.slice(target.slot.length + 1);
     const text = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
@@ -302,7 +311,10 @@ function canonicalMapFor(claims: readonly WillMatchTarget[], groupContext?: read
     .map((c, i) => ({ c, i }))
     .sort((x, y) => compareForGrouping(x.c as unknown as GroupOrderable, y.c as unknown as GroupOrderable) || x.i - y.i)
     .map((x) => x.c);
-  return assignCanonicalSlots(ordered.map((c) => ({ slot: c.slot, category: c.category })));
+  // グループ化も実効 slot で行う（computeProfileFacts と同じ読み替え）。旧形式 claim と
+  // 新形式 claim が同じ前提グループに入り、実効 slot で記録された意思が両方に届く。
+  // 返る Map のキーは実効 slot。引く側も effectiveProfileSlot を通すこと。
+  return assignCanonicalSlots(ordered.map((c) => ({ slot: effectiveProfileSlot(c), category: c.category })));
 }
 
 /**
@@ -316,8 +328,9 @@ function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, 
   if (!record.slot || record.status !== "active") return targets;
   for (const [slot, canonical] of canonicalBySlot) {
     // 旧形式の固定 slot の記録は、その relation の個別事実グループすべてを対象にする。
-    // 逆向き（個別記録→旧形式グループ）はグループ単位では対象にせず、claim 単位の
-    // willMatchesTarget（言明の事実キー照合）に委ねる（別の子どもの旧 claim を巻き込まない）。
+    // canonicalBySlot のキーは実効 slot のため、個別事実の記録（household:partner:配偶者）は
+    // 旧形式 claim（household:partner「妻がいる」）のグループにも一致で届く。別の事実の
+    // グループ（household:child:次男 等）には届かない。
     if (record.slot === slot || slotsMergeTogether(record.slot, slot) || slot.startsWith(`${record.slot}:`)) targets.add(canonical);
   }
   return targets;
@@ -351,7 +364,7 @@ export function draftBlockedByWill(
   if (matchesAny(records, ["refuse-profile", "retract"], draft)) return true;
   if (!groupContext || groupContext.length === 0) return false;
   const canonicalBySlot = canonicalMapFor([draft], groupContext);
-  const draftCanonical = canonicalBySlot.get(draft.slot);
+  const draftCanonical = canonicalBySlot.get(effectiveProfileSlot(draft));
   if (draftCanonical === undefined) return false;
   return records.some(
     (r) => (r.kind === "refuse-profile" || r.kind === "retract") && groupTargetsOf(r, canonicalBySlot).has(draftCanonical)
@@ -386,7 +399,7 @@ export function prepareWillApplication(
 export function filterClaimsWithWillPlan<T extends WillMatchTarget>(claims: readonly T[], plan: WillApplicationPlan): T[] {
   if (plan.records.length === 0) return [...claims];
   return claims.filter((c) => {
-    const canonical = plan.canonicalBySlot.get(c.slot);
+    const canonical = plan.canonicalBySlot.get(effectiveProfileSlot(c));
     for (let i = 0; i < plan.records.length; i++) {
       const r = plan.records[i];
       if (r.kind !== "refuse-use" && r.kind !== "refuse-profile" && r.kind !== "retract") continue;
@@ -629,7 +642,7 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
     (c) =>
       !refused.has(c) &&
       !probes.some((p, i) => {
-        const canonical = canonicalBySlot.get(c.slot);
+        const canonical = canonicalBySlot.get(effectiveProfileSlot(c));
         return (canonical !== undefined && probeTargets[i].has(canonical)) || willMatchesTarget(p, c);
       })
   );

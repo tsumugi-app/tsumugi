@@ -1197,3 +1197,30 @@ test("意思：旧形式の子ども全体への拒否は個別事実すべて�
   assert.equal(draftBlockedByWill([rec], elderDraft), true);
   assert.equal(draftBlockedByWill([rec], youngerDraft), true);
 });
+
+test("意思：旧形式 claim「妻がいる」へ実効 slot の refuse-use が届く（Codex P1）", () => {
+  // パネルは旧形式 claim を実効 slot（household:partner:配偶者）で表示し、「使わない」も
+  // その slot で記録する。言明に「配偶者」の文字列は無く、household には value も無いため、
+  // 照合対象にも実効 slot の正規化を適用しないと記録が届かなかった。
+  const legacyWife = hhClaim("household:partner", "妻がいる", TS, "convW1");
+  assert.equal(effectiveProfileSlot(legacyWife), "household:partner:配偶者");
+  const rec = willRecord({ kind: "refuse-use", slot: "household:partner:配偶者", category: "household", anchorTerms: [] });
+  const legacyYounger = hhClaim("household:child", "次男がいる", TS, "convW1");
+  assert.deepEqual(applyWillToClaims([legacyWife, legacyYounger], [rec]).map((c) => c.statement), ["次男がいる"]);
+  // 計画の使い回し（配送・パネルの経路）でも同じ
+  const plan = prepareWillApplication([rec], [legacyWife, legacyYounger]);
+  assert.deepEqual(filterClaimsWithWillPlan([legacyWife, legacyYounger], plan).map((c) => c.statement), ["次男がいる"]);
+});
+
+test("削除：旧形式 claim「妻がいる」へ実効 slot の撤回が届き、復元でも復活しない（Codex P1）", () => {
+  const legacyWife = hhClaim("household:partner", "妻がいる", TS, "convW2");
+  const rec = willRecord({ kind: "retract", slot: "household:partner:配偶者", category: "household", anchorTerms: [] });
+  // 古い claim が復元されても前提にしない
+  assert.equal(applyWillToClaims([legacyWife], [rec]).length, 0);
+  // 再形成（旧形式の draft・新形式の draft の両方）を止める
+  assert.equal(draftBlockedByWill([rec], { slot: "household:partner", category: "household", statement: "妻がいる" }), true);
+  assert.equal(draftBlockedByWill([rec], { slot: "household:partner:配偶者", category: "household", statement: "妻がいる", key: "妻" }), true);
+  // 別の事実（次男の旧 claim）には届かない
+  const legacyYounger = hhClaim("household:child", "次男がいる", TS, "convW2");
+  assert.deepEqual(applyWillToClaims([legacyWife, legacyYounger], [rec]).map((c) => c.statement), ["次男がいる"]);
+});
