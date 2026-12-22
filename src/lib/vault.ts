@@ -5928,12 +5928,30 @@ async function buildVaultRegistrySnapshot(root: FileSystemDirectoryHandle): Prom
     // 起きても、それまでに読めたshardの情報は（変更前と同じく）previousByKey/
     // previousEntries/previousRegistryKeyByPathに残る。読む順序もentries()の
     // 列挙順のまま。registryDirハンドルの使い回しだけは維持する。
+    // 読み込み時間対応：shardの列挙（名前の収集）と読み取りを分け、読み取りは
+    // 16件バッチで並行化する。列挙が途中で失敗した場合は、それまでに収集できた
+    // shardだけを読み、completed=falseとする（M1の「読めた分だけ残す」意味論は
+    // 維持。反映は列挙順のまま）。
+    const buckets: number[] = [];
     try {
       for await (const [name, handle] of registryDir.entries()) {
         if (handle.kind !== "file" || !name.endsWith(".json")) continue;
         const bucket = Number.parseInt(name.replace(/\.json$/, ""), 16);
         if (!Number.isFinite(bucket)) continue;
-        const shard = await readVaultRegistryShardFromDir(registryDir, bucket);
+        buckets.push(bucket);
+      }
+    } catch {
+      // 実機不具合対応（Codexレビュー指摘対応）：entries()の列挙自体が途中で
+      // 失敗した場合。それまでにshardCountへ加算済み・snapshotへ反映済みの
+      // 内容はそのまま残す（変更前と同じ「読めた分だけ読む」挙動）。diagnostic
+      // 上は「完了しなかった」ことだけを記録する。
+      completed = false;
+    }
+    const READ_BATCH = 16;
+    for (let start = 0; start < buckets.length; start += READ_BATCH) {
+      const batch = buckets.slice(start, start + READ_BATCH);
+      const shards = await Promise.all(batch.map((bucket) => readVaultRegistryShardFromDir(registryDir, bucket)));
+      for (const shard of shards) {
         for (const [key, path] of Object.entries(shard.records)) {
           previousByKey.set(key, path);
           previousRegistryKeyByPath.set(path, key);
@@ -5943,12 +5961,6 @@ async function buildVaultRegistrySnapshot(root: FileSystemDirectoryHandle): Prom
         }
         shardCount += 1;
       }
-    } catch {
-      // 実機不具合対応（Codexレビュー指摘対応）：entries()の列挙自体が途中で
-      // 失敗した場合。それまでにshardCountへ加算済み・snapshotへ反映済みの
-      // 内容はそのまま残す（変更前と同じ「読めた分だけ読む」挙動）。diagnostic
-      // 上は「完了しなかった」ことだけを記録する。
-      completed = false;
     }
   } catch {
     // .tsumugi/registry/ が無い：previousByKey/previousEntries/previousRegistryKeyByPathは空のまま。
@@ -6089,15 +6101,28 @@ async function buildVaultRegistrySnapshotForResync(
   }
 
   if (registryDir) {
+    // 読み込み時間対応：列挙と読み取りを分け、読み取りは16件バッチで並行化する。
+    // 列挙が途中で失敗した場合は収集済みshardだけを読み、completed=falseとする
+    // （反映は列挙順のまま。readFailed/failedBucketsの意味論は不変）。
+    const buckets: number[] = [];
     try {
       for await (const [name, handle] of registryDir.entries()) {
         if (handle.kind !== "file" || !name.endsWith(".json")) continue;
         const bucket = Number.parseInt(name.replace(/\.json$/, ""), 16);
         if (!Number.isFinite(bucket)) continue;
-        const { shard, readFailed } = await readVaultRegistryShardFromDirForResyncSnapshot(registryDir, bucket);
+        buckets.push(bucket);
+      }
+    } catch {
+      completed = false;
+    }
+    const READ_BATCH = 16;
+    for (let start = 0; start < buckets.length; start += READ_BATCH) {
+      const batch = buckets.slice(start, start + READ_BATCH);
+      const results = await Promise.all(batch.map((bucket) => readVaultRegistryShardFromDirForResyncSnapshot(registryDir, bucket)));
+      results.forEach(({ shard, readFailed }, i) => {
         if (readFailed) {
           completed = false;
-          failedBuckets.add(bucket);
+          failedBuckets.add(batch[i]);
         }
         for (const [key, path] of Object.entries(shard.records)) {
           previousByKey.set(key, path);
@@ -6107,9 +6132,7 @@ async function buildVaultRegistrySnapshotForResync(
           previousEntries.set(path, entry);
         }
         shardCount += 1;
-      }
-    } catch {
-      completed = false;
+      });
     }
   }
 
@@ -6292,31 +6315,40 @@ async function discoverLevel1MetadataCandidates(
   // 破棄され、次回のLevel 1実行へは一切持ち越さない（stale handleを作らない）。
   const dirHandleCache: VaultDirHandleCache = new Map();
 
-  for (const [registryKey, path] of snapshot.previousByKey.entries()) {
-    const entry = snapshot.previousEntries.get(path);
-    if (!entry) continue; // snapshot不整合（理論上起こらない想定）。安全側でcandidate化しない。
-
-    let file: File;
-    try {
-      const resolved = await resolveVaultRelativePath(root, path, dirHandleCache);
-      const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: false });
-      file = await fileHandle.getFile();
-    } catch (error) {
-      candidates.push({
-        registryKey,
-        recordType: entry.recordType,
-        previousPath: path,
-        reason: isNotFoundError(error) ? "path-missing" : "read-failed",
-      });
-      continue;
+  // 読み込み時間対応：1件ずつの順次確認は、OPFSの1操作ごとの待ち時間が
+  // record数分積み上がり、起動時の軽量確認全体を支配していた（合成Vault
+  // 642件・1操作1msで約2.5秒）。16件バッチで並行化し、判定結果は元の
+  // 列挙順のままcandidates/confirmedPresentKeysへ反映する（順序・判定は不変）。
+  const level1Targets = [...snapshot.previousByKey.entries()];
+  const READ_BATCH = 16;
+  for (let start = 0; start < level1Targets.length; start += READ_BATCH) {
+    const batch = level1Targets.slice(start, start + READ_BATCH);
+    const outcomes = await Promise.all(batch.map(async ([registryKey, path]) => {
+      const entry = snapshot.previousEntries.get(path);
+      if (!entry) return null; // snapshot不整合（理論上起こらない想定）。安全側でcandidate化しない。
+      let file: File;
+      try {
+        const resolved = await resolveVaultRelativePath(root, path, dirHandleCache);
+        const fileHandle = await resolved.dir.getFileHandle(resolved.fileName, { create: false });
+        file = await fileHandle.getFile();
+      } catch (error) {
+        return {
+          registryKey,
+          recordType: entry.recordType,
+          previousPath: path,
+          reason: isNotFoundError(error) ? "path-missing" as const : "read-failed" as const,
+        };
+      }
+      if (file.lastModified !== entry.mtime || file.size !== entry.size) {
+        return { registryKey, recordType: entry.recordType, previousPath: path, reason: "metadata-changed" as const };
+      }
+      return { registryKey, confirmed: true as const };
+    }));
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+      if ("confirmed" in outcome) confirmedPresentKeys.add(outcome.registryKey);
+      else candidates.push(outcome);
     }
-
-    if (file.lastModified !== entry.mtime || file.size !== entry.size) {
-      candidates.push({ registryKey, recordType: entry.recordType, previousPath: path, reason: "metadata-changed" });
-      continue;
-    }
-
-    confirmedPresentKeys.add(registryKey);
   }
 
   // 実機不具合対応（aggregate diagnostic）：個々のregistryKey/pathは含めず、
@@ -6365,15 +6397,29 @@ async function walkVaultForLightCheckPaths(
   snapshot: VaultRegistrySnapshot,
   state: VaultLightCheckLevel2State
 ): Promise<void> {
+  // 読み込み時間対応：サブディレクトリの走査を並行化する。unknownPathsの
+  // 集合と判定は従来と同一（順序は自ディレクトリ分が先になる。利用側は
+  // 件数と分類のみで順序に依存しない）。
+  // deadline確認は各エントリ処理前に行う（超過時は走査を打ち切る）。
+  const subWalks: Promise<{ unknownPaths: string[]; seenKnownKeys: Set<string> }>[] = [];
   for await (const [name, handle] of dir.entries()) {
     if (Date.now() > state.deadline) {
       state.deadlineExceeded = true;
-      return;
+      break;
     }
     if (name.startsWith(HIDDEN_PREFIX)) continue;
     const path = prefix ? `${prefix}/${name}` : name;
     if (handle.kind === "directory") {
-      await walkVaultForLightCheckPaths(handle, path, snapshot, state);
+      const subState: VaultLightCheckLevel2State = {
+        unknownPaths: [],
+        seenKnownKeys: new Set(),
+        deadline: state.deadline,
+        deadlineExceeded: false,
+      };
+      subWalks.push(walkVaultForLightCheckPaths(handle, path, snapshot, subState).then(() => {
+        if (subState.deadlineExceeded) state.deadlineExceeded = true;
+        return subState;
+      }));
       continue;
     }
     if (!name.endsWith(".md")) continue;
@@ -6384,6 +6430,10 @@ async function walkVaultForLightCheckPaths(
     } else {
       state.unknownPaths.push(path);
     }
+  }
+  for (const sub of await Promise.all(subWalks)) {
+    state.unknownPaths.push(...sub.unknownPaths);
+    for (const key of sub.seenKnownKeys) state.seenKnownKeys.add(key);
   }
 }
 
@@ -6531,12 +6581,19 @@ async function confirmRegistryMatchedNoteSources(
     (note) => isNoteSource(note) && !isNoteDeletionMarker(note)
   );
   const confirm: string[] = [];
-  for (const note of notes) {
-    if (alreadyConfirmed.has(note.id) || excludedSourceIds.has(note.id)) continue;
-    const lookup = await lookupVaultRegistryRecord(root, note.id);
-    if (lookup.entry?.status !== "ok") continue;
-    if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\r\n/g, "\n"))) continue;
-    confirm.push(note.id);
+  // 読み込み時間対応：noteごとのregistry lookup（shard読み）を16件バッチで
+  // 並行化する。判定とconfirmの順序は従来と同一。
+  const confirmTargets = notes.filter((note) => !alreadyConfirmed.has(note.id) && !excludedSourceIds.has(note.id));
+  const READ_BATCH = 16;
+  for (let start = 0; start < confirmTargets.length; start += READ_BATCH) {
+    const batch = confirmTargets.slice(start, start + READ_BATCH);
+    const lookups = await Promise.all(batch.map((note) => lookupVaultRegistryRecord(root, note.id)));
+    lookups.forEach((lookup, i) => {
+      const note = batch[i];
+      if (lookup.entry?.status !== "ok") return;
+      if (lookup.entry.contentHash !== hashVaultText(sourceToMarkdown(note).replace(/\r\n/g, "\n"))) return;
+      confirm.push(note.id);
+    });
   }
   if (confirm.length === 0) return [];
   // Registry照合中にローカル本文が変わったSourceは、照合した版とは別物なので
