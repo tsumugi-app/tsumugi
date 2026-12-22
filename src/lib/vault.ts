@@ -5948,16 +5948,26 @@ async function buildVaultRegistrySnapshot(root: FileSystemDirectoryHandle): Prom
       completed = false;
     }
     const READ_BATCH = 16;
-    for (let start = 0; start < buckets.length; start += READ_BATCH) {
+    // 反映は列挙順。shard形状が壊れていて反映時に例外になった場合は、
+    // 並行化前と同じくそこで止め、completed=falseとして、それまでに
+    // 反映できた分だけを残す（後続shardは反映しない）。
+    let reflectFailed = false;
+    for (let start = 0; start < buckets.length && !reflectFailed; start += READ_BATCH) {
       const batch = buckets.slice(start, start + READ_BATCH);
       const shards = await Promise.all(batch.map((bucket) => readVaultRegistryShardFromDir(registryDir, bucket)));
       for (const shard of shards) {
-        for (const [key, path] of Object.entries(shard.records)) {
-          previousByKey.set(key, path);
-          previousRegistryKeyByPath.set(path, key);
-        }
-        for (const [path, entry] of Object.entries(shard.files)) {
-          previousEntries.set(path, entry);
+        try {
+          for (const [key, path] of Object.entries(shard.records)) {
+            previousByKey.set(key, path);
+            previousRegistryKeyByPath.set(path, key);
+          }
+          for (const [path, entry] of Object.entries(shard.files)) {
+            previousEntries.set(path, entry);
+          }
+        } catch {
+          completed = false;
+          reflectFailed = true;
+          break;
         }
         shardCount += 1;
       }
@@ -6382,6 +6392,9 @@ interface VaultLightCheckLevel2State {
   seenKnownKeys: Set<string>;
   deadline: number;
   deadlineExceeded: boolean;
+  /** 列挙が途中で失敗した（このサブツリー以下は未完走）。収集済みの
+   *  unknownPaths/seenKnownKeysは保持したまま、全体をincompleteにする。 */
+  failed: boolean;
 }
 
 /**
@@ -6401,37 +6414,52 @@ async function walkVaultForLightCheckPaths(
   // 集合と判定は従来と同一（順序は自ディレクトリ分が先になる。利用側は
   // 件数と分類のみで順序に依存しない）。
   // deadline確認は各エントリ処理前に行う（超過時は走査を打ち切る）。
-  const subWalks: Promise<{ unknownPaths: string[]; seenKnownKeys: Set<string> }>[] = [];
-  for await (const [name, handle] of dir.entries()) {
-    if (Date.now() > state.deadline) {
-      state.deadlineExceeded = true;
-      break;
-    }
-    if (name.startsWith(HIDDEN_PREFIX)) continue;
-    const path = prefix ? `${prefix}/${name}` : name;
-    if (handle.kind === "directory") {
-      const subState: VaultLightCheckLevel2State = {
-        unknownPaths: [],
-        seenKnownKeys: new Set(),
-        deadline: state.deadline,
-        deadlineExceeded: false,
-      };
-      subWalks.push(walkVaultForLightCheckPaths(handle, path, snapshot, subState).then(() => {
-        if (subState.deadlineExceeded) state.deadlineExceeded = true;
-        return subState;
-      }));
-      continue;
-    }
-    if (!name.endsWith(".md")) continue;
+  // 部分失敗の意味論（Codexレビュー指摘対応）：あるサブツリーの列挙が
+  // 失敗しても、他のサブツリーと自ディレクトリで収集済みのパスは捨てず、
+  // 全体をincomplete（failed）としてマークするだけにする。収集済み候補は
+  // level2Completed=falseでも分類に渡るため、捨てると外部追加・移動の
+  // 検出が失われる。失敗したサブツリー内でも、失敗前に収集できた分は残す。
+  const subWalks: Promise<VaultLightCheckLevel2State>[] = [];
+  try {
+    for await (const [name, handle] of dir.entries()) {
+      if (Date.now() > state.deadline) {
+        state.deadlineExceeded = true;
+        break;
+      }
+      if (name.startsWith(HIDDEN_PREFIX)) continue;
+      const path = prefix ? `${prefix}/${name}` : name;
+      if (handle.kind === "directory") {
+        const subState: VaultLightCheckLevel2State = {
+          unknownPaths: [],
+          seenKnownKeys: new Set(),
+          deadline: state.deadline,
+          deadlineExceeded: false,
+          failed: false,
+        };
+        subWalks.push(
+          walkVaultForLightCheckPaths(handle, path, snapshot, subState)
+            .catch(() => {
+              subState.failed = true;
+            })
+            .then(() => subState)
+        );
+        continue;
+      }
+      if (!name.endsWith(".md")) continue;
 
-    const knownKey = snapshot.previousRegistryKeyByPath.get(path);
-    if (knownKey !== undefined) {
-      state.seenKnownKeys.add(knownKey);
-    } else {
-      state.unknownPaths.push(path);
+      const knownKey = snapshot.previousRegistryKeyByPath.get(path);
+      if (knownKey !== undefined) {
+        state.seenKnownKeys.add(knownKey);
+      } else {
+        state.unknownPaths.push(path);
+      }
     }
+  } catch {
+    state.failed = true;
   }
   for (const sub of await Promise.all(subWalks)) {
+    if (sub.deadlineExceeded) state.deadlineExceeded = true;
+    if (sub.failed) state.failed = true;
     state.unknownPaths.push(...sub.unknownPaths);
     for (const key of sub.seenKnownKeys) state.seenKnownKeys.add(key);
   }
@@ -6458,6 +6486,7 @@ async function performLevel2PathWalk(
     seenKnownKeys: new Set(),
     deadline: Date.now() + VAULT_LIGHT_CHECK_LEVEL2_DEADLINE_MS,
     deadlineExceeded: false,
+    failed: false,
   };
   let completed = false;
   try {
@@ -6467,7 +6496,7 @@ async function performLevel2PathWalk(
         `[Tsumugi] light check: Level 2 soft deadline (${VAULT_LIGHT_CHECK_LEVEL2_DEADLINE_MS}ms) exceeded, stopping path enumeration.`
       );
     }
-    completed = !state.deadlineExceeded;
+    completed = !state.deadlineExceeded && !state.failed;
   } catch (error) {
     console.error("[Tsumugi] light check: Level 2 path enumeration failed:", error);
     completed = false;
