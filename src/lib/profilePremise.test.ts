@@ -1317,6 +1317,32 @@ test("削除：表記ゆれ（東京都／東京）は同じ事実として消�
   assert.equal(draftBlockedByWill([rec], { slot: "residence:京都", category: "residence", statement: "京都に住んでいる", value: "京都" }), false);
 });
 
+test("削除・意思：京都の撤回・利用拒否は anchor 部分一致で東京都へ広がらない（Codex P2）", () => {
+  // 実経路（削除・「使わない」）は anchorTerms に値（京都）を付けて記録する。
+  // slot は residence:京都 と residence:東京 で別事実なのに、anchor の部分一致
+  // （京都⊂東京都）で東京都まで撤回・利用拒否の対象になっていた。
+  const kyoto = resClaim("京都", "京都に住んでいる", TS, "convR7");
+  const tokyoTo = resClaim("東京都", "東京都に住んでいる", TS, "convR7");
+  for (const kind of ["retract", "refuse-use"] as const) {
+    const rec = willRecord({ kind, slot: "residence:京都", category: "residence", anchorTerms: ["京都"] });
+    // 京都本人には届く（表記ゆれ 京都市 も同じ事実として届く）
+    assert.deepEqual(applyWillToClaims([kyoto], [rec]).length, 0);
+    assert.equal(draftBlockedByWill([rec], { slot: "residence:京都", category: "residence", statement: "京都市に住んでいる", value: "京都市" }), kind === "retract");
+    // 東京都は別の事実として残る（再形成も止めない）
+    assert.deepEqual(applyWillToClaims([tokyoTo], [rec]).map((c) => c.statement), ["東京都に住んでいる"]);
+    assert.equal(draftBlockedByWill([rec], { slot: "residence:東京", category: "residence", statement: "東京都に住んでいる", value: "東京都" }), false);
+    const plan = prepareWillApplication([rec], [kyoto, tokyoTo]);
+    assert.deepEqual(filterClaimsWithWillPlan([kyoto, tokyoTo], plan).map((c) => c.statement), ["東京都に住んでいる"]);
+  }
+  // 職業も同じ：看護師の撤回が准看護師へ anchor 部分一致で広がらない
+  const recOcc = willRecord({ kind: "retract", slot: "occupation:看護師", category: "occupation", anchorTerms: ["看護師"] });
+  assert.equal(draftBlockedByWill([recOcc], { slot: "occupation:看護師", category: "occupation", statement: "看護師として勤務している", value: "看護師" }), true);
+  assert.equal(draftBlockedByWill([recOcc], { slot: "occupation:准看護師", category: "occupation", statement: "准看護師として勤務している", value: "准看護師" }), false);
+  // カテゴリを跨ぐ再抽出への anchor の受け皿は維持する
+  const recCross = willRecord({ kind: "refuse-profile", slot: "residence:京都", category: "residence", anchorTerms: ["京都"] });
+  assert.equal(draftBlockedByWill([recCross], { slot: "preference:京都", category: "preference", statement: "京都が好きである", value: "京都" }), true);
+});
+
 test("削除：保存先の世代が確認できないタブでは削除を実行しない（Codex P1）", async () => {
   const tokyo = resClaim("東京", "東京に住んでいる", TS, "convR6");
   const fact = computeProfileFacts([mem("mr9", [tokyo])]).find((f) => f.status === "current")!;

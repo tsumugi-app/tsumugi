@@ -241,11 +241,25 @@ export interface WillMatchTarget {
   key?: string;
 }
 
+/** 住まい・職業の個別事実の値の正規化（slot 導出の表記ゆれ寄せと揃える）。 */
+function normalizeFactValue(category: string, value: string): string {
+  const v = normalizeForMatch(value);
+  if (category === "residence") {
+    const stripped = v.replace(/(都|府|県|市)$/, "");
+    if (stripped.length >= 2) return stripped;
+  }
+  return v;
+}
+
 /**
  * claim が意思記録に一致するか。slot 一致を主軸に、anchor 断片との一致（カテゴリを跨ぐ再抽出にも効く）も見る。
  * 多値カテゴリでは、computeProfileFacts が表記ゆれで統合する slot 同士も一致とみなす
  * （slotsMergeTogether を共有）。統合される前提には意思が届き、統合されない別の前提には届かない。
  * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
+ * ただし住まい・職業の個別事実（residence:京都 等）の意思は、正規化済み slot で照合する：
+ * 同じカテゴリの別の値へ anchor の部分一致・類似度で広げない（京都を消したら東京都まで
+ * 撤回される、という別事実への波及を防ぐ）。同カテゴリでは値の完全一致（表記ゆれ寄せ込み）
+ * だけを anchor の受け皿とし、カテゴリを跨ぐ再抽出への anchor は従来どおり効く。
  */
 export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
   if (record.status !== "active") return false;
@@ -274,8 +288,21 @@ export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTa
     if (factKey && text.includes(normalizeForMatch(factKey))) return true;
   }
   const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+  // 住まい・職業の個別事実の記録（旧形式のカテゴリ全体への記録は除く）では、
+  // 同じカテゴリの対象に anchor の部分一致・類似度を使わない。
+  const recordCategory = record.slot?.split(":")[0];
+  const individualFactCategory =
+    record.slot && !isLegacyPrimarySlot(record.slot) && (recordCategory === "residence" || recordCategory === "occupation")
+      ? recordCategory
+      : null;
+  const targetCategory = target.category || targetSlot.split(":")[0];
   for (const term of record.anchorTerms) {
     const t = normalizeForMatch(term);
+    if (individualFactCategory && targetCategory === individualFactCategory) {
+      // 同カテゴリでは値の完全一致だけ（slot が表記ゆれでずれた同じ事実の受け皿）。
+      if (target.value && normalizeFactValue(individualFactCategory, target.value) === normalizeFactValue(individualFactCategory, term)) return true;
+      continue;
+    }
     if (t.length >= 2 && (targetText.includes(t) || textSimilarity(t, targetText) >= 0.6)) return true;
   }
   return false;
