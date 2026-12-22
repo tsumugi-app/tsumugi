@@ -250,6 +250,16 @@ export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTa
   if (record.kind === "refuse-delivery") return false;
   if (record.slot && record.slot === target.slot) return true;
   if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
+  // 旧形式の固定 slot の記録（household:child 等）は、その relation の個別事実すべてに届く
+  // （当時の拒否は子ども全体への拒否だったため、意味を狭めない）。
+  if (record.slot && target.slot.startsWith(`${record.slot}:`)) return true;
+  // 個別事実の記録（household:child:長男）は、旧形式 claim（household:child）には
+  // 言明にその事実キーが現れる場合だけ届く（次男の旧 claim まで消さない）。
+  if (record.slot && record.slot.startsWith(`${target.slot}:`)) {
+    const factKey = record.slot.slice(target.slot.length + 1);
+    const text = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+    if (factKey && text.includes(normalizeForMatch(factKey))) return true;
+  }
   const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
   for (const term of record.anchorTerms) {
     const t = normalizeForMatch(term);
@@ -305,7 +315,10 @@ function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, 
   const targets = new Set<string>();
   if (!record.slot || record.status !== "active") return targets;
   for (const [slot, canonical] of canonicalBySlot) {
-    if (record.slot === slot || slotsMergeTogether(record.slot, slot)) targets.add(canonical);
+    // 旧形式の固定 slot の記録は、その relation の個別事実グループすべてを対象にする。
+    // 逆向き（個別記録→旧形式グループ）はグループ単位では対象にせず、claim 単位の
+    // willMatchesTarget（言明の事実キー照合）に委ねる（別の子どもの旧 claim を巻き込まない）。
+    if (record.slot === slot || slotsMergeTogether(record.slot, slot) || slot.startsWith(`${record.slot}:`)) targets.add(canonical);
   }
   return targets;
 }

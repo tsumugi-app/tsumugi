@@ -50,14 +50,14 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     const entry = entrySection.getByRole("button", { name: "確認する" });
     await expect(entry).toBeVisible();
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(1);
-    await expect(page.getByText(/前提は、以前の会話であなた自身が述べた事実です/)).toHaveCount(0);
+    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toHaveCount(0);
     await expect(page.getByText("現在の前提はありません。")).toHaveCount(0);
 
     // open the panel: its header carries the same title (now twice in the DOM: entry row + panel header)
     // and the premise content lives here (empty state, as no Memories are seeded)
     await entry.click();
     await expect(page.getByText("現在の前提はありません。")).toBeVisible();
-    await expect(page.getByText(/前提は、以前の会話であなた自身が述べた事実です/)).toBeVisible();
+    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toBeVisible();
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(2);
 
     // close the panel (its × is the last panel-close in the DOM: the panel renders after Settings)
@@ -73,3 +73,45 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await expect(entry).toHaveCount(0);
   });
 }
+
+// Premise shape (2026-12-22): facts accumulate per fact (wife / elder son / younger son side by side,
+// no fixed household slot), and each premise can be deleted from the panel (with confirmation).
+test("profile panel: wife, elder son and younger son premises stand side by side; deleting one leaves the others", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${BASE}/data`);
+  await page.addScriptTag({ path: bundle });
+  await page.evaluate(async () => {
+    const { dbm, bootstrap } = (window as any).D; const root = await navigator.storage.getDirectory();
+    const T = new Date(Date.now() - 86_400_000).toISOString();
+    const meta = (id: string) => ({ id: `meta-${id}`, source: "ai-capture", sourceType: "chat", schemaVersion: "0.1", createdAt: T, updatedAt: T });
+    const claim = (id: string, slot: string, statement: string) => ({ id, category: "household", slot, statement, tense: "current", change: "none", stated: "explicit", quote: statement, statedAt: T, sourceConversationId: "premise-conv-1", recordedAt: T, origin: "ai-extracted", schemaVersion: 1 });
+    await dbm.saveVaultHandle(root); await dbm.markVaultEpochCommitted(0); await dbm.markVaultWorldJournalMigrated();
+    await dbm.putConversationWithOutbox({ id: "premise-conv-1", persona: "companion", status: "captured", startedAt: T, endedAt: T, createdAt: T, updatedAt: T, turns: [{ role: "user", content: "家族の話（架空）", timestamp: T }, { role: "ai", content: "そうでしたか。", timestamp: T }], memoryObjectIds: ["premise-mem-1"], metadata: meta("premise-conv-1") });
+    await dbm.putMemoryObjectWithOutbox({ id: "premise-mem-1", date: T, types: ["conversation"], conversationId: "premise-conv-1", content: "家族の話", summary: "家族の話", keywords: ["家族"], themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [], links: [], evidenceQuotes: [], createdAt: T, updatedAt: T, metadata: meta("premise-mem-1"),
+      profileClaims: [
+        claim("premise-claim-wife", "household:partner:配偶者", "妻がいる"),
+        claim("premise-claim-elder", "household:child:長男", "長男がいる"),
+        claim("premise-claim-younger", "household:child:次男", "次男がいる"),
+      ] });
+    await bootstrap.runSaveFoundationBootstrap({ root });
+  });
+  await fakeApi(page);
+  await openApp(page);
+
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "設定" }).click();
+  const entrySection = page.locator("section", { has: page.getByText("前提と記憶の意思", { exact: true }) });
+  await entrySection.getByRole("button", { name: "確認する" }).click();
+
+  await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
+  await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
+  await expect(page.getByText("次男がいる", { exact: true })).toBeVisible();
+
+  // delete the elder-son premise (confirmation dialog), the others stay
+  page.once("dialog", (dialog) => void dialog.accept());
+  const elderRow = page.locator("div", { has: page.getByText("長男がいる", { exact: true }) }).last();
+  await elderRow.getByRole("button", { name: "消す", exact: true }).click();
+  await expect(page.getByText("長男がいる", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
+  await expect(page.getByText("次男がいる", { exact: true })).toBeVisible();
+});

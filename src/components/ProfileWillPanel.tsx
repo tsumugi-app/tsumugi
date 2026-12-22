@@ -2,7 +2,8 @@
 
 /**
  * Personal Profile の前提と、本人の意思の管理（設定の入口行から開く独立画面）。
- * - 現在の前提（本人が以前の会話で述べた事実）の一覧と、「個人の前提として使わない」（利用拒否）の登録。
+ * - 現在の前提（本人が会話や「書き留める」で述べた事実）の一覧と、「個人の前提として使わない」（利用拒否）の登録、
+ *   および前提そのものの削除（claim の物理除去＋撤回の意思記録で再形成でも復活させない）。
  * - 意思記録の一覧と、解除（再許可）・記録自体の削除。
  * 利用拒否は前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
  *
@@ -15,8 +16,9 @@
  */
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useCallback, useEffect, useState } from "react";
-import { getAllMemoryObjects } from "@/lib/db";
+import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
+import { deleteProfileFact } from "@/lib/profileDeleteDevice";
 import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, loadProfileWillState, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
 import type { WillReadState } from "@/lib/willDelivery";
@@ -36,7 +38,8 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
 
   const reload = useCallback(async () => {
     try {
-      const [memories, will, state] = await Promise.all([getAllMemoryObjects(), loadProfileWillRecords(), loadProfileWillState()]);
+      // 表示は利用可能なプールから（利用停止中のメモ由来 Memory の前提を出さない）
+      const [memories, will, state] = await Promise.all([loadUsableMemoryPool(), loadProfileWillRecords(), loadProfileWillState()]);
       setWillState(state);
       const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
       // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す（Issue #77）
@@ -68,6 +71,20 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
     void reload();
   };
 
+  // 前提を消す：撤回（retract）の意思記録を先に残し（再形成・復元でも復活させない）、
+  // そのうえで根拠 claim を全 Memory から物理的に取り除いて保存先へ書き戻す。
+  // 「使わない」（refuse-use）とは別操作で、こちらは前提そのものを無くす。
+  const deleteFact = async (fact: ProfileFact) => {
+    const label = fact.status === "planned" ? `予定：${fact.statement}` : fact.statement;
+    if (!window.confirm(`「${label}」を前提から消します。\n\n会話やメモの記録そのものは消えませんが、この事実は前提として再び作られなくなります。よろしいですか？`)) return;
+    try {
+      await deleteProfileFact(fact);
+    } catch {
+      // 失敗しても意思記録が残っていれば前提としては出ない（表示は reload で実態に合わせる）
+    }
+    void reload();
+  };
+
   const active = records.filter((r) => r.status === "active");
 
   return (
@@ -78,7 +95,7 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-3">
           <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-            前提は、以前の会話であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。
+            前提は、会話や「書き留める」であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。「消す」と、前提そのものが無くなり、再び作られることもありません。
             会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
           </p>
 
@@ -94,16 +111,24 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
           )}
           {loaded && facts.length === 0 && willState?.status !== "unreadable" && willState?.status !== "partially-unreadable" && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
           {facts.map((fact) => (
-            <div key={fact.slot} className="flex items-center justify-between gap-2">
+            <div key={`${fact.slot}:${fact.status}`} className="flex items-center justify-between gap-2">
               <span className="text-sm text-stone-700 dark:text-stone-300">
                 {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
               </span>
-              <button
-                className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                onClick={() => void refuseUse(fact)}
-              >
-                個人の前提として使わない
-              </button>
+              <span className="flex shrink-0 gap-2">
+                <button
+                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                  onClick={() => void refuseUse(fact)}
+                >
+                  個人の前提として使わない
+                </button>
+                <button
+                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                  onClick={() => void deleteFact(fact)}
+                >
+                  消す
+                </button>
+              </span>
             </div>
           ))}
 

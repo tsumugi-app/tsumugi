@@ -117,24 +117,35 @@ function slotKeyPart(slot: string): string {
 }
 
 /**
- * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、統合の対象カテゴリ
- * （単一値の residence / occupation と、固定 slot の household を除く多値カテゴリ）では、
- * キー部分の類似度が SAME_SLOT_SIMILARITY 以上なら統合する。
+ * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、単一値カテゴリ
+ * （residence / occupation）を除く多値カテゴリでは、キー部分の類似度が
+ * SAME_SLOT_SIMILARITY 以上なら統合する。household は事実ごとに slot を分ける
+ * （household:child:長男 と household:child:次男 は別の前提）ため、同じ relation の
+ * 中でのみキー類似度で統合する。旧形式の固定 slot（household:child 等、キー無し）は
+ * 同一 slot 同士でのみ統合し、新形式の個別事実とは統合しない（旧 claim の実効 slot は
+ * computeProfileFacts が言明から導出する。effectiveProfileSlot 参照）。
  * computeProfileFacts の統合と、本人の意思の照合（profileWill）が同じ定義を共有するための部品。
  * 統合される範囲と意思の届く範囲は、ここの定義を変えれば両方同時に変わる（片方だけがずれない）。
  */
 export function slotsMergeTogether(slotA: string, slotB: string): boolean {
+  if (slotA === slotB) return true;
   const categoryA = slotA.split(":")[0];
   const categoryB = slotB.split(":")[0];
   if (categoryA !== categoryB) return false;
-  if (SINGLE_VALUED.includes(categoryA) || categoryA === "household") return false;
+  if (SINGLE_VALUED.includes(categoryA)) return false;
+  if (categoryA === "household") {
+    const [, relationA, ...keyA] = slotA.split(":");
+    const [, relationB, ...keyB] = slotB.split(":");
+    if (relationA !== relationB || keyA.length === 0 || keyB.length === 0) return false;
+    return keySimilarity(normalizeKey(keyA.join(":")), normalizeKey(keyB.join(":"))) >= SAME_SLOT_SIMILARITY;
+  }
   return keySimilarity(normalizeKey(slotKeyPart(slotA)), normalizeKey(slotKeyPart(slotB))) >= SAME_SLOT_SIMILARITY;
 }
 
 /**
  * 統合のグループ化の共有部品：slot の並び（computeProfileFacts と同じ順序＝statedAt 昇順で渡すこと）から、
  * 各 slot の代表 slot を決める。多値カテゴリでは、既出の代表のうち最初に統合されるものへ寄せ、
- * どれとも統合されなければ、その slot 自身が新しい代表になる。単一値カテゴリと household は
+ * どれとも統合されなければ、その slot 自身が新しい代表になる。単一値カテゴリは
  * グループ化の対象外で、常に自分自身が代表。
  * computeProfileFacts の統合と、本人の意思のグループ単位の適用（profileWill）が同じグループ化を
  * 共有するための部品（片方だけがずれないように、グループ化の定義はここにだけ置く）。
@@ -145,7 +156,7 @@ export function assignCanonicalSlots(items: readonly { slot: string; category: s
   for (const item of items) {
     if (assigned.has(item.slot)) continue;
     let slot = item.slot;
-    if (!SINGLE_VALUED.includes(item.category) && item.category !== "household") {
+    if (!SINGLE_VALUED.includes(item.category)) {
       const list = canonical.get(item.category) ?? [];
       const found = list.find((s) => slotsMergeTogether(s, item.slot));
       if (found) slot = found;
@@ -261,7 +272,7 @@ const NEGATIVE_EXISTENCE = /いない|いません|ない[。！!]?$|ません[�
 const RESIDENCE_CUE = /住|在住|暮ら|引っ越|移住|転居/;
 const OCCUPATION_CUE = /働|勤|仕事|職|会社|勤務|務め|転職|退職|辞め|フリーランス|経営|起業|自営|業務|従事|所属|入社|独立/;
 // 「落ち着く／安心する／ほっとする」は場所等の好みの明示（ホーム前提質問「好きな場所や、落ち着く場所はある？」への回答が言い換えなしで通るようにする）
-const PREFERENCE_CUE = /好き|好む|好み|苦手|嫌い|派|愛用|よく|いつも|必ず|使っている|使ってる|飲む|食べる|飲まない|食べない|聴く|読む|落ち着く|安心する|ほっとする/;
+const PREFERENCE_CUE = /好き|好む|好み|苦手|嫌い|派|愛用|よく|いつも|必ず|使っている|使ってる|飲む|食べる|飲まない|食べない|聴く|読む|落ち着く|安心する|ほっとする|趣味|持っている|持ってる|所有|乗っている|乗ってる|集めている|続けている/;
 const PERSONALITY_WORDS = /大切にして|大事にして|価値観|信念|生き方|人生観|性格|恐れ|承認欲求|自己肯定/;
 
 const BEGAN_CUE = /た(?:[。！!？?\s、,よね]|$)|ました|になった|になって|に変わった|決まった|決めて|始めた|始めて|入った|入って|んだ/;
@@ -350,7 +361,41 @@ function profileQuoteBasisJstDate(matchedTurns: readonly { timestamp?: unknown }
   return days.size === 1 ? [...days][0] : null;
 }
 
-function buildSlot(category: string, key: string | undefined, relation: HouseholdRelation | undefined): string | null {
+/**
+ * household の事実キー：関係の固定枠ではなく、事実（誰についての言明か）ごとに分ける。
+ * 言明中の役割語から決定的に導出し、同義の呼び方は同じキーに寄せる
+ * （妻／奥さん／配偶者→配偶者、お父さん→父、子供→子ども 等）。
+ * 長男と次男は別のキーになり、並んで前提に持てる。役割語が言明に無い場合は
+ * LLM の key、それも無ければ relation の一般語をキーにする。
+ */
+const HOUSEHOLD_FACT_WORDS: Record<HouseholdRelation, readonly (readonly [RegExp, string])[]> = {
+  partner: [[/妻|奥さん|旦那|配偶者|パートナー|夫/, "配偶者"]],
+  child: [
+    [/長男/, "長男"], [/次男/, "次男"], [/三男/, "三男"], [/四男/, "四男"],
+    [/長女/, "長女"], [/次女/, "次女"], [/三女/, "三女"], [/四女/, "四女"],
+    [/長子/, "長子"], [/末っ子/, "末っ子"], [/双子/, "双子"],
+    [/息子/, "息子"], [/娘/, "娘"], [/赤ちゃん/, "赤ちゃん"],
+    [/子ども|子供/, "子ども"],
+  ],
+  parent: [[/お父さん|父/, "父"], [/お母さん|母/, "母"], [/両親/, "両親"], [/親/, "親"]],
+  sibling: [[/兄/, "兄"], [/弟/, "弟"], [/姉/, "姉"], [/妹/, "妹"], [/兄弟/, "兄弟"], [/姉妹/, "姉妹"]],
+  pet: [[/犬/, "犬"], [/猫/, "猫"], [/うさぎ/, "うさぎ"], [/インコ/, "インコ"], [/ペット/, "ペット"]],
+  other: [[/祖父|おじいちゃん/, "祖父"], [/祖母|おばあちゃん/, "祖母"], [/叔父/, "叔父"], [/叔母/, "叔母"], [/甥/, "甥"], [/姪/, "姪"], [/同居/, "同居"], [/家族/, "家族"]],
+};
+const HOUSEHOLD_GENERIC_KEY: Record<HouseholdRelation, string> = {
+  partner: "配偶者", child: "子ども", parent: "親", sibling: "兄弟姉妹", pet: "ペット", other: "家族",
+};
+
+export function householdFactKey(relation: HouseholdRelation, statement: string, key?: string): string {
+  const s = statement.normalize("NFKC");
+  for (const [pattern, canonical] of HOUSEHOLD_FACT_WORDS[relation]) {
+    if (pattern.test(s)) return canonical;
+  }
+  const k = key ? normalizeKey(key) : "";
+  return k || HOUSEHOLD_GENERIC_KEY[relation];
+}
+
+function buildSlot(category: string, key: string | undefined, relation: HouseholdRelation | undefined, statement?: string): string | null {
   if (category === "residence") return "residence:primary";
   if (category === "occupation") return "occupation:primary";
   if (category === "household") {
@@ -359,10 +404,24 @@ function buildSlot(category: string, key: string | undefined, relation: Househol
       const k = key ? normalizeKey(key) : "";
       return k ? `household:other:${k}` : null;
     }
-    return `household:${relation}`;
+    // 事実ごとに分ける（household:child:長男）。固定枠で件数を制限しない。
+    return `household:${relation}:${normalizeKey(householdFactKey(relation, statement ?? "", key))}`;
   }
   const k = key ? normalizeKey(key) : "";
   return k ? `${category}:${k}` : null;
+}
+
+/**
+ * 保存済み claim の実効 slot。旧形式の固定 slot（household:child 等）は、言明中の
+ * 役割語から事実ごとの slot を導出する（データ書き換えなしの互換）。新形式と
+ * household 以外はそのまま返す。
+ */
+export function effectiveProfileSlot(claim: Pick<ProfileClaim, "category" | "slot" | "statement">): string {
+  if (claim.category !== "household") return claim.slot;
+  const m = claim.slot.match(/^household:(partner|child|parent|sibling|pet)$/);
+  if (!m) return claim.slot;
+  const relation = m[1] as HouseholdRelation;
+  return `household:${relation}:${normalizeKey(householdFactKey(relation, claim.statement))}`;
 }
 
 function claimKeyOfDraft(d: Pick<ProfileClaimDraft, "category" | "slot" | "tense" | "change" | "value" | "statement">): string {
@@ -564,14 +623,14 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       continue;
     }
 
-    // household:other は key が無いと slot を作れないため、言明中の手がかり語から決定的に導出する
-    if (category === "household" && relation === "other" && !key) {
-      const m = statement.normalize("NFKC").match(RELATION_CUES.other);
-      if (m) key = m[0];
+    // household は事実キーを言明から決定的に導出する（長男／次男等を分ける）。
+    // household:other は key が無いと slot を作れないため、同じ導出で補う。
+    if (category === "household" && relation) {
+      key = householdFactKey(relation, statement, key);
     }
 
     // 10. slot（決定的に付与）
-    const slot = buildSlot(category, key, relation);
+    const slot = buildSlot(category, key, relation, statement);
     if (!slot) {
       drop("shape");
       continue;
@@ -1072,7 +1131,9 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
     if (!memory.profileClaims || memory.profileClaims.length === 0) continue;
     for (const claim of sanitizeStoredProfileClaims(memory.profileClaims)) {
       if (!(PROFILE_CATEGORIES_V1 as readonly string[]).includes(claim.category)) continue;
-      entries.push({ claim, memoryId: memory.id });
+      // 旧形式の固定 slot は言明から事実ごとの実効 slot に読み替える（保存データは書き換えない）
+      const slot = effectiveProfileSlot(claim);
+      entries.push({ claim: slot === claim.slot ? claim : { ...claim, slot }, memoryId: memory.id });
     }
   }
   entries.sort((a, b) => Date.parse(a.claim.statedAt) - Date.parse(b.claim.statedAt) || (a.claim.id < b.claim.id ? -1 : a.claim.id > b.claim.id ? 1 : 0));
@@ -1123,7 +1184,10 @@ const CHANGE_MARKERS: Record<string, RegExp> = {
   occupation: /(?:転職|退職|入社|独立|起業|異動)し(?:た|ました)|辞めた|辞めました/,
 };
 
-const RELATION_ORDER: Record<string, number> = { "household:partner": 0, "household:child": 1, "household:parent": 2, "household:sibling": 3, "household:pet": 4 };
+const RELATION_ORDER: Record<string, number> = { partner: 0, child: 1, parent: 2, sibling: 3, pet: 4 };
+function relationOrderOf(slot: string): number {
+  return RELATION_ORDER[slot.split(":")[1] ?? ""] ?? 9;
+}
 
 function fractionInText(fact: string, text: string): number {
   const fb = bigrams(fact);
@@ -1204,8 +1268,11 @@ function itemOf(fact: ProfileFact): ProfileContextItem {
   return { text: `予定：${fact.statement}${anchor}`, category: fact.category, kind: "planned" };
 }
 
-/** core昇格の対象になる、名前のある関係のhouseholdスロット（存在の明示だけでも常時前提にする）。 */
-const NAMED_HOUSEHOLD_SLOTS = new Set(["household:partner", "household:child", "household:parent", "household:sibling", "household:pet"]);
+/** core昇格の対象になる、名前のある関係のhousehold事実（存在の明示だけでも常時前提にする）。事実ごとに slot が分かれるため relation 部分で判定する。 */
+function isNamedHouseholdSlot(slot: string): boolean {
+  const m = slot.match(/^household:(partner|child|parent|sibling|pet)(?::|$)/);
+  return m !== null;
+}
 
 /**
  * 今回の会話へ渡すProfileを選ぶ。coreは、名前のある関係の家族構成（存在の明示で足りる）と、
@@ -1235,9 +1302,9 @@ export function selectProfileContext(facts: ProfileFact[], input: { userTexts: s
   // core：名前のある関係の家族構成は、逐語で検証された存在の明示だけでも昇格させる（1回しか言われていない配偶者を落とさない）。
   // それ以外は、十分な根拠（2会話以上、または明示的な変化）を満たす家族構成・職業だけ。条件を満たさなければ0件。
   const coreCandidates = eligible
-    .filter((f) => f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && NAMED_HOUSEHOLD_SLOTS.has(f.slot))))
+    .filter((f) => f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && isNamedHouseholdSlot(f.slot))))
     .sort((a, b) => {
-      const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + (RELATION_ORDER[f.slot] ?? 9);
+      const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + relationOrderOf(f.slot);
       return rank(a) - rank(b) || Date.parse(b.lastStatedAt) - Date.parse(a.lastStatedAt);
     });
   const core: ProfileContextItem[] = [];
@@ -1353,13 +1420,13 @@ export function explainProfileSelection(facts: ProfileFact[], input: { userTexts
   const eligible = facts.filter((f) => !ineligible.has(f));
 
   const isCoreCandidate = (f: ProfileFact) =>
-    f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && NAMED_HOUSEHOLD_SLOTS.has(f.slot)));
+    f.status === "current" && (f.category === "household" || f.category === "occupation") && (f.distinctConversations >= 2 || f.hasExplicitChange || (f.category === "household" && isNamedHouseholdSlot(f.slot)));
 
   // core（selectProfileContext と同じ並び・上限）
   const coreCandidates = eligible
     .filter(isCoreCandidate)
     .sort((a, b) => {
-      const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + (RELATION_ORDER[f.slot] ?? 9);
+      const rank = (f: ProfileFact) => (f.category === "household" ? 0 : 1) * 10 + relationOrderOf(f.slot);
       return rank(a) - rank(b) || Date.parse(b.lastStatedAt) - Date.parse(a.lastStatedAt);
     });
   const deliveredCore = new Set<ProfileFact>();
@@ -1478,4 +1545,35 @@ export function sanitizeProfileContext(raw: unknown): ProfileContext {
   const coreChars = core.reduce((n, i) => n + i.text.length, 0);
   const relevant = clean(r.relevant, Math.min(L.relevantMaxItems, L.totalMaxItems - core.length), Math.min(L.relevantMaxChars, L.totalMaxChars - coreChars));
   return { core, relevant };
+}
+
+/**
+ * 前提の削除（本人の明示操作）：対象事実の根拠 claim を全 Memory から取り除いた
+ * 更新版 Memory の一覧を返す（変更が無い Memory は含めない）。保存は呼び出し側が
+ * outbox 経由で行う。削除だけでは再形成で復活しうるため、呼び出し側は合わせて
+ * 撤回（retract）の意思記録を残すこと（再抽出でも復活させない既存機構）。
+ * 対象は根拠 claim id の一致、または実効 slot の一致（旧形式 claim 含む）。
+ */
+export function removeProfileFactClaims(
+  memories: readonly MemoryObject[],
+  fact: Pick<ProfileFact, "slot" | "evidence">,
+  now: string
+): MemoryObject[] {
+  const evidenceIds = new Set(fact.evidence.map((e) => e.claimId));
+  const updated: MemoryObject[] = [];
+  for (const memory of memories) {
+    const claims = memory.profileClaims ?? [];
+    if (claims.length === 0) continue;
+    const kept = claims.filter((c) => !evidenceIds.has(c.id) && effectiveProfileSlot(c) !== fact.slot);
+    if (kept.length === claims.length) continue;
+    const base = Date.parse(memory.updatedAt);
+    const at = new Date(Math.max(Date.parse(now), Number.isFinite(base) ? base + 1 : 0)).toISOString();
+    updated.push({
+      ...memory,
+      profileClaims: kept.length > 0 ? kept : undefined,
+      updatedAt: at,
+      metadata: { ...memory.metadata, updatedAt: at },
+    });
+  }
+  return updated;
 }

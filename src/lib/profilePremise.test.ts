@@ -4,7 +4,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, explainProfileSelection, type ProfileClaimCandidate, type ProfileFact } from "./profile";
+import { validateProfileCandidates, computeProfileFacts, sanitizeProfileContext, selectProfileContext, explainProfileSelection, removeProfileFactClaims, effectiveProfileSlot, type ProfileClaimCandidate, type ProfileFact } from "./profile";
 import { syncProfileWillWithVault } from "./profileWillDevice";
 import type { MemoryObject, ProfileClaim } from "./types";
 
@@ -780,7 +780,7 @@ test("説明：C3' の fixture で選択と一致する（配偶者は core、�
   assertAgreement(facts, ["今日は夕飯どうしようかな。"], NOW);
   assertAgreement(facts, ["家族のことで相談したい。"], NOW);
   const exps = explainProfileSelection(facts, { userTexts: ["今日は夕飯どうしようかな。"], nowMs: NOW });
-  assert.equal(exps.find((e) => e.slot === "household:partner")?.delivered, "core");
+  assert.equal(exps.find((e) => e.slot === "household:partner:配偶者")?.delivered, "core");
 });
 
 test("説明：落ち理由の内訳（係争中・変化の抑制・過去・鮮度・相対表現・一致なし）", () => {
@@ -1124,4 +1124,76 @@ test("G1: 「安心する／ほっとする」も好みの手がかりになる"
   assert.equal(a.drafts.length, 1);
   const b = run({ ...base, category: "preference", statement: "風呂に入るとほっとする", key: "ほっとする時間", quote: "風呂に入るとほっとする" }, "風呂に入るとほっとする。");
   assert.equal(b.drafts.length, 1);
+});
+
+// ---- 前提の形（2026-12-22）：事実ごとに増える・消せる ----
+
+test("形：長男・次男・妻は別々の前提として並ぶ（固定枠で奪い合わない）", () => {
+  const wife = run({ ...base, category: "household", relation: "partner", key: "妻", statement: "妻がいる", quote: "妻と買い物に行った" }, "妻と買い物に行った。");
+  const elder = run({ ...base, category: "household", relation: "child", key: "長男", statement: "長男がいる", quote: "長男が熱を出した" }, "長男が熱を出した。");
+  const younger = run({ ...base, category: "household", relation: "child", key: "次男", statement: "次男がいる", quote: "次男はまだ0歳だ" }, "次男はまだ0歳だ。");
+  assert.equal(wife.drafts[0]?.slot, "household:partner:配偶者");
+  assert.equal(elder.drafts[0]?.slot, "household:child:長男");
+  assert.equal(younger.drafts[0]?.slot, "household:child:次男");
+  const facts = computeProfileFacts([
+    mem("mf1", [hhClaim(wife.drafts[0].slot, "妻がいる", TS, "convF1")]),
+    mem("mf2", [hhClaim(elder.drafts[0].slot, "長男がいる", TS, "convF2")]),
+    mem("mf3", [hhClaim(younger.drafts[0].slot, "次男がいる", TS, "convF3")]),
+  ]);
+  assert.deepEqual(new Set(facts.filter((f) => f.status === "current").map((f) => f.statement)), new Set(["次男がいる", "妻がいる", "長男がいる"]));
+});
+
+test("形：旧形式の固定 slot claim は言明から事実ごとに読み替えられ、新形式と統合される", () => {
+  const legacy = hhClaim("household:child", "長男がいる", "2026-11-01T10:00:00.000Z", "convL1");
+  assert.equal(effectiveProfileSlot(legacy), "household:child:長男");
+  const facts = computeProfileFacts([
+    mem("ml1", [legacy]),
+    mem("ml2", [hhClaim("household:child:長男", "長男がいる", "2026-11-20T10:00:00.000Z", "convL2")]),
+    mem("ml3", [hhClaim("household:child", "次男がいる", "2026-11-21T10:00:00.000Z", "convL3")]),
+  ]);
+  const current = facts.filter((f) => f.status === "current");
+  assert.deepEqual(new Set(current.map((f) => f.statement)), new Set(["次男がいる", "長男がいる"]));
+  assert.equal(current.find((f) => f.statement === "長男がいる")?.evidence.length, 2);
+});
+
+test("形：所有物・趣味も前提として保存される", () => {
+  const car = run({ ...base, category: "preference", statement: "車を持っている", key: "車", quote: "自分の車で出かけた" }, "自分の車で出かけた。");
+  assert.equal(car.drafts.length, 1);
+  const hobby = run({ ...base, category: "preference", statement: "趣味は釣りである", key: "趣味", quote: "趣味は釣りなんだ" }, "趣味は釣りなんだ。");
+  assert.equal(hobby.drafts.length, 1);
+});
+
+test("削除：対象事実の claim だけが全 Memory から取り除かれる", () => {
+  const elder = hhClaim("household:child:長男", "長男がいる", TS, "convD1");
+  const younger = hhClaim("household:child:次男", "次男がいる", TS, "convD1");
+  const legacyElder = hhClaim("household:child", "長男がいる", TS, "convD2");
+  const memories = [mem("md1", [elder, younger]), mem("md2", [legacyElder])];
+  const fact = computeProfileFacts(memories).find((f) => f.statement === "長男がいる")!;
+  const updated = removeProfileFactClaims(memories, fact, "2026-12-22T10:00:00.000Z");
+  assert.equal(updated.length, 2);
+  assert.deepEqual(updated.find((m) => m.id === "md1")?.profileClaims?.map((c) => c.statement), ["次男がいる"]);
+  assert.equal(updated.find((m) => m.id === "md2")?.profileClaims, undefined);
+  // 残った前提は次男だけ
+  const rest = computeProfileFacts(memories.map((m) => updated.find((u) => u.id === m.id) ?? m));
+  assert.deepEqual(rest.filter((f) => f.status === "current").map((f) => f.statement), ["次男がいる"]);
+});
+
+test("削除：撤回の意思は再形成を止め、別の子どもの前提には届かない", () => {
+  const rec = willRecord({ kind: "retract", slot: "household:child:長男", category: "household", anchorTerms: [] });
+  const elderDraft = { slot: "household:child:長男", category: "household", statement: "長男がいる", value: undefined, key: "長男" };
+  const youngerDraft = { slot: "household:child:次男", category: "household", statement: "次男がいる", value: undefined, key: "次男" };
+  assert.equal(draftBlockedByWill([rec], elderDraft), true);
+  assert.equal(draftBlockedByWill([rec], youngerDraft), false);
+  // 旧形式 claim には言明の事実キーで届き、次男の旧 claim は巻き込まない
+  const legacyElder = hhClaim("household:child", "長男がいる", TS, "convD3");
+  const legacyYounger = hhClaim("household:child", "次男がいる", TS, "convD3");
+  assert.deepEqual(applyWillToClaims([legacyElder, legacyYounger], [rec]).map((c) => c.statement), ["次男がいる"]);
+});
+
+test("意思：旧形式の子ども全体への拒否は個別事実すべてに届く（意味を狭めない）", () => {
+  const rec = willRecord({ kind: "refuse-profile", slot: "household:child", category: "household", anchorTerms: ["子ども"] });
+  const elderDraft = { slot: "household:child:長男", category: "household", statement: "長男がいる", value: undefined, key: "長男" };
+  const youngerDraft = { slot: "household:child:次男", category: "household", statement: "次男がいる", value: undefined, key: "次男" };
+  assert.equal(draftBlockedByWill([rec], elderDraft), true);
+  assert.equal(draftBlockedByWill([rec], youngerDraft), true);
 });

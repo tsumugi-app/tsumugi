@@ -582,6 +582,11 @@ test("Memory write surface: only the reviewed production files write Memory reco
     "lib/capture.ts": ["commitCaptureResult", "putCapturedMemoryWithOutbox"],
     "lib/connect.ts": ["addMemoryLinkDurably"],
     "lib/noteCapture.ts": ["commitNoteCaptureResult"],
+    // Reviewed (owner decision 2026-12-22): lib/profileDeleteDevice.ts removes ONLY the profileClaims of the
+    // premise the user explicitly deleted in the panel (read-modify-write of the stored record, lineage
+    // unchanged, updatedAt bumped, outbox projection); the retract will record is written first so the
+    // premise cannot revive even if the write-back fails.
+    "lib/profileDeleteDevice.ts": ["putMemoryObjectWithOutbox"],
     "lib/topPrompt.ts": ["updateMemoryRevisitPrompt"],
     "lib/vault.ts": ["putMemoryObjectAndMarkSynced"],
     "lib/vaultConflictResolution.ts": ["adoptVaultVersionWithOutbox"],

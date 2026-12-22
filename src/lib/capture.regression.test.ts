@@ -563,10 +563,10 @@ test("Capture Debug: Profile section aggregates the gate's drop reasons and coun
   assert.equal(await captureDebug.getCaptureDebugText(), "");
   assert.equal((off.memoryObjects[0] as Json).profileClaims !== undefined, true);
   const offClaims = (off.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims;
-  assert.deepEqual(offClaims.map((c) => c.slot), ["household:partner"], "only the spouse claim is stored (residence is will-blocked)");
+  assert.deepEqual(offClaims.map((c) => c.slot), ["household:partner:配偶者"], "only the spouse claim is stored (residence is will-blocked)");
   await withCaptureDebug(async () => {
     const on = await runWithCannedResponse();
-    assert.deepEqual((on.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims.map((c) => c.slot), ["household:partner"], "the debug does not change what is stored");
+    assert.deepEqual((on.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims.map((c) => c.slot), ["household:partner:配偶者"], "the debug does not change what is stored");
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     // 件数と理由だけの節（deepEqual で、本文・quote が含まれないことも固定する）
     assert.deepEqual(entry.profile, {
@@ -1775,21 +1775,38 @@ test("単位3: メモCaptureは sourceId＋明示識別を持ち、会話血統�
   assert.ok(firstReq.userContent.includes(body));
 });
 
-test("単位3: v1はMemory形成のみ——LLMが前提・人物・話題を返しても形成しない。意思形成もしない", async () => {
+test("単位3: メモ由来でも前提は形成する。人物・話題は形成せず、意思形成もしない", async () => {
   const body = "妻と話した。もうこの話は覚えないでほしいと引用した。田中さんと来週会う。";
   const full = JSON.stringify({
-    memories: [{ ...BASE, content: "妻と話し、田中さんと来週会う予定を書いた", summary: "妻との話と田中さんとの予定", keywords: ["妻", "田中さん"], evidenceUserMessageIndexes: [0] }],
-    profileClaims: [{ claim: "覚えないでほしい", kind: "refusal" }],
-    personMentions: [{ name: "田中さん" }],
-    topicEvents: [{ topic: "予定" }],
+    memories: [{ ...BASE, content: "妻と話し、田中さんと来週会う予定を書いた", summary: "妻との話と田中さんとの予定", keywords: ["妻", "田中さん"], evidenceUserMessageIndexes: [0],
+      profileClaims: [{ category: "household", relation: "partner", key: "妻", statement: "妻がいる", tense: "current", change: "none", stated: "explicit", quote: "妻と話した" }],
+      personMentions: [{ displayName: "田中さん", quote: "田中さんと来週会う" }],
+      topicEvents: [{ quote: "田中さんと来週会う" }],
+    }],
   });
   const { out, firstReq } = await runNoteCapture(noteSource("NOTE-2", body), null, { script: [{ text: full }] });
   assert.equal(out.memoryObjects.length, 1);
   const m = out.memoryObjects[0] as Json;
-  assert.equal(m.profileClaims, undefined, "前提claimを形成しない");
+  const claims = m.profileClaims as Json[] | undefined;
+  assert.equal(claims?.length, 1, "書き留める由来でも前提claimを形成する");
+  assert.equal(claims?.[0].slot, "household:partner:配偶者");
   assert.deepEqual(m.personIds, [], "人物言及を形成しない");
   assert.equal((out as Json).profileWillRefusals, undefined, "メモ本文から意思を形成しない");
-  assert.ok(!firstReq.userContent.includes("profileClaims"), "サーバ側でも前提形成の指示を出さない");
+  assert.ok(firstReq.systemInstruction.includes("積極的に候補に入れる"), "前提形成の指示が出る");
+});
+
+test("前提の形: 書き留めるに長男・次男を書くと別々の前提が形成される", async () => {
+  const body = "長男が熱を出した。次男はまだ0歳で、夜中に何度も起きる。";
+  const { out } = await runNoteCapture(noteSource("NOTE-2B", body), [
+    { ...BASE, content: "長男が熱を出し、次男は0歳で夜中に起きると書いた", summary: "長男の熱と次男", keywords: ["長男", "次男"], evidenceUserMessageIndexes: [0],
+      profileClaims: [
+        { category: "household", relation: "child", key: "長男", statement: "長男がいる", tense: "current", change: "none", stated: "explicit", quote: "長男が熱を出した" },
+        { category: "household", relation: "child", key: "次男", statement: "次男がいる", tense: "current", change: "none", stated: "explicit", quote: "次男はまだ0歳で" },
+      ] },
+  ]);
+  const m = out.memoryObjects[0] as Json;
+  const claims = (m.profileClaims as Json[] | undefined) ?? [];
+  assert.deepEqual(claims.map((c) => c.slot).sort(), ["household:child:次男", "household:child:長男"]);
 });
 
 test("単位3: 旧世代MemoryをexistingMemoryIdで指しても上書きせず、新世代として形成する", async () => {
