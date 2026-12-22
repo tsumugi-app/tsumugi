@@ -185,6 +185,15 @@ test("コード内・フェンス内の ** は太字にならない", () => {
   }
 });
 
+test("太字の中のインラインコードにある ** で太字が途中で閉じない", () => {
+  // Codex P2（PR #158）: コード内の ** を閉じと誤認すると、後段のコード内URLが
+  // リンク化されてしまう
+  const text = "**Use `**` for bold and `https://example.com` for a URL**";
+  assert.deepEqual(splitReplyText(text), [
+    { kind: "text", text: "Use `**` for bold and `https://example.com` for a URL", bold: true },
+  ]);
+});
+
 test("体重推移の表がブロックとして切り出される（配置指定・セル内太字込み）", () => {
   const text = [
     "うん。並べるね。",

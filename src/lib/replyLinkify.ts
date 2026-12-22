@@ -142,6 +142,44 @@ function fencedBlockEnd(text: string, pos: number): number {
 }
 
 /**
+ * 太字の閉じマーカーを from 以降から探す。インラインコード内やMarkdownリンク・
+ * 山括弧オートリンクの内側にある ** は閉じとして扱わない（例:
+ * **Use `**` for bold** のコード内の ** で太字が途中で閉じてしまわないように）。
+ * 見つからなければ -1。
+ */
+function findBoldClose(text: string, marker: string, from: number): number {
+  let i = from;
+  while (i < text.length) {
+    if (text.startsWith(marker, i)) return i;
+    const ch = text[i];
+    if (ch === "`") {
+      const run = backtickRun(text, i);
+      const close = text.indexOf("`".repeat(run), i + run);
+      if (close >= 0) {
+        i = close + run;
+        continue;
+      }
+    }
+    if (ch === "[") {
+      const link = parseMarkdownLink(text, i);
+      if (link) {
+        i = link.end;
+        continue;
+      }
+    }
+    if (ch === "<") {
+      const close = text.indexOf(">", i + 1);
+      if (close > 0 && HTTP_SCHEME.test(text.slice(i + 1, close))) {
+        i = close + 1;
+        continue;
+      }
+    }
+    i++;
+  }
+  return -1;
+}
+
+/**
  * 応答テキストをセグメント列に分解する。リンクは http/https のみ。
  * セグメントを順に描画すれば元のテキストと（リンク化を除き）同一になる。
  */
@@ -181,7 +219,7 @@ export function splitReplyText(text: string): ReplyTextSegment[] {
       if (marker && after && !/\s/.test(after)) {
         let searchFrom = i + run;
         for (;;) {
-          const close = text.indexOf(marker, searchFrom);
+          const close = findBoldClose(text, marker, searchFrom);
           if (close < 0) break;
           const content = text.slice(i + run, close);
           if (content && !/\s$/.test(content) && !/\n\s*\n/.test(content)) {
