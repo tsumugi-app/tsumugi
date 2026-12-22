@@ -86,10 +86,18 @@ function parseJsonObject(text: string | undefined): Record<string, unknown> | nu
 }
 const safePath = (p: string) => !!p && !p.startsWith("/") && !p.includes("\\") && p.split("/").every((s) => s && s !== "." && s !== "..");
 
+/**
+ * Markdown を記録ごとに分ける。PC のフォルダ側で CRLF に変換されたファイルでも
+ * 区切り（LF 前提）が効くよう、読み取り用にだけ改行を正規化する。
+ * ファイル自体は書き換えない（後始末の編集は管理 JSON だけ、対象は削除）。
+ */
+const splitEntries = (text: string): string[] =>
+  text.replace(/\r\n/g, "\n").split(MEMORY_ENTRY_SEPARATOR);
+
 /** Markdown テキスト内の、Tsumugi の記録として読み取れた frontmatter の id 一覧。 */
 export function ownedRecordIds(text: string): string[] {
   const ids: string[] = [];
-  for (const entry of text.split(MEMORY_ENTRY_SEPARATOR)) {
+  for (const entry of splitEntries(text)) {
     const fm = parseFrontmatter(entry)?.frontmatter;
     if (fm?.tsumugi === true && typeof fm.id === "string" && fm.id) ids.push(fm.id);
   }
@@ -123,7 +131,7 @@ export function buildAttentionFileDeletionPlan(
   // frontmatter 自体が壊れて読めない場合でも、id の行と管理情報の参照から記録の id を回収する。
   // 回収できないと history 等の後始末が漏れ、痕跡だけが残って別の要確認に化ける。
   if (targetPath.endsWith(".md")) {
-    for (const entry of target.split(MEMORY_ENTRY_SEPARATOR)) {
+    for (const entry of splitEntries(target)) {
       if (!/^tsumugi:\s*true\s*$/m.test(entry.slice(0, 1024))) continue;
       const idLine = /^id:\s*"?([A-Za-z0-9][A-Za-z0-9._-]*)"?\s*$/m.exec(entry.slice(0, 1024));
       if (idLine) targetIds.add(idLine[1]);
@@ -146,7 +154,7 @@ export function buildAttentionFileDeletionPlan(
     // 隠しディレクトリ（.tsumugi-archive 等の保管物）は生きた記録ではない（Recovery走査と同じ境界）
     if (path === targetPath || !path.endsWith(".md") || path.split("/").some((seg) => seg.startsWith("."))) continue;
     for (const id of ownedRecordIds(text)) elsewhere.add(id);
-    for (const entry of text.split(MEMORY_ENTRY_SEPARATOR)) {
+    for (const entry of splitEntries(text)) {
       const fm = parseFrontmatter(entry)?.frontmatter;
       if (fm?.tsumugi !== true || typeof fm.id !== "string" || typeof fm.date !== "string") continue;
       // 通常Memoryの判定は vaultDeletion の残存件数と同じ：振り返り（system-generated）と
@@ -215,7 +223,7 @@ export function buildAttentionFileDeletionPlan(
   const targetDays = new Set<string>();
   const pathDay = /(\d{4}-\d{2}-\d{2})\.md$/.exec(targetPath)?.[1];
   if (pathDay) targetDays.add(pathDay);
-  for (const entry of target.split(MEMORY_ENTRY_SEPARATOR)) {
+  for (const entry of splitEntries(target)) {
     const fm = parseFrontmatter(entry)?.frontmatter;
     if (typeof fm?.date === "string") targetDays.add(fm.date.slice(0, 10));
     const dateLine = /^date:\s*"?(\d{4}-\d{2}-\d{2})/m.exec(entry.slice(0, 1024));

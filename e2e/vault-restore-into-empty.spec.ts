@@ -135,4 +135,47 @@ test.describe("Android app (Settings)", () => {
     await page.getByTestId("vault-restore-input").setInputFiles(saved);
     await expect(page.getByTestId("vault-restore-empty")).toContainText("既に記録があるため", { timeout: 60_000 });
   });
+
+  test("interrupted restore leaving a partial skeleton JSON: after restart the entry is still shown and the same backup completes", async ({ page }) => {
+    test.setTimeout(240_000);
+    await page.addInitScript(() => { Object.defineProperty(window, "showSaveFilePicker", { value: undefined, configurable: true }); Object.defineProperty(navigator, "canShare", { value: () => false, configurable: true }); });
+    await seedApp(page);
+    await openSettings(page);
+    await page.getByRole("button", { name: "バックアップを作成" }).click();
+    await expect(page.getByText("バックアップを作成し、読み戻して内容を確認しました。")).toBeVisible({ timeout: 60_000 });
+    const downloading = page.waitForEvent("download");
+    await page.getByRole("button", { name: "端末の外に書き出す" }).click();
+    const download = await downloading;
+    const saved = test.info().outputPath("restore-backup-interrupted.zip"); await download.saveAs(saved);
+    // a new device where a previous restore was cut off halfway through .tsumugi/index.json:
+    // device stores emptied, and only the partial skeleton JSON (a prefix of the backup's) remains
+    await page.goto(`${BASE}/data`); await page.addScriptTag({ path: bundle });
+    await page.evaluate(async () => {
+      const { dbm, restore } = (window as any).D;
+      const empty = Object.fromEntries(dbm.BACKUP_DEVICE_STORES.map((n: string) => [n, []]));
+      await dbm.replaceBackupDeviceStores(empty, { preserveSettingKeys: restore.RESTORE_PRESERVE_SETTING_KEYS, dropSettingKeys: restore.RESTORE_DROP_SETTING_KEYS });
+      const root = await navigator.storage.getDirectory();
+      for await (const [name] of (root as any).entries()) await root.removeEntry(name, { recursive: true });
+      const tsumugi = await root.getDirectoryHandle(".tsumugi", { create: true });
+      const w = await (await tsumugi.getFileHandle("index.json", { create: true })).createWritable();
+      await w.write("{"); await w.close();
+    });
+    // restart: the Vault cannot connect (partial JSON), but the restore entry must still be reachable
+    await openSettings(page);
+    await expect(page.getByText("保存先の中の、Tsumugiが使うファイルが壊れているため")).toBeVisible({ timeout: 60_000 });
+    const section = page.getByTestId("vault-restore-empty");
+    await expect(section).toContainText("控えから戻す", { timeout: 60_000 });
+    await expect(page.getByText("同じ控えファイルをもう一度選ぶと、続きから戻すことができます")).toBeVisible();
+    await page.getByTestId("vault-restore-input").setInputFiles(saved);
+    await expect(section).toContainText("会話1件・Memory 1件", { timeout: 60_000 });
+    await page.getByRole("button", { name: "この控えから戻す" }).click();
+    await expect(page.getByTestId("vault-restore-done")).toBeVisible({ timeout: 60_000 });
+    await page.waitForLoadState("load");
+    await page.goto(`${BASE}/data`); await page.addScriptTag({ path: bundle });
+    const counts = await page.evaluate(async () => {
+      const snap = await (window as any).D.dbm.readBackupDeviceSnapshot();
+      return { conversations: snap.stores.conversations.length, memories: snap.stores.memoryObjects.length };
+    });
+    expect(counts).toEqual({ conversations: 1, memories: 1 });
+  });
 });

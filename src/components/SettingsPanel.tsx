@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import RecoveryMemoryDiagnosticPanel from "./RecoveryMemoryDiagnosticPanel";
 import VaultAttentionFileSection from "./VaultAttentionFileSection";
 import VaultBackupSection from "./VaultBackupSection";
-import VaultRestoreIntoEmptySection from "./VaultRestoreIntoEmptySection";
+import VaultRestoreIntoEmptySection, { VaultRestoreIntoEmptyOpfsSection } from "./VaultRestoreIntoEmptySection";
 import VaultConflictSection from "./VaultConflictSection";
 import type {
   DataActionFeedback,
@@ -1532,9 +1532,14 @@ export default function SettingsPanel({
             <VaultBackupSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled} />
           )}
 
-          {/* 控えから戻す（空の状態への取り込み）：記録がまだ無い端末にだけ、控えを取り込む */}
+          {/* 控えから戻す（空の状態への取り込み）：記録がまだ無い端末にだけ、控えを取り込む。
+              OPFSで管理ファイルが壊れているときも入口を出す：戻す途中で止まって書きかけの
+              ファイルが残ると再起動後は接続できなくなり、入口が消えると同じ控えで
+              やり直せなくなるため（取り込めるかは通常と同じ確認で決まる）。 */}
           {vaultStatus === "connected" && vaultHandle ? (
             <VaultRestoreIntoEmptySection root={vaultHandle} disabled={vaultActionsDisabled} />
+          ) : vaultBackend === "opfs" && vaultStatus === "metadata-corrupt" ? (
+            <VaultRestoreIntoEmptyOpfsSection disabled={vaultActionsDisabled} />
           ) : vaultBackend === "file-system-access" && vaultStatus === "not-connected" ? (
             <p className="text-[11px] text-stone-400 dark:text-stone-500">
               控えから戻す場合は、先に新しい空のフォルダを保存先として接続してください。接続すると、ここから控えファイルを選べます。

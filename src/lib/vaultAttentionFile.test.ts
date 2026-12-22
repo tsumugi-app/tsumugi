@@ -257,3 +257,38 @@ test("v1 history件数：sourceTypeを持つ通常Memoryは数え、振り返り
   assert.equal(history.days["2026-09-24"].memoryCount, 3, "通常2件＋振り返り1件");
   assert.deepEqual(history.days["2026-09-24"].reflectionIds, ["r1"], "振り返りの参照は残す");
 });
+
+test("CRLFのMarkdownでも記録ごとに分けられる（Codex P2 4巡目）", () => {
+  const crlf = (text: string) => text.replace(/\n/g, "\r\n");
+  const separator = "\n<!-- tsumugi:entry -->\n\n";
+  // 残る側：2件入りのCRLFファイル。区切りが効かないと2件目が数えられない
+  const remaining = crlf(memoryObjectToMarkdown(memory("m2")) + separator + memoryObjectToMarkdown(memory("m3")));
+  assert.deepEqual(ownedRecordIds(remaining), ["m2", "m3"]);
+  const broken = memoryObjectToMarkdown(memory("m1")).replace("## Summary\n", "## 壊れた見出し\n");
+  const files: Record<string, string> = {
+    ...baseMeta,
+    ".tsumugi/history/2026-09.json": JSON.stringify({
+      version: 1, month: "2026-09",
+      days: { "2026-09-24": { conversationIds: [], reflectionIds: [], normalMemoryCount: 3, memoryCount: 3 } },
+    }),
+    ".tsumugi/history-meta.json": JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 3, conversations: 0 } }, totalMemories: 3, totalConversations: 0 }),
+    "Memories/2026-09-24.md": broken,
+    "Memories/remaining.md": remaining,
+  };
+  const plan = buildAttentionFileDeletionPlan(new Map(Object.entries(files)), "Memories/2026-09-24.md");
+  const history = JSON.parse(applyEdits(files, plan.edits)[".tsumugi/history/2026-09.json"]);
+  assert.equal(history.days["2026-09-24"].normalMemoryCount, 2, "CRLFで残る2件とも数える");
+  assert.equal(history.days["2026-09-24"].memoryCount, 2);
+
+  // 対象側：2件入りのCRLFファイルでも、後始末の対象idを両方回収する
+  const brokenPair = crlf(
+    memoryObjectToMarkdown(memory("m4")).replace("## Summary\n", "## 壊れた見出し\n")
+    + separator
+    + memoryObjectToMarkdown(memory("m5")).replace("## Summary\n", "## 壊れた見出し\n"),
+  );
+  const plan2 = buildAttentionFileDeletionPlan(
+    new Map(Object.entries({ ...baseMeta, "Memories/2026-09-24.md": brokenPair })),
+    "Memories/2026-09-24.md",
+  );
+  assert.deepEqual(plan2.exclusiveIds, ["m4", "m5"]);
+});

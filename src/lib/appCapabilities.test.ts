@@ -99,6 +99,9 @@ test("ベータ版ページ: ベータの形・APIキー・制約・窓口が要
   assert.ok(!summaryText.includes("サーバーには送信・保存されず"));
   // モデル選択は自分のキーの場合だけ
   assert.ok(summaryText.includes("選べるのは、自分のキーを使う場合だけ"));
+  // 「提供者」単独では分からないため「AI提供者」に統一する（オーナー指摘 2026-12-21）
+  assert.ok(!/(?<!AI)提供者/.test(summaryText));
+  assert.ok(!/(?<!AI)提供者/.test(APP_SELF_DESCRIPTION));
   // 復元は空の端末への取り込みのみ、フィードバック窓口は準備中
   assert.ok(summaryText.includes("控えから戻す"));
   assert.ok(summaryText.includes("窓口は準備中です"));
