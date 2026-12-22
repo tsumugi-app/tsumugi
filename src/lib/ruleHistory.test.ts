@@ -295,3 +295,18 @@ test("材料Memoryが無効化された経緯メモ・由来未記録のメモ�
     memories: [], conversations: [], excludeConversationId: "c-today",
   }), null);
 });
+
+test("由来IDが上限を超えたメモは切り捨てずメモごと無効化される", () => {
+  const ids = Array.from({ length: 65 }, (_, i) => `m${i}`);
+  const raw = JSON.stringify({
+    version: 1,
+    rules: [{ ...rule, historyMemo: { text: "経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: ids } }],
+  });
+  const parsed = parsePreferenceRulesStateStrict(raw);
+  assert.equal(parsed?.rules[0].historyMemo, undefined);
+  const okRaw = JSON.stringify({
+    version: 1,
+    rules: [{ ...rule, historyMemo: { text: "経緯", updatedAt: "2026-12-20T00:00:00.000Z", sourceMemoryIds: ids.slice(0, 64) } }],
+  });
+  assert.equal(parsePreferenceRulesStateStrict(okRaw)?.rules[0].historyMemo?.sourceMemoryIds?.length, 64);
+});

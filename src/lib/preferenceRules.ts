@@ -485,12 +485,17 @@ function parseRule(raw: unknown): PreferenceRule | null {
     if (typeof m !== "object" || m === null || typeof m.text !== "string" || !m.text.trim() || !isValidIso(m.updatedAt)) return null;
     if (m.lastConversationId !== undefined && typeof m.lastConversationId !== "string") return null;
     if (m.sourceMemoryIds !== undefined && (!Array.isArray(m.sourceMemoryIds) || !m.sourceMemoryIds.every((x) => typeof x === "string"))) return null;
-    historyMemo = {
-      text: m.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax),
-      updatedAt: m.updatedAt,
-      ...(typeof m.lastConversationId === "string" ? { lastConversationId: m.lastConversationId } : {}),
-      ...(Array.isArray(m.sourceMemoryIds) ? { sourceMemoryIds: [...new Set(m.sourceMemoryIds as string[])].slice(0, 64) } : {}),
-    };
+    // 由来IDが上限を超えたメモは、切り捨てて由来を落とすのではなくメモごと無効化する
+    // （落とした材料が無効化されてもメモが残ってしまうため）
+    const sourceIds = Array.isArray(m.sourceMemoryIds) ? [...new Set(m.sourceMemoryIds as string[])] : undefined;
+    if (!sourceIds || sourceIds.length <= 64) {
+      historyMemo = {
+        text: m.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax),
+        updatedAt: m.updatedAt,
+        ...(typeof m.lastConversationId === "string" ? { lastConversationId: m.lastConversationId } : {}),
+        ...(sourceIds ? { sourceMemoryIds: sourceIds } : {}),
+      };
+    }
   }
   return {
     id: r.id,

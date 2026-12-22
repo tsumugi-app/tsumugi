@@ -39,6 +39,8 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
   const previousUsable =
     !rebuild &&
     rule.historyMemo &&
+    // 由来IDが上限を超える場合は土台にせず、今回の材料だけで作り直す
+    new Set([...sourceMemoryIds, ...(rule.historyMemo.sourceMemoryIds ?? [])]).size <= 64 &&
     ruleHistoryMemoStillValid(rule.historyMemo, new Set(usableMemories.map((m) => m.id))) &&
     !excludeText?.(rule.historyMemo.text);
   const previousMemo = previousUsable ? rule.historyMemo!.text : undefined;
