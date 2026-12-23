@@ -156,11 +156,13 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // line in the capture route. Exact added / removed lines only (never a pattern)
   const profilePremiseLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePremiseLines.json"), "utf8")).lines);
   const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
-  // Reviewed (premise shape, owner decision 2026-12-22): premises accumulate per fact (household facts
-  // keyed by the stated role word, e.g. 長男/次男/妻 side by side), the capture route's profile prompt
-  // actively candidates explicitly stated stable facts, and note-origin Capture also forms premises
-  // (person/topic formation stays off for notes; capture.ts splits formProfile / formPersonTopic).
-  // Exact added / removed lines of capture.ts and the capture route only (never a pattern)
+  // Reviewed (premise shape, owner decision 2026-12-22; current-value rebuild 2026-12-23): premises
+  // accumulate per fact (household facts keyed by the stated role word, e.g. 長男/次男/妻 side by side;
+  // residences/occupations also stand side by side and only a stated change supersedes), the capture
+  // route's profile prompt actively candidates explicitly stated stable facts, note-origin Capture also
+  // forms premises (person/topic formation stays off for notes; capture.ts splits formProfile /
+  // formPersonTopic), and the home premise question receives the will records' current-value endings.
+  // Exact added / removed lines of capture.ts, the capture route and ChatScreen.tsx only (never a pattern)
   const premiseShapeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPremiseShapeLines.json"), "utf8")).lines);
   const premiseShape = (l: string) => premiseShapeLines.has(l[0] + l.slice(1).trim());
   // Reviewed (Profile drop-reason observability): with ?debugLog=1 only, Capture aggregates the gate's drop reasons and the will-blocked
@@ -509,7 +511,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsLoadingLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSettingsLoadingLines.json"), "utf8")).lines);
   const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
-  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)

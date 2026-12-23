@@ -13,8 +13,9 @@
  * - 明示的なユーザー発言だけを根拠にする（quoteはユーザーturnに逐語で含まれること）。AIの推測（性格・価値観・感情）は保存しない。
  * - 機微情報・詳細住所は保存しない。安全に判定できないclaimも保存しない（fail-closed）。denyリストに一致しなかったことを、
  *   安全の根拠にはしない（category自体を狭く保ち、各categoryで肯定的な手がかりを要求する）。
- * - 現在値（current）の更新は、記録日の新しさだけでは決めない。tense・change・validFrom・statedAtから決定的に決め、
- *   曖昧なら既存のcurrentを消さない（contested/pendingで保持する）。
+ * - 現在値（current）は事実ごとに決める。別の事実の言明は、その事実の現在値を奪わない
+ *   （住まい・職業も複数並んでよい）。住まい・職業で「変化の完了」（change: began）や本人の
+ *   明示的な訂正を述べた言明だけが、同カテゴリの他の現在値を置換済みにする。
  * - Profileは自然な前提として使う。今回のユーザー発言と矛盾したら、今回の発言を優先する。
  *
  * このモジュールはサーバー（/api/capture・/api/chat）とクライアントの両方から使う純粋関数だけを持つ。
@@ -111,15 +112,18 @@ export function keySimilarity(a: string, b: string): number {
 
 const SAME_SLOT_SIMILARITY = 0.6;
 
+/** 変化の完了で同カテゴリの他の現在値を置換するカテゴリ（住まい・職業）。 */
+const TRANSITION_CATEGORIES: readonly string[] = ["residence", "occupation"];
+
 /** slot のキー部分（カテゴリ接頭辞を除いた残り）。 */
 function slotKeyPart(slot: string): string {
   return slot.split(":").slice(1).join(":");
 }
 
 /**
- * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、単一値カテゴリ
- * （residence / occupation）を除く多値カテゴリでは、キー部分の類似度が
- * SAME_SLOT_SIMILARITY 以上なら統合する。単一値カテゴリは事実ごとに slot を分けるが
+ * 2つの slot が「同じ前提」として統合されるか。カテゴリが同じで、住まい・職業
+ * （residence / occupation）を除くカテゴリでは、キー部分の類似度が
+ * SAME_SLOT_SIMILARITY 以上なら統合する。住まい・職業は事実ごとに slot を分けるが
  * （residence:東京 と residence:大阪 は別の前提）、類似度では広げない
  * （京都⊂東京都のような部分文字列の誤統合で別の事実まで意思が届くのを避ける。
  * 表記ゆれは slot 導出時の正規化で寄せる。singleFactSlot 参照）。
@@ -136,7 +140,7 @@ export function slotsMergeTogether(slotA: string, slotB: string): boolean {
   const categoryA = slotA.split(":")[0];
   const categoryB = slotB.split(":")[0];
   if (categoryA !== categoryB) return false;
-  if (SINGLE_VALUED.includes(categoryA)) return false;
+  if (TRANSITION_CATEGORIES.includes(categoryA)) return false;
   if (categoryA === "household") {
     const [, relationA, ...keyA] = slotA.split(":");
     const [, relationB, ...keyB] = slotB.split(":");
@@ -149,7 +153,7 @@ export function slotsMergeTogether(slotA: string, slotB: string): boolean {
 /**
  * 統合のグループ化の共有部品：slot の並び（computeProfileFacts と同じ順序＝statedAt 昇順で渡すこと）から、
  * 各 slot の代表 slot を決める。多値カテゴリでは、既出の代表のうち最初に統合されるものへ寄せ、
- * どれとも統合されなければ、その slot 自身が新しい代表になる。単一値カテゴリは
+ * どれとも統合されなければ、その slot 自身が新しい代表になる。住まい・職業は
  * グループ化の対象外で、常に自分自身が代表。
  * computeProfileFacts の統合と、本人の意思のグループ単位の適用（profileWill）が同じグループ化を
  * 共有するための部品（片方だけがずれないように、グループ化の定義はここにだけ置く）。
@@ -160,7 +164,7 @@ export function assignCanonicalSlots(items: readonly { slot: string; category: s
   for (const item of items) {
     if (assigned.has(item.slot)) continue;
     let slot = item.slot;
-    if (!SINGLE_VALUED.includes(item.category)) {
+    if (!TRANSITION_CATEGORIES.includes(item.category)) {
       const list = canonical.get(item.category) ?? [];
       const found = list.find((s) => slotsMergeTogether(s, item.slot));
       if (found) slot = found;
@@ -868,10 +872,17 @@ export interface ProfileFact {
   value?: string;
   statement: string;
   status: ProfileStatus;
-  /** 食い違う言明があり、現在値を確定できない（データは保持するが、会話には注入しない）。 */
+  /** 互換のための項目。事実ごとに現在値を決める形では係争中は作らない（常に false）。 */
   contested: boolean;
-  /** 既存のcurrentと違う値の言明のうち、まだ昇格していないもの（件数）。 */
+  /** 互換のための項目。未昇格の束ねは作らない（常に 0）。 */
   pendingCount: number;
+  /**
+   * 住まい・職業の現在値の事実にだけ付く：この時点で同カテゴリで置換済みになっている
+   * 事実の slot 一覧（無ければ空配列）。現在値を消す／使わないことにする際、意思記録へ
+   * この一覧を残すことで、置換済みの旧値だけを復活させず、並んで現在値だった別の事実は
+   * そのまま残せる（カテゴリ全体を終わらせる形にしない）。
+   */
+  supersededSlots?: string[];
   evidence: ProfileEvidence[];
   distinctConversations: number;
   firstStatedAt: string;
@@ -891,30 +902,11 @@ interface Holder {
   entries: Entry[];
   rep: Entry;
   status: ProfileStatus;
-  contested: boolean;
-  contestedAt?: string;
   supersededByClaimId?: string;
 }
 
-const SINGLE_VALUED: readonly string[] = ["residence", "occupation"];
-
-function valueKeyOf(c: ProfileClaim): string {
-  return normalizeKey(c.value ?? c.statement);
-}
-
-function sameValue(a: ProfileClaim, b: ProfileClaim): boolean {
-  // 単一値カテゴリ（住まい・職業）は事実ごとの実効 slot の一致だけで同じ値とする。
-  // 類似度（部分包含で1になる）で広げると、京都⊂東京都・看護師⊂准看護師のような
-  // 別の事実が同じ holder に混ざり、根拠（evidence）経由で削除まで巻き込む。
-  // 表記ゆれ（東京／東京都、京都／京都市）は slot 導出時の正規化で寄る。
-  if (SINGLE_VALUED.includes(a.category)) return effectiveProfileSlot(a) === effectiveProfileSlot(b);
-  const ka = valueKeyOf(a);
-  const kb = valueKeyOf(b);
-  return keySimilarity(ka, kb) >= SAME_SLOT_SIMILARITY;
-}
-
 function newHolder(entry: Entry, status: ProfileStatus): Holder {
-  return { entries: [entry], rep: entry, status, contested: false };
+  return { entries: [entry], rep: entry, status };
 }
 
 function addEvidence(holder: Holder, entry: Entry) {
@@ -947,7 +939,7 @@ function lastStatedAtOf(holder: Holder): string {
   return holder.entries.reduce((max, e) => (Date.parse(e.claim.statedAt) > Date.parse(max) ? e.claim.statedAt : max), holder.entries[0].claim.statedAt);
 }
 
-function factOf(slot: string, category: ProfileCategory, holder: Holder, pendingCount: number): ProfileFact {
+function factOf(slot: string, category: ProfileCategory, holder: Holder, supersededSlots?: string[]): ProfileFact {
   const claims = holder.entries.map((e) => e.claim);
   const rep = holder.rep.claim;
   const times = claims.map((c) => Date.parse(c.statedAt));
@@ -957,8 +949,9 @@ function factOf(slot: string, category: ProfileCategory, holder: Holder, pending
     ...(rep.value !== undefined ? { value: rep.value } : {}),
     statement: rep.statement,
     status: holder.status,
-    contested: holder.contested,
-    pendingCount,
+    contested: false,
+    pendingCount: 0,
+    ...(supersededSlots !== undefined ? { supersededSlots } : {}),
     evidence: holder.entries.map((e) => ({
       claimId: e.claim.id,
       memoryId: e.memoryId,
@@ -975,245 +968,201 @@ function factOf(slot: string, category: ProfileCategory, holder: Holder, pending
   };
 }
 
-function findByValue(holders: Holder[], claim: ProfileClaim): Holder | undefined {
-  return holders.find((h) => sameValue(h.rep.claim, claim));
-}
-
 /**
- * 単一値カテゴリ（居住・職業）の解決。現在値の更新はカテゴリ単位で決める
- * （tense・change・validFrom・statedAtから決定的に。曖昧なら既存currentを消さない）が、
- * 出てくる事実の識別（slot）は事実ごとに分ける（現在の東京と予定の大阪は別の前提）。
+ * 現在値だった住まい・職業の事実が、本人の操作（消す／使わない）で終わった履歴。
+ * 意思記録から導出して渡す（profileWill の categoryCurrentEndings）。
+ * - slot：終わらせた事実そのもの
+ * - supersededSlots：操作時点で置換済みだった事実の一覧。claim の除去・遮断で
+ *   置換の根拠が消えても、この一覧の事実は現在値へ戻らない。並んで現在値だった
+ *   別の事実は一覧に入らないため、そのまま現在値で残る。
+ * - supersededSlots が無い旧形式の履歴は、カテゴリ全体の現在値を終わらせる
+ *   従来の意味で読む（意味を狭めて旧値を復活させない）。
+ * 終了時点より後に改めて述べられた言明は、新しい現在値として扱う。
  */
-function resolveSingle(category: ProfileCategory, entries: Entry[], categoryCurrentEndedAt?: string): ProfileFact[] {
-  let current: Holder | null = null;
-  const superseded: Holder[] = [];
-  const formers: Holder[] = [];
-  const planned: Holder[] = [];
-  const pending = new Map<string, Entry[]>();
-
-  const addTo = (list: Holder[], entry: Entry, status: ProfileStatus) => {
-    const existing = findByValue(list, entry.claim);
-    if (existing) addEvidence(existing, entry);
-    else list.push(newHolder(entry, status));
-  };
-  const dropFulfilledPlan = (claim: ProfileClaim) => {
-    for (let i = planned.length - 1; i >= 0; i--) if (sameValue(planned[i].rep.claim, claim)) planned.splice(i, 1);
-  };
-  const supersede = (next: Holder) => {
-    if (current) {
-      current.status = "superseded";
-      current.supersededByClaimId = next.rep.claim.id;
-      superseded.push(current);
-    }
-    current = next;
-    current.contested = false;
-    dropFulfilledPlan(next.rep.claim);
-    for (const key of [...pending.keys()]) {
-      const group = pending.get(key)!;
-      if (group.some((e) => sameValue(e.claim, next.rep.claim))) pending.delete(key);
-    }
-  };
-  const tryPromote = () => {
-    if (!current) return;
-    const cur: Holder = current;
-    for (const [key, group] of pending) {
-      // 旧currentの最新の根拠より新しい言明だけを数える（旧valueが再確認された後の、新しい別会話の言明が2件以上）
-      const refTime = Date.parse(lastStatedAtOf(cur));
-      const fresh = group.filter((e) => Date.parse(e.claim.statedAt) > refTime);
-      const conversations = new Set(fresh.map((e) => e.claim.sourceConversationId));
-      if (conversations.size >= 2) {
-        const holder = newHolder(fresh[0], "current");
-        for (const e of fresh.slice(1)) addEvidence(holder, e);
-        supersede(holder);
-        pending.delete(key);
-        return;
-      }
-    }
-  };
-
-  for (const entry of entries) {
-    const c = entry.claim;
-    if (c.tense === "planned") {
-      addTo(planned, entry, "planned"); // plannedは、currentを絶対に変えない
-      continue;
-    }
-    if (c.tense === "current") {
-      if (!current) {
-        current = newHolder(entry, "current");
-        dropFulfilledPlan(c);
-        continue;
-      }
-      if (sameValue(current.rep.claim, c)) {
-        addEvidence(current, entry);
-        if (current.contested && current.contestedAt && Date.parse(c.statedAt) > Date.parse(current.contestedAt)) current.contested = false;
-        continue;
-      }
-      if (c.change === "began" || c.correctionSignal === true) {
-        // 明示的な変化、または本人の明示的な訂正の標識がある言明は、置き換えとして扱う
-        if (isEffectiveNotBefore(c, lastStatedAtOf(current))) {
-          supersede(newHolder(entry, "current"));
-        } else {
-          current.contested = true; // 実効日が既存の根拠より前＝順序が矛盾する言明。既存currentは保持する
-          current.contestedAt = c.statedAt;
-          const group = pending.get(effectiveProfileSlot(c)) ?? [];
-          group.push(entry);
-          pending.set(effectiveProfileSlot(c), group);
-        }
-        continue;
-      }
-      // 値が違うだけのcurrent（change: none）は、即上書きしない。
-      // 未昇格の束ねも事実ごとの実効 slot 単位（類似度で束ねると京都と東京都の
-      // 言明が混ざって昇格条件を満たしてしまう）
-      const key = effectiveProfileSlot(c);
-      const group = pending.get(key) ?? [];
-      group.push(entry);
-      pending.set(key, group);
-      const beforePromote = current;
-      tryPromote();
-      // 置換が確定しない間は、旧値を「確定した現在の前提」として扱わない（係争中にする。どちらの値も配送しない）
-      if (current === beforePromote && current) {
-        current.contested = true;
-        current.contestedAt = c.statedAt;
-      }
-      continue;
-    }
-    // former
-    if (c.change === "ended") {
-      if (current && (c.value === undefined || sameValue(current.rep.claim, c))) {
-        current.status = "former";
-        addEndingEvidence(current, entry);
-        formers.push(current);
-        current = null;
-      } else {
-        addTo(formers, entry, "former"); // 別の値の終了は、現在値に触れない
-      }
-      continue;
-    }
-    addTo(formers, entry, "former");
-    if (current && sameValue(current.rep.claim, c) && Date.parse(c.statedAt) > Date.parse(lastStatedAtOf(current))) {
-      current.contested = true; // 「以前は〜だった」：現在値は不明になるが、データは消さない
-      current.contestedAt = c.statedAt;
-    }
-  }
-
-  // 現在値だった事実を本人が消した／使わないことにした履歴がある場合、その時点までに
-  // 述べられた言明だけでは現在値を名乗れない。消した事実によって置換済みになっていた
-  // 旧値（大阪→東京の大阪）が、東京の claim 除去や意思による遮断で現在値へ戻るのを防ぐ。
-  // 終了時点の後に改めて述べられた言明が根拠にある現在値は、そのまま現在値でよい。
-  if (current && categoryCurrentEndedAt && Date.parse(lastStatedAtOf(current)) <= Date.parse(categoryCurrentEndedAt)) {
-    current.status = "superseded";
-    superseded.push(current);
-    current = null;
-  }
-
-  const pendingCount = [...pending.values()].reduce((n, g) => n + g.length, 0);
-  const facts: ProfileFact[] = [];
-  // 事実の slot は代表 claim の実効 slot（事実ごと）。解決の単位（カテゴリ）と識別の単位を分ける。
-  const factSlotOf = (h: Holder) => effectiveProfileSlot(h.rep.claim);
-  if (current) facts.push(factOf(factSlotOf(current), category, current, pendingCount));
-  for (const h of planned) facts.push(factOf(factSlotOf(h), category, h, 0));
-  for (const h of formers) facts.push(factOf(factSlotOf(h), category, h, 0));
-  for (const h of superseded) facts.push(factOf(factSlotOf(h), category, h, 0));
-  return facts;
-}
-
-/** 多値のslot（家族構成・プロジェクト・目標・好み）。同じslotの中で、追加・終了・予定・過去を扱う。 */
-function resolveMulti(slot: string, category: ProfileCategory, entries: Entry[]): ProfileFact[] {
-  let current: Holder | null = null;
-  const formers: Holder[] = [];
-  const planned: Holder[] = [];
-
-  for (const entry of entries) {
-    const c = entry.claim;
-    if (c.tense === "planned") {
-      const existing = findByValue(planned, c);
-      if (existing) addEvidence(existing, entry);
-      else planned.push(newHolder(entry, "planned"));
-      continue;
-    }
-    if (c.tense === "current") {
-      if (!current) {
-        current = newHolder(entry, "current");
-        planned.length = 0;
-      } else {
-        addEvidence(current, entry);
-        if (current.contested && current.contestedAt && Date.parse(c.statedAt) > Date.parse(current.contestedAt)) current.contested = false;
-      }
-      continue;
-    }
-    if (c.change === "ended") {
-      if (current) {
-        current.status = "former";
-        addEndingEvidence(current, entry);
-        formers.push(current);
-        current = null;
-      } else {
-        const existing = findByValue(formers, c);
-        if (existing) addEvidence(existing, entry);
-        else formers.push(newHolder(entry, "former"));
-      }
-      continue;
-    }
-    const existing = findByValue(formers, c);
-    if (existing) addEvidence(existing, entry);
-    else formers.push(newHolder(entry, "former"));
-    if (current && Date.parse(c.statedAt) > Date.parse(lastStatedAtOf(current))) {
-      current.contested = true;
-      current.contestedAt = c.statedAt;
-    }
-  }
-
-  const facts: ProfileFact[] = [];
-  if (current) facts.push(factOf(slot, category, current, 0));
-  for (const h of planned) facts.push(factOf(slot, category, h, 0));
-  for (const h of formers) facts.push(factOf(slot, category, h, 0));
-  return facts;
+export interface CategoryCurrentEnding {
+  category: string;
+  slot?: string;
+  endedAt: string;
+  supersededSlots?: readonly string[];
 }
 
 export interface ComputeProfileFactsOptions {
-  /**
-   * 単一値カテゴリ（住まい・職業）で、現在値だった事実が本人の操作で終わった時刻
-   * （カテゴリ→ISO時刻）。意思記録から導出して渡す（profileWill の
-   * categoryCurrentEndedAt）。その時点までに述べられた言明だけの現在値は、
-   * 置換済みの旧値の復活を防ぐため現在値として出さない。
-   */
-  categoryCurrentEndedAt?: ReadonlyMap<string, string>;
+  categoryCurrentEndings?: readonly CategoryCurrentEnding[];
+}
+
+/** 事実1つ分の状態。現在値・予定・履歴はこの事実の中でだけ決まる。 */
+interface FactState {
+  slot: string;
+  category: ProfileCategory;
+  current: Holder | null;
+  planned: Holder | null;
+  history: Holder[];
 }
 
 /**
  * 全Memoryのclaimから、ProfileFactを計算する（保存しない派生ビュー）。
- * claimは`statedAt`の昇順（同時刻はid順）に処理する。v1のcategory以外は無視する。
+ *
+ * 現在値の決め方（2026-12-23 作り直し）：事実（slot）ごとに状態を持ち、言明を
+ * statedAt 順にその事実へ適用するだけにする。別の事実の言明は、その事実の
+ * 現在値を奪わない（住まい・職業も複数並んで現在値でよい）。例外は住まい・
+ * 職業の「変化の完了」（change: began）と本人の明示的な訂正で、その言明は
+ * 同カテゴリの他の現在値を置換済みにする（転居・転職の言明）。係争中・
+ * 未昇格（pending）のような、言明の組み合わせで現在値を保留する形は持たない。
+ * 履歴（former / superseded）は根拠として残るが、現在値の計算には使わない。
+ * v1のcategory以外は無視する。
  */
 export function computeProfileFacts(memories: MemoryObject[], options?: ComputeProfileFactsOptions): ProfileFact[] {
-  const entries: Entry[] = [];
+  const rawEntries: Entry[] = [];
   for (const memory of memories) {
     if (!memory.profileClaims || memory.profileClaims.length === 0) continue;
     for (const claim of sanitizeStoredProfileClaims(memory.profileClaims)) {
       if (!(PROFILE_CATEGORIES_V1 as readonly string[]).includes(claim.category)) continue;
       // 旧形式の固定 slot は言明から事実ごとの実効 slot に読み替える（保存データは書き換えない）
       const slot = effectiveProfileSlot(claim);
-      entries.push({ claim: slot === claim.slot ? claim : { ...claim, slot }, memoryId: memory.id });
+      rawEntries.push({ claim: slot === claim.slot ? claim : { ...claim, slot }, memoryId: memory.id });
     }
   }
-  entries.sort((a, b) => Date.parse(a.claim.statedAt) - Date.parse(b.claim.statedAt) || (a.claim.id < b.claim.id ? -1 : a.claim.id > b.claim.id ? 1 : 0));
+  rawEntries.sort((a, b) => Date.parse(a.claim.statedAt) - Date.parse(b.claim.statedAt) || (a.claim.id < b.claim.id ? -1 : a.claim.id > b.claim.id ? 1 : 0));
 
-  // 多値categoryの表記ゆれは、slotのキー部分の類似度で同じslotにまとめる（グループ化は共有部品を使う）
-  const canonicalBySlot = assignCanonicalSlots(entries.map((e) => ({ slot: e.claim.slot, category: e.claim.category })));
-  const groups = new Map<string, { category: ProfileCategory; entries: Entry[] }>();
-  for (const e of entries) {
-    // 単一値カテゴリは現在値の解決をカテゴリ単位で行うため、事実 slot が分かれていても
-    // 解決のグループは1つにまとめる（事実の識別は resolveSingle が代表 claim から付ける）。
-    const slot = SINGLE_VALUED.includes(e.claim.category)
-      ? `${e.claim.category}:primary`
-      : canonicalBySlot.get(e.claim.slot) ?? e.claim.slot;
-    const g = groups.get(slot) ?? { category: e.claim.category, entries: [] };
-    g.entries.push(e);
-    groups.set(slot, g);
+  // 多値categoryの表記ゆれは、slotのキー部分の類似度で同じ事実にまとめる（グループ化は共有部品を使う）。
+  // 住まい・職業・家族構成は事実ごとの slot が識別子で、類似度では広げない。
+  const canonicalBySlot = assignCanonicalSlots(rawEntries.map((e) => ({ slot: e.claim.slot, category: e.claim.category })));
+  const entries = rawEntries.map((e) => {
+    const slot = canonicalBySlot.get(e.claim.slot) ?? e.claim.slot;
+    return slot === e.claim.slot ? e : { claim: { ...e.claim, slot }, memoryId: e.memoryId };
+  });
+
+  const states = new Map<string, FactState>();
+  const stateOf = (slot: string, category: ProfileCategory): FactState => {
+    let state = states.get(slot);
+    if (!state) {
+      state = { slot, category, current: null, planned: null, history: [] };
+      states.set(slot, state);
+    }
+    return state;
+  };
+  const moveCurrentToHistory = (state: FactState, status: ProfileStatus, supersededByClaimId?: string): Holder | null => {
+    if (!state.current) return null;
+    const holder = state.current;
+    holder.status = status;
+    if (supersededByClaimId !== undefined) holder.supersededByClaimId = supersededByClaimId;
+    state.history.push(holder);
+    state.current = null;
+    return holder;
+  };
+
+  const applyEnding = (ending: CategoryCurrentEnding) => {
+    const endedMs = Date.parse(ending.endedAt);
+    if (!Number.isFinite(endedMs)) return;
+    const targets =
+      ending.supersededSlots !== undefined
+        ? [...(ending.slot ? [ending.slot] : []), ...ending.supersededSlots]
+            .map((slot) => states.get(slot))
+            .filter((s): s is FactState => s !== undefined)
+        : [...states.values()].filter((s) => s.category === ending.category);
+    for (const state of targets) {
+      if (state.current && Date.parse(lastStatedAtOf(state.current)) <= endedMs) {
+        moveCurrentToHistory(state, "superseded");
+      }
+    }
+  };
+  const endings = [...(options?.categoryCurrentEndings ?? [])]
+    .filter((e) => TRANSITION_CATEGORIES.includes(e.category) && Number.isFinite(Date.parse(e.endedAt)))
+    .sort((a, b) => Date.parse(a.endedAt) - Date.parse(b.endedAt));
+  let endingIndex = 0;
+
+  for (const entry of entries) {
+    const c = entry.claim;
+    while (endingIndex < endings.length && Date.parse(endings[endingIndex].endedAt) < Date.parse(c.statedAt)) {
+      applyEnding(endings[endingIndex++]);
+    }
+    const state = stateOf(c.slot, c.category);
+
+    if (c.tense === "planned") {
+      if (state.planned) addEvidence(state.planned, entry);
+      else state.planned = newHolder(entry, "planned");
+      continue;
+    }
+
+    if (c.tense === "current") {
+      if (state.current) addEvidence(state.current, entry);
+      else state.current = newHolder(entry, "current");
+      state.planned = null; // 予定が実現した（同じ事実の予定は現在値に置き換わる）
+      // 転居・転職（変化の完了）や本人の明示的な訂正は、同カテゴリの他の現在値を置換する。
+      // 実効日が他の現在値の最新の根拠より前の言明は、その現在値を置換しない
+      // （置換の後に改めて述べられた現在値を、古い変化の言明で消さない）。
+      if (TRANSITION_CATEGORIES.includes(c.category) && (c.change === "began" || c.correctionSignal === true)) {
+        for (const other of states.values()) {
+          if (other === state || other.category !== c.category || !other.current) continue;
+          if (isEffectiveNotBefore(c, lastStatedAtOf(other.current))) {
+            moveCurrentToHistory(other, "superseded", c.id);
+          }
+        }
+      }
+      continue;
+    }
+
+    // former（過去の言明・終了の言明）：その事実だけを過去にする
+    if (c.change === "ended" && c.value === undefined && c.category === "occupation") {
+      // 値の無い職業の終了（「仕事を辞めた」）は、事実を特定できないため
+      // 現在値の職業すべてを終わらせる（事実を特定できない終了はカテゴリ全体に届く）。
+      let endedAny = false;
+      for (const other of states.values()) {
+        if (other.category !== "occupation" || !other.current) continue;
+        const holder = moveCurrentToHistory(other, "former");
+        if (holder) addEndingEvidence(holder, entry);
+        endedAny = true;
+      }
+      if (!endedAny && !state.current && !state.planned) {
+        const last = state.history[state.history.length - 1];
+        if (last?.status === "former") addEndingEvidence(last, entry);
+        else state.history.push(newHolder(entry, "former"));
+      }
+      continue;
+    }
+    if (state.current) {
+      const holder = moveCurrentToHistory(state, "former")!;
+      if (c.change === "ended") addEndingEvidence(holder, entry);
+      else addEvidence(holder, entry);
+    } else if (state.planned && c.change === "ended") {
+      const holder = state.planned;
+      holder.status = "former";
+      addEndingEvidence(holder, entry);
+      state.history.push(holder);
+      state.planned = null;
+    } else {
+      const last = state.history[state.history.length - 1];
+      if (last?.status === "former") {
+        if (c.change === "ended") addEndingEvidence(last, entry);
+        else addEvidence(last, entry);
+      } else {
+        state.history.push(newHolder(entry, "former"));
+      }
+    }
+  }
+  while (endingIndex < endings.length) applyEnding(endings[endingIndex++]);
+
+  // 現在値の住まい・職業には、操作時点で置換済みの事実の一覧を持たせる
+  // （消す／使わないの意思記録へ残し、置換済みの旧値だけを復活させないため）。
+  const supersededByCategory = new Map<string, string[]>();
+  for (const state of states.values()) {
+    if (!TRANSITION_CATEGORIES.includes(state.category)) continue;
+    if (!state.history.some((h) => h.status === "superseded")) continue;
+    const list = supersededByCategory.get(state.category) ?? [];
+    list.push(state.slot);
+    supersededByCategory.set(state.category, list);
   }
 
   const facts: ProfileFact[] = [];
-  for (const [slot, g] of groups) {
-    facts.push(...(SINGLE_VALUED.includes(g.category) ? resolveSingle(g.category, g.entries, options?.categoryCurrentEndedAt?.get(g.category)) : resolveMulti(slot, g.category, g.entries)));
+  for (const state of states.values()) {
+    if (state.current) {
+      const supersededSlots = TRANSITION_CATEGORIES.includes(state.category)
+        ? (supersededByCategory.get(state.category) ?? []).filter((slot) => slot !== state.slot)
+        : undefined;
+      facts.push(factOf(state.slot, state.category, state.current, supersededSlots));
+    }
+    if (state.planned) facts.push(factOf(state.slot, state.category, state.planned));
+    for (const holder of state.history) facts.push(factOf(state.slot, state.category, holder));
   }
   return facts;
 }
@@ -1630,8 +1579,8 @@ export function removeProfileFactClaims(
   // 住まい・職業は事実ごとの slot が識別子。根拠に別事実の claim が混ざっていても
   // （過去の統合で evidence に入った等）、値を持つ別 slot の claim は物理削除しない。
   // 値の無い終了言明など slot で事実を特定できない根拠は、従来どおり根拠として消す。
-  const factIsSingleFact =
-    SINGLE_VALUED.includes(fact.slot.split(":")[0]) && !isLegacyPrimarySlot(fact.slot);
+  const factIsTransitionFact =
+    TRANSITION_CATEGORIES.includes(fact.slot.split(":")[0]) && !isLegacyPrimarySlot(fact.slot);
   const updated: MemoryObject[] = [];
   for (const memory of memories) {
     const claims = memory.profileClaims ?? [];
@@ -1639,7 +1588,7 @@ export function removeProfileFactClaims(
     const kept = claims.filter((c) => {
       if (effectiveProfileSlot(c) === fact.slot) return false;
       if (!evidenceIds.has(c.id)) return true;
-      return factIsSingleFact && c.value !== undefined;
+      return factIsTransitionFact && c.value !== undefined;
     });
     if (kept.length === claims.length) continue;
     const base = Date.parse(memory.updatedAt);

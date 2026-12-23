@@ -14,7 +14,7 @@ import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
-import { categoryCurrentEndedAt, detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
+import { categoryCurrentEndings, detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
 import {
   explicitSearchMemoryBlocked,
   filterHistoryTurnsForDelivery,
@@ -526,7 +526,7 @@ async function assembleChatContextWithWill(
   let profileContext: ProfileContext | null = null;
   try {
     const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
-    const facts = computeProfileFacts(pool, { categoryCurrentEndedAt: categoryCurrentEndedAt(records) });
+    const facts = computeProfileFacts(pool, { categoryCurrentEndings: categoryCurrentEndings(records) });
     const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
     const selected = selectProfileContext(facts, { userTexts });
     if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
@@ -773,7 +773,7 @@ async function assembleChatContextLegacy(
         const factsMemories = willPlan
           ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) }))
           : allMemoriesForTopicContinuity;
-        const facts = computeProfileFacts(factsMemories, { categoryCurrentEndedAt: categoryCurrentEndedAt(willRecordsList) });
+        const facts = computeProfileFacts(factsMemories, { categoryCurrentEndings: categoryCurrentEndings(willRecordsList) });
         const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
         const selected = selectProfileContext(facts, { userTexts });
         if (selected.core.length + selected.relevant.length > 0) profileContext = selected;

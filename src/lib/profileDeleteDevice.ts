@@ -29,7 +29,7 @@ export async function deleteProfileFact(fact: ProfileFact): Promise<void> {
       anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
       // 現在値だった住まい・職業を消す場合は、置換済みの旧値が現在値へ戻らないよう
       // 現在値が終わった履歴だけを残す（消す事実そのものは残さない）。
-      endedCategoryCurrentAt: endedCategoryCurrentMarker(fact, new Date().toISOString()),
+      ...endedCategoryCurrentMarker(fact, new Date().toISOString()),
     });
     const all = await getAllMemoryObjects();
     const updated = removeProfileFactClaims(all, fact, new Date().toISOString());

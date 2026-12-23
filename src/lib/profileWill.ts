@@ -27,7 +27,7 @@
 // 旧形式 claim の実効 slot 導出（effectiveProfileSlot）も共有する：パネル表示・意思記録は実効 slot
 // （例：household:partner:配偶者）で行われるため、照合対象の旧形式 claim（household:partner、
 // 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「使わない」「消す」が効かなくなる。
-import { assignCanonicalSlots, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether } from "./profile";
+import { assignCanonicalSlots, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether, type CategoryCurrentEnding } from "./profile";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
 
@@ -44,11 +44,17 @@ export interface ProfileWillRecord {
   /** 照合用の正規化キー断片のみ（文面は保持しない）。話題範囲記録では照合根拠にしない。 */
   anchorTerms: string[];
   /**
-   * 単一値カテゴリ（住まい・職業）の現在値だった事実を、本人が消した／使わないことにした時刻。
+   * 住まい・職業の現在値だった事実を、本人が消した／使わないことにした時刻。
    * 消した事実によって置換済みになっていた旧値が、claim の除去や遮断で現在値へ
    * 戻らないよう、旧値が失効した履歴だけを残す（消した事実の内容は保持しない）。
    */
   endedCategoryCurrentAt?: string;
+  /**
+   * 上の操作時点で置換済みだった事実の slot 一覧（slot だけ。文面は保持しない）。
+   * この一覧の事実だけが現在値へ戻らず、並んで現在値だった別の事実は残る。
+   * 一覧が無い旧形式の記録は、カテゴリ全体の現在値を終わらせる従来の意味で読む。
+   */
+  endedSupersededSlots?: string[];
   createdAt: string;
   updatedAt: string;
   sourceConversationId?: string;
@@ -174,6 +180,13 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
       droppedCount++;
       continue;
     }
+    if (
+      r.endedSupersededSlots !== undefined &&
+      (!Array.isArray(r.endedSupersededSlots) || !r.endedSupersededSlots.every((t) => typeof t === "string" && t.length > 0))
+    ) {
+      droppedCount++;
+      continue;
+    }
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
@@ -181,6 +194,7 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
       ...(typeof r.category === "string" && r.category ? { category: r.category } : {}),
       anchorTerms: Array.isArray(r.anchorTerms) ? r.anchorTerms.filter((t): t is string => typeof t === "string" && t.length > 0).slice(0, 8) : [],
       ...(typeof r.endedCategoryCurrentAt === "string" ? { endedCategoryCurrentAt: r.endedCategoryCurrentAt } : {}),
+      ...(Array.isArray(r.endedSupersededSlots) ? { endedSupersededSlots: r.endedSupersededSlots.slice(0, 64) } : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
       ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
@@ -229,32 +243,38 @@ export function serializeProfileWillState(state: ProfileWillState): string {
 }
 
 /**
- * 現在値だった単一値カテゴリの事実を消す／使わないことにする場合に、意思記録へ
- * 付ける終了履歴の時刻。現在値でない事実（予定など）や多値カテゴリでは付けない
- * （予定の大阪を消しても現在の東京は終わらない）。
+ * 現在値だった住まい・職業の事実を消す／使わないことにする場合に、意思記録へ
+ * 付ける終了履歴。操作時点で置換済みだった事実の一覧（fact.supersededSlots）を
+ * 一緒に残し、その事実だけが現在値へ戻らないようにする。現在値でない事実
+ * （予定など）や他のカテゴリでは付けない（予定の大阪を消しても現在の東京は終わらない）。
  */
 export function endedCategoryCurrentMarker(
-  fact: { status: string; category: string },
+  fact: { status: string; category: string; supersededSlots?: string[] },
   now: string
-): string | undefined {
-  return fact.status === "current" && (fact.category === "residence" || fact.category === "occupation") ? now : undefined;
+): { endedCategoryCurrentAt: string; endedSupersededSlots: string[] } | undefined {
+  if (fact.status !== "current" || (fact.category !== "residence" && fact.category !== "occupation")) return undefined;
+  return { endedCategoryCurrentAt: now, endedSupersededSlots: [...(fact.supersededSlots ?? [])] };
 }
 
 /**
- * 意思記録から、カテゴリごとの現在値終了時刻（最新）を導出する。
+ * 意思記録から、現在値終了の履歴の一覧を導出する（computeProfileFacts へ渡す）。
  * 有効な記録の履歴は効く。撤回（削除）の記録は、解除されても失効の履歴として残す
  * （解除は再形成の許可であって、置換済みの旧値を現在値に戻す操作ではない）。
  * 利用拒否の解除では、保存されていた現在値がそのまま戻るため履歴は効かせない。
  * 記録自体を消した（removed）場合は履歴も消える。
  */
-export function categoryCurrentEndedAt(records: readonly ProfileWillRecord[]): Map<string, string> {
-  const out = new Map<string, string>();
+export function categoryCurrentEndings(records: readonly ProfileWillRecord[]): CategoryCurrentEnding[] {
+  const out: CategoryCurrentEnding[] = [];
   for (const r of records) {
     if (!r.endedCategoryCurrentAt || !r.category) continue;
     if (r.category !== "residence" && r.category !== "occupation") continue;
     if (r.status !== "active" && !(r.kind === "retract" && r.status === "released")) continue;
-    const prev = out.get(r.category);
-    if (!prev || Date.parse(r.endedCategoryCurrentAt) > Date.parse(prev)) out.set(r.category, r.endedCategoryCurrentAt);
+    out.push({
+      category: r.category,
+      ...(r.slot ? { slot: r.slot } : {}),
+      endedAt: r.endedCategoryCurrentAt,
+      ...(r.endedSupersededSlots !== undefined ? { supersededSlots: r.endedSupersededSlots } : {}),
+    });
   }
   return out;
 }
@@ -733,7 +753,7 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
 /** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
 export function addWillRecord(
   state: ProfileWillState,
-  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string; endedCategoryCurrentAt?: string },
+  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string; endedCategoryCurrentAt?: string; endedSupersededSlots?: string[] },
   deps: { newId: () => string; now: string }
 ): { state: ProfileWillState; record: ProfileWillRecord } {
   const probe: WillMatchTarget = { slot: input.slot ?? "", category: input.category ?? "", statement: input.anchorTerms[0] ?? "" };
@@ -741,7 +761,12 @@ export function addWillRecord(
   if (existing) {
     // 既存記録に現在値終了の履歴が無ければ後付けする（履歴を失って旧値を復活させない）
     if (!input.endedCategoryCurrentAt || existing.endedCategoryCurrentAt) return { state, record: existing };
-    const updated: ProfileWillRecord = { ...existing, endedCategoryCurrentAt: input.endedCategoryCurrentAt, updatedAt: deps.now };
+    const updated: ProfileWillRecord = {
+      ...existing,
+      endedCategoryCurrentAt: input.endedCategoryCurrentAt,
+      ...(input.endedSupersededSlots !== undefined ? { endedSupersededSlots: [...input.endedSupersededSlots] } : {}),
+      updatedAt: deps.now,
+    };
     return { state: { version: 1, records: state.records.map((r) => (r.id === existing.id ? updated : r)) }, record: updated };
   }
   const record: ProfileWillRecord = {
@@ -751,6 +776,7 @@ export function addWillRecord(
     ...(input.category ? { category: input.category } : {}),
     anchorTerms: input.anchorTerms.filter((t) => t.length > 0).slice(0, 8),
     ...(input.endedCategoryCurrentAt ? { endedCategoryCurrentAt: input.endedCategoryCurrentAt } : {}),
+    ...(input.endedSupersededSlots !== undefined ? { endedSupersededSlots: [...input.endedSupersededSlots] } : {}),
     createdAt: deps.now,
     updatedAt: deps.now,
     ...(input.sourceConversationId ? { sourceConversationId: input.sourceConversationId } : {}),

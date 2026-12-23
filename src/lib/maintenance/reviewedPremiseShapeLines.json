@@ -61,6 +61,9 @@
     "-profileClaimsに候補を入れてよい。無い会話（雑談・質問・一時的な相談など）では省略する。無理に作らない。",
     "-迷ったら出さない。",
     "-（partner/child/parent/sibling/pet/other）。project・goal・preferenceにはkey（短い名詞句）。",
-    "-（例：「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。"
+    "-（例：「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。",
+    "+import { categoryCurrentEndings } from \"@/lib/profileWill\";",
+    "-facts: computeProfileFacts(memories),",
+    "+facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),"
   ]
 }

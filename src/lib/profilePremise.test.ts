@@ -162,28 +162,27 @@ test("訂正標識があれば、1回の言明で置き換わる", () => {
   assert.equal(facts.find((f) => f.statement === "名古屋に住んでいる")?.status, "superseded");
 });
 
-test("R1：標識のない競合は係争中になり、旧値が確定前提として配送されない", () => {
+test("現在値：住まいは複数並んで現在値になる（係争中・未昇格は作らない）", () => {
   const facts = computeProfileFacts([
     mem("m1", [resClaim("名古屋", "名古屋に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
     mem("m2", [resClaim("岐阜", "岐阜に住んでいる", "2026-11-20T10:00:00.000Z", "convB")]),
   ]);
-  const cur = facts.find((f) => f.status === "current");
-  assert.equal(cur?.statement, "名古屋に住んでいる");
-  assert.equal(cur?.contested, true);
-  assert.equal(cur?.pendingCount, 1);
+  const current = facts.filter((f) => f.status === "current");
+  assert.deepEqual(new Set(current.map((f) => f.statement)), new Set(["名古屋に住んでいる", "岐阜に住んでいる"]));
+  assert.ok(current.every((f) => !f.contested && f.pendingCount === 0));
   const sel = selectProfileContext(facts, { userTexts: ["近所にもだいぶ慣れてきたよ。"], nowMs: Date.parse("2026-11-29T12:00:00.000Z") });
-  assert.equal(sel.core.length + sel.relevant.length, 0);
+  assert.ok([...sel.core, ...sel.relevant].some((i) => i.text.includes("岐阜に住んでいる")));
 });
 
-test("R1：新しい値が別の会話でも言われれば置換される（従来の昇格は壊れない）", () => {
+test("現在値：転居の言明（変化の完了）で現在値が移り、旧値は置換済みになる", () => {
   const facts = computeProfileFacts([
     mem("m1", [resClaim("東京", "東京に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
-    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB")]),
-    mem("m3", [resClaim("大阪", "大阪に住んでいる", "2026-11-01T20:00:00.000Z", "convC")]),
+    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB", { change: "began", quote: "大阪へ引っ越した" })]),
   ]);
-  const cur = facts.find((f) => f.status === "current");
-  assert.equal(cur?.statement, "大阪に住んでいる");
-  assert.equal(cur?.contested, false);
+  assert.equal(facts.find((f) => f.status === "current")?.statement, "大阪に住んでいる");
+  assert.equal(facts.find((f) => f.statement === "東京に住んでいる")?.status, "superseded");
+  // 現在値の事実は、置換済みの事実の一覧を持つ（消す／使わないの記録用）
+  assert.deepEqual(facts.find((f) => f.status === "current")?.supersededSlots, ["residence:東京"]);
 });
 
 // ---- 選択 C3'：名前のある関係だけを昇格させ、押し出しを防ぐ ----
@@ -230,7 +229,7 @@ test("C3'：household:other は根拠が2会話あれば従来どおり core に
 // ---- 本人の意思の管理：記録・照合・適用・統合 ----
 
 import {
-  addWillRecord, applyWillToClaims, categoryCurrentEndedAt, deriveStandaloneRefusals, detectRefusalNotice, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
+  addWillRecord, applyWillToClaims, categoryCurrentEndings, endedCategoryCurrentMarker, deriveStandaloneRefusals, detectRefusalNotice, draftBlockedByWill, filterClaimsWithWillPlan, mergeProfileWillStates,
   prepareWillApplication, resolveCaptureRefusals,
   parseProfileWillState, parseProfileWillStateStrict, releaseWillRecord, removeWillRecord, serializeProfileWillState, emptyProfileWillState,
   isProfileWillMissingFileError, REFUSAL_MARKER,
@@ -442,15 +441,14 @@ test("期限のない予定は従来どおり90日で外れる", () => {
   assert.equal(sel.core.length + sel.relevant.length, 0);
 });
 
-test("R1：旧値が言い直されれば係争は解ける", () => {
+test("現在値：置換済みの住まいを改めて述べれば、その事実も現在値に戻る", () => {
   const facts = computeProfileFacts([
     mem("m1", [resClaim("東京", "東京に住んでいる", "2026-09-01T20:00:00.000Z", "convA")]),
-    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB")]),
+    mem("m2", [resClaim("大阪", "大阪に住んでいる", "2026-10-01T20:00:00.000Z", "convB", { change: "began", quote: "大阪へ引っ越した" })]),
     mem("m3", [resClaim("東京", "東京に住んでいる", "2026-11-01T20:00:00.000Z", "convC")]),
   ]);
-  const cur = facts.find((f) => f.status === "current");
-  assert.equal(cur?.statement, "東京に住んでいる");
-  assert.equal(cur?.contested, false);
+  const current = facts.filter((f) => f.status === "current");
+  assert.deepEqual(new Set(current.map((f) => f.statement)), new Set(["東京に住んでいる", "大阪に住んでいる"]));
 });
 
 test("意思の厳密な読み取り：無い場合は空、壊れている場合は null（記録なしと区別する）", () => {
@@ -1357,12 +1355,11 @@ test("削除根拠：東京都の後に京都の current が来ても根拠は�
   const memories = [mem("mr10", [tokyoTo]), mem("mr11", [kyoto])];
   const facts = computeProfileFacts(memories);
   // 部分包含（京都⊂東京都）の類似度で同じ値として統合しない：
-  // 現在値は東京都のまま係争中になり、京都は未昇格（pending）として数えられる
-  const current = facts.find((f) => f.status === "current")!;
-  assert.equal(current.slot, "residence:東京");
-  assert.equal(current.statement, "東京都に住んでいる");
-  assert.deepEqual(current.evidence.map((e) => e.claimId), [tokyoTo.id]);
-  assert.equal(current.pendingCount, 1);
+  // 東京都と京都は別々の事実として並んで現在値になり、根拠も混ざらない
+  const current = facts.filter((f) => f.status === "current");
+  assert.deepEqual(new Set(current.map((f) => f.slot)), new Set(["residence:東京", "residence:京都"]));
+  assert.deepEqual(current.find((f) => f.slot === "residence:東京")?.evidence.map((e) => e.claimId), [tokyoTo.id]);
+  assert.deepEqual(current.find((f) => f.slot === "residence:京都")?.evidence.map((e) => e.claimId), [kyoto.id]);
   // 根拠に別事実の claim が混ざった fact を渡されても、物理削除は選んだ事実だけ
   const mixedFact = {
     slot: "residence:京都",
@@ -1388,10 +1385,9 @@ test("削除根拠：東京都の後に京都の current が来ても根拠は�
     quote: "准看護師として勤務している", statedAt: "2026-11-21T10:00:00.000Z", sourceConversationId: "convO4",
   };
   const occFacts = computeProfileFacts([mem("mo3", [nurse]), mem("mo4", [assistantNurse])]);
-  const occCurrent = occFacts.find((f) => f.status === "current")!;
-  assert.equal(occCurrent.slot, "occupation:看護師");
-  assert.deepEqual(occCurrent.evidence.map((e) => e.claimId), [nurse.id]);
-  assert.equal(occCurrent.pendingCount, 1);
+  const occCurrent = occFacts.filter((f) => f.status === "current");
+  assert.deepEqual(new Set(occCurrent.map((f) => f.slot)), new Set(["occupation:看護師", "occupation:准看護師"]));
+  assert.deepEqual(occCurrent.find((f) => f.slot === "occupation:看護師")?.evidence.map((e) => e.claimId), [nurse.id]);
 });
 
 test("削除：現在の東京を消しても置換済みの大阪が現在値へ戻らない（Codex P2）", () => {
@@ -1408,14 +1404,16 @@ test("削除：現在の東京を消しても置換済みの大阪が現在値�
   const rec = willRecord({
     kind: "retract", slot: "residence:東京", category: "residence", anchorTerms: ["東京"],
     createdAt: deletedAt, updatedAt: deletedAt, endedCategoryCurrentAt: deletedAt,
+    endedSupersededSlots: ["residence:大阪"],
   });
   const fact = before.find((f) => f.status === "current")!;
+  assert.deepEqual(fact.supersededSlots, ["residence:大阪"]);
   const updated = removeProfileFactClaims(memories, fact, deletedAt);
   assert.deepEqual(updated.map((m) => m.id), ["mr15"]);
   const restMemories = memories.map((m) => updated.find((u) => u.id === m.id) ?? m);
   const restClaims = restMemories.flatMap((m) => m.profileClaims ?? []);
   const filtered = restMemories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], [rec], restClaims) }));
-  const rest = computeProfileFacts(filtered, { categoryCurrentEndedAt: categoryCurrentEndedAt([rec]) });
+  const rest = computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings([rec]) });
   // 東京も大阪も現在値ではない。予定の京都は予定のまま残る
   assert.equal(rest.find((f) => f.category === "residence" && f.status === "current"), undefined);
   assert.notEqual(rest.find((f) => f.slot === "residence:大阪")?.status, "current");
@@ -1426,13 +1424,42 @@ test("削除：現在の東京を消しても置換済みの大阪が現在値�
 
   // 撤回を解除しても、大阪が現在値として復活することはない（失効の履歴は残る）
   const released = releaseWillRecord({ version: 1, records: [rec] }, rec.id, "2026-12-24T10:00:00.000Z");
-  const afterRelease = computeProfileFacts(restMemories, { categoryCurrentEndedAt: categoryCurrentEndedAt(released.records) });
+  const afterRelease = computeProfileFacts(restMemories, { categoryCurrentEndings: categoryCurrentEndings(released.records) });
   assert.equal(afterRelease.find((f) => f.category === "residence" && f.status === "current"), undefined);
 
   // 削除の後に本人が改めて述べた居住地は、現在値として戻ってよい
   const osakaAgain = resClaim("大阪", "大阪に住んでいる", "2026-12-25T10:00:00.000Z", "convR12", { change: "began", quote: "大阪に戻った" });
-  const restated = computeProfileFacts([...filtered, mem("mr17", [osakaAgain])], { categoryCurrentEndedAt: categoryCurrentEndedAt([rec]) });
+  const restated = computeProfileFacts([...filtered, mem("mr17", [osakaAgain])], { categoryCurrentEndings: categoryCurrentEndings([rec]) });
   assert.equal(restated.find((f) => f.status === "current")?.slot, "residence:大阪");
+});
+
+test("削除：東京を消した後に述べた京都は現在値になる（Codex P2）", () => {
+  const osaka = resClaim("大阪", "大阪に住んでいる", "2026-11-01T10:00:00.000Z", "convR15");
+  const tokyo = resClaim("東京", "東京に住んでいる", "2026-11-20T10:00:00.000Z", "convR16", { change: "began", quote: "東京へ転居した" });
+  const memories = [mem("mr20", [osaka]), mem("mr21", [tokyo])];
+  const before = computeProfileFacts(memories);
+  const deletedAt = "2026-12-23T10:00:00.000Z";
+  const rec = willRecord({
+    kind: "retract", slot: "residence:東京", category: "residence", anchorTerms: ["東京"],
+    createdAt: deletedAt, updatedAt: deletedAt, endedCategoryCurrentAt: deletedAt,
+    endedSupersededSlots: ["residence:大阪"],
+  });
+  const fact = before.find((f) => f.status === "current")!;
+  const updated = removeProfileFactClaims(memories, fact, deletedAt);
+  const restMemories = memories.map((m) => updated.find((u) => u.id === m.id) ?? m);
+
+  // 削除後の別会話で、変化の標識なしに現在の居住地を述べる
+  const kyoto = resClaim("京都", "京都に住んでいる", "2026-12-25T10:00:00.000Z", "convR17");
+  const facts = computeProfileFacts([...restMemories, mem("mr22", [kyoto])], {
+    categoryCurrentEndings: categoryCurrentEndings([rec]),
+  });
+  const current = facts.find((f) => f.category === "residence" && f.status === "current");
+  assert.equal(current?.slot, "residence:京都");
+  assert.equal(current?.contested, false);
+  assert.equal(facts.find((f) => f.slot === "residence:大阪")?.status, "superseded");
+  const sel = selectProfileContext(facts, { userTexts: ["近所の話をしたい"], nowMs: Date.parse("2026-12-25T11:00:00.000Z") });
+  assert.ok([...sel.core, ...sel.relevant].some((i) => i.text.includes("京都に住んでいる")));
+  assert.ok(![...sel.core, ...sel.relevant].some((i) => i.text.includes("大阪に住んでいる")));
 });
 
 test("削除：現在の職業を消しても置換済みの旧職業が現在値へ戻らない（Codex P2）", () => {
@@ -1452,12 +1479,13 @@ test("削除：現在の職業を消しても置換済みの旧職業が現在�
   const rec = willRecord({
     kind: "retract", slot: "occupation:品質管理", category: "occupation", anchorTerms: ["品質管理"],
     createdAt: deletedAt, updatedAt: deletedAt, endedCategoryCurrentAt: deletedAt,
+    endedSupersededSlots: ["occupation:看護師"],
   });
   const fact = before.find((f) => f.status === "current")!;
   const updated = removeProfileFactClaims(memories, fact, deletedAt);
   assert.deepEqual(updated.map((m) => m.id), ["mo6"]);
   const restMemories = memories.map((m) => updated.find((u) => u.id === m.id) ?? m);
-  const rest = computeProfileFacts(restMemories, { categoryCurrentEndedAt: categoryCurrentEndedAt([rec]) });
+  const rest = computeProfileFacts(restMemories, { categoryCurrentEndings: categoryCurrentEndings([rec]) });
   assert.equal(rest.find((f) => f.category === "occupation" && f.status === "current"), undefined);
   assert.notEqual(rest.find((f) => f.slot === "occupation:看護師")?.status, "current");
 });
@@ -1469,15 +1497,15 @@ test("意思：現在の東京を「使わない」にしても大阪は現在�
   const at = "2026-12-23T10:00:00.000Z";
   const rec = willRecord({
     kind: "refuse-use", slot: "residence:東京", category: "residence", anchorTerms: ["東京"],
-    createdAt: at, updatedAt: at, endedCategoryCurrentAt: at,
+    createdAt: at, updatedAt: at, endedCategoryCurrentAt: at, endedSupersededSlots: ["residence:大阪"],
   });
   const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
   const filtered = memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], [rec], allClaims) }));
-  const refused = computeProfileFacts(filtered, { categoryCurrentEndedAt: categoryCurrentEndedAt([rec]) });
+  const refused = computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings([rec]) });
   assert.equal(refused.find((f) => f.category === "residence" && f.status === "current"), undefined);
   // 解除すれば、保存されていた東京が現在値に戻り、大阪は置換済みのまま
   const released = releaseWillRecord({ version: 1, records: [rec] }, rec.id, "2026-12-24T10:00:00.000Z");
-  const restored = computeProfileFacts(memories, { categoryCurrentEndedAt: categoryCurrentEndedAt(released.records) });
+  const restored = computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(released.records) });
   assert.equal(restored.find((f) => f.status === "current")?.slot, "residence:東京");
   assert.equal(restored.find((f) => f.slot === "residence:大阪")?.status, "superseded");
 });
@@ -1490,7 +1518,7 @@ test("意思：現在値終了の履歴は保存・読み戻しで残り、既�
   });
   const back = parseProfileWillState(serializeProfileWillState({ version: 1, records: [rec] }));
   assert.equal(back.records[0].endedCategoryCurrentAt, at);
-  assert.equal(categoryCurrentEndedAt(back.records).get("residence"), at);
+  assert.equal(categoryCurrentEndings(back.records)[0]?.endedAt, at);
   // 同じ slot の記録が既にある場合も、履歴だけは失われない
   const existing = willRecord({ kind: "retract", slot: "residence:東京", category: "residence", anchorTerms: ["東京"] });
   const out = addWillRecord(
@@ -1501,4 +1529,92 @@ test("意思：現在値終了の履歴は保存・読み戻しで残り、既�
   assert.equal(out.record.id, existing.id);
   assert.equal(out.record.endedCategoryCurrentAt, at);
   assert.equal(out.state.records.length, 1);
+});
+
+test("現在値：並んで現在値だった住まいの一方を消しても、他方は現在値のまま残る", () => {
+  const kyoto = resClaim("京都", "京都に住んでいる", "2026-11-01T10:00:00.000Z", "convS1");
+  const tokyoTo = resClaim("東京都", "東京都に住んでいる", "2026-11-20T10:00:00.000Z", "convS2");
+  const memories = [mem("ms1", [kyoto]), mem("ms2", [tokyoTo])];
+  const before = computeProfileFacts(memories);
+  const fact = before.find((f) => f.slot === "residence:京都" && f.status === "current")!;
+  // 実経路と同じ形：終了履歴（置換済み一覧は空）を残し、京都の claim だけ物理削除する
+  const deletedAt = "2026-12-23T10:00:00.000Z";
+  const marker = endedCategoryCurrentMarker(fact, deletedAt)!;
+  assert.deepEqual(marker.endedSupersededSlots, []);
+  const rec = willRecord({
+    kind: "retract", slot: fact.slot, category: "residence", anchorTerms: ["京都"],
+    createdAt: deletedAt, updatedAt: deletedAt, ...marker,
+  });
+  const updated = removeProfileFactClaims(memories, fact, deletedAt);
+  assert.deepEqual(updated.map((m) => m.id), ["ms1"]);
+  const restMemories = memories.map((m) => updated.find((u) => u.id === m.id) ?? m);
+  const rest = computeProfileFacts(restMemories, { categoryCurrentEndings: categoryCurrentEndings([rec]) });
+  assert.deepEqual(rest.filter((f) => f.status === "current").map((f) => f.slot), ["residence:東京"]);
+  // 撤回を解除しても京都は戻らない（claim が無く、再形成の許可だけが戻る）
+  const released = releaseWillRecord({ version: 1, records: [rec] }, rec.id, "2026-12-24T10:00:00.000Z");
+  const afterRelease = computeProfileFacts(restMemories, { categoryCurrentEndings: categoryCurrentEndings(released.records) });
+  assert.deepEqual(afterRelease.filter((f) => f.status === "current").map((f) => f.slot), ["residence:東京"]);
+});
+
+test("現在値：並んで現在値だった住まいの一方を「使わない」にしても他方は残り、解除で戻る", () => {
+  const kyoto = resClaim("京都", "京都に住んでいる", "2026-11-01T10:00:00.000Z", "convS3");
+  const tokyo = resClaim("東京", "東京に住んでいる", "2026-11-20T10:00:00.000Z", "convS4");
+  const memories = [mem("ms3", [kyoto]), mem("ms4", [tokyo])];
+  const fact = computeProfileFacts(memories).find((f) => f.slot === "residence:京都")!;
+  const at = "2026-12-23T10:00:00.000Z";
+  const rec = willRecord({
+    kind: "refuse-use", slot: fact.slot, category: "residence", anchorTerms: ["京都"],
+    createdAt: at, updatedAt: at, ...endedCategoryCurrentMarker(fact, at)!,
+  });
+  const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
+  const filtered = memories.map((m) => ({ ...m, profileClaims: applyWillToClaims(m.profileClaims ?? [], [rec], allClaims) }));
+  const refused = computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings([rec]) });
+  assert.deepEqual(refused.filter((f) => f.status === "current").map((f) => f.slot), ["residence:東京"]);
+  const released = releaseWillRecord({ version: 1, records: [rec] }, rec.id, "2026-12-24T10:00:00.000Z");
+  const restored = computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(released.records) });
+  assert.deepEqual(new Set(restored.filter((f) => f.status === "current").map((f) => f.slot)), new Set(["residence:京都", "residence:東京"]));
+});
+
+test("現在値：事実ごとの状態遷移（予定→現在、現在→過去、値の無い職業の終了）", () => {
+  const plan = resClaim("大阪", "大阪へ引っ越す予定である", "2026-11-01T10:00:00.000Z", "convS5", { tense: "planned" });
+  const moved = resClaim("大阪", "大阪に住んでいる", "2026-11-20T10:00:00.000Z", "convS6", { change: "began", quote: "大阪へ引っ越した" });
+  const former = resClaim("大阪", "大阪に住んでいた", "2026-12-01T10:00:00.000Z", "convS7", { tense: "former" });
+  const afterPlan = computeProfileFacts([mem("ms5", [plan]), mem("ms6", [moved])]);
+  assert.deepEqual(afterPlan.map((f) => `${f.status}:${f.slot}`), ["current:residence:大阪"]);
+  const afterFormer = computeProfileFacts([mem("ms5", [plan]), mem("ms6", [moved]), mem("ms7", [former])]);
+  assert.equal(afterFormer.find((f) => f.slot === "residence:大阪")?.status, "former");
+  assert.equal(afterFormer.find((f) => f.status === "current"), undefined);
+
+  // 値の無い職業の終了は、現在値の職業を終わらせる
+  const nurse: ProfileClaim = {
+    ...occClaim("看護師として勤務している", "2026-11-01T10:00:00.000Z", "convS8"),
+    slot: "occupation:看護師", value: "看護師",
+  };
+  const quit: ProfileClaim = {
+    id: "cl-quit", category: "occupation", slot: "occupation:仕事を辞めた", statement: "仕事を辞めた",
+    tense: "former", change: "ended", stated: "explicit", quote: "仕事を辞めた",
+    statedAt: "2026-12-01T10:00:00.000Z", sourceConversationId: "convS9",
+    recordedAt: "2026-12-01T10:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+  };
+  const occFacts = computeProfileFacts([mem("ms8", [nurse]), mem("ms9", [quit])]);
+  assert.equal(occFacts.find((f) => f.slot === "occupation:看護師")?.status, "former");
+  assert.equal(occFacts.find((f) => f.status === "current"), undefined);
+});
+
+test("意思：終了履歴の置換済み一覧は保存・読み戻しで残り、壊れた形は記録ごと落ちる", () => {
+  const at = "2026-12-23T10:00:00.000Z";
+  const rec = willRecord({
+    kind: "retract", slot: "residence:東京", category: "residence", anchorTerms: ["東京"],
+    createdAt: at, updatedAt: at, endedCategoryCurrentAt: at, endedSupersededSlots: ["residence:大阪"],
+  });
+  const back = parseProfileWillState(serializeProfileWillState({ version: 1, records: [rec] }));
+  assert.deepEqual(back.records[0].endedSupersededSlots, ["residence:大阪"]);
+  assert.deepEqual(categoryCurrentEndings(back.records), [
+    { category: "residence", slot: "residence:東京", endedAt: at, supersededSlots: ["residence:大阪"] },
+  ]);
+  const broken = parseProfileWillStateStrict(JSON.stringify({
+    version: 1,
+    records: [{ ...rec, endedSupersededSlots: [42] }],
+  }));
+  assert.equal(broken, null);
 });

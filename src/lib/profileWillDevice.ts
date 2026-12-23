@@ -132,6 +132,7 @@ export async function addProfileWillRecord(input: {
   anchorTerms: string[];
   sourceConversationId?: string;
   endedCategoryCurrentAt?: string;
+  endedSupersededSlots?: string[];
 }): Promise<ProfileWillRecord | { ok: false; reason: "no-vault" }> {
   const vaultId = await currentVaultId();
   if (!vaultId) return { ok: false, reason: "no-vault" };
