@@ -3,7 +3,7 @@ import type { MemoryObject } from "./types";
 import { compareDiagnosticLinks, memoryDifferenceFields, inspectHeldMemories, runHeldMemoryDiagnostic, type MemoryDiagnosticResult } from "./recoveryMemoryDiagnostic";
 import { createRecoveryApplyEnv, planRecoveryApply, type RecoveryApplyEnv, type RecoveryApplyPlan } from "./vaultRecoveryApply";
 import { parseRecoveryMemoryMarkdown, recoveryRecordsSemanticEqual } from "./vaultRecovery";
-import { parseMemoryDayFile, serializeMemoryDayFile, memoryObjectToMarkdown, inferSourceType } from "./markdown";
+import { parseMemoryDayFile, serializeMemoryDayFile, memoryObjectToMarkdown, memoryObjectToMarkdownWithoutRelatedLinks, inferSourceType } from "./markdown";
 import { hashVaultText, hasAnyDetachedVaultWriteInFlightAnyTab, serializeVaultRegistryShard, vaultRegistryBucketOf, vaultRecoveryPrimitives, runRecoveryVaultWrite } from "./vault";
 import { readRecoveryJournal, saveRecoveryJournal, type RecoveryJournal } from "./vaultRecoveryJournal";
 import { commitMemoryLinkRestoration, getVaultIdentityRecord, readMemoryRepairStorage, memoryRepairExpectation, type MemoryRepairExpectation } from "./db";
@@ -182,7 +182,8 @@ async function prepare(env: NarrowRepairEnv, confirmed: RecoveryApplyPlan): Prom
       check(entry.mtime === file.mtime && entry.size === file.size, "registry-entry-mtime-or-size-differs", { ...target, expected: "entry mtime/size == file", actual: `mtime:${entry.mtime === file.mtime ? "equal" : "differs"} size:${entry.size === file.size ? "equal" : "differs"}` });
       check(eq([...(entry.memberIds as string[])].sort(), members.map(m => m.id).sort()), "registry-memberids-differ", { ...target, expected: `${members.length} members of the day-file`, actual: `${(entry.memberIds as string[]).length} memberIds` });
       check(eq(Object.keys(entry.memberHashes as object).sort(), members.map(m => m.id).sort()), "registry-memberhashes-keys-differ", { ...target, expected: `${members.length} memberHashes keys`, actual: `${Object.keys(entry.memberHashes as object).length} keys` });
-      for (const m of members) check((entry.memberHashes as Record<string, string>)[m.id] === hashVaultText(memoryObjectToMarkdown(m)), "registry-memberhash-differs", { ...target, memoryId: m.id, expected: "hash of the member's Markdown", actual: "differs" });
+      // 「関連：」表示セクション導入前に記録されたhash（セクション無しの形）も同じ版として受け入れる
+      for (const m of members) check((entry.memberHashes as Record<string, string>)[m.id] === hashVaultText(memoryObjectToMarkdown(m)) || (entry.memberHashes as Record<string, string>)[m.id] === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(m)), "registry-memberhash-differs", { ...target, memoryId: m.id, expected: "hash of the member's Markdown", actual: "differs" });
       const rawHash = hashVaultText(file.raw);
       // Repeated held members in one day share one entry; validate against original.
       const original = JSON.parse(shard.before).files[path];

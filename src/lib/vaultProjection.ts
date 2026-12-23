@@ -32,6 +32,8 @@ import {
   conversationToMarkdown,
   parseConversationMarkdown,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
+  memoryRelatedLinksUpgradeForm,
   parseMemoryObjectMarkdown,
   parseMemoryDayFile,
   sourceToMarkdown,
@@ -703,9 +705,15 @@ function memoryEntryMarkdown(m: MemoryObject): string {
   return memoryObjectToMarkdown({ ...m, metadata: { ...m.metadata, sourceType: normalizedSourceType(m.metadata.source, m.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } });
 }
 
-/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている */
+/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている。
+ * 本文末尾の「関連：」表示セクション導入前に書かれたhash（セクション無しの形）も同じ記録の版として受け入れる。 */
 function memberHashMatches(stored: unknown, member: MemoryObject): boolean {
-  return typeof stored === "string" && (stored === hashVaultText(memoryEntryMarkdown(member)) || stored === hashVaultText(memoryObjectToMarkdown(member)));
+  if (typeof stored !== "string") return false;
+  const normalized = { ...member, metadata: { ...member.metadata, sourceType: normalizedSourceType(member.metadata.source, member.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } };
+  return stored === hashVaultText(memoryEntryMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(normalized))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member));
 }
 
 export function isMemorySame(onDisk: MemoryObject, canonical: MemoryObject): boolean {
@@ -1136,6 +1144,9 @@ async function decideSingleFileMarkdown<T extends { id: string; createdAt: strin
   }
   const parsed = config.parseMarkdown(read.text);
   if (read.text === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
+  // 「関連：」表示セクションの無い旧形式Memory（振り返り）は、セクションだけを
+  // 付けた形が期待内容と一致すれば同じ内容（形式の版の違いだけでconflictにしない）。
+  if (memoryRelatedLinksUpgradeForm(read.text) === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
   if (!parsed) throw new ProjectionConflictError(`${config.recordType}-markdown-unreadable`);
   if (config.overwriteRefused && await config.overwriteRefused(parsed, canonical)) {
     throw new ProjectionConflictError(`${config.recordType}-markdown-conflict`);
@@ -1178,7 +1189,19 @@ async function decideAndProjectSingleFileRegistry<T extends { id: string; create
   const files = read.state === "ok" && isObj(read.value.files) ? (read.value.files as Record<string, unknown>) : {};
   const currentPath = records[registryKey];
   const content = config.toMarkdown(canonical);
-  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: hashVaultText(content), memberIds: [registryKey], status: "ok" as const };
+  // RegistryのcontentHashはLF正規化形のハッシュ（A-02の規則）。本文にCRLFを
+  // 含む記録でも、記録側と最終検証側で同じ正規化を使う。
+  // 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合は、新形式
+  // 直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違うhashを
+  // 記録すると、最終検証が一致せず保留が解けなくなるため。
+  let expectedHash = hashVaultText(content.replace(/\r\n/g, "\n"));
+  if (!fileWritten) {
+    const physical = await readTextAt(env, path);
+    if (physical.state === "ok" && physical.text !== content && memoryRelatedLinksUpgradeForm(physical.text) === content) {
+      expectedHash = hashVaultText(physical.text.replace(/\r\n/g, "\n"));
+    }
+  }
+  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: expectedHash, memberIds: [registryKey], status: "ok" as const };
   const currentEntry = typeof currentPath === "string" ? files[currentPath] : undefined;
   const alreadyCorrect =
     currentPath === path &&
@@ -1247,7 +1270,11 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const expectedContent = config.toMarkdown(canonical);
   const markdownRead = await readTextAt(env, path);
-  if (markdownRead.state !== "ok" || markdownRead.text !== expectedContent) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
+  // 「関連：」表示セクションの無い旧形式ファイルは、セクションだけを付けた形が
+  // 期待内容と一致すれば同じ内容として検証を通す（no-opで残した実体を認める）。
+  const physicalMatches = markdownRead.state === "ok"
+    && (markdownRead.text === expectedContent || memoryRelatedLinksUpgradeForm(markdownRead.text) === expectedContent);
+  if (!physicalMatches) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
 
   const registryKey = config.registryKeyFor(canonical);
   const bucket = vaultRegistryBucketOf(registryKey);
@@ -1256,7 +1283,8 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
   const records = isObj(registryRead.value.records) ? registryRead.value.records : {};
   const files = isObj(registryRead.value.files) ? registryRead.value.files : {};
   const entry = records[registryKey] === path ? files[path] : undefined;
-  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(expectedContent)) return { ok: false, reason: "verify-registry-mismatch" };
+  // RegistryのcontentHashは実ファイル（LF正規化形）のhashであること
+  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(markdownRead.text.replace(/\r\n/g, "\n"))) return { ok: false, reason: "verify-registry-mismatch" };
 
   const indexRead = await readJsonAt(env, INDEX_PATH);
   if (indexRead.state !== "ok" || indexRead.value[canonical.id] !== path) return { ok: false, reason: "verify-index-mismatch" };

@@ -291,7 +291,13 @@ export async function buildVaultRecoveryPlan(root: FileSystemDirectoryHandle, lo
           // （エントリ区切り・frontmatter・本文見出しの判定を改行コードで変えない）。
           const text = raw.replace(/\r\n/g, "\n");
           // Check each member, rather than parseMemoryDayFile's fail-soft filter.
-          const blocks = text.split("\n<!-- tsumugi:entry -->\n\n").map(s => s.trim()).filter(Boolean);
+          // 先頭の空白だけを取り除き、末尾は保持する：本文末尾の手書きテキスト
+          // （「関連：」生成セクションと末尾スペースだけ違うもの等）を、parse側の
+          // 完全一致判定より前にtrimで消してしまうと、通常のday-file読みでは
+          // 残る手書きブロックがRecoveryでだけ生成物扱いになり、異なる保存先
+          // 記録を equivalent-existing と誤分類しうる（parseMemoryDayFileWithDiagnostics
+          // と同じ規則）。
+          const blocks = text.split("\n<!-- tsumugi:entry -->\n\n").map(s => s.replace(/^\s+/, "")).filter(s => s.trim().length > 0);
           if (blocks.length === 0) throw new Error("empty-markdown");
           const fileRecords: Observed[] = [];
           // A-01：Tsumugi所有と分かるが読めないblockが1つでもあれば、このファイルは

@@ -263,7 +263,10 @@ function contentOfCreate(type: RecoveryRecordType, records: LocalRecord[]): { co
  * CRLFのday-fileもLFと同一に読む：分割前に正規化しないと区切りが見つからず、先頭memberだけを
  * 全体と誤認して残りを黙って捨てる（parseMemoryDayFileと同じ規則）。 */
 function parseDayFileStrict(text: string): MemoryObject[] | null {
-  const blocks = text.replace(/\r\n/g, "\n").split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.trim()).filter(Boolean);
+  // 先頭の空白だけを取り除き、末尾は保持する（parseMemoryDayFileWithDiagnostics
+  // と同じ規則）：本文末尾の手書きテキストをparse側の完全一致判定より前に
+  // trimで消すと、手書きブロックが生成物扱いになって本文から落ちる。
+  const blocks = text.replace(/\r\n/g, "\n").split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.replace(/^\s+/, "")).filter((s) => s.trim().length > 0);
   if (blocks.length === 0) return null;
   const members: MemoryObject[] = [];
   try {

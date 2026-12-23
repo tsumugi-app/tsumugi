@@ -66,6 +66,8 @@ import {
   conversationTurnsEqual,
   inferSourceType,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
+  memoryRelatedLinksUpgradeForm,
   parseConversationMarkdown,
   parseFrontmatter,
   parseMemoryDayFile,
@@ -2358,7 +2360,11 @@ async function assertAdoptTargetAbsent(dir: FileSystemDirectoryHandle, fileName:
     throw error;
   }
   if (file.size === 0) return;
-  if ((await file.text()) === expectedContent) return;
+  const existingText = await file.text();
+  if (existingText === expectedContent) return;
+  // 「関連：」表示セクションの無い旧形式Memoryは、セクションだけを付けた形が
+  // 期待内容と一致すれば同じ内容の残骸として扱う（形式の版の違いで保留しない）。
+  if (memoryRelatedLinksUpgradeForm(existingText) === expectedContent) return;
   throw new VaultAdoptTargetExistsError(fileName);
 }
 
@@ -2853,7 +2859,8 @@ async function writeMemoryObjectMarkdownImpl(
     const decided = planDayFileMemberWrite(raw, memoryObject, {
       isSame: (onDisk, canonical) => memoryObjectToMarkdown(onDisk) === memoryObjectToMarkdown(canonical),
       isSuccessor: () => true,
-      isRegisteredVersion: (onDisk) => priorMemberHashes?.[onDisk.id] === hashVaultText(memoryObjectToMarkdown(onDisk)),
+      // 「関連：」表示セクション導入前に記録されたmember hash（セクション無しの形）も同じ版として受け入れる
+      isRegisteredVersion: (onDisk) => priorMemberHashes?.[onDisk.id] === hashVaultText(memoryObjectToMarkdown(onDisk)) || priorMemberHashes?.[onDisk.id] === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(onDisk)),
     });
     logSyncStep("memory render", Date.now() - mergeStart);
     if (decided.kind === "write") await writeFileInDir(targetDir, fileName, decided.content, "memory");
@@ -5281,7 +5288,8 @@ async function classifyResyncMembers(
       });
       continue;
     }
-    if (previousHash === memberHash) {
+    if (previousHash === memberHash || previousHash === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member))) {
+      // 「関連：」表示セクション導入前に記録されたhash（セクション無しの形）も未変更として扱う
       results.push({ id: member.id, outcome: "unchanged", parsed: member, addedIndexedDbEquivalent: null });
       continue;
     }
@@ -9236,12 +9244,14 @@ async function identifyVaultPathForConflictRecheck(
 /** conflict中のmember（`outcome==="conflict"`）のid＋内容ハッシュの集合を、
  *  順序に依存しない署名文字列にする（`classifyResyncMembers`自身が使うのと
  *  同じ`hashVaultText(memoryObjectToMarkdown(...))`計算を再利用）。member
- *  除去（`parsed===null`）は固定マーカーで扱う。 */
+ *  除去（`parsed===null`）は固定マーカーで扱う。
+ *  ハッシュは「関連：」表示セクション無しの形で取る：署名は前回の署名との
+ *  比較専用であり、表示セクションの有無（形式の版）で変わってはならないため。 */
 function memberConflictSignature(members: VaultResyncMemberResult[] | null): string {
   return JSON.stringify(
     (members ?? [])
       .filter((m) => m.outcome === "conflict")
-      .map((m) => `${m.id}:${m.parsed !== null ? hashVaultText(memoryObjectToMarkdown(m.parsed)) : "(removed)"}`)
+      .map((m) => `${m.id}:${m.parsed !== null ? hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(m.parsed)) : "(removed)"}`)
       .sort()
   );
 }
