@@ -537,8 +537,9 @@ const MEMORIES_SCHEMA_BASE: AISchema = {
 
 /**
  * Personal Profile v1（optional出力）。既存のCapture呼び出しに、Profile候補（profileClaims）を任意で出させる。
- * 既存のMemory抽出（件数・NEW/UPDATE・topicDecision・summary/content・Event Time）を悪化させないことが最優先のため、
- * 無い会話では出力しない（0件が正常）。環境変数`PROFILE_CLAIMS_ENABLED=false`（または0）で、プロンプト・schema・
+ * 本人が明示した安定した事実は積極的に候補化させる（2026-12-22：抑制が強すぎて前提が増えなかった）。
+ * 既存のMemory抽出（件数・NEW/UPDATE・topicDecision・summary/content・Event Time）を悪化させないことは維持する。
+ * 環境変数`PROFILE_CLAIMS_ENABLED=false`（または0）で、プロンプト・schema・
  * 出力の全てを従来と同一に戻せる（品質が悪化した場合のキルスイッチ）。
  */
 function profileClaimsEnabled(): boolean {
@@ -548,26 +549,33 @@ function profileClaimsEnabled(): boolean {
 
 const PROFILE_PROMPT_SECTION = `
 
-Profile候補（任意。ほとんどの会話では出力しない。0件が正常）:
-- Memory候補ごとに、ユーザー本人の「安定した前提」がUSER'S ACTUAL STATEMENTSに明示されている場合だけ、
-  profileClaimsに候補を入れてよい。無い会話（雑談・質問・一時的な相談など）では省略する。無理に作らない。
+Profile候補（本人が明示した安定した事実があれば、積極的に候補に入れること）:
+- Memory候補ごとに、ユーザー本人の「安定した前提」がUSER'S ACTUAL STATEMENTSに明示されている場合は、
+  profileClaimsに候補を入れること。前提とは、配偶者・子ども等の家族構成、所有するもの、趣味・好み、
+  住まい、仕事、継続的な取り組み、長期的な目標のような、本人の生活の土台になる事実である。
+  日常の話題の中で本人が当然のこととして述べた事実（例：「長男が熱を出した」→長男がいる、
+  「妻と買い物に行った」→妻がいる、「自分の車で出かけた」→車を持っている）も、
+  本人が明示した事実として候補にしてよい。事実が何も明示されていない会話では省略する。
 - 出してよいcategoryはこの6つだけ。residence（居住地域。市区町村まで。詳細な住所は不可）／
   occupation（職業・勤務先）／household（家族構成上の「存在」の事実だけ。配偶者・パートナー、子ども、親、
   兄弟姉妹、ペット。関係の良し悪し・感情・価値観は不可）／project（継続的な取り組み）／goal（長期的な目標）／
-  preference（本人が明確に述べた好み）。
+  preference（本人が明確に述べた好み・趣味・所有物）。
 - 根拠はユーザー本人の発言だけ。quoteはUSER'S ACTUAL STATEMENTSからの逐語の抜粋（80字以内）。AIの発言・提案・
   要約・形容は根拠にしない。ユーザー以外の人の話、仮定・冗談・創作・伝聞・迷い（「〜かも」「〜しようかな」）は出さない。
+  引用文・他人の言葉を、本人の事実として扱わない。
 - 推測しない。性格・価値観・感情・恐れ・大切にしていること・人物像（例：「家族を大切にしている」「〜がつらい」
   「家庭を壊したくない」）は出さない。健康・宗教・性的指向・政治・お金の詳細・家庭の事情などの機微な情報も出さない。
-  迷ったら出さない。
-- statementは時間に依存しない短い言明（例：「千葉に住んでいる」）。「今」「最近」「来月」などの相対的な時間語は含めない。
+- statementは時間に依存しない短い言明（例：「千葉に住んでいる」「長男がいる」「車を持っている」）。
+  「今」「最近」「来月」などの相対的な時間語は含めない。
 - 1つの候補には1つの事実だけを書く。複数の人物・複数の事実を1つのstatementにまとめない
-  （例：「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。
+  （例：「長男と次男がいる」は、長男の存在と次男の存在を別々の候補に分ける。
+  「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。
 - tense: current（今そうである）／former（以前はそうだった）／planned（予定・決まっている未来）。
   change: none／began（「〜した・〜になった」と変化の完了を述べている）／ended（「〜をやめた・辞めた」と終了を述べている）。
   stated は常に "explicit"。
 - residence・occupationにはvalueに短い値（例：「千葉」「A社 営業」）。householdにはrelation
-  （partner/child/parent/sibling/pet/other）。project・goal・preferenceにはkey（短い名詞句）。
+  （partner/child/parent/sibling/pet/other）とkey（言明中の役割語。例：「妻」「長男」「次男」）。
+  project・goal・preferenceにはkey（短い名詞句）。
 - validFromSource（今日・昨日・一昨日・明日・明後日）または validFrom+validFromPrecision（会話に明示された年月日のみ）は、
   その変化・予定の時期が会話に明示されている場合だけ。分からなければ省略する。
 - 既存Memoryを更新する場合でも、今回の会話で新しく明示された前提だけを出す。この判断は、上のMemory抽出の判断
@@ -576,13 +584,13 @@ Profile候補（任意。ほとんどの会話では出力しない。0件が正
 const PROFILE_CLAIMS_ITEM_SCHEMA: AISchema = {
   type: "array",
   description:
-    "任意。ユーザー本人が明示した安定した前提（居住・職業・家族構成・継続的な取り組み・長期的な目標・明確な好み）の候補。" +
-    "無い会話では省略する（0件が正常）。推測・感情・価値観・機微な情報は出さない",
+    "ユーザー本人が明示した安定した前提（居住・職業・家族構成・継続的な取り組み・長期的な目標・明確な好み・趣味・所有物）の候補。" +
+    "明示された事実があれば積極的に入れる。無い会話では省略する。推測・感情・価値観・機微な情報は出さない",
   items: {
     type: "object",
     properties: {
       category: { type: "string", enum: ["residence", "occupation", "household", "project", "goal", "preference"] },
-      key: { type: "string", description: "project・goal・preferenceの短い名詞句（householdでrelationがotherの場合も）" },
+      key: { type: "string", description: "project・goal・preferenceの短い名詞句。householdでは言明中の役割語（例：妻／長男／次男）" },
       relation: { type: "string", enum: ["partner", "child", "parent", "sibling", "pet", "other"], description: "householdのみ" },
       value: { type: "string", description: "residence・occupationの短い値（例：千葉／A社 営業）" },
       statement: { type: "string", description: "時間に依存しない短い言明（60字以内）" },
@@ -899,7 +907,7 @@ export async function POST(request: Request) {
     existingMemories?: ExistingMemoryRef[];
     relatedMemories?: RelatedMemoryRef[];
     // 由来の明示（入り口再編・単位3）。"note" は「書き留める」メモ本文のCaptureで、
-    // 会話ではない。前提・人物・話題イベントの形成指示は付けない（v1はMemory形成のみ）。
+    // 会話ではない。前提形成は有効（2026-12-22）。人物・話題イベントの形成指示は付けない。
     origin?: string;
     // ホーム前提質問への回答として始まった会話だけ：質問ID。前提候補の積極検討を指示する。
     homeQuestion?: unknown;
@@ -922,9 +930,9 @@ export async function POST(request: Request) {
     : `会話中のペルソナ: ${PERSONA_LABEL[persona] ?? persona}\n\n---\n\n${buildTranscript(turns, userMessages)}${buildExistingMemoriesSection(existingMemories ?? [])}${buildRelatedMemoriesSection(relatedMemories ?? [])}`;
 
   const provider = getProvider(providerName);
-  // メモ v1 はMemory形成のみ。前提・人物・話題イベントの形成は後続開発として、
-  // サーバ側でも指示とschemaの両方から外す（クライアント側でも保存しない）。
-  const profileEnabled = !isNoteOrigin && profileClaimsEnabled();
+  // メモ由来でも前提形成は有効にする（本文は本人の明示文。引用・他人の言葉の誤認は
+  // transcript の注意書きと逐語検証で抑える）。人物・話題イベントは後続開発として外す。
+  const profileEnabled = profileClaimsEnabled();
   const personEnabled = !isNoteOrigin && personMemoryEnabled();
   const topicEnabled = !isNoteOrigin && topicStateEnabled();
   const personFactsOn = !isNoteOrigin && personFactsEnabled();

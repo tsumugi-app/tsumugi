@@ -87,14 +87,22 @@ export function provisionalWillRecordsFromTurns(
   }));
 }
 
-/** slot に対応する人物関係表示（前提範囲の S2）。対応が無い slot は関係表示を止めない。 */
-const SLOT_RELATION: Record<string, PersonRelation> = {
-  "household:child": "child",
-  "household:partner": "spouse",
-  "household:parent": "parent",
-  "household:sibling": "sibling",
-  "household:pet": "pet",
+/** slot に対応する人物関係表示（前提範囲の S2）。対応が無い slot は関係表示を止めない。
+ * 旧形式（household:partner）と新形式の事実ごと slot（household:partner:配偶者、
+ * household:child:長男）の両方を関係部分で引く。新形式だけ引けないと、パネルで
+ * 「使わない」「消す」を選んだ配偶者等の関係表示・基本事実が配送され続ける。 */
+const HOUSEHOLD_RELATION: Record<string, PersonRelation> = {
+  child: "child",
+  partner: "spouse",
+  parent: "parent",
+  sibling: "sibling",
+  pet: "pet",
 };
+
+function relationFromHouseholdSlot(slot: string): PersonRelation | undefined {
+  const m = slot.match(/^household:(child|partner|parent|sibling|pet)(?::.+)?$/);
+  return m ? HOUSEHOLD_RELATION[m[1]] : undefined;
+}
 
 function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
@@ -318,11 +326,11 @@ export function prepareDeliveryWillPlan(
   const blockedRelations = new Set<PersonRelation>();
   for (const r of records) {
     if (r.status !== "active" || !r.slot || r.kind === "refuse-delivery") continue;
-    const relation = SLOT_RELATION[r.slot];
+    const relation = relationFromHouseholdSlot(r.slot);
     if (relation) blockedRelations.add(relation);
   }
   for (const c of blockedClaims) {
-    const relation = SLOT_RELATION[c.slot];
+    const relation = relationFromHouseholdSlot(c.slot);
     if (relation) blockedRelations.add(relation);
   }
   // 話題範囲計画：有効な refuse-delivery のみ。暫定計画からは自動生成しない（§6）。
