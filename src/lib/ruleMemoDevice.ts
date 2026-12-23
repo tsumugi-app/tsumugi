@@ -10,7 +10,7 @@ import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadPreferenceRulesState, saveRuleHistoryMemoOnDevice } from "./preferenceRulesDevice";
 import { ruleBlockedByWill } from "./preferenceRules";
 import { loadProfileWillRecordsStrict } from "./profileWillDevice";
-import { collectRuleMemoMaterialsWithProvenance, ruleHistoryMemoStillValid } from "./ruleHistory";
+import { collectRuleMemoMaterialsWithProvenance, ruleHistoryMemoStillValid, ruleHistoryUsableMemoryIds } from "./ruleHistory";
 import { selectedAiHeaders } from "./selectedAi";
 import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim, topicTextBlocked } from "./willDelivery";
 
@@ -44,7 +44,8 @@ async function generateAndSave(ruleId: string, conversationId: string | undefine
     new Set([...sourceConversationIds, ...(rule.historyMemo.sourceConversationIds ?? [])]).size <= 64 &&
     ruleHistoryMemoStillValid(
       rule.historyMemo,
-      new Set(usableMemories.map((m) => m.id)),
+      // 振り返りMemory由来の既存メモは土台にしない（除外後の材料から作り直す）
+      ruleHistoryUsableMemoryIds(usableMemories),
       new Set(conversations.map((c) => c.id))
     ) &&
     !excludeText?.(rule.historyMemo.text);

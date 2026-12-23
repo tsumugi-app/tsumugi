@@ -5,6 +5,7 @@ import {
   buildRuleHistorySection,
   buildRuleMemoPrompt,
   collectRuleMemoMaterials,
+  ruleHistoryUsableMemoryIds,
   sanitizeRuleHistoryContext,
 } from "./ruleHistory";
 import {
@@ -405,4 +406,24 @@ test("AI生成の振り返りMemoryは経緯材料に入らない（本人の報
   assert.equal(ctx, null);
   const materials = collectRuleMemoMaterials(rule, { memories: [reflection], conversations: [] });
   assert.equal(materials.length, 0);
+});
+
+test("振り返りMemoryを材料にした既存の経緯メモは配信されない", () => {
+  const reflection = mem("m-refl", "体重が減らないのは意志が弱いからだと感じているようだ", "2026-12-21T00:00:00.000Z", "system-generated");
+  const withMemo = {
+    ...rule,
+    historyMemo: {
+      text: "意志が弱くて体重が減らないと感じている。",
+      updatedAt: "2026-12-21T01:00:00.000Z",
+      sourceMemoryIds: ["m-refl"],
+      sourceConversationIds: [],
+    },
+  };
+  const ctx = buildRuleHistoryContext(withMemo, {
+    memories: [reflection],
+    conversations: [],
+    excludeConversationId: "c-now",
+  });
+  assert.equal(ctx, null);
+  assert.equal(ruleHistoryUsableMemoryIds([reflection]).has("m-refl"), false);
 });

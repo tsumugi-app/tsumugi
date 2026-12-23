@@ -69,6 +69,15 @@ function isReflectionMemory(memory: MemoryObject): boolean {
   return memory.metadata?.source === "system-generated";
 }
 
+/**
+ * 経緯メモの有効判定に使うMemory ID集合。振り返りMemoryは除く。
+ * 除外前に振り返りを材料に作られた既存メモは、由来IDがこの集合に無いため
+ * 無効になり、配信・更新の土台のどちらにも使われない（Codex P2）。
+ */
+export function ruleHistoryUsableMemoryIds(memories: readonly MemoryObject[]): Set<string> {
+  return new Set(memories.filter((m) => !isReflectionMemory(m)).map((m) => m.id));
+}
+
 export function isStoryRule(rule: Partial<Pick<PreferenceRule, "instruction">>): boolean {
   return /物語|お話|ストーリー/.test(rule.instruction ?? "");
 }
@@ -142,7 +151,7 @@ export function buildRuleHistoryContext(
     memoText &&
     ruleHistoryMemoStillValid(
       rule.historyMemo,
-      new Set(input.memories.map((m) => m.id)),
+      ruleHistoryUsableMemoryIds(input.memories),
       new Set(input.conversations.map((c) => c.id))
     ) &&
     !input.excludeText?.(memoText)
