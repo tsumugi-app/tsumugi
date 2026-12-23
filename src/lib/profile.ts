@@ -1144,9 +1144,12 @@ export function computeProfileFacts(memories: MemoryObject[], options?: ComputeP
 
   // 現在値の住まい・職業には、操作時点で置換済みの事実の一覧を持たせる
   // （消す／使わないの意思記録へ残し、置換済みの旧値だけを復活させないため）。
+  // 過去に置換された履歴があっても、再び述べられて現在値に戻っている事実は
+  // 一覧に含めない（含めると、別の現在値を消す／使わないにしただけで巻き込まれる）。
   const supersededByCategory = new Map<string, string[]>();
   for (const state of states.values()) {
     if (!TRANSITION_CATEGORIES.includes(state.category)) continue;
+    if (state.current) continue;
     if (!state.history.some((h) => h.status === "superseded")) continue;
     const list = supersededByCategory.get(state.category) ?? [];
     list.push(state.slot);
