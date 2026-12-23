@@ -691,8 +691,27 @@ test("P2-5: ペアリングが確認できないフォルダからは、意思�
 test("P2-6: 複合の関係語（兄弟・姉妹）は抱き合わせと誤判定されず保存される", () => {
   const r1 = run({ ...base, category: "household", relation: "sibling", statement: "兄弟がいる", quote: "兄弟がいる" }, "兄弟がいるから、実家のことは任せられる。");
   assert.equal(r1.drafts.length, 1);
+  assert.equal(r1.drafts[0].slot, "household:sibling:兄弟", "一般的な兄弟は兄の事実と統合しない");
   const r2 = run({ ...base, category: "household", relation: "sibling", statement: "姉妹がいる", quote: "姉妹がいる" }, "姉妹がいるので、たまに集まる。");
   assert.equal(r2.drafts.length, 1);
+  assert.equal(r2.drafts[0].slot, "household:sibling:姉妹", "一般的な姉妹は姉の事実と統合しない");
+});
+
+test("複合の一般表現は個別役割より先に照合し、別の事実として分ける（Codex P2）", () => {
+  const cases = [
+    ["sibling", "きょうだいがいる", "household:sibling:兄弟姉妹"],
+    ["sibling", "兄妹がいる", "household:sibling:兄妹"],
+    ["sibling", "姉弟がいる", "household:sibling:姉弟"],
+    ["parent", "父母がいる", "household:parent:両親"],
+    ["parent", "両親がいる", "household:parent:両親"],
+    ["other", "祖父母がいる", "household:other:祖父母"],
+    ["child", "子供たちがいる", "household:child:子ども"],
+  ] as const;
+  for (const [relation, statement, slot] of cases) {
+    const r = run({ ...base, category: "household", relation, statement, quote: statement }, `${statement}。`);
+    assert.equal(r.drafts.length, 1, `${statement}: 保存される`);
+    assert.equal(r.drafts[0].slot, slot, `${statement}: 個別役割の事実と統合しない`);
+  }
 });
 
 test("P2-7: 「再来年3月」の期限は再来年として解決される（来年の部分一致に引っかからない）", () => {

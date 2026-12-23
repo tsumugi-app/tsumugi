@@ -64,6 +64,12 @@
     "-（例：「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。",
     "+import { categoryCurrentEndings } from \"@/lib/profileWill\";",
     "-facts: computeProfileFacts(memories),",
-    "+facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),"
+    "+facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),",
+    "-import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from \"./willDelivery\";",
+    "+import { householdPersonBlocked, memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from \"./willDelivery\";",
+    "-// 前提範囲で遮断された関係（household:child等）と話題範囲の人物対象（person-background／",
+    "+// 前提範囲で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／",
+    "-!(c.relation !== undefined && willPlan.blockedRelations.has(c.relation)) &&",
+    "+!householdPersonBlocked(willPlan, c) &&"
   ]
 }

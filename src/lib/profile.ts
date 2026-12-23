@@ -272,9 +272,9 @@ const RELATION_CUES: Record<HouseholdRelation, RegExp> = {
   partner: /妻|夫|配偶者|パートナー|奥さん|旦那|結婚/,
   child: /子|息子|娘|長男|長女|次男|次女|赤ちゃん/,
   parent: /父|母|親|両親|お父さん|お母さん/,
-  sibling: /兄|弟|姉|妹|兄弟|姉妹/,
+  sibling: /兄|弟|姉|妹|兄弟|姉妹|兄妹|姉弟|きょうだい/,
   pet: /犬|猫|ペット|飼|うさぎ|インコ/,
-  other: /祖父|祖母|おじいちゃん|おばあちゃん|同居|叔父|叔母|甥|姪|家族/,
+  other: /祖父母|祖父|祖母|おじいちゃん|おばあちゃん|同居|叔父|叔母|甥|姪|家族/,
 };
 const NEGATIVE_EXISTENCE = /いない|いません|ない[。！!]?$|ません[。！!]?$|なかった/;
 const RESIDENCE_CUE = /住|在住|暮ら|引っ越|移住|転居/;
@@ -377,30 +377,53 @@ function profileQuoteBasisJstDate(matchedTurns: readonly { timestamp?: unknown }
  * LLM の key、それも無ければ relation の一般語をキーにする。
  */
 const HOUSEHOLD_FACT_WORDS: Record<HouseholdRelation, readonly (readonly [RegExp, string])[]> = {
-  partner: [[/妻|奥さん|旦那|配偶者|パートナー|夫/, "配偶者"]],
+  partner: [[/夫婦|妻|奥さん|旦那|配偶者|パートナー|夫/, "配偶者"]],
   child: [
+    // 一般・複合表現を個別役割より先に照合する（子供たちを息子等の事実へ寄せない）。
+    [/子どもたち|子供たち|子ども|子供/, "子ども"],
     [/長男/, "長男"], [/次男/, "次男"], [/三男/, "三男"], [/四男/, "四男"],
     [/長女/, "長女"], [/次女/, "次女"], [/三女/, "三女"], [/四女/, "四女"],
     [/長子/, "長子"], [/末っ子/, "末っ子"], [/双子/, "双子"],
     [/息子/, "息子"], [/娘/, "娘"], [/赤ちゃん/, "赤ちゃん"],
-    [/子ども|子供/, "子ども"],
   ],
-  parent: [[/お父さん|父/, "父"], [/お母さん|母/, "母"], [/両親/, "両親"], [/親/, "親"]],
-  sibling: [[/兄/, "兄"], [/弟/, "弟"], [/姉/, "姉"], [/妹/, "妹"], [/兄弟/, "兄弟"], [/姉妹/, "姉妹"]],
+  parent: [
+    // 父母・両親は父だけ・母だけの事実とは分ける。
+    [/父母|両親/, "両親"], [/お父さん|父/, "父"], [/お母さん|母/, "母"], [/親/, "親"],
+  ],
+  sibling: [
+    // 兄弟・姉妹等の一般表現を構成文字（兄・姉等）より先に照合する。
+    [/兄弟姉妹|きょうだい/, "兄弟姉妹"], [/兄弟/, "兄弟"], [/姉妹/, "姉妹"],
+    [/兄妹/, "兄妹"], [/姉弟/, "姉弟"],
+    [/兄/, "兄"], [/弟/, "弟"], [/姉/, "姉"], [/妹/, "妹"],
+  ],
   pet: [[/犬/, "犬"], [/猫/, "猫"], [/うさぎ/, "うさぎ"], [/インコ/, "インコ"], [/ペット/, "ペット"]],
-  other: [[/祖父|おじいちゃん/, "祖父"], [/祖母|おばあちゃん/, "祖母"], [/叔父/, "叔父"], [/叔母/, "叔母"], [/甥/, "甥"], [/姪/, "姪"], [/同居/, "同居"], [/家族/, "家族"]],
+  other: [
+    // 祖父母は祖父だけ・祖母だけの事実とは分ける。
+    [/祖父母/, "祖父母"], [/祖父|おじいちゃん/, "祖父"], [/祖母|おばあちゃん/, "祖母"],
+    [/叔父/, "叔父"], [/叔母/, "叔母"], [/甥/, "甥"], [/姪/, "姪"], [/同居/, "同居"], [/家族/, "家族"],
+  ],
 };
 const HOUSEHOLD_GENERIC_KEY: Record<HouseholdRelation, string> = {
   partner: "配偶者", child: "子ども", parent: "親", sibling: "兄弟姉妹", pet: "ペット", other: "家族",
 };
 
-/** 言明・呼び方に役割語が現れる場合だけ、その事実キーを返す（無ければ undefined）。 */
+/**
+ * 言明・呼び方に役割語が現れる場合だけ、その事実キーを返す（無ければ undefined）。
+ * 最初に現れる役割語を採り、同じ位置では長い複合語を優先する
+ * （「兄弟」は兄ではなく兄弟、「祖父母」は祖父ではなく祖父母）。
+ * 先に明示された個別役割は、後ろの一般表現に吸収されない。
+ */
 export function householdFactKeyForRoleWord(relation: HouseholdRelation, text: string): string | undefined {
   const s = text.normalize("NFKC");
+  let best: { index: number; length: number; canonical: string } | undefined;
   for (const [pattern, canonical] of HOUSEHOLD_FACT_WORDS[relation]) {
-    if (pattern.test(s)) return canonical;
+    const m = pattern.exec(s);
+    if (!m) continue;
+    if (!best || m.index < best.index || (m.index === best.index && m[0].length > best.length)) {
+      best = { index: m.index, length: m[0].length, canonical };
+    }
   }
-  return undefined;
+  return best?.canonical;
 }
 
 export function householdFactKey(relation: HouseholdRelation, statement: string, key?: string): string {
@@ -568,8 +591,8 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       (category === "household" && rawRelation === "partner" && PARTNER_SUBJECT_MISMATCH.test(nq)) ||
       (tense === "current" && change === "none" && (category === "occupation" || category === "project" || category === "goal") && WISH_MARKER.test(nq)) ||
       (tense === "current" && PAST_ONLY_PREDICATE.test(nq) && !CURRENT_PREDICATE.test(nq)) ||
-      // 複合の関係語（兄弟・姉妹）は1つの関係を指す語なので、構成文字（兄と弟など）を別々の人物として数えない。
-      new Set(BUNDLE_PERSON_CUES.filter((w) => rawStatement.normalize("NFKC").replace(/兄弟|姉妹/g, "").includes(w))).size >= 2
+      // 複合の関係語（兄弟・姉妹・父母・祖父母等）は1つの関係を指す語なので、構成文字を別々の人物として数えない。
+      new Set(BUNDLE_PERSON_CUES.filter((w) => rawStatement.normalize("NFKC").replace(/兄弟姉妹|兄弟|姉妹|兄妹|姉弟|父母|両親|祖父母/g, "").includes(w))).size >= 2
     ) {
       drop("semantic");
       continue;
