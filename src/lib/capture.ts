@@ -23,7 +23,7 @@ import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuoteP
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
-import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
+import { householdPersonBlocked, memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -812,7 +812,7 @@ async function captureConversationImpl(
   }
 
   // 人物基本事実シート v1：Person Memoryと同じ二重検証パターン。本人の意思については、
-  // 前提範囲で遮断された関係（household:child等）と話題範囲の人物対象（person-background／
+  // 前提範囲で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／
   // person-topic）に当たる基本事実は保存しない。意思が読めない間は保存しない側に倒す
   // （Profile claimと同じfail-closed。配送時の遮断と合わせて二重に守る）。
   let personFactBudget = PERSON_FACT_LIMITS.perCapture;
@@ -837,7 +837,7 @@ async function captureConversationImpl(
     const willPlan = prepareDeliveryWillPlan(profileWillRecords, []);
     const kept = claims.filter(
       (c) =>
-        !(c.relation !== undefined && willPlan.blockedRelations.has(c.relation)) &&
+        !householdPersonBlocked(willPlan, c) &&
         !willPlan.topic.persons.some(
           (person) =>
             c.groupingKey === person.personKey ||

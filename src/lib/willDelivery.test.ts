@@ -593,24 +593,85 @@ test("前提範囲：新形式 household slot（household:partner:配偶者等�
   for (const kind of ["refuse-use", "retract"] as const) {
     const rec = willRecord({ kind, slot: "household:partner:配偶者", anchorTerms: ["妻"] });
     const plan = wd.prepareDeliveryWillPlan([rec], [spouseMemory]);
-    assert.ok(plan.blockedRelations.has("spouse"), `${kind}: spouse が遮断関係に入る`);
+    assert.ok(!plan.blockedRelations.has("spouse"), `${kind}: 新形式slotは関係全体の遮断にしない`);
     const view = wd.memoryPoolDeliveryView([spouseMemory], plan);
     assert.equal(view[0].personMentions?.length ?? 0, 0, `${kind}: 配偶者の mention が配送されない`);
     assert.equal(view[0].personFactClaims?.length ?? 0, 0, `${kind}: 配偶者の基本事実が配送されない`);
     assert.equal(view[0].profileClaims?.length ?? 0, 0, `${kind}: 配偶者の前提 claim が配送されない`);
   }
-  // 個別事実の新形式（長男）・旧形式（household:child）も同じく関係で引ける
+  // 個別事実の新形式（長男）は関係全体を遮断せず、旧形式（household:child）は従来どおり関係全体に届く
   const elderPlan = wd.prepareDeliveryWillPlan(
     [willRecord({ kind: "refuse-use", slot: "household:child:長男", anchorTerms: ["長男"] })],
     []
   );
-  assert.ok(elderPlan.blockedRelations.has("child"));
+  assert.ok(!elderPlan.blockedRelations.has("child"));
   const legacyPlan = wd.prepareDeliveryWillPlan([willRecord()], []);
   assert.ok(legacyPlan.blockedRelations.has("child"));
-  // 遮断 claim 側の slot が新形式でも関係が引ける（記録に slot が無い経路）
+  // 遮断 claim 側の slot が新形式でも対象人物だけが遮断される（記録に slot が無い経路）
   const blockedClaimPlan = wd.prepareDeliveryWillPlan(
     [willRecord({ kind: "refuse-use", slot: undefined, anchorTerms: ["妻がいる"] })],
     [spouseMemory]
   );
-  assert.ok(blockedClaimPlan.blockedRelations.has("spouse"));
+  assert.ok(!blockedClaimPlan.blockedRelations.has("spouse"));
+  assert.equal(wd.memoryPoolDeliveryView([spouseMemory], blockedClaimPlan)[0].personMentions?.length ?? 0, 0);
+});
+
+test("前提範囲：household個別スイッチは対象人物だけに届き、同じ関係の別人物は残る（Codex P2）", () => {
+  const personMemory = (id: string, name: string, relation: string, slot: string, statement: string) => memory({
+    id,
+    summary: "家族の話をした",
+    profileClaims: [claim({ id: `claim-${id}`, slot, value: undefined, statement })],
+    personMentions: [{ groupingKey: name, displayName: name, relation, assertion: "explicit", quote: `${name}が`, statedAt: "2026-01-01T00:00:00.000Z", sourceConversationId: "conv-old", recordedAt: "2026-01-01T00:00:00.000Z" } as never],
+    personFactClaims: [{ id: `fact-${id}`, groupingKey: name, displayName: name, relation, kind: "age", value: "5歳", quote: `${name}は5歳`, statedAt: "2026-01-01T00:00:00.000Z", sourceConversationId: "conv-old", recordedAt: "2026-01-01T00:00:00.000Z" } as never],
+  });
+  const elder = personMemory("elder", "長男", "child", "household:child:長男", "長男がいる");
+  const younger = personMemory("younger", "次男", "child", "household:child:次男", "次男がいる");
+  const father = personMemory("father", "父", "parent", "household:parent:父", "父がいる");
+  const mother = personMemory("mother", "母", "parent", "household:parent:母", "母がいる");
+  const brother = personMemory("brother", "兄", "sibling", "household:sibling:兄", "兄がいる");
+  const youngerBrother = personMemory("younger-brother", "弟", "sibling", "household:sibling:弟", "弟がいる");
+  const all = [elder, younger, father, mother, brother, youngerBrother];
+
+  for (const [slot, anchor, blockedId, keptId] of [
+    ["household:child:長男", "長男", "elder", "younger"],
+    ["household:parent:父", "父", "father", "mother"],
+    ["household:sibling:兄", "兄", "brother", "younger-brother"],
+  ] as const) {
+    const plan = wd.prepareDeliveryWillPlan([willRecord({ slot, anchorTerms: [anchor] })], all);
+    const view = wd.memoryPoolDeliveryView(all, plan);
+    const blocked = view.find((m) => m.id === blockedId)!;
+    const kept = view.find((m) => m.id === keptId)!;
+    assert.equal(blocked.personMentions?.length ?? 0, 0, `${slot}: 対象人物のmentionは外れる`);
+    assert.equal(blocked.personFactClaims?.length ?? 0, 0, `${slot}: 対象人物の基本事実は外れる`);
+    assert.equal(blocked.profileClaims?.length ?? 0, 0, `${slot}: 対象人物の前提claimは外れる`);
+    assert.equal(kept.personMentions?.length ?? 0, 1, `${slot}: 同じ関係の別人物のmentionは残る`);
+    assert.equal(kept.personFactClaims?.length ?? 0, 1, `${slot}: 同じ関係の別人物の基本事実は残る`);
+    assert.equal(kept.profileClaims?.length ?? 0, 1, `${slot}: 同じ関係の別人物の前提claimは残る`);
+  }
+
+  // 人物ビュー・人物文脈の関係表示と基本事実も対象人物だけ外れる
+  const elderPlan = wd.prepareDeliveryWillPlan(
+    [willRecord({ slot: "household:child:長男", anchorTerms: ["長男"] })],
+    all
+  );
+  const views = wd.finalCheckPersonViews([
+    { groupingKey: "長男", displayName: "長男", relation: "child", relationContested: false, memoryIds: ["elder"], basicFacts: ["長男は5歳"] },
+    { groupingKey: "次男", displayName: "次男", relation: "child", relationContested: false, memoryIds: ["younger"], basicFacts: ["次男は5歳"] },
+  ] as never, elderPlan)!;
+  assert.equal(views[0].relation, undefined);
+  assert.equal(views[0].basicFacts, undefined);
+  assert.equal(views[1].relation, "child");
+  assert.deepEqual(views[1].basicFacts, ["次男は5歳"]);
+  const contexts = wd.finalCheckPersonContexts([
+    { key: "長男", names: ["長男"], relation: { label: "子ども" }, conclusions: [], plans: [], events: [], candidates: [], memoryIds: ["elder"] },
+    { key: "次男", names: ["次男"], relation: { label: "子ども" }, conclusions: [], plans: [], events: [], candidates: [], memoryIds: ["younger"] },
+  ] as never, elderPlan);
+  assert.equal(contexts[0].relation, undefined);
+  assert.equal(contexts[1].relation?.label, "子ども");
+
+  // 旧形式の関係全体への拒否は従来どおり長男・次男の両方に届く
+  const legacyPlan = wd.prepareDeliveryWillPlan([willRecord()], all);
+  const legacyView = wd.memoryPoolDeliveryView([elder, younger], legacyPlan);
+  assert.ok(legacyView.every((m) => (m.personMentions?.length ?? 0) === 0));
+  assert.ok(legacyView.every((m) => (m.personFactClaims?.length ?? 0) === 0));
 });

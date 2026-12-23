@@ -32,7 +32,8 @@ import {
   type ProfileWillRecord,
   type WillApplicationPlan,
 } from "./profileWill";
-import type { MemoryObject, PersonMention, PersonRelation, RetrievedMemory } from "./types";
+import type { HouseholdRelation, MemoryObject, PersonMention, PersonRelation, RetrievedMemory } from "./types";
+import { effectiveProfileSlot, householdFactKeyForRoleWord, normalizeKey } from "./profile";
 import type { PersonView } from "./person";
 import type { PersonContext } from "./personContext";
 import type { TopicTimeline } from "./topicEvent";
@@ -88,9 +89,9 @@ export function provisionalWillRecordsFromTurns(
 }
 
 /** slot に対応する人物関係表示（前提範囲の S2）。対応が無い slot は関係表示を止めない。
- * 旧形式（household:partner）と新形式の事実ごと slot（household:partner:配偶者、
- * household:child:長男）の両方を関係部分で引く。新形式だけ引けないと、パネルで
- * 「反映しない」を選んだ配偶者等の関係表示・基本事実が配送され続ける。 */
+ * 旧形式（household:child）は当時の関係全体への拒否として関係全体を遮断する。
+ * 新形式の事実ごと slot（household:child:長男、household:partner:配偶者）は
+ * 対象の事実・人物だけを遮断し、同じ関係の別人物（次男・母・弟等）へ波及させない。 */
 const HOUSEHOLD_RELATION: Record<string, PersonRelation> = {
   child: "child",
   partner: "spouse",
@@ -99,13 +100,58 @@ const HOUSEHOLD_RELATION: Record<string, PersonRelation> = {
   pet: "pet",
 };
 
-function relationFromHouseholdSlot(slot: string): PersonRelation | undefined {
-  const m = slot.match(/^household:(child|partner|parent|sibling|pet)(?::.+)?$/);
-  return m ? HOUSEHOLD_RELATION[m[1]] : undefined;
+/** 新形式 household slot の個別事実（対象人物の範囲）。 */
+export interface BlockedHouseholdFact {
+  relation: PersonRelation;
+  householdRelation: HouseholdRelation;
+  /** slot の事実キー（正規化済み。例：長男、父、配偶者）。 */
+  factKey: string;
+}
+
+function householdSlotTarget(
+  slot: string
+): { relation: PersonRelation; householdRelation: HouseholdRelation; factKey?: string } | undefined {
+  const m = slot.match(/^household:(child|partner|parent|sibling|pet)(?::(.+))?$/);
+  if (!m) return undefined;
+  const householdRelation = m[1] as HouseholdRelation;
+  return {
+    relation: HOUSEHOLD_RELATION[m[1]],
+    householdRelation,
+    ...(m[2] ? { factKey: normalizeKey(m[2]) } : {}),
+  };
 }
 
 function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
+}
+
+/** 人物の呼び方が household 個別事実の対象か（役割語の同義寄せ込み。名前らしい呼び方からは推測しない）。 */
+function householdFactMatchesName(fact: BlockedHouseholdFact, name: string): boolean {
+  const stripped = name.normalize("NFKC").replace(/(?:さん|くん|ちゃん)$/, "");
+  const canonical = householdFactKeyForRoleWord(fact.householdRelation, stripped);
+  return canonical !== undefined && normalizeKey(canonical) === fact.factKey;
+}
+
+/**
+ * 前提範囲で人物表示（mention・基本事実・関係表示）を止めるか。
+ * 旧形式の関係全体拒否は関係で、新形式の個別スイッチは対象人物の呼び方・groupingKey で判定する。
+ * 同じ関係の別人物は止めない。
+ */
+export function householdPersonBlocked(
+  plan: DeliveryWillPlan,
+  person: { displayName?: string; groupingKey?: string; relation?: PersonRelation; names?: readonly string[] }
+): boolean {
+  const relation = person.relation ?? (person.displayName ? relationFromDisplayName(person.displayName) : undefined);
+  if (relation && plan.blockedRelations.has(relation)) return true;
+  if (person.groupingKey && plan.blockedHouseholdPersonKeys.has(person.groupingKey)) return true;
+  if (plan.blockedHouseholdFacts.length === 0) return false;
+  const names = [...(person.displayName ? [person.displayName] : []), ...(person.names ?? [])];
+  return plan.blockedHouseholdFacts.some(
+    (fact) =>
+      (relation === undefined || relation === fact.relation) &&
+      (names.some((name) => householdFactMatchesName(fact, name)) ||
+        (person.groupingKey !== undefined && normalizeKey(person.groupingKey) === fact.factKey))
+  );
 }
 
 /** 話題範囲計画（前提範囲計画と分離して保持する。形成側もこの判定を消費する単一基盤）。 */
@@ -126,8 +172,12 @@ export interface DeliveryWillPlan {
   claimPlan: WillApplicationPlan;
   /** 遮断される claim の id 集合。 */
   blockedClaimIds: ReadonlySet<string>;
-  /** 遮断される人物関係表示。 */
+  /** 遮断される人物関係表示（旧形式の関係全体への拒否のみ）。 */
   blockedRelations: ReadonlySet<PersonRelation>;
+  /** 遮断される household 個別事実（新形式 slot。対象人物だけに届く）。 */
+  blockedHouseholdFacts: readonly BlockedHouseholdFact[];
+  /** 個別事実に当たる人物の groupingKey（保存済み mention・基本事実の呼び方から確定した分）。 */
+  blockedHouseholdPersonKeys: ReadonlySet<string>;
   /** 遮断 claim の言明（正規化済み）。派生表示の最終検査に使う。一般語 anchor 単独では止めない。 */
   blockedClaimStatements: readonly string[];
   /** 有効な意思が1件でもあるか。 */
@@ -268,7 +318,7 @@ export function willJudgmentFromPlan(plan: DeliveryWillPlan): WillJudgment {
     textBlocked: (text) => topicTextBlocked(text, plan) || textContainsBlockedClaim(text, plan),
     personMentionBlocked: (mention) =>
       plan.topic.persons.some((p) => topicPersonMentionMatches(mention, p)) ||
-      (mention.relation !== undefined && plan.blockedRelations.has(mention.relation)),
+      householdPersonBlocked(plan, mention),
   };
 }
 
@@ -324,14 +374,51 @@ export function prepareDeliveryWillPlan(
   const keptIds = new Set(filterClaimsWithWillPlan(allClaims, claimPlan).map((c) => c.id));
   const blockedClaims = allClaims.filter((c) => !keptIds.has(c.id));
   const blockedRelations = new Set<PersonRelation>();
+  const blockedHouseholdFacts: BlockedHouseholdFact[] = [];
+  const addHouseholdTarget = (slot: string) => {
+    const target = householdSlotTarget(slot);
+    if (!target) return;
+    if (!target.factKey) {
+      // 旧形式の固定 slot は関係全体への拒否（意味を狭めない）
+      blockedRelations.add(target.relation);
+      return;
+    }
+    const fact: BlockedHouseholdFact = {
+      relation: target.relation,
+      householdRelation: target.householdRelation,
+      factKey: target.factKey,
+    };
+    if (!blockedHouseholdFacts.some((f) => f.relation === fact.relation && f.factKey === fact.factKey)) {
+      blockedHouseholdFacts.push(fact);
+    }
+  };
   for (const r of records) {
     if (r.status !== "active" || !r.slot || r.kind === "refuse-delivery") continue;
-    const relation = relationFromHouseholdSlot(r.slot);
-    if (relation) blockedRelations.add(relation);
+    addHouseholdTarget(r.slot);
   }
   for (const c of blockedClaims) {
-    const relation = relationFromHouseholdSlot(c.slot);
-    if (relation) blockedRelations.add(relation);
+    // 記録に slot が無い経路でも、遮断 claim の実効 slot から対象人物を確定する
+    // （旧形式 claim は言明の役割語で個別事実に読み替えるため、関係全体へは広げない）。
+    addHouseholdTarget(effectiveProfileSlot(c));
+  }
+  // 保存済みの呼び方から対象人物の groupingKey を確定する（名前で束ねられた分も届かせる。
+  // 呼び方が役割語でない人物は推測で含めない）。
+  const blockedHouseholdPersonKeys = new Set<string>();
+  if (blockedHouseholdFacts.length > 0) {
+    for (const m of universeMemories) {
+      for (const person of [...(m.personMentions ?? []), ...(m.personFactClaims ?? [])]) {
+        const relation = person.relation ?? relationFromDisplayName(person.displayName);
+        if (
+          blockedHouseholdFacts.some(
+            (fact) =>
+              (relation === undefined || relation === fact.relation) &&
+              householdFactMatchesName(fact, person.displayName)
+          )
+        ) {
+          blockedHouseholdPersonKeys.add(person.groupingKey);
+        }
+      }
+    }
   }
   // 話題範囲計画：有効な refuse-delivery のみ。暫定計画からは自動生成しない（§6）。
   const topicRecords = records.filter((r) => r.status === "active" && r.kind === "refuse-delivery");
@@ -360,6 +447,8 @@ export function prepareDeliveryWillPlan(
     claimPlan,
     blockedClaimIds: new Set(blockedClaims.map((c) => c.id)),
     blockedRelations,
+    blockedHouseholdFacts,
+    blockedHouseholdPersonKeys,
     blockedClaimStatements: blockedClaims
       .map((c) => normalizeForMatch(c.statement))
       .filter((s) => s.length >= 4),
@@ -422,7 +511,7 @@ export function memoryPoolDeliveryView(
     const mentions = m.personMentions;
     const keptMentions = mentions?.filter(
       (p) =>
-        !(p.relation && plan.blockedRelations.has(p.relation)) &&
+        !householdPersonBlocked(plan, p) &&
         !plan.topic.persons.some((person) => topicPersonMentionMatches(p, person))
     );
     // 人物基本事実シート v1：背景材料である基本事実は、person-background／person-topicの
@@ -431,8 +520,7 @@ export function memoryPoolDeliveryView(
     const factClaims = m.personFactClaims;
     const keptFactClaims = factClaims?.filter(
       (c) =>
-        !((c.relation ?? relationFromDisplayName(c.displayName)) &&
-          plan.blockedRelations.has((c.relation ?? relationFromDisplayName(c.displayName))!)) &&
+        !householdPersonBlocked(plan, c) &&
         !plan.topic.persons.some(
           (person) =>
             c.groupingKey === person.personKey ||
@@ -534,10 +622,10 @@ export function finalCheckPersonViews(views: readonly PersonView[] | null, plan:
     )
     .map((v) => {
       const memoryIds = v.memoryIds.filter((id) => !plan.topic.blockedMemoryIds.has(id));
-      const effectiveRelation = v.relation ?? relationFromDisplayName(v.displayName);
-      const relation = effectiveRelation && plan.blockedRelations.has(effectiveRelation) ? undefined : v.relation;
+      const personBlocked = householdPersonBlocked(plan, v);
+      const relation = personBlocked ? undefined : v.relation;
       const basicFacts =
-        v.basicFacts && !(effectiveRelation && plan.blockedRelations.has(effectiveRelation))
+        v.basicFacts && !personBlocked
           ? v.basicFacts.filter((line) => !blockedText(line, plan))
           : undefined;
       return {
@@ -575,7 +663,11 @@ export function finalCheckPersonContexts(contexts: readonly PersonContext[], pla
     .map((c) => {
     const relationBlocked =
       c.relation !== undefined &&
-      ((RELATION_LABEL[c.relation.label] !== undefined && plan.blockedRelations.has(RELATION_LABEL[c.relation.label])) ||
+      (householdPersonBlocked(plan, {
+        groupingKey: c.key,
+        names: c.names,
+        relation: RELATION_LABEL[c.relation.label],
+      }) ||
         blockedText(c.relation.basis?.text, plan));
     return {
       ...c,

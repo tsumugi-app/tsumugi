@@ -394,11 +394,18 @@ const HOUSEHOLD_GENERIC_KEY: Record<HouseholdRelation, string> = {
   partner: "配偶者", child: "子ども", parent: "親", sibling: "兄弟姉妹", pet: "ペット", other: "家族",
 };
 
-export function householdFactKey(relation: HouseholdRelation, statement: string, key?: string): string {
-  const s = statement.normalize("NFKC");
+/** 言明・呼び方に役割語が現れる場合だけ、その事実キーを返す（無ければ undefined）。 */
+export function householdFactKeyForRoleWord(relation: HouseholdRelation, text: string): string | undefined {
+  const s = text.normalize("NFKC");
   for (const [pattern, canonical] of HOUSEHOLD_FACT_WORDS[relation]) {
     if (pattern.test(s)) return canonical;
   }
+  return undefined;
+}
+
+export function householdFactKey(relation: HouseholdRelation, statement: string, key?: string): string {
+  const roleKey = householdFactKeyForRoleWord(relation, statement);
+  if (roleKey) return roleKey;
   const k = key ? normalizeKey(key) : "";
   return k || HOUSEHOLD_GENERIC_KEY[relation];
 }
