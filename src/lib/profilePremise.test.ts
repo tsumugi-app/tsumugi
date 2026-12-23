@@ -714,6 +714,22 @@ test("複合の一般表現は個別役割より先に照合し、別の事実�
   }
 });
 
+test("異なる household 役割キーは類似度で統合しない（祖父をオフにしても祖父母が残る）", () => {
+  const memories = [
+    mem("mg1", [hhClaim("household:other:祖父", "祖父がいる", TS, "convG1")]),
+    mem("mg2", [hhClaim("household:other:祖父母", "祖父母がいる", TS, "convG2")]),
+  ];
+  const facts = computeProfileFacts(memories);
+  assert.deepEqual(
+    facts.filter((f) => f.status === "current").map((f) => f.slot).sort(),
+    ["household:other:祖父", "household:other:祖父母"],
+  );
+  const rec = willRecord({ kind: "refuse-use", slot: "household:other:祖父", category: "household", anchorTerms: [] });
+  const panel = profilePanelFacts(memories, [rec]);
+  assert.deepEqual(panel.reflected.map((f) => f.slot), ["household:other:祖父母"]);
+  assert.deepEqual(panel.notReflected.map((o) => o.fact.slot), ["household:other:祖父"]);
+});
+
 test("P2-7: 「再来年3月」の期限は再来年として解決される（来年の部分一致に引っかからない）", () => {
   const facts = computeProfileFacts([
     mem("m1", [goalClaim("再来年3月までに情報処理の資格を取得する", "2026-11-20T10:00:00.000Z", "convA")]),

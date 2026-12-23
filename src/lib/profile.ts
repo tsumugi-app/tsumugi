@@ -129,7 +129,9 @@ function slotKeyPart(slot: string): string {
  * 表記ゆれは slot 導出時の正規化で寄せる。singleFactSlot 参照）。
  * household は事実ごとに slot を分ける
  * （household:child:長男 と household:child:次男 は別の前提）ため、同じ relation の
- * 中でのみキー類似度で統合する。旧形式の固定 slot（household:child 等、キー無し）は
+ * 中で正規化済み役割キーが完全一致する場合のみ統合する。役割キーは slot 導出時に
+ * 正規化済み（妻／奥さん→配偶者 等）であり、類似度で広げると祖父⊂祖父母のような
+ * 部分包含で別の事実まで統合され、個別スイッチが波及する。旧形式の固定 slot（household:child 等、キー無し）は
  * 同一 slot 同士でのみ統合し、新形式の個別事実とは統合しない（旧 claim の実効 slot は
  * computeProfileFacts が言明から導出する。effectiveProfileSlot 参照）。
  * computeProfileFacts の統合と、本人の意思の照合（profileWill）が同じ定義を共有するための部品。
@@ -145,7 +147,7 @@ export function slotsMergeTogether(slotA: string, slotB: string): boolean {
     const [, relationA, ...keyA] = slotA.split(":");
     const [, relationB, ...keyB] = slotB.split(":");
     if (relationA !== relationB || keyA.length === 0 || keyB.length === 0) return false;
-    return keySimilarity(normalizeKey(keyA.join(":")), normalizeKey(keyB.join(":"))) >= SAME_SLOT_SIMILARITY;
+    return normalizeKey(keyA.join(":")) === normalizeKey(keyB.join(":"));
   }
   return keySimilarity(normalizeKey(slotKeyPart(slotA)), normalizeKey(slotKeyPart(slotB))) >= SAME_SLOT_SIMILARITY;
 }
