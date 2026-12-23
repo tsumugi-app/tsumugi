@@ -15,6 +15,7 @@
 
 import { getAllMemoryObjects, putMemoryObjectWithOutbox } from "./db";
 import { removeProfileFactClaims, type ProfileFact } from "./profile";
+import { endedCategoryCurrentMarker } from "./profileWill";
 import { addProfileWillRecord } from "./profileWillDevice";
 import { withVaultWorldRead } from "./vaultWorldLock";
 
@@ -26,6 +27,9 @@ export async function deleteProfileFact(fact: ProfileFact): Promise<void> {
       category: fact.category,
       // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
       anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
+      // 現在値だった住まい・職業を消す場合は、置換済みの旧値が現在値へ戻らないよう
+      // 現在値が終わった履歴だけを残す（消す事実そのものは残さない）。
+      endedCategoryCurrentAt: endedCategoryCurrentMarker(fact, new Date().toISOString()),
     });
     const all = await getAllMemoryObjects();
     const updated = removeProfileFactClaims(all, fact, new Date().toISOString());

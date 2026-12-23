@@ -984,7 +984,7 @@ function findByValue(holders: Holder[], claim: ProfileClaim): Holder | undefined
  * （tense・change・validFrom・statedAtから決定的に。曖昧なら既存currentを消さない）が、
  * 出てくる事実の識別（slot）は事実ごとに分ける（現在の東京と予定の大阪は別の前提）。
  */
-function resolveSingle(category: ProfileCategory, entries: Entry[]): ProfileFact[] {
+function resolveSingle(category: ProfileCategory, entries: Entry[], categoryCurrentEndedAt?: string): ProfileFact[] {
   let current: Holder | null = null;
   const superseded: Holder[] = [];
   const formers: Holder[] = [];
@@ -1096,6 +1096,16 @@ function resolveSingle(category: ProfileCategory, entries: Entry[]): ProfileFact
     }
   }
 
+  // 現在値だった事実を本人が消した／使わないことにした履歴がある場合、その時点までに
+  // 述べられた言明だけでは現在値を名乗れない。消した事実によって置換済みになっていた
+  // 旧値（大阪→東京の大阪）が、東京の claim 除去や意思による遮断で現在値へ戻るのを防ぐ。
+  // 終了時点の後に改めて述べられた言明が根拠にある現在値は、そのまま現在値でよい。
+  if (current && categoryCurrentEndedAt && Date.parse(lastStatedAtOf(current)) <= Date.parse(categoryCurrentEndedAt)) {
+    current.status = "superseded";
+    superseded.push(current);
+    current = null;
+  }
+
   const pendingCount = [...pending.values()].reduce((n, g) => n + g.length, 0);
   const facts: ProfileFact[] = [];
   // 事実の slot は代表 claim の実効 slot（事実ごと）。解決の単位（カテゴリ）と識別の単位を分ける。
@@ -1160,11 +1170,21 @@ function resolveMulti(slot: string, category: ProfileCategory, entries: Entry[])
   return facts;
 }
 
+export interface ComputeProfileFactsOptions {
+  /**
+   * 単一値カテゴリ（住まい・職業）で、現在値だった事実が本人の操作で終わった時刻
+   * （カテゴリ→ISO時刻）。意思記録から導出して渡す（profileWill の
+   * categoryCurrentEndedAt）。その時点までに述べられた言明だけの現在値は、
+   * 置換済みの旧値の復活を防ぐため現在値として出さない。
+   */
+  categoryCurrentEndedAt?: ReadonlyMap<string, string>;
+}
+
 /**
  * 全Memoryのclaimから、ProfileFactを計算する（保存しない派生ビュー）。
  * claimは`statedAt`の昇順（同時刻はid順）に処理する。v1のcategory以外は無視する。
  */
-export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
+export function computeProfileFacts(memories: MemoryObject[], options?: ComputeProfileFactsOptions): ProfileFact[] {
   const entries: Entry[] = [];
   for (const memory of memories) {
     if (!memory.profileClaims || memory.profileClaims.length === 0) continue;
@@ -1193,7 +1213,7 @@ export function computeProfileFacts(memories: MemoryObject[]): ProfileFact[] {
 
   const facts: ProfileFact[] = [];
   for (const [slot, g] of groups) {
-    facts.push(...(SINGLE_VALUED.includes(g.category) ? resolveSingle(g.category, g.entries) : resolveMulti(slot, g.category, g.entries)));
+    facts.push(...(SINGLE_VALUED.includes(g.category) ? resolveSingle(g.category, g.entries, options?.categoryCurrentEndedAt?.get(g.category)) : resolveMulti(slot, g.category, g.entries)));
   }
   return facts;
 }

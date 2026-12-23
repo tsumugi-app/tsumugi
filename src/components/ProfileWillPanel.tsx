@@ -19,7 +19,7 @@ import { useCallback, useEffect, useState } from "react";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
 import { deleteProfileFact } from "@/lib/profileDeleteDevice";
-import { filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
+import { categoryCurrentEndedAt, endedCategoryCurrentMarker, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, loadProfileWillState, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import type { WillReadState } from "@/lib/willDelivery";
@@ -57,7 +57,7 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
       const filtered = willPlan ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) })) : memories;
       // 意思が読めない間は前提を表示しない（過去文脈の停止と表示を一致させる）
       const willUnreadable = state.status === "unreadable" || state.status === "partially-unreadable";
-      setFacts(willUnreadable ? [] : computeProfileFacts(filtered).filter((f) => f.status === "current" || f.status === "planned"));
+      setFacts(willUnreadable ? [] : computeProfileFacts(filtered, { categoryCurrentEndedAt: categoryCurrentEndedAt(will) }).filter((f) => f.status === "current" || f.status === "planned"));
       setRecords(will);
     } catch {
       // 読めない場合は空のまま（この画面自体は止めない）
@@ -79,6 +79,9 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
         category: fact.category,
         // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
         anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
+        // 現在値だった住まい・職業を使わないことにする場合も、置換済みの旧値が
+        // 現在値へ戻らないよう終了履歴を残す（解除すれば現在値がそのまま戻る）。
+        endedCategoryCurrentAt: endedCategoryCurrentMarker(fact, new Date().toISOString()),
       })
     ).catch((error: unknown) => {
       alertIfStaleVaultTab(error);

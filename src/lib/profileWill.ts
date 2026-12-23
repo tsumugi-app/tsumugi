@@ -43,6 +43,12 @@ export interface ProfileWillRecord {
   category?: string;
   /** 照合用の正規化キー断片のみ（文面は保持しない）。話題範囲記録では照合根拠にしない。 */
   anchorTerms: string[];
+  /**
+   * 単一値カテゴリ（住まい・職業）の現在値だった事実を、本人が消した／使わないことにした時刻。
+   * 消した事実によって置換済みになっていた旧値が、claim の除去や遮断で現在値へ
+   * 戻らないよう、旧値が失効した履歴だけを残す（消した事実の内容は保持しない）。
+   */
+  endedCategoryCurrentAt?: string;
   createdAt: string;
   updatedAt: string;
   sourceConversationId?: string;
@@ -162,12 +168,19 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
     if (r.status !== "active" && r.status !== "released" && r.status !== "removed") { droppedCount++; continue; }
     const topicFields = parseTopicFields(r);
     if (topicFields === null) { droppedCount++; continue; }
+    // 現在値終了の履歴は、読めない形なら記録ごと検証落ちにする（履歴を黙って落として
+    // 置換済みの旧値を現在値へ戻さない。fail-closed 側の読み取りで止まる）。
+    if (r.endedCategoryCurrentAt !== undefined && (typeof r.endedCategoryCurrentAt !== "string" || !Number.isFinite(Date.parse(r.endedCategoryCurrentAt)))) {
+      droppedCount++;
+      continue;
+    }
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
       ...(typeof r.slot === "string" && r.slot ? { slot: r.slot } : {}),
       ...(typeof r.category === "string" && r.category ? { category: r.category } : {}),
       anchorTerms: Array.isArray(r.anchorTerms) ? r.anchorTerms.filter((t): t is string => typeof t === "string" && t.length > 0).slice(0, 8) : [],
+      ...(typeof r.endedCategoryCurrentAt === "string" ? { endedCategoryCurrentAt: r.endedCategoryCurrentAt } : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
       ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
@@ -213,6 +226,37 @@ export function parseProfileWillStateStrict(raw: unknown): ProfileWillState | nu
 
 export function serializeProfileWillState(state: ProfileWillState): string {
   return JSON.stringify({ version: 1, records: state.records });
+}
+
+/**
+ * 現在値だった単一値カテゴリの事実を消す／使わないことにする場合に、意思記録へ
+ * 付ける終了履歴の時刻。現在値でない事実（予定など）や多値カテゴリでは付けない
+ * （予定の大阪を消しても現在の東京は終わらない）。
+ */
+export function endedCategoryCurrentMarker(
+  fact: { status: string; category: string },
+  now: string
+): string | undefined {
+  return fact.status === "current" && (fact.category === "residence" || fact.category === "occupation") ? now : undefined;
+}
+
+/**
+ * 意思記録から、カテゴリごとの現在値終了時刻（最新）を導出する。
+ * 有効な記録の履歴は効く。撤回（削除）の記録は、解除されても失効の履歴として残す
+ * （解除は再形成の許可であって、置換済みの旧値を現在値に戻す操作ではない）。
+ * 利用拒否の解除では、保存されていた現在値がそのまま戻るため履歴は効かせない。
+ * 記録自体を消した（removed）場合は履歴も消える。
+ */
+export function categoryCurrentEndedAt(records: readonly ProfileWillRecord[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const r of records) {
+    if (!r.endedCategoryCurrentAt || !r.category) continue;
+    if (r.category !== "residence" && r.category !== "occupation") continue;
+    if (r.status !== "active" && !(r.kind === "retract" && r.status === "released")) continue;
+    const prev = out.get(r.category);
+    if (!prev || Date.parse(r.endedCategoryCurrentAt) > Date.parse(prev)) out.set(r.category, r.endedCategoryCurrentAt);
+  }
+  return out;
 }
 
 // 照合（anchor の類似度は、このモジュール内で完結させる）
@@ -689,18 +733,24 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
 /** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
 export function addWillRecord(
   state: ProfileWillState,
-  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string },
+  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string; endedCategoryCurrentAt?: string },
   deps: { newId: () => string; now: string }
 ): { state: ProfileWillState; record: ProfileWillRecord } {
   const probe: WillMatchTarget = { slot: input.slot ?? "", category: input.category ?? "", statement: input.anchorTerms[0] ?? "" };
   const existing = state.records.find((r) => r.kind === input.kind && r.status === "active" && willMatchesTarget(r, probe));
-  if (existing) return { state, record: existing };
+  if (existing) {
+    // 既存記録に現在値終了の履歴が無ければ後付けする（履歴を失って旧値を復活させない）
+    if (!input.endedCategoryCurrentAt || existing.endedCategoryCurrentAt) return { state, record: existing };
+    const updated: ProfileWillRecord = { ...existing, endedCategoryCurrentAt: input.endedCategoryCurrentAt, updatedAt: deps.now };
+    return { state: { version: 1, records: state.records.map((r) => (r.id === existing.id ? updated : r)) }, record: updated };
+  }
   const record: ProfileWillRecord = {
     id: deps.newId(),
     kind: input.kind,
     ...(input.slot ? { slot: input.slot } : {}),
     ...(input.category ? { category: input.category } : {}),
     anchorTerms: input.anchorTerms.filter((t) => t.length > 0).slice(0, 8),
+    ...(input.endedCategoryCurrentAt ? { endedCategoryCurrentAt: input.endedCategoryCurrentAt } : {}),
     createdAt: deps.now,
     updatedAt: deps.now,
     ...(input.sourceConversationId ? { sourceConversationId: input.sourceConversationId } : {}),
