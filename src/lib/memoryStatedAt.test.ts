@@ -26,13 +26,16 @@ test("A: statedAtあり → serialize → parse でstatedAtが完全一致", () 
   assert.equal(md.parseMemoryObjectMarkdown(text)?.statedAt, STATED);
 });
 
-test("B: statedAtなし旧Memoryのserialize結果は変更前出力とバイト単位で一致", () => {
+test("B: statedAtなし旧Memoryのserialize結果は変更前出力とバイト単位で一致（「関連：」表示セクション分を除く）", () => {
   const out = md.memoryObjectToMarkdown(memory("m-legacy"));
   assert.ok(!out.includes("statedAt"));
-  assert.equal(out, LEGACY_FIXTURE);
+  // 2026-12-20「関連：」表示セクション導入後は本文末尾にセクションが付く。
+  // セクション無しの形は変更前出力とバイト単位で一致し、旧形式ファイルは従来どおり読める。
+  assert.equal(md.memoryObjectToMarkdownWithoutRelatedLinks(memory("m-legacy")), LEGACY_FIXTURE);
+  assert.equal(out, `${LEGACY_FIXTURE}\n関連：\n- [[離乳食]]\n`);
   const parsed = md.parseMemoryObjectMarkdown(LEGACY_FIXTURE)!;
   assert.ok(!("statedAt" in parsed));
-  assert.equal(md.memoryObjectToMarkdown(parsed), LEGACY_FIXTURE);
+  assert.equal(md.memoryObjectToMarkdown(parsed), out);
 });
 
 test("C: statedAtあり/なし混在のday-fileが往復する", () => {

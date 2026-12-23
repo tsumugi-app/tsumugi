@@ -43,6 +43,7 @@ import {
 import {
   conversationToMarkdown,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
   serializeMemoryDayFile,
   sourceToMarkdown,
 } from "./markdown";
@@ -263,7 +264,10 @@ function contentOfCreate(type: RecoveryRecordType, records: LocalRecord[]): { co
  * CRLFのday-fileもLFと同一に読む：分割前に正規化しないと区切りが見つからず、先頭memberだけを
  * 全体と誤認して残りを黙って捨てる（parseMemoryDayFileと同じ規則）。 */
 function parseDayFileStrict(text: string): MemoryObject[] | null {
-  const blocks = text.replace(/\r\n/g, "\n").split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.trim()).filter(Boolean);
+  // 先頭の空白だけを取り除き、末尾は保持する（parseMemoryDayFileWithDiagnostics
+  // と同じ規則）：本文末尾の手書きテキストをparse側の完全一致判定より前に
+  // trimで消すと、手書きブロックが生成物扱いになって本文から落ちる。
+  const blocks = text.replace(/\r\n/g, "\n").split("\n<!-- tsumugi:entry -->\n\n").map((s) => s.replace(/^\s+/, "")).filter((s) => s.trim().length > 0);
   if (blocks.length === 0) return null;
   const members: MemoryObject[] = [];
   try {
@@ -549,8 +553,15 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
     if (!isObj(entry.memberHashes)) memberHashConflict = "registry-memberhashes-missing";
     else {
       const expectedHashes = expectation.memberHashes ?? {};
+      const membersById = new Map((ctx.fileMembers ?? []).map((m) => [m.id, m]));
       for (const id of Object.keys(expectedHashes)) {
-        if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) { memberHashConflict = "registry-member-hash-differs"; break; }
+        const stored = (entry.memberHashes as Obj)[id];
+        // 「関連：」表示セクション導入前に記録されたmember hash（セクション
+        // 無しの形）も同じ版として受け入れる（他の比較経路と同じ二形対応。
+        // 形式の版の違いだけでRecoveryが保留にならないように）。
+        const member = membersById.get(id);
+        const legacyHash = member ? hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member)) : null;
+        if (stored !== expectedHashes[id] && stored !== legacyHash) { memberHashConflict = "registry-member-hash-differs"; break; }
       }
     }
   }

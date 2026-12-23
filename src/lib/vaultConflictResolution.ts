@@ -20,7 +20,7 @@ import {
 } from "./db";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import { findRecordInVault } from "./dataLifecycle";
-import { conversationToMarkdown, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
+import { conversationToMarkdown, memoryRelatedLinksUpgradeForm, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
 import { resolvePreservedRecordDrafts } from "./recordDraftsCompat";
 import type { Conversation, MemoryObject, Source } from "./types";
 import { dayFileNameFor, dayFileRegistryKey, fileNameFor, hasAnyDetachedVaultWriteInFlightAnyTab, isReflectionSummary, vaultRegistryBucketOf } from "./vault";
@@ -129,7 +129,10 @@ function parseVersion(type: ConflictRecordType, text: string): LocalRecord | nul
   try {
     if (type === "conversation") return parseConversationMarkdown(text);
     if (type === "source") return parseSourceMarkdown(text);
-    return parseMemoryObjectMarkdown(text.trim());
+    // 先頭の空白だけを取り除き、末尾は保持する：本文末尾の手書きテキスト
+    // （「関連：」生成セクションと末尾スペースだけ違うもの等）を、parse側の
+    // 完全一致判定より前にtrimで消してしまわないため（day-file読みと同じ規則）。
+    return parseMemoryObjectMarkdown(text.replace(/^\s+/, ""));
   } catch { return null; }
 }
 
@@ -189,7 +192,7 @@ export function locateVersion(type: ConflictRecordType, fileText: string, id: st
   // CRLFのday-fileもLFと同一に分割する：生テキストをLF固定の区切りで割ると全体が1セグメントになり、
   // 先頭memberの版としてファイル全体を返してしまう（解決の書き込みで他のmemberが消える）。
   const segments = fileText.replace(/\r\n/g, "\n").split(MEMORY_ENTRY_SEPARATOR);
-  const parsed = segments.map((s) => (s.trim().length > 0 ? parseMemoryObjectMarkdown(s.trim()) : null));
+  const parsed = segments.map((s) => (s.trim().length > 0 ? parseMemoryObjectMarkdown(s.replace(/^\s+/, "")) : null));
   const indexes = parsed.flatMap((m, i) => (m?.id === id ? [i] : []));
   if (indexes.length > 1) return "duplicate-in-file";
   if (indexes.length === 0) return segments.some((s, i) => parsed[i] === null && s.includes(id)) ? "not-separable" : "absent";
@@ -200,7 +203,7 @@ export function locateVersion(type: ConflictRecordType, fileText: string, id: st
 export function fileWithVersion(located: Located, id: string, next: string): string | null {
   if (located.kind === "whole") return next;
   const content = located.segments.map((s, i) => (i === located.index ? next : s)).join(MEMORY_ENTRY_SEPARATOR);
-  const before = located.segments.filter((s) => s.trim().length > 0 && parseMemoryObjectMarkdown(s.trim()) !== null).length;
+  const before = located.segments.filter((s) => s.trim().length > 0 && parseMemoryObjectMarkdown(s.replace(/^\s+/, "")) !== null).length;
   const after = parseMemoryDayFile(content);
   if (after.length !== before || after.filter((m) => m.id === id).length !== 1) return null;
   const again = content.split(MEMORY_ENTRY_SEPARATOR);
@@ -265,7 +268,15 @@ function adoptVaultBlockOf(type: ConflictRecordType, device: LocalRecord, vaultT
   const parsed = parseVersion(type, vaultText);
   if (!parsed || !identityMatches(type, device, parsed)) return "identity-differs";
   const merged = mergedVaultVersion(type, device, parsed, device.updatedAt);
-  return rewriteKeepsContent(vaultText, recordToMarkdown(type, merged), type === "conversation" ? CONVERSATION_DERIVED_KEYS : MEMORY_EVOLVING_KEYS, "same") ? undefined : "would-lose-content";
+  const next = recordToMarkdown(type, merged);
+  const evolvingKeys = type === "conversation" ? CONVERSATION_DERIVED_KEYS : MEMORY_EVOLVING_KEYS;
+  if (rewriteKeepsContent(vaultText, next, evolvingKeys, "same")) return undefined;
+  // 「関連：」セクションの無い旧形式ファイルでは、新形式の直列化でセクションが
+  // 付く分だけ比較が落ち、手書き内容が全部残っていても「保存先を採用」が
+  // 出せなくなっていた。書き込みガードと同じく、セクションだけ先回りして
+  // 付けた旧形式アップグレード形でも同じ厳密な比較を行う。
+  const upgraded = memoryRelatedLinksUpgradeForm(vaultText);
+  return upgraded !== null && rewriteKeepsContent(upgraded, next, evolvingKeys, "same") ? undefined : "would-lose-content";
 }
 
 // ---------------------------------------------------------------------------
