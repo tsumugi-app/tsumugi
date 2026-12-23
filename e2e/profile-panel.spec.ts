@@ -75,8 +75,9 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
 }
 
 // Premise shape (2026-12-22): facts accumulate per fact (wife / elder son / younger son side by side,
-// no fixed household slot), and each premise can be deleted from the panel (with confirmation).
-test("profile panel: wife, elder son and younger son premises stand side by side; deleting one leaves the others", async ({ page }) => {
+// no fixed household slot). Reflect switch (2026-12-23): no premise deletion; turning one off moves it
+// to the quiet 「反映していない前提」 list at the panel bottom, and it can be turned back on there.
+test("profile panel: wife, elder son and younger son premises stand side by side; switching one off and back on", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${BASE}/data`);
   await page.addScriptTag({ path: bundle });
@@ -107,11 +108,25 @@ test("profile panel: wife, elder son and younger son premises stand side by side
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("次男がいる", { exact: true })).toBeVisible();
 
-  // delete the elder-son premise (confirmation dialog), the others stay
-  page.once("dialog", (dialog) => void dialog.accept());
+  // no deletion operation exists; the switch is the only per-premise operation
+  await expect(page.getByRole("button", { name: "消す", exact: true })).toHaveCount(0);
+
+  // switch the elder-son premise off: it leaves the reflected list and appears
+  // under 「反映していない前提」; the others stay reflected
   const elderRow = page.locator("div", { has: page.getByText("長男がいる", { exact: true }) }).last();
-  await elderRow.getByRole("button", { name: "消す", exact: true }).click();
-  await expect(page.getByText("長男がいる", { exact: true })).toHaveCount(0);
+  await elderRow.getByRole("button", { name: "反映しない", exact: true }).click();
+  await expect(page.getByText("反映していない前提", { exact: true })).toBeVisible();
+  await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
+  await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
+  await expect(page.getByText("次男がいる", { exact: true })).toBeVisible();
+  // the off premise is not duplicated in the will-record list
+  await expect(page.getByText("前提として反映しない：", { exact: false })).toHaveCount(0);
+
+  // switch it back on from the bottom list: the section disappears and all three stand reflected
+  const offRow = page.locator("div", { has: page.getByText("長男がいる", { exact: true }) }).last();
+  await offRow.getByRole("button", { name: "反映する", exact: true }).click();
+  await expect(page.getByText("反映していない前提", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("次男がいる", { exact: true })).toBeVisible();
 });

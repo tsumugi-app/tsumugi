@@ -406,7 +406,7 @@ export function householdFactKey(relation: HouseholdRelation, statement: string,
 /**
  * 住まい・職業の事実 slot：単一の固定枠（residence:primary）に押し込まず、事実（値）ごとに分ける。
  * 現在の居住地「東京」と転居予定「大阪」、現在の職業と予定の職業が並んで前提に持て、
- * 削除・撤回・利用拒否は選んだ事実だけに届く。値が無い言明（職業の終了等）は言明から導出する。
+ * 反映スイッチ・既存の撤回・利用拒否は選んだ事実だけに届く。値が無い言明（職業の終了等）は言明から導出する。
  */
 function singleFactSlot(category: string, value: string | undefined, statement: string): string {
   let k = normalizeKey(value ?? statement);
@@ -878,7 +878,7 @@ export interface ProfileFact {
   pendingCount: number;
   /**
    * 住まい・職業の現在値の事実にだけ付く：この時点で同カテゴリで置換済みになっている
-   * 事実の slot 一覧（無ければ空配列）。現在値を消す／使わないことにする際、意思記録へ
+   * 事実の slot 一覧（無ければ空配列）。現在値を反映しないことにする際、意思記録へ
    * この一覧を残すことで、置換済みの旧値だけを復活させず、並んで現在値だった別の事実は
    * そのまま残せる（カテゴリ全体を終わらせる形にしない）。
    */
@@ -969,7 +969,7 @@ function factOf(slot: string, category: ProfileCategory, holder: Holder, superse
 }
 
 /**
- * 現在値だった住まい・職業の事実が、本人の操作（消す／使わない）で終わった履歴。
+ * 現在値だった住まい・職業の事実が、本人の操作（反映しない。既存記録では撤回）で終わった履歴。
  * 意思記録から導出して渡す（profileWill の categoryCurrentEndings）。
  * - slot：終わらせた事実そのもの
  * - supersededSlots：操作時点で置換済みだった事実の一覧。claim の除去・遮断で
@@ -1143,9 +1143,9 @@ export function computeProfileFacts(memories: MemoryObject[], options?: ComputeP
   while (endingIndex < endings.length) applyEnding(endings[endingIndex++]);
 
   // 現在値の住まい・職業には、操作時点で置換済みの事実の一覧を持たせる
-  // （消す／使わないの意思記録へ残し、置換済みの旧値だけを復活させないため）。
+  // （反映しない意思記録へ残し、置換済みの旧値だけを復活させないため）。
   // 過去に置換された履歴があっても、再び述べられて現在値に戻っている事実は
-  // 一覧に含めない（含めると、別の現在値を消す／使わないにしただけで巻き込まれる）。
+  // 一覧に含めない（含めると、別の現在値を反映しなくしただけで巻き込まれる）。
   const supersededByCategory = new Map<string, string[]>();
   for (const state of states.values()) {
     if (!TRANSITION_CATEGORIES.includes(state.category)) continue;
@@ -1560,48 +1560,4 @@ export function sanitizeProfileContext(raw: unknown): ProfileContext {
   const coreChars = core.reduce((n, i) => n + i.text.length, 0);
   const relevant = clean(r.relevant, Math.min(L.relevantMaxItems, L.totalMaxItems - core.length), Math.min(L.relevantMaxChars, L.totalMaxChars - coreChars));
   return { core, relevant };
-}
-
-/**
- * 前提の削除（本人の明示操作）：対象事実の根拠 claim を全 Memory から取り除いた
- * 更新版 Memory の一覧を返す（変更が無い Memory は含めない）。保存は呼び出し側が
- * outbox 経由で行う。削除だけでは再形成で復活しうるため、呼び出し側は合わせて
- * 撤回（retract）の意思記録を残すこと（再抽出でも復活させない既存機構）。
- * 対象は根拠 claim id の一致、または実効 slot の一致（旧形式 claim 含む）。
- * 住まい・職業は事実ごとに slot が分かれるため、同じカテゴリの別の事実
- * （現在の東京に対する転居予定の大阪など）は消えない。同じ事実の表記ゆれ
- * （東京／東京都）は slot 導出時の正規化で同じ slot になるため一緒に消える。
- * 類似度では広げない（京都⊂東京都のような誤統合で別の事実を消さない）。
- */
-export function removeProfileFactClaims(
-  memories: readonly MemoryObject[],
-  fact: Pick<ProfileFact, "slot" | "evidence">,
-  now: string
-): MemoryObject[] {
-  const evidenceIds = new Set(fact.evidence.map((e) => e.claimId));
-  // 住まい・職業は事実ごとの slot が識別子。根拠に別事実の claim が混ざっていても
-  // （過去の統合で evidence に入った等）、値を持つ別 slot の claim は物理削除しない。
-  // 値の無い終了言明など slot で事実を特定できない根拠は、従来どおり根拠として消す。
-  const factIsTransitionFact =
-    TRANSITION_CATEGORIES.includes(fact.slot.split(":")[0]) && !isLegacyPrimarySlot(fact.slot);
-  const updated: MemoryObject[] = [];
-  for (const memory of memories) {
-    const claims = memory.profileClaims ?? [];
-    if (claims.length === 0) continue;
-    const kept = claims.filter((c) => {
-      if (effectiveProfileSlot(c) === fact.slot) return false;
-      if (!evidenceIds.has(c.id)) return true;
-      return factIsTransitionFact && c.value !== undefined;
-    });
-    if (kept.length === claims.length) continue;
-    const base = Date.parse(memory.updatedAt);
-    const at = new Date(Math.max(Date.parse(now), Number.isFinite(base) ? base + 1 : 0)).toISOString();
-    updated.push({
-      ...memory,
-      profileClaims: kept.length > 0 ? kept : undefined,
-      updatedAt: at,
-      metadata: { ...memory.metadata, updatedAt: at },
-    });
-  }
-  return updated;
 }

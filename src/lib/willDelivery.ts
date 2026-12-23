@@ -90,7 +90,7 @@ export function provisionalWillRecordsFromTurns(
 /** slot に対応する人物関係表示（前提範囲の S2）。対応が無い slot は関係表示を止めない。
  * 旧形式（household:partner）と新形式の事実ごと slot（household:partner:配偶者、
  * household:child:長男）の両方を関係部分で引く。新形式だけ引けないと、パネルで
- * 「使わない」「消す」を選んだ配偶者等の関係表示・基本事実が配送され続ける。 */
+ * 「反映しない」を選んだ配偶者等の関係表示・基本事実が配送され続ける。 */
 const HOUSEHOLD_RELATION: Record<string, PersonRelation> = {
   child: "child",
   partner: "spouse",

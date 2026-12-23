@@ -26,8 +26,9 @@
 // slot の統合判定とグループ化だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
 // 旧形式 claim の実効 slot 導出（effectiveProfileSlot）も共有する：パネル表示・意思記録は実効 slot
 // （例：household:partner:配偶者）で行われるため、照合対象の旧形式 claim（household:partner、
-// 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「使わない」「消す」が効かなくなる。
-import { assignCanonicalSlots, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether, type CategoryCurrentEnding } from "./profile";
+// 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「反映しない」が効かなくなる。
+import { assignCanonicalSlots, computeProfileFacts, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether, type CategoryCurrentEnding, type ProfileFact } from "./profile";
+import type { MemoryObject } from "./types";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
 
@@ -44,9 +45,9 @@ export interface ProfileWillRecord {
   /** 照合用の正規化キー断片のみ（文面は保持しない）。話題範囲記録では照合根拠にしない。 */
   anchorTerms: string[];
   /**
-   * 住まい・職業の現在値だった事実を、本人が消した／使わないことにした時刻。
-   * 消した事実によって置換済みになっていた旧値が、claim の除去や遮断で現在値へ
-   * 戻らないよう、旧値が失効した履歴だけを残す（消した事実の内容は保持しない）。
+   * 住まい・職業の現在値だった事実を、本人が反映しないことにした時刻
+   * （既存の撤回記録では、撤回した時刻）。その事実によって置換済みになっていた旧値が、
+   * claim の遮断で現在値へ戻らないよう、旧値が失効した履歴だけを残す（事実の内容は保持しない）。
    */
   endedCategoryCurrentAt?: string;
   /**
@@ -243,10 +244,10 @@ export function serializeProfileWillState(state: ProfileWillState): string {
 }
 
 /**
- * 現在値だった住まい・職業の事実を消す／使わないことにする場合に、意思記録へ
+ * 現在値だった住まい・職業の事実を反映しないことにする場合に、意思記録へ
  * 付ける終了履歴。操作時点で置換済みだった事実の一覧（fact.supersededSlots）を
  * 一緒に残し、その事実だけが現在値へ戻らないようにする。現在値でない事実
- * （予定など）や他のカテゴリでは付けない（予定の大阪を消しても現在の東京は終わらない）。
+ * （予定など）や他のカテゴリでは付けない（予定の大阪を反映しなくても現在の東京は終わらない）。
  */
 export function endedCategoryCurrentMarker(
   fact: { status: string; category: string; supersededSlots?: string[] },
@@ -258,7 +259,7 @@ export function endedCategoryCurrentMarker(
 
 /**
  * 意思記録から、現在値終了の履歴の一覧を導出する（computeProfileFacts へ渡す）。
- * 有効な記録の履歴は効く。撤回（削除）の記録は、解除されても失効の履歴として残す
+ * 有効な記録の履歴は効く。既存の撤回記録は、解除されても失効の履歴として残す
  * （解除は再形成の許可であって、置換済みの旧値を現在値に戻す操作ではない）。
  * 利用拒否の解除では、保存されていた現在値がそのまま戻るため履歴は効かせない。
  * 記録自体を消した（removed）場合は履歴も消える。
@@ -321,8 +322,8 @@ function normalizeFactValue(category: string, value: string): string {
  * （slotsMergeTogether を共有）。統合される前提には意思が届き、統合されない別の前提には届かない。
  * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
  * ただし住まい・職業の個別事実（residence:京都 等）の意思は、正規化済み slot で照合する：
- * 同じカテゴリの別の値へ anchor の部分一致・類似度で広げない（京都を消したら東京都まで
- * 撤回される、という別事実への波及を防ぐ）。同カテゴリでは値の完全一致（表記ゆれ寄せ込み）
+ * 同じカテゴリの別の値へ anchor の部分一致・類似度で広げない（京都を反映しなくしたら東京都まで
+ * 対象になる、という別事実への波及を防ぐ）。同カテゴリでは値の完全一致（表記ゆれ寄せ込み）
  * だけを anchor の受け皿とし、カテゴリを跨ぐ再抽出への anchor は従来どおり効く。
  */
 export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
@@ -526,6 +527,54 @@ export function applyWillToClaims<T extends WillMatchTarget>(
   if (records.length === 0) return [...claims];
   const universe = groupContext && groupContext.length > 0 ? [...groupContext, ...claims] : claims;
   return filterClaimsWithWillPlan(claims, prepareWillApplication(records, universe));
+}
+
+
+/** 前提パネル表示用：反映している前提と、反映していない（refuse-use）前提。 */
+export interface ProfilePanelFacts {
+  reflected: ProfileFact[];
+  notReflected: { fact: ProfileFact; recordIds: string[] }[];
+}
+
+/**
+ * パネル表示の前提を計算する（2026-12-23 オーナー決定：前提の「消す」は無く、
+ * 反映する／しないのスイッチのみ）。
+ * - reflected：全ての意思を適用した現在値・予定（会話配送と同じ見え方）。
+ * - notReflected：refuse-use だけを外して計算すると現在値・予定になるのに、
+ *   reflected には出ていない前提。パネル下部に静かに並べ、そこから反映に戻せる。
+ *   既存の撤回（retract）・保存拒否（refuse-profile）で外れている前提は、ここには
+ *   出さない（従来どおり効き、戻す入口は意思記録の一覧の解除）。
+ * 終了履歴も同じ切り分けで適用する：refuse-use の終了履歴を外して計算することで、
+ * 反映していない住まい・職業そのものが一覧に出る（置換済みの旧値は reflected 側で
+ * 復活しないまま）。
+ */
+export function profilePanelFacts(
+  memories: readonly MemoryObject[],
+  records: readonly ProfileWillRecord[]
+): ProfilePanelFacts {
+  const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
+  const factsWith = (recs: readonly ProfileWillRecord[]): ProfileFact[] => {
+    const plan = recs.length > 0 ? prepareWillApplication(recs, allClaims) : null;
+    const filtered = plan
+      ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], plan) }))
+      : [...memories];
+    return computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings(recs) }).filter(
+      (f) => f.status === "current" || f.status === "planned"
+    );
+  };
+  const reflected = factsWith(records);
+  const reflectedKeys = new Set(reflected.map((f) => `${f.slot}:${f.status}`));
+  const withoutRefuseUse = records.filter((r) => r.kind !== "refuse-use");
+  const refuseUseRecords = records.filter((r) => r.kind === "refuse-use" && r.status === "active");
+  const notReflected: ProfilePanelFacts["notReflected"] = [];
+  for (const fact of factsWith(withoutRefuseUse)) {
+    if (reflectedKeys.has(`${fact.slot}:${fact.status}`)) continue;
+    const recordIds = refuseUseRecords
+      .filter((r) => willMatchesTarget(r, { slot: fact.slot, category: fact.category, statement: fact.statement, value: fact.value }))
+      .map((r) => r.id);
+    if (recordIds.length > 0) notReflected.push({ fact, recordIds });
+  }
+  return { reflected, notReflected };
 }
 
 /**

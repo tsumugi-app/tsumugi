@@ -2,10 +2,11 @@
 
 /**
  * Personal Profile の前提と、本人の意思の管理（設定の入口行から開く独立画面）。
- * - 現在の前提（本人が会話や「書き留める」で述べた事実）の一覧と、「個人の前提として使わない」（利用拒否）の登録、
- *   および前提そのものの削除（claim の物理除去＋撤回の意思記録で再形成でも復活させない）。
+ * - 現在の前提（本人が会話や「書き留める」で述べた事実）の一覧と、反映する／しないの
+ *   スイッチ（2026-12-23 オーナー決定：前提の「消す」は無く、スイッチのみ。反映しない
+ *   前提はパネル下部に静かに並び、そこから反映に戻せる）。
  * - 意思記録の一覧と、解除（再許可）・記録自体の削除。
- * 利用拒否は前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
+ * 反映しないことは前提として使わないだけで、会話記録そのものは消えない。その範囲を文面でも明示する。
  *
  * 以前は設定画面の1セクションとして長いスクロールの中に埋め込まれていたが、前提・意思の記録が
  * 増えるほど設定が下に伸び続けるため、独立した画面に分けた（UI修正 2026-12-04）。前提・意思の
@@ -17,9 +18,8 @@
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useCallback, useEffect, useState } from "react";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
-import { computeProfileFacts, type ProfileFact } from "@/lib/profile";
-import { deleteProfileFact } from "@/lib/profileDeleteDevice";
-import { categoryCurrentEndings, endedCategoryCurrentMarker, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord } from "@/lib/profileWill";
+import type { ProfileFact } from "@/lib/profile";
+import { endedCategoryCurrentMarker, profilePanelFacts, type ProfilePanelFacts, type ProfileWillRecord } from "@/lib/profileWill";
 import { addProfileWillRecord, loadProfileWillRecords, loadProfileWillState, releaseProfileWillRecord, removeProfileWillRecord } from "@/lib/profileWillDevice";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import type { WillReadState } from "@/lib/willDelivery";
@@ -35,13 +35,14 @@ function alertIfStaleVaultTab(error: unknown): boolean {
 
 const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-profile": "個人の前提として保存しない",
-  "refuse-use": "個人の前提として使わない",
+  "refuse-use": "前提として反映しない",
   retract: "撤回",
   "refuse-delivery": "過去の記録の配送を止める",
 };
 
 export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
+  const [offFacts, setOffFacts] = useState<ProfilePanelFacts["notReflected"]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
   const [willState, setWillState] = useState<WillReadState | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -51,13 +52,11 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
       // 表示は利用可能なプールから（利用停止中のメモ由来 Memory の前提を出さない）
       const [memories, will, state] = await Promise.all([loadUsableMemoryPool(), loadProfileWillRecords(), loadProfileWillState()]);
       setWillState(state);
-      const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
-      // 代表割り当てと記録の対象範囲は全体で一度だけ計算し、Memory ごとの絞り込みに使い回す（Issue #77）
-      const willPlan = will.length > 0 ? prepareWillApplication(will, allClaims) : null;
-      const filtered = willPlan ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) })) : memories;
       // 意思が読めない間は前提を表示しない（過去文脈の停止と表示を一致させる）
       const willUnreadable = state.status === "unreadable" || state.status === "partially-unreadable";
-      setFacts(willUnreadable ? [] : computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings(will) }).filter((f) => f.status === "current" || f.status === "planned"));
+      const panel = willUnreadable ? { reflected: [], notReflected: [] } : profilePanelFacts(memories, will);
+      setFacts(panel.reflected);
+      setOffFacts(panel.notReflected);
       setRecords(will);
     } catch {
       // 読めない場合は空のまま（この画面自体は止めない）
@@ -70,8 +69,8 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
     void reload();
   }, [reload]);
 
-  const refuseUse = async (fact: ProfileFact) => {
-    // 削除と同じく世代確認付き共有ロックの中で記録する（古いタブの操作を切り替え先へ届けない）
+  const reflectOff = async (fact: ProfileFact) => {
+    // 世代確認付き共有ロックの中で記録する（古いタブの操作を切り替え先へ届けない）
     await withVaultWorldRead(() =>
       addProfileWillRecord({
         kind: "refuse-use",
@@ -79,7 +78,7 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
         category: fact.category,
         // 照合の断片は値まで。前提の文そのものは意思の記録に複写しない。
         anchorTerms: [fact.value].filter((x): x is string => typeof x === "string" && x.length > 0),
-        // 現在値だった住まい・職業を使わないことにする場合も、置換済みの旧値が
+        // 現在値だった住まい・職業を反映しないことにする場合も、置換済みの旧値が
         // 現在値へ戻らないよう終了履歴を残す（解除すれば現在値がそのまま戻る）。
         ...endedCategoryCurrentMarker(fact, new Date().toISOString()),
       })
@@ -89,23 +88,20 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
     void reload();
   };
 
-  // 前提を消す：撤回（retract）の意思記録を先に残し（再形成・復元でも復活させない）、
-  // そのうえで根拠 claim を全 Memory から物理的に取り除いて保存先へ書き戻す。
-  // 「使わない」（refuse-use）とは別操作で、こちらは前提そのものを無くす。
-  const deleteFact = async (fact: ProfileFact) => {
-    const label = fact.status === "planned" ? `予定：${fact.statement}` : fact.statement;
-    if (!window.confirm(`「${label}」を前提から消します。\n\n会話やメモの記録そのものは消えませんが、この事実は前提として再び作られなくなります。よろしいですか？`)) return;
-    try {
-      await deleteProfileFact(fact);
-    } catch (error) {
-      // 世代不一致で止まった場合はその旨を伝える。それ以外の失敗は、意思記録が
-      // 残っていれば前提としては出ない（表示は reload で実態に合わせる）
+  // 反映に戻す：その前提を外している refuse-use 記録を解除する（記録は残り、解除として残る）。
+  const reflectOn = async (recordIds: string[]) => {
+    await withVaultWorldRead(async () => {
+      for (const id of recordIds) await releaseProfileWillRecord(id);
+    }).catch((error: unknown) => {
       alertIfStaleVaultTab(error);
-    }
+    });
     void reload();
   };
 
-  const active = records.filter((r) => r.status === "active");
+  // 反映していない前提として下部に出ている refuse-use 記録は、意思記録の一覧では重ねて出さない
+  // （戻す入口は下部一覧のスイッチ）。前提に対応しない記録は一覧に残し、解除できるようにする。
+  const representedRecordIds = new Set(offFacts.flatMap((o) => o.recordIds));
+  const active = records.filter((r) => r.status === "active" && !representedRecordIds.has(r.id));
 
   return (
     <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
@@ -115,7 +111,7 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto flex w-full max-w-md flex-col gap-3">
           <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-            前提は、会話や「書き留める」であなた自身が述べた事実です。「個人の前提として使わない」にすると、その事実は今後の会話で前提としては使われなくなります。「消す」と、前提そのものが無くなり、再び作られることもありません。
+            前提は、会話や「書き留める」であなた自身が述べた事実です。「反映しない」にすると、その事実は今後の会話で前提としては使われなくなります。記録自体は残り、下の「反映していない前提」からいつでも反映に戻せます。
             会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
           </p>
 
@@ -135,22 +131,35 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
               <span className="text-sm text-stone-700 dark:text-stone-300">
                 {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
               </span>
-              <span className="flex shrink-0 gap-2">
-                <button
-                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                  onClick={() => void refuseUse(fact)}
-                >
-                  個人の前提として使わない
-                </button>
-                <button
-                  className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
-                  onClick={() => void deleteFact(fact)}
-                >
-                  消す
-                </button>
-              </span>
+              <button
+                className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                aria-pressed={true}
+                onClick={() => void reflectOff(fact)}
+              >
+                反映しない
+              </button>
             </div>
           ))}
+
+          {offFacts.length > 0 && (
+            <div className="flex flex-col gap-2 pt-2">
+              <p className="text-xs text-stone-500 dark:text-stone-400">反映していない前提</p>
+              {offFacts.map(({ fact, recordIds }) => (
+                <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="flex items-center justify-between gap-2">
+                  <span className="text-sm text-stone-400 dark:text-stone-500">
+                    {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
+                  </span>
+                  <button
+                    className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                    aria-pressed={false}
+                    onClick={() => void reflectOn(recordIds)}
+                  >
+                    反映する
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           {active.length > 0 && (
             <div className="flex flex-col gap-2 pt-2">
