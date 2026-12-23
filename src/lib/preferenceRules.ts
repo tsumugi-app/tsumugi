@@ -403,6 +403,36 @@ export function selectSceneRule(
   return best?.rule ?? null;
 }
 
+/**
+ * 同じ会話の中で継続しているルール（ルールボタンから入った会話の後続ターン）。
+ *
+ * 背景（2026-12-23 実機サンプル）：体重ルールの会話で経緯由来に正しく触れたのに、
+ * トリガー語の無い次ターン（「戻らない。咳が出る。」）ではルールも経緯も配信されず、
+ * モデルが自分の前言を「今見えているやり取りでは確認できなかった」と取り消した。
+ * ルールボタンから入ったら、その会話の中では一つの会話として成立させるため、
+ * 発動文（preferenceRuleActivationText と完全一致する本人発言）がこの会話にある
+ * 間は、後続ターンでも同じルールを発火させる。会話を終えれば終わる。
+ * - 場面一致だけで始まった会話には広げない（通常会話がルール会話化しないため）。
+ * - 発動文が複数のルールに一致する（物語の定型文など）場合は特定できないので継続しない。
+ * - オフ・置き換え済み・削除済み・意思遮断のルールは継続しない。
+ */
+export function continuingRuleFromTurns(
+  previousUserTexts: readonly string[],
+  rules: readonly PreferenceRule[],
+  willRecords: readonly ProfileWillRecord[]
+): PreferenceRule | null {
+  const texts = new Set(previousUserTexts.map((t) => t.trim()).filter(Boolean));
+  if (texts.size === 0) return null;
+  const matches = rules.filter(
+    (rule) =>
+      rule.status === "active" &&
+      rule.enabled &&
+      !ruleBlockedByWill(rule, willRecords) &&
+      texts.has(preferenceRuleActivationText(rule))
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // ---------------------------------------------------------------------------
 // 配信文（1行だけ渡す。常時注入しない）
 // ---------------------------------------------------------------------------

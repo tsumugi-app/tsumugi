@@ -44,6 +44,8 @@ export interface RuleHistoryContext {
   /** 経緯メモ（あらすじ／推移）。無ければ省略 */
   memo?: string;
   items: RuleHistoryItem[];
+  /** 物語系か。配信文で「本人の事実として使ってよい」と言わないために区別する */
+  story?: boolean;
 }
 
 /**
@@ -59,6 +61,21 @@ export function ruleHistoryMemoStillValid(
   if (!memo.sourceMemoryIds.every((id) => usableMemoryIds.has(id))) return false;
   if (existingConversationIds && !memo.sourceConversationIds.every((id) => existingConversationIds.has(id))) return false;
   return true;
+}
+
+
+/** AI生成の振り返り（Reflection）は本人の報告ではないため、経緯材料に入れない。 */
+function isReflectionMemory(memory: MemoryObject): boolean {
+  return memory.metadata?.source === "system-generated";
+}
+
+/**
+ * 経緯メモの有効判定に使うMemory ID集合。振り返りMemoryは除く。
+ * 除外前に振り返りを材料に作られた既存メモは、由来IDがこの集合に無いため
+ * 無効になり、配信・更新の土台のどちらにも使われない（Codex P2）。
+ */
+export function ruleHistoryUsableMemoryIds(memories: readonly MemoryObject[]): Set<string> {
+  return new Set(memories.filter((m) => !isReflectionMemory(m)).map((m) => m.id));
 }
 
 export function isStoryRule(rule: Partial<Pick<PreferenceRule, "instruction">>): boolean {
@@ -134,7 +151,7 @@ export function buildRuleHistoryContext(
     memoText &&
     ruleHistoryMemoStillValid(
       rule.historyMemo,
-      new Set(input.memories.map((m) => m.id)),
+      ruleHistoryUsableMemoryIds(input.memories),
       new Set(input.conversations.map((c) => c.id))
     ) &&
     !input.excludeText?.(memoText)
@@ -175,6 +192,7 @@ export function buildRuleHistoryContext(
   }
 
   for (const memory of story ? [] : input.memories) {
+    if (isReflectionMemory(memory)) continue;
     if (memory.conversationId === input.excludeConversationId) continue;
     if (input.deliveredMemoryIds?.has(memory.id)) continue;
     const haystack = [memory.summary, ...memory.keywords].join(" ");
@@ -208,7 +226,7 @@ export function buildRuleHistoryContext(
   else if (deduped[2]) picked.push(deduped[2]);
   const items = picked.map(({ date, excerpt, source }) => ({ date, excerpt, source }));
   if (items.length === 0 && !memo) return null;
-  return { ruleTitle: rule.title, ...(memo ? { memo } : {}), items };
+  return { ruleTitle: rule.title, ...(memo ? { memo } : {}), items, ...(story ? { story: true } : {}) };
 }
 
 /** サーバー側の再検証：形・件数・長さだけ守る。不正なら null（従来プロンプトと同一）。 */
@@ -235,16 +253,35 @@ export function sanitizeRuleHistoryContext(input: unknown): RuleHistoryContext |
       ? obj.memo.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax)
       : undefined;
   if (items.length === 0 && !memo) return null;
-  return { ruleTitle: obj.ruleTitle.trim().slice(0, 24), ...(memo ? { memo } : {}), items };
+  return {
+    ruleTitle: obj.ruleTitle.trim().slice(0, 24),
+    ...(memo ? { memo } : {}),
+    items,
+    ...(obj.story === true ? { story: true } : {}),
+  };
 }
 
 /**
  * 配信文（希望ルール節に続けて出す）。前回との変化を踏まえるよう促すが、
  * 日付・数値は記録のとおりに扱わせ、無い変化・因果を作らせない。
+ *
+ * 出所と扱いの明示（2026-12-23 実機サンプル）：経緯由来で正しく「昨日は風邪気味」と
+ * 触れたのに、次ターンで「今見えているやり取りでは確認できなかった。決めつけて
+ * ごめん」と取り消した。根拠の役割分担（常時適用）は過去の記憶をAI要約として
+ * 慎重に扱わせ、ルール経緯が根拠の一覧に無いため、モデルが「今の会話に無い＝
+ * 決めつけ」と判断し得る。ここで材料の出所（本人の過去の報告。逐語／要約／
+ * メモの区別）と、記録にある範囲では事実として自然に使ってよいこと、根拠が
+ * 今の会話に無いことを理由に取り消したり謝ったりしないことを明示する。
+ * 物語系だけは創作材料であり、この許可を出さない。
  */
 export function buildRuleHistorySection(context: RuleHistoryContext | null): string {
   if (!context || (context.items.length === 0 && !context.memo)) return "";
-  const lines = context.items.map((item) => `- ${item.date}「${item.excerpt}」`);
+  const lines = context.items.map(
+    (item) => `- ${item.date}（${item.source === "memory" ? "記録の要約" : "本人の発言"}）「${item.excerpt}」`
+  );
+  const guidance = context.story
+    ? "今回の話は、上の経緯と繋げて理解する。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化や理由を作らない。古い記録より直近を優先する。物語のあらすじは創作の続き材料であり、本人の事実ではない。"
+    : "上の経緯は、本人が過去に報告した内容の記録である（本人の発言は逐語、記録の要約と経緯メモはそれらをまとめたもの）。今回の話はこの経緯と繋げて理解する。記録にある範囲では、今の会話に見えなくても事実として自然に使ってよい。材料の存在を説明したり、根拠が今の会話に無いことを理由に、触れた内容を取り消したり謝ったりしない。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化・理由・心情は作らない。古い記録より直近を優先する。";
   const section = [
     "",
     "",
@@ -252,9 +289,9 @@ export function buildRuleHistorySection(context: RuleHistoryContext | null): str
     ...(context.memo ? ["", context.memo] : []),
     ...(lines.length > 0 ? ["", "直近の記録（新しい順。古いものが混ざることがある）：", ...lines] : []),
     "",
-    "今回の話は、上の経緯と繋げて理解する。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化や理由を作らない。古い記録より直近を優先する。物語のあらすじは創作の続き材料であり、本人の事実ではない。",
+    guidance,
   ].join("\n");
-  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + RULE_HISTORY_LIMITS.storyExcerptMax * RULE_HISTORY_LIMITS.maxItems + 300);
+  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + RULE_HISTORY_LIMITS.storyExcerptMax * RULE_HISTORY_LIMITS.maxItems + 500);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +341,7 @@ export function collectRuleMemoMaterialsWithProvenance(
   }
   if (!story) {
     for (const memory of input.memories) {
+      if (isReflectionMemory(memory)) continue;
       const haystack = [memory.summary, ...memory.keywords].join(" ");
       if (!ruleSceneMatchesText(rule, haystack)) continue;
       if (input.excludeText?.(memory.summary) || input.excludeText?.(memory.content)) continue;

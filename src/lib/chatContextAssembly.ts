@@ -53,6 +53,7 @@ import { applyRecordWillFinalCheck, type RecordDraft } from "./recordDraft";
 import type { ReflectionTrace } from "./chatContextProvenance";
 import {
   activeRules,
+  continuingRuleFromTurns,
   detectPreferenceRuleCandidate,
   isReferentialRuleizeRequest,
   preferenceRuleAlreadyLine,
@@ -314,6 +315,16 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       if (scene) {
         firedRule = scene;
         lines.push(preferenceRuleDeliveryLine(scene, "scene"));
+      } else {
+        // ルールボタンから入った会話の後続ターン：トリガー語が無くても同じルールと
+        // 経緯を配信し続ける（経緯が途切れると、モデルが経緯由来の正しい言及を
+        // 「今の会話で確認できない」と取り消す。2026-12-23 実機サンプル）。
+        const continuing = continuingRuleFromTurns(previousUserTexts, rulesState.rules, records);
+        if (continuing) {
+          firedRule = continuing;
+          lines.push(preferenceRuleDeliveryLine(continuing, "activated"));
+          if (continuing.kind === "daily") activatedDailyId = continuing.id;
+        }
       }
     }
   }
