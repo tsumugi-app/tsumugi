@@ -49,7 +49,7 @@ function conv(id: string, turns: Array<[string, string]>): Conversation {
   } as unknown as Conversation;
 }
 
-function mem(id: string, summary: string, date: string): MemoryObject {
+function mem(id: string, summary: string, date: string, source?: string): MemoryObject {
   return {
     id,
     date,
@@ -66,6 +66,7 @@ function mem(id: string, summary: string, date: string): MemoryObject {
     links: [],
     createdAt: date,
     updatedAt: date,
+    ...(source ? { metadata: { source } } : {}),
   } as unknown as MemoryObject;
 }
 
@@ -392,4 +393,16 @@ test("物語本文は160字で切れず、あらすじ材料と配信に展開�
   assert.ok((ctx?.items[0].excerpt.length ?? 0) > 160);
   const sanitized = sanitizeRuleHistoryContext(ctx);
   assert.ok((sanitized?.items[0].excerpt.length ?? 0) > 160);
+});
+
+test("AI生成の振り返りMemoryは経緯材料に入らない（本人の報告として事実化しない）", () => {
+  const reflection = mem("m-refl", "体重が減らないのは意志が弱いからだと感じているようだ", "2026-12-21T00:00:00.000Z", "system-generated");
+  const ctx = buildRuleHistoryContext(rule, {
+    memories: [reflection],
+    conversations: [],
+    excludeConversationId: "c-now",
+  });
+  assert.equal(ctx, null);
+  const materials = collectRuleMemoMaterials(rule, { memories: [reflection], conversations: [] });
+  assert.equal(materials.length, 0);
 });

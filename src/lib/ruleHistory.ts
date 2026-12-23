@@ -63,6 +63,12 @@ export function ruleHistoryMemoStillValid(
   return true;
 }
 
+
+/** AI生成の振り返り（Reflection）は本人の報告ではないため、経緯材料に入れない。 */
+function isReflectionMemory(memory: MemoryObject): boolean {
+  return memory.metadata?.source === "system-generated";
+}
+
 export function isStoryRule(rule: Partial<Pick<PreferenceRule, "instruction">>): boolean {
   return /物語|お話|ストーリー/.test(rule.instruction ?? "");
 }
@@ -177,6 +183,7 @@ export function buildRuleHistoryContext(
   }
 
   for (const memory of story ? [] : input.memories) {
+    if (isReflectionMemory(memory)) continue;
     if (memory.conversationId === input.excludeConversationId) continue;
     if (input.deliveredMemoryIds?.has(memory.id)) continue;
     const haystack = [memory.summary, ...memory.keywords].join(" ");
@@ -325,6 +332,7 @@ export function collectRuleMemoMaterialsWithProvenance(
   }
   if (!story) {
     for (const memory of input.memories) {
+      if (isReflectionMemory(memory)) continue;
       const haystack = [memory.summary, ...memory.keywords].join(" ");
       if (!ruleSceneMatchesText(rule, haystack)) continue;
       if (input.excludeText?.(memory.summary) || input.excludeText?.(memory.content)) continue;
