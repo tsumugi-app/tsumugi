@@ -550,7 +550,7 @@ test("profile selection explanation: only with diagnostics on, and it changes no
     const sel = selectProfileContext(facts, { userTexts: [c.turns[0]], nowMs: NOW });
     const deliveredTexts = [...sel.core, ...sel.relevant].map((i) => i.text);
     assert.equal(exps.length, 1, "the fictional world has exactly one profile fact");
-    assert.equal(exps[0].slot, "residence:primary");
+    assert.equal(exps[0].slot, "residence:駅近"); // 住まいは事実ごとの slot（旧形式 claim の読み替え）
     assert.equal(exps[0].delivered !== null, deliveredTexts.some((t) => t.includes("駅に近い部屋")), "the verdict agrees with the selection");
   } finally {
     mock.timers.reset();

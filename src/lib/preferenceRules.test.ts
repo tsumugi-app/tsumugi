@@ -191,6 +191,10 @@ test("意思遮断：遮断対象語を含むルールは発火しない", () =>
   ];
   assert.ok(ruleBlockedByWill(state.rules[0], will));
   assert.equal(selectSceneRule("体重は74kg", state.rules, will), null);
+  // 前提スイッチ（refuse-use）は前提のみに効き、ルールには連動しない
+  const switchWill: ProfileWillRecord[] = [{ ...will[0], kind: "refuse-use", targetTerms: undefined, anchorTerms: ["体重"] }];
+  assert.equal(ruleBlockedByWill(state.rules[0], switchWill), false);
+  assert.ok(selectSceneRule("体重は74kg", state.rules, switchWill));
   // 解除済み意思では遮断しない
   assert.ok(selectSceneRule("体重は74kg", state.rules, [{ ...will[0], status: "released" }]));
 });

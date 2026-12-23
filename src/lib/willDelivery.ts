@@ -2,8 +2,14 @@
  * 本人の意思の配送適用：共通機構（ラインC段階1＝前提範囲、段階2a＝話題範囲の機構）。
  *
  * 意味論（tsumugi-will-semantics-and-implementation-plan.md、tsumugi-will-stage2a-spec.md）：
- * - 既存の意思記録（refuse-profile / refuse-use / retract）は前提範囲の意思としてのみ適用する。
- *   話題全体の遮断は refuse-delivery（話題範囲）だけが担い、既存記録を遡及拡大しない。
+ * - 前提パネルの反映スイッチ（refuse-use。作成経路はパネルのみ）は前提の表示と
+ *   会話への背景だけに効く。人物情報（mention・基本事実・関係表示）や通常の記憶・
+ *   過去の会話は通常どおり使われる（2026-12-23 オーナー決定。人物同一性を言葉の
+ *   照合で決めると妹／妹尾さんのような穴が際限なく出るため）。
+ * - 会話由来の明示的な保存拒否（refuse-profile）と既存の撤回（retract）は従来どおり、
+ *   前提 claim に加えて対応する人物表示・派生表示も止める。区別は記録の kind で行う
+ *   （明示拒否の作成経路は refuse-profile のみで、refuse-use は作らない）。
+ * - 話題全体の遮断は refuse-delivery（話題範囲）だけが担い、既存記録を遡及拡大しない。
  * - 話題範囲の照合は構造的一致（対象記録id・人物 mention の groupingKey／本人確認済み呼称）と、
  *   本人確認済み対象語の正規化部分文字列一致（複合条件つき）のみ。一般語 anchor 単独・類似度・
  *   AI 連想・未確認呼称の文字列一致では遮断しない。正規化部分一致は意味的同一性を保証しない。
@@ -12,9 +18,11 @@
  * - 人物対象は person-background（背景材料を止め、脇役登場の本体は残す）と
  *   person-topic（主題の記録も止める）を区別する。単なる登場と主題を同一視しない。
  *   判定不能形状の倒れ方：background＝脇役扱い、topic＝主題扱い（過剰遮断の限界を明示する）。
- * - 前提範囲の意思は配送形が変わっても同じ意味として適用する：遮断 claim そのもの、
+ * - 明示拒否・撤回は配送形が変わっても同じ意味として適用する：遮断 claim そのもの、
  *   slot に対応する人物関係表示、claim の言明をそのまま含む派生表示は、どの経路でも届けない。
  *   同じ話題の通常 Memory 本体（summary・content・quote）は前提範囲では止まらない。
+ *   反映スイッチ（refuse-use）では遮断 claim そのものだけを前提から外し、言明を含む
+ *   通常の記憶・派生表示は止めない。
  * - retract（事実の撤回）は利用拒否とは区別する：撤回された事実は現在の有効な事実・
  *   人物理解の根拠として復活させない（claim の遮断＋再抽出遮断は既存機構）。
  * - 保存データは書き換えない。配送ビューは毎ターン計算する。進行中会話の履歴も
@@ -32,7 +40,8 @@ import {
   type ProfileWillRecord,
   type WillApplicationPlan,
 } from "./profileWill";
-import type { MemoryObject, PersonMention, PersonRelation, RetrievedMemory } from "./types";
+import type { HouseholdRelation, MemoryObject, PersonMention, PersonRelation, RetrievedMemory } from "./types";
+import { effectiveProfileSlot, householdFactKeyForRoleWord, normalizeKey } from "./profile";
 import type { PersonView } from "./person";
 import type { PersonContext } from "./personContext";
 import type { TopicTimeline } from "./topicEvent";
@@ -87,17 +96,72 @@ export function provisionalWillRecordsFromTurns(
   }));
 }
 
-/** slot に対応する人物関係表示（前提範囲の S2）。対応が無い slot は関係表示を止めない。 */
-const SLOT_RELATION: Record<string, PersonRelation> = {
-  "household:child": "child",
-  "household:partner": "spouse",
-  "household:parent": "parent",
-  "household:sibling": "sibling",
-  "household:pet": "pet",
+/** slot に対応する人物関係表示（明示拒否・撤回のみ。前提スイッチは連動しない）。
+ * 対応が無い slot は関係表示を止めない。
+ * 旧形式（household:child）は当時の関係全体への拒否として関係全体を遮断する。
+ * 新形式の事実ごと slot（household:child:長男、household:partner:配偶者）は
+ * 対象の事実・人物だけを遮断し、同じ関係の別人物（次男・母・弟等）へ波及させない。 */
+const HOUSEHOLD_RELATION: Record<string, PersonRelation> = {
+  child: "child",
+  partner: "spouse",
+  parent: "parent",
+  sibling: "sibling",
+  pet: "pet",
 };
+
+/** 明示拒否・撤回が対象とする新形式 household slot の個別事実（対象人物の範囲）。 */
+export interface BlockedHouseholdFact {
+  relation: PersonRelation;
+  householdRelation: HouseholdRelation;
+  /** slot の事実キー（正規化済み。例：長男、父、配偶者）。 */
+  factKey: string;
+}
+
+function householdSlotTarget(
+  slot: string
+): { relation: PersonRelation; householdRelation: HouseholdRelation; factKey?: string } | undefined {
+  const m = slot.match(/^household:(child|partner|parent|sibling|pet)(?::(.+))?$/);
+  if (!m) return undefined;
+  const householdRelation = m[1] as HouseholdRelation;
+  return {
+    relation: HOUSEHOLD_RELATION[m[1]],
+    householdRelation,
+    ...(m[2] ? { factKey: normalizeKey(m[2]) } : {}),
+  };
+}
 
 function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
+}
+
+/** 人物の呼び方が household 個別事実の対象か（役割語の同義寄せ込み。名前らしい呼び方からは推測しない）。 */
+function householdFactMatchesName(fact: BlockedHouseholdFact, name: string): boolean {
+  const stripped = name.normalize("NFKC").replace(/(?:さん|くん|ちゃん)$/, "");
+  const canonical = householdFactKeyForRoleWord(fact.householdRelation, stripped);
+  return canonical !== undefined && normalizeKey(canonical) === fact.factKey;
+}
+
+/**
+ * 明示拒否・撤回で人物表示（mention・基本事実・関係表示）を止めるか。
+ * 前提パネルの反映スイッチ（refuse-use）は計画に入らないため、ここでは止まらない。
+ * 旧形式の関係全体拒否は関係で、新形式の個別事実は対象人物の呼び方・groupingKey で判定する。
+ * 同じ関係の別人物は止めない。
+ */
+export function householdPersonBlocked(
+  plan: DeliveryWillPlan,
+  person: { displayName?: string; groupingKey?: string; relation?: PersonRelation; names?: readonly string[] }
+): boolean {
+  const relation = person.relation ?? (person.displayName ? relationFromDisplayName(person.displayName) : undefined);
+  if (relation && plan.blockedRelations.has(relation)) return true;
+  if (person.groupingKey && plan.blockedHouseholdPersonKeys.has(person.groupingKey)) return true;
+  if (plan.blockedHouseholdFacts.length === 0) return false;
+  const names = [...(person.displayName ? [person.displayName] : []), ...(person.names ?? [])];
+  return plan.blockedHouseholdFacts.some(
+    (fact) =>
+      (relation === undefined || relation === fact.relation) &&
+      (names.some((name) => householdFactMatchesName(fact, name)) ||
+        (person.groupingKey !== undefined && normalizeKey(person.groupingKey) === fact.factKey))
+  );
 }
 
 /** 話題範囲計画（前提範囲計画と分離して保持する。形成側もこの判定を消費する単一基盤）。 */
@@ -118,9 +182,15 @@ export interface DeliveryWillPlan {
   claimPlan: WillApplicationPlan;
   /** 遮断される claim の id 集合。 */
   blockedClaimIds: ReadonlySet<string>;
-  /** 遮断される人物関係表示。 */
+  /** 明示拒否・撤回で遮断される人物関係表示（旧形式の関係全体への拒否のみ）。 */
   blockedRelations: ReadonlySet<PersonRelation>;
-  /** 遮断 claim の言明（正規化済み）。派生表示の最終検査に使う。一般語 anchor 単独では止めない。 */
+  /** 明示拒否・撤回で遮断される household 個別事実（新形式 slot。対象人物だけに届く）。 */
+  blockedHouseholdFacts: readonly BlockedHouseholdFact[];
+  /** 個別事実に当たる人物の groupingKey（保存済み mention・基本事実の呼び方から確定した分）。 */
+  blockedHouseholdPersonKeys: ReadonlySet<string>;
+  /** 明示拒否・撤回で遮断される claim の言明（正規化済み）。派生表示の最終検査に使う。
+   * 反映スイッチ（refuse-use）だけの claim 言明は含めない（通常の記憶として使われる）。
+   * 一般語 anchor 単独では止めない。 */
   blockedClaimStatements: readonly string[];
   /** 有効な意思が1件でもあるか。 */
   hasActiveWill: boolean;
@@ -260,7 +330,7 @@ export function willJudgmentFromPlan(plan: DeliveryWillPlan): WillJudgment {
     textBlocked: (text) => topicTextBlocked(text, plan) || textContainsBlockedClaim(text, plan),
     personMentionBlocked: (mention) =>
       plan.topic.persons.some((p) => topicPersonMentionMatches(mention, p)) ||
-      (mention.relation !== undefined && plan.blockedRelations.has(mention.relation)),
+      householdPersonBlocked(plan, mention),
   };
 }
 
@@ -315,15 +385,65 @@ export function prepareDeliveryWillPlan(
   const claimPlan = prepareWillApplication(records, allClaims);
   const keptIds = new Set(filterClaimsWithWillPlan(allClaims, claimPlan).map((c) => c.id));
   const blockedClaims = allClaims.filter((c) => !keptIds.has(c.id));
+  // 人物表示・派生表示まで止めるのは明示拒否（refuse-profile）と撤回（retract）だけ。
+  // 前提パネルの反映スイッチ（refuse-use）は前提 claim を外すところまでで、
+  // 人物情報や通常の記憶には連動しない（2026-12-23 オーナー決定）。
+  const personBlockingRecords = records.filter((r) => r.kind === "refuse-profile" || r.kind === "retract");
+  const explicitBlockedClaims =
+    personBlockingRecords.length === 0
+      ? []
+      : (() => {
+          const explicitKeptIds = new Set(
+            filterClaimsWithWillPlan(allClaims, prepareWillApplication(personBlockingRecords, allClaims)).map((c) => c.id)
+          );
+          return allClaims.filter((c) => !explicitKeptIds.has(c.id));
+        })();
   const blockedRelations = new Set<PersonRelation>();
-  for (const r of records) {
-    if (r.status !== "active" || !r.slot || r.kind === "refuse-delivery") continue;
-    const relation = SLOT_RELATION[r.slot];
-    if (relation) blockedRelations.add(relation);
+  const blockedHouseholdFacts: BlockedHouseholdFact[] = [];
+  const addHouseholdTarget = (slot: string) => {
+    const target = householdSlotTarget(slot);
+    if (!target) return;
+    if (!target.factKey) {
+      // 旧形式の固定 slot は関係全体への拒否（意味を狭めない）
+      blockedRelations.add(target.relation);
+      return;
+    }
+    const fact: BlockedHouseholdFact = {
+      relation: target.relation,
+      householdRelation: target.householdRelation,
+      factKey: target.factKey,
+    };
+    if (!blockedHouseholdFacts.some((f) => f.relation === fact.relation && f.factKey === fact.factKey)) {
+      blockedHouseholdFacts.push(fact);
+    }
+  };
+  for (const r of personBlockingRecords) {
+    if (r.status !== "active" || !r.slot) continue;
+    addHouseholdTarget(r.slot);
   }
-  for (const c of blockedClaims) {
-    const relation = SLOT_RELATION[c.slot];
-    if (relation) blockedRelations.add(relation);
+  for (const c of explicitBlockedClaims) {
+    // 記録に slot が無い経路でも、遮断 claim の実効 slot から対象人物を確定する
+    // （旧形式 claim は言明の役割語で個別事実に読み替えるため、関係全体へは広げない）。
+    addHouseholdTarget(effectiveProfileSlot(c));
+  }
+  // 保存済みの呼び方から対象人物の groupingKey を確定する（名前で束ねられた分も届かせる。
+  // 呼び方が役割語でない人物は推測で含めない）。
+  const blockedHouseholdPersonKeys = new Set<string>();
+  if (blockedHouseholdFacts.length > 0) {
+    for (const m of universeMemories) {
+      for (const person of [...(m.personMentions ?? []), ...(m.personFactClaims ?? [])]) {
+        const relation = person.relation ?? relationFromDisplayName(person.displayName);
+        if (
+          blockedHouseholdFacts.some(
+            (fact) =>
+              (relation === undefined || relation === fact.relation) &&
+              householdFactMatchesName(fact, person.displayName)
+          )
+        ) {
+          blockedHouseholdPersonKeys.add(person.groupingKey);
+        }
+      }
+    }
   }
   // 話題範囲計画：有効な refuse-delivery のみ。暫定計画からは自動生成しない（§6）。
   const topicRecords = records.filter((r) => r.status === "active" && r.kind === "refuse-delivery");
@@ -352,7 +472,9 @@ export function prepareDeliveryWillPlan(
     claimPlan,
     blockedClaimIds: new Set(blockedClaims.map((c) => c.id)),
     blockedRelations,
-    blockedClaimStatements: blockedClaims
+    blockedHouseholdFacts,
+    blockedHouseholdPersonKeys,
+    blockedClaimStatements: explicitBlockedClaims
       .map((c) => normalizeForMatch(c.statement))
       .filter((s) => s.length >= 4),
     hasActiveWill: records.some((r) => r.status === "active"),
@@ -374,21 +496,23 @@ export function prepareDeliveryWillPlan(
   return plan;
 }
 
-/** テキストが遮断 claim の言明をそのまま含むか（派生表示の最終検査。一般語 anchor 単独では判定しない）。 */
+/** テキストが明示拒否・撤回で遮断される claim の言明をそのまま含むか
+ * （派生表示の最終検査。一般語 anchor 単独では判定しない。反映スイッチは対象外）。 */
 export function textContainsBlockedClaim(text: string | undefined, plan: DeliveryWillPlan): boolean {
   if (!text || plan.blockedClaimStatements.length === 0) return false;
   const normalized = normalizeForMatch(text);
   return plan.blockedClaimStatements.some((s) => normalized.includes(s));
 }
 
-/** 派生テキストの最終検査用：遮断 claim 言明（前提範囲）または話題範囲対象を含むか。 */
+/** 派生テキストの最終検査用：明示拒否・撤回の遮断 claim 言明または話題範囲対象を含むか。 */
 function blockedText(text: string | undefined, plan: DeliveryWillPlan): boolean {
   return textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan);
 }
 
 /**
  * 選定前のプール濾過ビュー。
- * 前提範囲：遮断 claim と遮断関係の mention を除く。本体は落とさない。
+ * 前提範囲：遮断 claim を除く。明示拒否・撤回では遮断関係の mention も除くが、
+ * 反映スイッチ（refuse-use）では人物情報は通常どおり残す。本体は落とさない。
  * 話題範囲：全体遮断の Memory はプールから外す（裏口＝人物弧・訂正保証・Link・起点を
  * 一括して塞ぐ）。T2／脇役登場は該当フィールド・mention だけを除いたビューにする。
  * Link は端点の一方が遮断対象なら外す（linkReason 配送も追加配送もしない）。
@@ -414,17 +538,16 @@ export function memoryPoolDeliveryView(
     const mentions = m.personMentions;
     const keptMentions = mentions?.filter(
       (p) =>
-        !(p.relation && plan.blockedRelations.has(p.relation)) &&
+        !householdPersonBlocked(plan, p) &&
         !plan.topic.persons.some((person) => topicPersonMentionMatches(p, person))
     );
     // 人物基本事実シート v1：背景材料である基本事実は、person-background／person-topicの
-    // 人物対象と、前提範囲で遮断された関係についてはプールから外す（mentionと同じ扱い。
-    // 遮断時は渡さない、fail-closed）。
+    // 人物対象と、明示拒否・撤回で遮断された関係についてはプールから外す（mentionと同じ扱い。
+    // 遮断時は渡さない、fail-closed）。反映スイッチでは外さない。
     const factClaims = m.personFactClaims;
     const keptFactClaims = factClaims?.filter(
       (c) =>
-        !((c.relation ?? relationFromDisplayName(c.displayName)) &&
-          plan.blockedRelations.has((c.relation ?? relationFromDisplayName(c.displayName))!)) &&
+        !householdPersonBlocked(plan, c) &&
         !plan.topic.persons.some(
           (person) =>
             c.groupingKey === person.personKey ||
@@ -509,8 +632,8 @@ export function finalCheckRetrievedMemories(
 }
 
 /**
- * 人物ビューの最終検査：遮断関係の relation 表示を外す（人物自体・別話題の記録は落とさない）。
- * 人物基本事実（basicFacts）は背景材料として、遮断関係に当たる場合と、遮断 claim の言明・
+ * 人物ビューの最終検査：明示拒否・撤回の遮断関係の relation 表示を外す（人物自体・別話題の記録は落とさない）。
+ * 人物基本事実（basicFacts）は背景材料として、遮断関係に当たる場合と、明示拒否・撤回の遮断 claim の言明・
  * 話題範囲対象を含む場合に外す。話題範囲の人物対象はビューごと外れる（上のfilter）。
  */
 export function finalCheckPersonViews(views: readonly PersonView[] | null, plan: DeliveryWillPlan): PersonView[] | null {
@@ -526,10 +649,10 @@ export function finalCheckPersonViews(views: readonly PersonView[] | null, plan:
     )
     .map((v) => {
       const memoryIds = v.memoryIds.filter((id) => !plan.topic.blockedMemoryIds.has(id));
-      const effectiveRelation = v.relation ?? relationFromDisplayName(v.displayName);
-      const relation = effectiveRelation && plan.blockedRelations.has(effectiveRelation) ? undefined : v.relation;
+      const personBlocked = householdPersonBlocked(plan, v);
+      const relation = personBlocked ? undefined : v.relation;
       const basicFacts =
-        v.basicFacts && !(effectiveRelation && plan.blockedRelations.has(effectiveRelation))
+        v.basicFacts && !personBlocked
           ? v.basicFacts.filter((line) => !blockedText(line, plan))
           : undefined;
       return {
@@ -550,7 +673,7 @@ const RELATION_LABEL: Record<string, PersonRelation> = {
   ペット: "pet",
 };
 
-/** PersonContext の最終検査：遮断関係の表示と、遮断 claim の言明を含む文を落とす。 */
+/** PersonContext の最終検査：明示拒否・撤回の遮断関係の表示と、その遮断 claim の言明を含む文を落とす。 */
 export function finalCheckPersonContexts(contexts: readonly PersonContext[], plan: DeliveryWillPlan): PersonContext[] {
   if (!plan.hasActiveWill) return [...contexts];
   const cleanText = <T extends { text: string }>(items: readonly T[]): T[] =>
@@ -567,7 +690,11 @@ export function finalCheckPersonContexts(contexts: readonly PersonContext[], pla
     .map((c) => {
     const relationBlocked =
       c.relation !== undefined &&
-      ((RELATION_LABEL[c.relation.label] !== undefined && plan.blockedRelations.has(RELATION_LABEL[c.relation.label])) ||
+      (householdPersonBlocked(plan, {
+        groupingKey: c.key,
+        names: c.names,
+        relation: RELATION_LABEL[c.relation.label],
+      }) ||
         blockedText(c.relation.basis?.text, plan));
     return {
       ...c,

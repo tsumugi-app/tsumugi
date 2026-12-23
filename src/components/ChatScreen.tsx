@@ -137,6 +137,7 @@ import {
 import { updateRuleMemoAfterTurn } from "@/lib/ruleMemoDevice";
 import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
+import { categoryCurrentEndings } from "@/lib/profileWill";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
 import {
@@ -2222,7 +2223,7 @@ export default function ChatScreen() {
     const question = selectHomePersonalQuestion({
       today,
       state: questionState,
-      facts: computeProfileFacts(memories),
+      facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),
       blockedCategories: willRecords.filter((r) => r.status === "active" && r.category).map((r) => r.category as string),
     });
     setHomeQuestion(question);

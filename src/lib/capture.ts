@@ -23,7 +23,7 @@ import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuoteP
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
-import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
+import { householdPersonBlocked, memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -425,7 +425,7 @@ async function extractMemories(
   onRequestSent?: () => void,
   ai?: AiRequestOptions,
   // 由来の明示（入り口再編・単位3）。"note" のときサーバはメモ本文として扱い、
-  // 前提・人物・話題イベントの形成指示を付けない（v1はMemory形成のみ）。
+  // 人物・話題イベントの形成指示を付けない（前提形成は有効。2026-12-22）。
   origin?: "note",
   // ホーム前提質問への回答として始まった会話だけ：質問ID。サーバは前提候補を
   // 積極検討する指示を添える（検証は従来どおり）。
@@ -535,7 +535,7 @@ export interface CaptureResult {
  *   sourceDetail複写か）。メモ由来は conversationId を持たない
  * - 既存MemoryのUPDATE可否。メモは世代交代（新規作成＋正の集合の入れ替え）
  *   であり、旧世代を上書きしないため UPDATE 対象は常に空
- * - 前提・人物・話題イベントの形成。メモ v1 は Memory 形成のみ（後続開発）
+ * - 前提・人物・話題イベントの形成。メモ由来は前提形成のみ有効で、人物・話題は後続開発
  * - 本文中の保存拒否表現からの意思形成。メモ本文は引用等を含みうるため
  *   v1 では行わない（既存の意思記録の適用は行う）
  * - 訂正リンク検出。メモ由来Memoryは訂正の対象にも起点にもしない
@@ -545,7 +545,10 @@ interface CaptureCoreOptions {
   origin: CaptureOrigin;
   /** Memory.date（記録日時）。会話は startedAt、メモは作成日時。出来事の日時とは分ける */
   memoryDate: string;
-  formProfilePersonTopic: boolean;
+  /** 前提形成（メモ由来でも有効）。 */
+  formProfile: boolean;
+  /** 人物・人物基本事実・話題イベント形成（メモ由来では無効）。 */
+  formPersonTopic: boolean;
   detectRefusals: boolean;
   detectCorrections: boolean;
 }
@@ -593,7 +596,8 @@ export async function captureNote(
     captureConversationImpl(subject, [], relatedForExtraction, extraction, undefined, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), [], {
       origin: { kind: "note", sourceId: source.id },
       memoryDate: source.createdAt,
-      formProfilePersonTopic: false,
+      formProfile: true,
+      formPersonTopic: false,
       detectRefusals: false,
       detectCorrections: false,
     })
@@ -657,7 +661,8 @@ async function captureConversationImpl(
   core: CaptureCoreOptions = {
     origin: { kind: "conversation" },
     memoryDate: conversation.startedAt,
-    formProfilePersonTopic: true,
+    formProfile: true,
+    formPersonTopic: true,
     detectRefusals: true,
     detectCorrections: true,
   }
@@ -760,7 +765,7 @@ async function captureConversationImpl(
   const profileAcceptedClaimIds = new Set<string>();
   let profileRefusalRemoved = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（前提形成は後続開発）
+    if (!core.formProfile) return [];
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
     const validated = validateProfileCandidates(item.profileClaims, {
@@ -793,7 +798,7 @@ async function captureConversationImpl(
   let personProposed = 0;
   let personAccepted = 0;
   function buildPersonMentionsFor(item: ExtractedMemory) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（人物形成は後続開発）
+    if (!core.formPersonTopic) return []; // メモ由来では人物形成はしない（後続開発）
     if (item.personMentions === undefined) return [];
     const validated = validatePersonMentionCandidates(item.personMentions, {
       turns: conversation.turns,
@@ -807,14 +812,15 @@ async function captureConversationImpl(
   }
 
   // 人物基本事実シート v1：Person Memoryと同じ二重検証パターン。本人の意思については、
-  // 前提範囲で遮断された関係（household:child等）と話題範囲の人物対象（person-background／
-  // person-topic）に当たる基本事実は保存しない。意思が読めない間は保存しない側に倒す
+  // 明示拒否・撤回で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／
+  // person-topic）に当たる基本事実は保存しない。前提パネルの反映スイッチ（refuse-use）は
+  // 前提のみに効くため、基本事実の保存・配送には連動しない。意思が読めない間は保存しない側に倒す
   // （Profile claimと同じfail-closed。配送時の遮断と合わせて二重に守る）。
   let personFactBudget = PERSON_FACT_LIMITS.perCapture;
   let personFactProposed = 0;
   let personFactAccepted = 0;
   function buildPersonFactClaimsFor(item: ExtractedMemory) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（人物形成は後続開発）
+    if (!core.formPersonTopic) return []; // メモ由来では人物形成はしない（後続開発）
     if (profileWillRecords === null) return [];
     if (item.personFactClaims === undefined) return [];
     const validated = validatePersonFactCandidates(item.personFactClaims, {
@@ -832,7 +838,7 @@ async function captureConversationImpl(
     const willPlan = prepareDeliveryWillPlan(profileWillRecords, []);
     const kept = claims.filter(
       (c) =>
-        !(c.relation !== undefined && willPlan.blockedRelations.has(c.relation)) &&
+        !householdPersonBlocked(willPlan, c) &&
         !willPlan.topic.persons.some(
           (person) =>
             c.groupingKey === person.personKey ||
@@ -851,7 +857,7 @@ async function captureConversationImpl(
   let topicProposed = 0;
   let topicAccepted = 0;
   function buildTopicEventsFor(item: ExtractedMemory, resolvedTopicId: string | undefined) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（話題イベント形成は後続開発）
+    if (!core.formPersonTopic) return []; // メモ由来では話題イベント形成はしない（後続開発）
     if (item.topicEvents === undefined) return [];
     if (resolvedTopicId === undefined) return [];
     const validated = validateTopicEventQuotes(item.topicEvents, {
