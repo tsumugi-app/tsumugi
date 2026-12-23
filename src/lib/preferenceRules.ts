@@ -16,6 +16,22 @@ import type { ProfileWillRecord } from "./profileWill";
 export type PreferenceRuleKind = "scene" | "daily";
 export type PreferenceRuleStatus = "active" | "superseded" | "removed";
 
+/** ルール経緯メモ（裏側のみ・ユーザーには見せない）。元の記録から作り直せる派生情報で、
+ * 事実Memoryではない。物語系では創作のあらすじ、報告系では推移・傾向を持つ。 */
+export interface RuleHistoryMemo {
+  text: string;
+  updatedAt: string;
+  /** 最後に取り込んだ会話（同じ会話で何度も更新しないための目印） */
+  lastConversationId?: string;
+  /**
+   * 材料にしたMemoryのID（由来）。材料が利用停止（ノート編集・削除・記憶するOFF等）
+   * になったメモは配信・再利用しない。未記録（旧形式）のメモも由来不明として使わない。
+   */
+  sourceMemoryIds?: string[];
+  /** 材料にした会話のID（由来）。会話が削除されたメモは配信・再利用しない。 */
+  sourceConversationIds?: string[];
+}
+
 export interface PreferenceRule {
   id: string;
   kind: PreferenceRuleKind;
@@ -34,6 +50,8 @@ export interface PreferenceRule {
   status: PreferenceRuleStatus;
   /** 頻度型の最終実施日（YYYY-MM-DD、午前4時区切り）。同日は再表示しない */
   lastDoneDate?: string;
+  /** 加算フィールド。旧版は未知フィールドとして無視する（Markdown形式は変えない） */
+  historyMemo?: RuleHistoryMemo;
   schemaVersion: 1;
 }
 
@@ -53,6 +71,7 @@ export const PREFERENCE_RULE_LIMITS = {
   triggerTermsMax: 6,
   /** 配信する1行の上限（サーバー側でも再検証する） */
   deliveryLineMax: 320,
+  historyMemoMax: 600,
 } as const;
 
 export function emptyPreferenceRulesState(): PreferenceRulesState {
@@ -262,6 +281,17 @@ export function removePreferenceRule(state: PreferenceRulesState, id: string, no
   };
 }
 
+export function setRuleHistoryMemo(state: PreferenceRulesState, id: string, memo: RuleHistoryMemo): PreferenceRulesState {
+  return {
+    version: 1,
+    rules: state.rules.map((r) =>
+      r.id === id && r.status === "active"
+        ? { ...r, historyMemo: { ...memo, text: memo.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax) }, updatedAt: memo.updatedAt }
+        : r
+    ),
+  };
+}
+
 export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, date: string, now: string): PreferenceRulesState {
   return {
     version: 1,
@@ -304,7 +334,8 @@ export function homeRulesDateChanged(lastRefreshedDate: string | null, today: st
 // 意思制御との関係・配信選定
 // ---------------------------------------------------------------------------
 
-/** 遮断対象語（話題範囲の targetTerms／前提範囲の anchorTerms）を含むルールは発火・形成しない。 */
+/** 遮断対象語（話題範囲の targetTerms／明示拒否・撤回の anchorTerms）を含むルールは発火・形成しない。
+ * 前提パネルの反映スイッチ（refuse-use）は前提のみに効くため、ルールには連動しない。 */
 export function ruleBlockedByWill(
   rule: Pick<PreferenceRule, "title" | "instruction" | "quote" | "triggerTerms">,
   willRecords: readonly ProfileWillRecord[]
@@ -312,7 +343,7 @@ export function ruleBlockedByWill(
   const haystack = normalizeKey([rule.title, rule.instruction, rule.quote, ...rule.triggerTerms].join(" "));
   if (!haystack) return false;
   for (const record of willRecords) {
-    if (record.status !== "active") continue;
+    if (record.status !== "active" || record.kind === "refuse-use") continue;
     const terms = [...(record.targetTerms ?? []), ...record.anchorTerms];
     for (const term of terms) {
       const key = normalizeKey(term);
@@ -320,6 +351,27 @@ export function ruleBlockedByWill(
     }
   }
   return false;
+}
+
+/**
+ * トリガー語に対する「数値報告」の含意パターン。報告文は話題語を含まないことが多い
+ * （「74.2キロ」だけ）。既知の単位つき数値だけを決定的に拾う（推測で広げない）。
+ */
+const NUMERIC_REPORT_PATTERNS: ReadonlyArray<{ term: string; pattern: RegExp }> = [
+  { term: "体重", pattern: /\d{2,3}(?:\.\d+)?\s*(?:キロ|kg|ｋｇ)(?![先メートル])/i },
+  { term: "血圧", pattern: /\d{2,3}\s*[/／]\s*\d{2,3}/ },
+  { term: "歩数", pattern: /\d[\d,]*\s*歩/ },
+];
+
+/** 発言がルールの場面に当たるか（トリガー語一致、または数値報告パターン一致）。 */
+export function ruleSceneMatchesText(
+  rule: Pick<PreferenceRule, "triggerTerms">,
+  text: string
+): boolean {
+  if (rule.triggerTerms.some((t) => t && text.includes(t))) return true;
+  return NUMERIC_REPORT_PATTERNS.some(
+    ({ term, pattern }) => rule.triggerTerms.includes(term) && pattern.test(text)
+  );
 }
 
 /**
@@ -337,7 +389,12 @@ export function selectSceneRule(
     if (rule.kind !== "scene" || rule.status !== "active" || !rule.enabled) continue;
     if (rule.triggerTerms.length === 0) continue;
     if (ruleBlockedByWill(rule, willRecords)) continue;
-    const hits = rule.triggerTerms.filter((t) => normalized.includes(t)).length;
+    const hits =
+      rule.triggerTerms.filter((t) => normalized.includes(t)).length +
+      (ruleSceneMatchesText(rule, normalized) &&
+      !rule.triggerTerms.some((t) => normalized.includes(t))
+        ? 1
+        : 0);
     if (hits === 0) continue;
     if (!best || hits > best.hits || (hits === best.hits && rule.createdAt > best.rule.createdAt)) {
       best = { rule, hits };
@@ -425,6 +482,27 @@ function parseRule(raw: unknown): PreferenceRule | null {
   if (r.status !== "active" && r.status !== "superseded" && r.status !== "removed") return null;
   if (r.lastDoneDate !== undefined && (typeof r.lastDoneDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(r.lastDoneDate))) return null;
   if (r.sourceConversationId !== undefined && typeof r.sourceConversationId !== "string") return null;
+  let historyMemo: RuleHistoryMemo | undefined;
+  if (r.historyMemo !== undefined) {
+    const m = r.historyMemo as Record<string, unknown> | null;
+    if (typeof m !== "object" || m === null || typeof m.text !== "string" || !m.text.trim() || !isValidIso(m.updatedAt)) return null;
+    if (m.lastConversationId !== undefined && typeof m.lastConversationId !== "string") return null;
+    if (m.sourceMemoryIds !== undefined && (!Array.isArray(m.sourceMemoryIds) || !m.sourceMemoryIds.every((x) => typeof x === "string"))) return null;
+    if (m.sourceConversationIds !== undefined && (!Array.isArray(m.sourceConversationIds) || !m.sourceConversationIds.every((x) => typeof x === "string"))) return null;
+    // 由来IDが上限を超えたメモは、切り捨てて由来を落とすのではなくメモごと無効化する
+    // （落とした材料が無効化されてもメモが残ってしまうため）
+    const sourceIds = Array.isArray(m.sourceMemoryIds) ? [...new Set(m.sourceMemoryIds as string[])] : undefined;
+    const sourceConvIds = Array.isArray(m.sourceConversationIds) ? [...new Set(m.sourceConversationIds as string[])] : undefined;
+    if ((!sourceIds || sourceIds.length <= 64) && (!sourceConvIds || sourceConvIds.length <= 64)) {
+      historyMemo = {
+        text: m.text.slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax),
+        updatedAt: m.updatedAt,
+        ...(typeof m.lastConversationId === "string" ? { lastConversationId: m.lastConversationId } : {}),
+        ...(sourceIds ? { sourceMemoryIds: sourceIds } : {}),
+        ...(sourceConvIds ? { sourceConversationIds: sourceConvIds } : {}),
+      };
+    }
+  }
   return {
     id: r.id,
     kind: r.kind,
@@ -438,6 +516,7 @@ function parseRule(raw: unknown): PreferenceRule | null {
     enabled: r.enabled,
     status: r.status,
     ...(typeof r.lastDoneDate === "string" ? { lastDoneDate: r.lastDoneDate } : {}),
+    ...(historyMemo ? { historyMemo } : {}),
     schemaVersion: 1,
   };
 }
@@ -484,7 +563,15 @@ export function mergePreferenceRulesStates(a: PreferenceRulesState, b: Preferenc
   const byId = new Map<string, PreferenceRule>();
   for (const rule of [...a.rules, ...b.rules]) {
     const cur = byId.get(rule.id);
-    if (!cur || rule.updatedAt > cur.updatedAt) byId.set(rule.id, rule);
+    if (!cur || rule.updatedAt > cur.updatedAt) {
+      // 経緯メモだけは新しい方を残す（本体の更新でメモが巻き戻らない）
+      const memo = [cur?.historyMemo, rule.historyMemo]
+        .filter((m): m is RuleHistoryMemo => !!m)
+        .sort((x, y) => (x.updatedAt < y.updatedAt ? 1 : -1))[0];
+      byId.set(rule.id, memo ? { ...rule, historyMemo: memo } : rule);
+    } else if (rule.historyMemo && (!cur.historyMemo || rule.historyMemo.updatedAt > cur.historyMemo.updatedAt)) {
+      byId.set(rule.id, { ...cur, historyMemo: rule.historyMemo });
+    }
   }
   return { version: 1, rules: [...byId.values()].sort((x, y) => (x.createdAt < y.createdAt ? -1 : 1)) };
 }

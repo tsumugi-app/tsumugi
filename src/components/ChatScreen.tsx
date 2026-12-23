@@ -134,8 +134,10 @@ import {
   markPreferenceRuleDoneOnDevice,
   saveHomeQuestionState,
 } from "@/lib/preferenceRulesDevice";
+import { updateRuleMemoAfterTurn } from "@/lib/ruleMemoDevice";
 import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { computeProfileFacts } from "@/lib/profile";
+import { categoryCurrentEndings } from "@/lib/profileWill";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
 import {
@@ -159,7 +161,7 @@ import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserV
 import { conflictOutcomeText, resolveConflict, resolveNoteDeletedConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
-import { APP_BUILD_ID, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
+import { APP_BUILD_ID, hasConfirmedCleanMarker, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
 import { checkVaultConsistency } from "@/lib/vaultConsistencyCheck";
 import { runProductionVaultAutoRepair } from "@/lib/vaultAutoRepairRun";
 import type { AutoRepairOutcome } from "@/lib/vaultAutoRepair";
@@ -2221,7 +2223,7 @@ export default function ChatScreen() {
     const question = selectHomePersonalQuestion({
       today,
       state: questionState,
-      facts: computeProfileFacts(memories),
+      facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),
       blockedCategories: willRecords.filter((r) => r.status === "active" && r.category).map((r) => r.category as string),
     });
     setHomeQuestion(question);
@@ -2698,6 +2700,16 @@ export default function ChatScreen() {
   useEffect(() => {
     if (vaultStatus !== "connected" || !vaultHandle || startupSaveFoundationBootstrapRanRef.current) return;
     startupSaveFoundationBootstrapRanRef.current = true;
+    // 読み込み時間対応：同じビルド・同じVaultで「正常」と確定済みなら、bootstrap
+    // （全ファイル読み）の完了を待たずにその確定を先に表示へ反映する。bootstrap後の
+    // 通常確認は下のchainで従来どおり必ず走り、保留が生じていれば走査して覆す。
+    const earlyGeneration = vaultGenerationRef.current;
+    void hasConfirmedCleanMarker(productionRecoveryBackgroundDeps(() => checkVaultConsistency(vaultHandle, () => earlyGeneration !== vaultGenerationRef.current)))
+      .then((confirmed) => {
+        if (!confirmed || earlyGeneration !== vaultGenerationRef.current) return;
+        setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "clean" } : current));
+      })
+      .catch(() => undefined);
     void trackMemoryTask(
       withVaultWorldRead(() => runProductionBootstrapOnce(vaultHandle))
         .catch((error) => {
@@ -2864,7 +2876,8 @@ export default function ChatScreen() {
       (async () => {
         try {
           const state = await readRecoveryState({ store: dbRecoveryJournalStore, readWorld: () => createRecoveryApplyEnv(vaultHandle).readWorld() });
-          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "interrupted" } : current));
+          // 早期反映した確定済み正常（clean）よりも中断journalの検出を優先する。
+          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" || current.kind === "clean" ? { kind: "interrupted" } : current));
         } catch (error) {
           if (handleStaleVaultTabError(error)) return;
           console.error("[Tsumugi] recovery state check failed", error);
@@ -4293,6 +4306,16 @@ export default function ChatScreen() {
     recoveryRecheckCountRef.current = 0;
     setRecoveryStatus((current) => (current.kind === "error" || current.kind === "done" ? { kind: "idle" } : current));
     void startRecoveryBackgroundCheck(vaultHandle, true);
+  }
+
+  // 読めないファイルを本人が削除した後：整合性を再確認し、起動時に測った「外部で変更」の表示も測り直す
+  // （アプリ自身の削除を、外部の変更として言い続けないため。競合解決の後と同じ作法）。
+  function handleAttentionFileDeleted() {
+    if (!vaultHandle) return;
+    vaultLightCheckDiscoveryRef.current = null;
+    setVaultLightCheckStatus({ kind: "idle" });
+    void handleCheckVaultStatus();
+    handleRecheckRecovery();
   }
 
   /**
@@ -5922,7 +5945,7 @@ export default function ChatScreen() {
       }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
-      if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {
+      if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId || assembled.preferenceRuleFiredId)) {
         // 送信時点のVaultに束縛する。応答待ちの間に別タブでVaultが切り替わったら
         // 旧会話の希望を新Vaultへ書かない（世代確認＋Vault-world保護＋切替待ち追跡）。
         void trackMemoryTask(
@@ -5933,6 +5956,10 @@ export default function ChatScreen() {
             }
             if (assembled.preferenceRuleActivatedDailyId) {
               await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
+            }
+            // 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）
+            if (assembled.preferenceRuleFiredId) {
+              await updateRuleMemoAfterTurn(assembled.preferenceRuleFiredId, updated.id).catch(() => undefined);
             }
           })
             .then(() => refreshHomePreference(false))
@@ -7339,6 +7366,7 @@ export default function ChatScreen() {
             autoRepairOutcomeAt={autoRepairOutcomeAt}
             vaultStatusCheckedAt={vaultStatusCheckedAt}
             onRecheckRecovery={handleRecheckRecovery}
+            onAttentionFileDeleted={handleAttentionFileDeleted}
             legacyHeldCleanupStatus={legacyHeldCleanupStatus}
             onRunLegacyHeldCleanup={() => void handleRunLegacyHeldCleanup()}
             vaultHoldReasons={vaultHoldReasons}
@@ -7795,7 +7823,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   if (turn.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[80%] rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
+        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
           {turn.content}
         </div>
       </div>

@@ -138,3 +138,136 @@ test("どの入力でもセグメントの表示テキストを繋ぐと元に�
     assert.equal(roundTrip(text), text, text);
   }
 });
+
+// ---- 太字と表（オーナー決定 2026-12-22、表示専用の最小Markdown対応） ----
+
+import { parseReplyBlocks } from "./replyLinkify";
+
+test("太字 **...** が bold セグメントになる（前後の文はそのまま）", () => {
+  assert.deepEqual(splitReplyText("前回からは **−0.5 kg**。目標まであと少し"), [
+    { kind: "text", text: "前回からは " },
+    { kind: "text", text: "−0.5 kg", bold: true },
+    { kind: "text", text: "。目標まであと少し" },
+  ]);
+});
+
+test("***...*** も太字になる", () => {
+  assert.deepEqual(splitReplyText("***大事***だね"), [
+    { kind: "text", text: "大事", bold: true },
+    { kind: "text", text: "だね" },
+  ]);
+});
+
+test("太字の中のリンクもリンクのまま太字になる", () => {
+  assert.deepEqual(splitReplyText("**[公式](https://example.com)** を見て"), [
+    { kind: "link", text: "公式", href: "https://example.com", bold: true },
+    { kind: "text", text: " を見て" },
+  ]);
+  assert.deepEqual(splitReplyText("[**公式**](https://example.com)"), [
+    { kind: "link", text: "公式", href: "https://example.com", bold: true },
+  ]);
+});
+
+test("閉じのない ** や空白に接する ** は記号のまま", () => {
+  for (const text of ["これは **閉じていない", "2 ** 3 は冪乗", "** 空白から始まる**", "単独の * アスタリスク"]) {
+    assert.deepEqual(splitReplyText(text), [{ kind: "text", text }], text);
+  }
+});
+
+test("段落を跨いだ ** 同士は太字にならない", () => {
+  const text = "**開いたまま\n\n次の段落で閉じる**";
+  assert.deepEqual(splitReplyText(text), [{ kind: "text", text }]);
+});
+
+test("コード内・フェンス内の ** は太字にならない", () => {
+  for (const text of ["`**not bold**`", "```\n**not bold**\n```"]) {
+    assert.deepEqual(splitReplyText(text), [{ kind: "text", text }], text);
+  }
+});
+
+test("太字の中のインラインコードにある ** で太字が途中で閉じない", () => {
+  // Codex P2（PR #158）: コード内の ** を閉じと誤認すると、後段のコード内URLが
+  // リンク化されてしまう
+  const text = "**Use `**` for bold and `https://example.com` for a URL**";
+  assert.deepEqual(splitReplyText(text), [
+    { kind: "text", text: "Use `**` for bold and `https://example.com` for a URL", bold: true },
+  ]);
+});
+
+test("体重推移の表がブロックとして切り出される（配置指定・セル内太字込み）", () => {
+  const text = [
+    "うん。並べるね。",
+    "",
+    "| 時期 | 体重 | スタートから |",
+    "|---|---:|---:|",
+    "| 2026年5月末（スタート） | 84.5 kg | — |",
+    "| 2026年12月22日 | 73.7 kg | **−10.8 kg** |",
+    "",
+    "前回からは **−0.5 kg**。",
+  ].join("\n");
+  const blocks = parseReplyBlocks(text);
+  assert.equal(blocks.length, 3);
+  assert.deepEqual(blocks[0], { kind: "text", text: "うん。並べるね。\n" });
+  assert.deepEqual(blocks[1], {
+    kind: "table",
+    header: ["時期", "体重", "スタートから"],
+    aligns: [null, "right", "right"],
+    rows: [
+      ["2026年5月末（スタート）", "84.5 kg", "—"],
+      ["2026年12月22日", "73.7 kg", "**−10.8 kg**"],
+    ],
+  });
+  assert.deepEqual(blocks[2], { kind: "text", text: "\n前回からは **−0.5 kg**。" });
+  // セル内の太字はインライン分解で効く
+  const table = blocks[1];
+  if (table.kind === "table") {
+    assert.deepEqual(splitReplyText(table.rows[1][2]), [{ kind: "text", text: "−10.8 kg", bold: true }]);
+  }
+});
+
+test("配置指定（左・中央・右・なし）を解釈する", () => {
+  const blocks = parseReplyBlocks("| a | b | c | d |\n|:--|:-:|--:|---|\n| 1 | 2 | 3 | 4 |");
+  assert.deepEqual(blocks, [
+    { kind: "table", header: ["a", "b", "c", "d"], aligns: ["left", "center", "right", null], rows: [["1", "2", "3", "4"]] },
+  ]);
+});
+
+test("行頭・行末のパイプ省略、列数の不足・超過、セル内の \\| に対応する", () => {
+  const blocks = parseReplyBlocks("a | b\n--- | ---\n1 |\n2 | x \\| y | 余分");
+  assert.deepEqual(blocks, [
+    { kind: "table", header: ["a", "b"], aligns: [null, null], rows: [["1", ""], ["2", "x | y"]] },
+  ]);
+});
+
+test("表らしくない | を含む通常文は表にならない", () => {
+  for (const text of [
+    "選択肢は A | B | C のどれかだね",
+    "| これは | 表のつもり |\nでも区切り行がない",
+    "| a | b |\n|---|", // 列数が合わない区切り行
+    "---\n水平線のつもり",
+  ]) {
+    assert.deepEqual(parseReplyBlocks(text), [{ kind: "text", text }], text);
+  }
+});
+
+test("ストリーミング途中（区切り行が未完成）は通常テキストのまま", () => {
+  for (const text of ["| 時期 | 体重 |\n|---", "| 時期 | 体重 |", "| 時期 | 体重 |\n|---|:"]) {
+    assert.deepEqual(parseReplyBlocks(text), [{ kind: "text", text }], text);
+  }
+  // 区切り行が揃えば表になる（本文行はまだ無くてよい）
+  assert.deepEqual(parseReplyBlocks("| 時期 | 体重 |\n|---|---|"), [
+    { kind: "table", header: ["時期", "体重"], aligns: [null, null], rows: [] },
+  ]);
+});
+
+test("コードフェンス内の表記法は表にならない", () => {
+  const text = "例:\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n以上";
+  assert.deepEqual(parseReplyBlocks(text), [{ kind: "text", text }]);
+});
+
+test("表の後の通常文・リンクは従来どおり（表は空行で終わる）", () => {
+  const blocks = parseReplyBlocks("| a |\n|---|\n| [公式](https://example.com) |\n\n詳しくは https://example.com/top");
+  assert.equal(blocks.length, 2);
+  assert.deepEqual(blocks[0], { kind: "table", header: ["a"], aligns: [null], rows: [["[公式](https://example.com)"]] });
+  assert.deepEqual(blocks[1], { kind: "text", text: "\n詳しくは https://example.com/top" });
+});

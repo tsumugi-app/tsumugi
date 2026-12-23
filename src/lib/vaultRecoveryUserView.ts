@@ -70,6 +70,8 @@ export interface RecoveryAttentionSection {
   note: string;
   lines: string[];
   count: number;
+  /** この種類に含まれる理由（画面が「内容を見る」等の経路を出す判定に使う） */
+  reasons: string[];
   /** 種類ごとの標準の案内（NEXT_ACTION_TEXT）が当てはまらないときの案内 */
   action?: string;
 }
@@ -97,7 +99,7 @@ export function attentionSections(report: ConsistencyReport): RecoveryAttentionS
   return order
     .map((category) => {
       const groups = report.groups.filter((g) => g.category === category);
-      const section = { category, ...CATEGORY_TEXT[category], lines: groups.map(consistencyGroupText), count: groups.reduce((n, g) => n + g.count, 0) };
+      const section = { category, ...CATEGORY_TEXT[category], lines: groups.map(consistencyGroupText), count: groups.reduce((n, g) => n + g.count, 0), reasons: groups.map((g) => g.reason) };
       // 同じ記録が複数のファイルにある場合は、版を見比べて選ぶ画面が無い。無いものを案内しない
       const copies = groups.some((g) => g.reason === "multiple-copies");
       if (copies) return { ...section, action: groups.every((g) => g.reason === "multiple-copies") ? MULTIPLE_COPIES_ACTION_TEXT : `${MULTIPLE_COPIES_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` };

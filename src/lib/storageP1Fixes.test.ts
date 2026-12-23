@@ -178,6 +178,8 @@ class MemVault {
   files = new Map<string, Uint8Array>();
   dirs = new Set<string>([""]);
   failText = new Set<string>();
+  /** ここに含まれるpathのディレクトリはentries()列挙が失敗する（列挙失敗の注入）。 */
+  failEntries = new Set<string>();
   /** ここに含まれるpathへのgetFileは失敗する（読み取り失敗の注入。A-05）。 */
   failReads = new Set<string>();
   /** ここに含まれるpathへのcreateWritableは例外で失敗する（書き込み失敗の注入。A-05深掘り）。 */
@@ -264,6 +266,7 @@ class MemVault {
         return fileHandle(p);
       },
       async *entries() {
+        if (self.failEntries.has(prefix)) throw Object.assign(new Error("injected entries failure"), { name: "UnknownError" });
         const children = new Map<string, "file" | "directory">();
         for (const d of self.dirs) {
           if (d !== prefix && d.startsWith(prefix ? prefix + "/" : "") && !d.slice(prefix ? prefix.length + 1 : 0).includes("/")) children.set(d.split("/").pop()!, "directory");
@@ -2157,6 +2160,28 @@ test("unit4 light-check zero candidates: session confirmation completes without 
   const snapshot = await db.readNoteInvalidationSnapshot();
   assert.ok(snapshot.confirmed?.sourceIds.includes(note.id));
   assert.equal(snapshot.confirmed?.sourceIds.includes(marker.id), false, "マーカーは確認済み集合へ入らない");
+});
+
+test("light-check Level 2: a subtree enumeration failure keeps collected paths from readable subtrees and marks incomplete", async () => {
+  await prepareResyncWorld();
+  // A: 読めるサブツリー（外部追加のunknown＋既知ファイル）。B: 列挙が失敗するサブツリー。
+  // 並行化の退行（Promise.allのrejectで収集済みまで捨てる）ではA/added.mdが消える。
+  const knownText = "既知ファイル";
+  const v = new MemVault({
+    "A/added.md": "外部で追加されたファイル",
+    "A/known.md": knownText,
+    "B/hidden.md": "列挙失敗で見えないファイル",
+  });
+  seedRegistryEntry(v, "lc-known-key", "A/known.md", {
+    recordType: "source", mtime: 0, size: bytes(knownText).length,
+    contentHash: vault.hashVaultText(knownText), memberIds: ["lc-known-key"],
+  });
+  v.failEntries.add("B");
+  const discovery = await vault.performVaultLightCheckDiscovery(v.dir());
+  assert.equal(discovery.level2Completed, false, "列挙失敗があるのでincomplete");
+  assert.ok(discovery.unknownPathCandidates.includes("A/added.md"), "読めたサブツリーの収集済みunknownは保持される");
+  assert.ok(discovery.level2SeenKnownKeys.has("lc-known-key"), "読めたサブツリーの既知キー確認も保持される");
+  assert.equal(discovery.unknownPathCandidates.includes("B/hidden.md"), false, "失敗サブツリーの中身は候補化しない");
 });
 
 test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a candidate invalidates confirmation mid-session", async () => {

@@ -3,6 +3,7 @@
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { isSupersededTurn } from "@/lib/aiReplyOutcome";
 import { InterruptedTurn } from "@/components/InterruptedTurn";
+import { ReplyText } from "@/components/ReplyText";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { decodeTime } from "ulid";
 import { formatDiaryStarted, formatDiaryTime } from "@/lib/realtimeDiary";
@@ -2264,7 +2265,7 @@ function HistoryTurnBubble({ turn, superseded }: { turn: ConversationTurn; super
   if (turn.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[80%] rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
+        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
           {turn.content}
         </div>
       </div>
@@ -2272,7 +2273,7 @@ function HistoryTurnBubble({ turn, superseded }: { turn: ConversationTurn; super
   }
   return (
     <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
-      {turn.content}
+      <ReplyText content={turn.content} />
     </div>
   );
 }

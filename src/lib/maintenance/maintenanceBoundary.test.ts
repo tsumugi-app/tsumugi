@@ -156,6 +156,15 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // line in the capture route. Exact added / removed lines only (never a pattern)
   const profilePremiseLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProfilePremiseLines.json"), "utf8")).lines);
   const profilePremise = (l: string) => profilePremiseLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (premise shape, owner decision 2026-12-22; current-value rebuild 2026-12-23): premises
+  // accumulate per fact (household facts keyed by the stated role word, e.g. 長男/次男/妻 side by side;
+  // residences/occupations also stand side by side and only a stated change supersedes), the capture
+  // route's profile prompt actively candidates explicitly stated stable facts, note-origin Capture also
+  // forms premises (person/topic formation stays off for notes; capture.ts splits formProfile /
+  // formPersonTopic), and the home premise question receives the will records' current-value endings.
+  // Exact added / removed lines of capture.ts, the capture route and ChatScreen.tsx only (never a pattern)
+  const premiseShapeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPremiseShapeLines.json"), "utf8")).lines);
+  const premiseShape = (l: string) => premiseShapeLines.has(l[0] + l.slice(1).trim());
   // Reviewed (Profile drop-reason observability): with ?debugLog=1 only, Capture aggregates the gate's drop reasons and the will-blocked
   // count into the Capture debug entry, and the chat screen receives the per-fact selection explanation for the [D] debug view.
   // Counts and reasons only (never a statement or quote); no behaviour change. Exact added / removed lines only (never a pattern)
@@ -181,6 +190,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // no write path changes. Exact added / removed lines only (never a pattern)
   const vaultManagementPanelLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultManagementPanelLines.json"), "utf8")).lines);
   const vaultManagementPanel = (l: string) => vaultManagementPanelLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (attention clear path, owner decision 2026-12-21): after the user deletes an unreadable
+  // Vault file from the save-state warning, ChatScreen re-runs the consistency check and re-measures
+  // the external-change display (same pattern as after conflict resolution). Exact added lines of
+  // ChatScreen.tsx only (never a pattern); the deletion lives in lib/vaultAttentionFile.ts.
+  const attentionClearPathLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAttentionClearPathLines.json"), "utf8")).lines);
+  const attentionClearPath = (l: string) => attentionClearPathLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts
   // explicitly stated basic facts (age / birth / grade / affiliation) with verbatim validation, the chat
   // route renders them with their as-of month in the person section, and vaultProjection refuses a
@@ -197,6 +212,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // settings keys), no will-control weakening, normal turns byte-identical.
   const preferenceRulesLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPreferenceRulesLines.json"), "utf8")).lines);
   const preferenceRules = (l: string) => preferenceRulesLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (rule history memo, owner decision 2026-12-22): rule-fire turns receive the
+  // rule's history memo (synopsis / trend, hidden from the user) plus recent raw reports;
+  // after the response is saved ChatScreen triggers a background memo update via the
+  // stateless /api/rule-memo route (background model, quota kind background). Exact added /
+  // removed lines of ChatScreen.tsx and the chat route only (never a pattern); normal turns
+  // byte-identical, memo is an additive field in preference-rules.json, will control first.
+  const ruleHistoryLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedRuleHistoryLines.json"), "utf8")).lines);
+  const ruleHistory = (l: string) => ruleHistoryLines.has(l[0] + l.slice(1).trim());
   // Reviewed (home personal question premise formation, owner direction 2026-12-20): the
   // answer's first turn carries the question id so the chat route renders a short scene
   // line (receive briefly, restate, close; no deepening questions), the conversation keeps
@@ -234,6 +257,9 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // structured record turns as derivatives in the AI-responses context. Exact added lines only (never a pattern)
   const recordStage1Route = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => recordStage1(l) || recordAltProtection(l));
   const entryUnit3Route = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => entryUnit3(l) || profilePremise(l) || modelSelection(l) || profileObservability(l) || evidenceSelection(l) || evidenceExcerpt(l) || recordStage1(l) || recordAltProtection(l));
+  // Reviewed (premise shape, owner decision 2026-12-22): the capture route only gains the active
+  // premise-candidate prompt wording and note-origin premise formation. Exact lines only (never a pattern)
+  const premiseShapeRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => premiseShape(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
     for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -243,9 +269,9 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (Memory Synthesis S1): the new, stateless generation route /api/synthesize (it reads and writes no Memory)
   // Reviewed (outdated build notice): /api/build only says which build is deployed (it reads and writes nothing else)
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
-  const synthesisApi = new Set(["src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
+  const synthesisApi = new Set(["src/app/api/rule-memo/route.ts", "src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f) && !premiseShapeRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -346,7 +372,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(providedKeyQuota(l) || homeQuestion(l) || recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(ruleHistory(l) || providedKeyQuota(l) || homeQuestion(l) || recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -359,6 +385,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (personBasicFacts(captureDiff[i])) captureDiff.splice(i, 1); // personBasicFacts-reviewed lines are pre-approved (basic-facts formation in Capture)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (homeQuestion(captureDiff[i])) captureDiff.splice(i, 1); // homeQuestion-reviewed lines are pre-approved (premise-question id passed to extraction)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (premiseShape(captureDiff[i])) captureDiff.splice(i, 1); // premiseShape-reviewed lines are pre-approved (formProfile / formPersonTopic split, note-origin premise formation)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
@@ -396,6 +423,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = chatDiff.length - 1; i >= 0; i--) if (recordAltProtection(chatDiff[i])) chatDiff.splice(i, 1); // recordAltProtection-reviewed lines are pre-approved (missing-provenance note for free-text record-like turns) // provenanceMethodA-reviewed lines are pre-approved (body-hash check and missing-provenance display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (profileObservability(chatDiff[i])) chatDiff.splice(i, 1); // profileObservability-reviewed lines are pre-approved (the debug-only selection explanation plumbing)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (vaultManagementPanel(chatDiff[i])) chatDiff.splice(i, 1); // vaultManagementPanel-reviewed lines are pre-approved; the ChatScreen assertion below stays identical to main's version (clean merge)
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (attentionClearPath(chatDiff[i])) chatDiff.splice(i, 1); // attentionClearPath-reviewed lines are pre-approved
   // Reviewed (settings copy plain language, owner request 2026-12-06): copy-only wording changes in ChatScreen — the
   // unsupported-format banner (「バージョン」→「形式」) and the user-repair error message (「修復する」→「直す」).
   // No behaviour change. Exact added / removed lines only (never a pattern)
@@ -469,8 +497,21 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const historyScrollRestoreLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHistoryScrollRestoreLines.json"), "utf8")).lines);
   const historyScrollRestore = (l: string) => historyScrollRestoreLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (historyScrollRestore(chatDiff[i])) chatDiff.splice(i, 1); // historyScrollRestore-reviewed lines are pre-approved (history note edit overlay wiring)
+  // Reviewed (newline display fix, owner observation 2026-12-22): the user's own message bubble
+  // gains whitespace-pre-wrap break-words so typed line breaks stay visible; display only.
+  // Exact added / removed lines only (never a pattern)
+  const newlineInputLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedNewlineInputLines.json"), "utf8")).lines);
+  const newlineInput = (l: string) => newlineInputLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (newlineInput(chatDiff[i])) chatDiff.splice(i, 1); // newlineInput-reviewed lines are pre-approved (user bubble line-break display)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (providedKeyQuota(chatDiff[i])) chatDiff.splice(i, 1); // providedKeyQuota-reviewed lines are pre-approved (anon device + invite code headers)
-  for (const l of chatDiff) assert.ok(startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (ruleHistory(chatDiff[i])) chatDiff.splice(i, 1); // ruleHistory-reviewed lines are pre-approved (background memo update wiring)
+  // Reviewed (settings loading time): a confirmed-clean recovery marker for the same build/vault is
+  // reflected before startup bootstrap finishes, so Settings does not wait for the full-file read;
+  // the post-bootstrap background check still runs and can overturn it. Exact lines only.
+  const settingsLoadingLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedSettingsLoadingLines.json"), "utf8")).lines);
+  const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
+  for (const l of chatDiff) assert.ok(premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)
@@ -496,6 +537,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // the boundary; classification, counts and write paths are unchanged. Exact added / removed lines of vault.ts only (never a pattern)
   const vaultDiagnosticsLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultDiagnosticsLines.json"), "utf8")).lines);
   const vaultDiagnostics = (l: string) => vaultDiagnosticsLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (loading time): light-check Level 1 / registry snapshot shard reads / Level 2 walk / note-source
+  // confirmation lookups parallelised in batches of 16. Classification, order of candidates, partial-failure
+  // semantics and write paths are unchanged. Exact added / removed lines of vault.ts only (never a pattern)
+  const loadingTimeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedLoadingTimeLines.json"), "utf8")).lines);
+  const loadingTime = (l: string) => loadingTimeLines.has(l[0] + l.slice(1).trim());
   // Reviewed (People classifier fix, owner approval 2026-11-23): the resync / light-check classifier recognises the People file type via the
   // dedicated parser; a healthy People file is classified as valid and never registered, a broken one is unreadable with a fixed-shape reason.
   // Exact added / removed lines of vault.ts only (never a pattern).
@@ -526,7 +572,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of vault.ts only (never a pattern)
   const provenanceCompatLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProvenanceCompatLines.json"), "utf8")).lines);
   const provenanceCompat = (l: string) => provenanceCompatLines.has(l[0] + l.slice(1).trim());
-  for (const l of vaultDiff) assert.ok(memoryRelatedLinks(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
+  for (const l of vaultDiff) assert.ok(memoryRelatedLinks(l) || loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
 });
 
 /**
@@ -616,6 +662,11 @@ test("Memory write surface: only the reviewed production files write Memory reco
  *   detached-write gate at entry (refuses while any tail is in flight); it writes only the backup's own
  *   files (or removes provably-initial skeleton files the backup does not have), so no landing tail can
  *   roll back an existing record — there are none, by the empty check inside the same section.
+ *   vaultAttentionFile (owner decision 2026-12-21): deletes ONE unreadable Vault file the user inspected
+ *   from the save-state warning, plus the reference cleanup that keeps the warning from turning into
+ *   another one. Runs inside vaultDeletion's exclusive section (world-exclusive + save lock, detached-write
+ *   gate at entry, identity/handle checks), re-verifies the issue and the exact content shown before
+ *   writing, applies compare-before-write edits with the target file last, and never deletes automatically.
  *   components/VaultBackupSection: writes the backup ZIP to a file the user picked outside the Vault.
  *   lib/maintenance/testSupport.ts is the test fake Vault and is never imported by production code (asserted above).
  */
@@ -636,6 +687,7 @@ test("Vault file write surface: every production file that writes Vault files di
   walk(SRC);
   assert.deepEqual(writers, {
     "components/VaultBackupSection.tsx": ["createWritable"],
+    "lib/vaultAttentionFile.ts": ["removeEntry", "writeFileHandleContent"],
     "lib/dataWipe.ts": ["removeEntry"],
     "lib/maintenance/restoreGuard.ts": ["createWritable", "removeEntry"],
     "lib/maintenance/vaultGuard.ts": ["createWritable"],

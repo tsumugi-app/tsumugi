@@ -42,6 +42,7 @@
     "test:vault-backup": "tsc -p tsconfig.vault-backup.json && node --test .test-out/lib/vaultBackup.test.js",
     "test:vault-restore-empty": "tsc -p tsconfig.vault-restore-empty.json && node --test .test-out/lib/vaultRestoreIntoEmpty.test.js",
     "test:memory-related-links": "tsc -p tsconfig.memory-related-links.json && node --test .test-out/lib/memoryRelatedLinks.test.js",
+    "test:vault-attention-file": "tsc -p tsconfig.vault-attention-file.json && node --test .test-out/lib/vaultAttentionFile.test.js",
     "test:vault-unreadable-diagnostics": "tsc -p tsconfig.vault-unreadable-diagnostics.json && node --test .test-out/lib/vaultUnreadableDiagnostics.test.js",
     "test:people-classifier": "tsc -p tsconfig.people-classifier.json && node --test .test-out/lib/vaultPeopleClassifier.test.js",
     "test:storage-p1": "tsc -p tsconfig.storage-p1.json && node --test .test-out/lib/storageP1Fixes.test.js",
@@ -83,7 +84,9 @@
     "test:app-capabilities": "tsc -p tsconfig.app-capabilities.json && node --test .test-out/lib/appCapabilities.test.js",
     "test:preference-rules": "tsc -p tsconfig.preference-rules.json && node --test .test-out/lib/preferenceRules.test.js",
     "test:broad-recall": "tsc -p tsconfig.broad-recall.json && node --test .test-out/lib/broadRecall.test.js",
-    "test:recent-notes": "tsc -p tsconfig.recent-notes.json && node --test .test-out/lib/recentNotes.test.js"
+    "test:recent-notes": "tsc -p tsconfig.recent-notes.json && node --test .test-out/lib/recentNotes.test.js",
+    "test:rule-history": "tsc -p tsconfig.rule-history.json && node --test .test-out/lib/ruleHistory.test.js",
+    "test:settings-loading": "tsc -p tsconfig.settings-loading.json && node --test .test-out/lib/settingsLoading.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",
