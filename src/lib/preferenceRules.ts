@@ -334,7 +334,8 @@ export function homeRulesDateChanged(lastRefreshedDate: string | null, today: st
 // 意思制御との関係・配信選定
 // ---------------------------------------------------------------------------
 
-/** 遮断対象語（話題範囲の targetTerms／前提範囲の anchorTerms）を含むルールは発火・形成しない。 */
+/** 遮断対象語（話題範囲の targetTerms／明示拒否・撤回の anchorTerms）を含むルールは発火・形成しない。
+ * 前提パネルの反映スイッチ（refuse-use）は前提のみに効くため、ルールには連動しない。 */
 export function ruleBlockedByWill(
   rule: Pick<PreferenceRule, "title" | "instruction" | "quote" | "triggerTerms">,
   willRecords: readonly ProfileWillRecord[]
@@ -342,7 +343,7 @@ export function ruleBlockedByWill(
   const haystack = normalizeKey([rule.title, rule.instruction, rule.quote, ...rule.triggerTerms].join(" "));
   if (!haystack) return false;
   for (const record of willRecords) {
-    if (record.status !== "active") continue;
+    if (record.status !== "active" || record.kind === "refuse-use") continue;
     const terms = [...(record.targetTerms ?? []), ...record.anchorTerms];
     for (const term of terms) {
       const key = normalizeKey(term);

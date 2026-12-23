@@ -812,8 +812,9 @@ async function captureConversationImpl(
   }
 
   // 人物基本事実シート v1：Person Memoryと同じ二重検証パターン。本人の意思については、
-  // 前提範囲で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／
-  // person-topic）に当たる基本事実は保存しない。意思が読めない間は保存しない側に倒す
+  // 明示拒否・撤回で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／
+  // person-topic）に当たる基本事実は保存しない。前提パネルの反映スイッチ（refuse-use）は
+  // 前提のみに効くため、基本事実の保存・配送には連動しない。意思が読めない間は保存しない側に倒す
   // （Profile claimと同じfail-closed。配送時の遮断と合わせて二重に守る）。
   let personFactBudget = PERSON_FACT_LIMITS.perCapture;
   let personFactProposed = 0;
