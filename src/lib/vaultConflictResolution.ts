@@ -20,7 +20,7 @@ import {
 } from "./db";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import { findRecordInVault } from "./dataLifecycle";
-import { conversationToMarkdown, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
+import { conversationToMarkdown, memoryRelatedLinksUpgradeForm, MEMORY_ENTRY_SEPARATOR, memoryObjectToMarkdown, parseConversationMarkdown, parseMemoryDayFile, parseMemoryObjectMarkdown, parseSourceMarkdown, sourceToMarkdown } from "./markdown";
 import { resolvePreservedRecordDrafts } from "./recordDraftsCompat";
 import type { Conversation, MemoryObject, Source } from "./types";
 import { dayFileNameFor, dayFileRegistryKey, fileNameFor, hasAnyDetachedVaultWriteInFlightAnyTab, isReflectionSummary, vaultRegistryBucketOf } from "./vault";
@@ -265,7 +265,15 @@ function adoptVaultBlockOf(type: ConflictRecordType, device: LocalRecord, vaultT
   const parsed = parseVersion(type, vaultText);
   if (!parsed || !identityMatches(type, device, parsed)) return "identity-differs";
   const merged = mergedVaultVersion(type, device, parsed, device.updatedAt);
-  return rewriteKeepsContent(vaultText, recordToMarkdown(type, merged), type === "conversation" ? CONVERSATION_DERIVED_KEYS : MEMORY_EVOLVING_KEYS, "same") ? undefined : "would-lose-content";
+  const next = recordToMarkdown(type, merged);
+  const evolvingKeys = type === "conversation" ? CONVERSATION_DERIVED_KEYS : MEMORY_EVOLVING_KEYS;
+  if (rewriteKeepsContent(vaultText, next, evolvingKeys, "same")) return undefined;
+  // 「関連：」セクションの無い旧形式ファイルでは、新形式の直列化でセクションが
+  // 付く分だけ比較が落ち、手書き内容が全部残っていても「保存先を採用」が
+  // 出せなくなっていた。書き込みガードと同じく、セクションだけ先回りして
+  // 付けた旧形式アップグレード形でも同じ厳密な比較を行う。
+  const upgraded = memoryRelatedLinksUpgradeForm(vaultText);
+  return upgraded !== null && rewriteKeepsContent(upgraded, next, evolvingKeys, "same") ? undefined : "would-lose-content";
 }
 
 // ---------------------------------------------------------------------------

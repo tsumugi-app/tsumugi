@@ -5,6 +5,7 @@ import {
   buildRuleHistorySection,
   buildRuleMemoPrompt,
   collectRuleMemoMaterials,
+  ruleHistoryUsableMemoryIds,
   sanitizeRuleHistoryContext,
 } from "./ruleHistory";
 import {
@@ -49,7 +50,7 @@ function conv(id: string, turns: Array<[string, string]>): Conversation {
   } as unknown as Conversation;
 }
 
-function mem(id: string, summary: string, date: string): MemoryObject {
+function mem(id: string, summary: string, date: string, source?: string): MemoryObject {
   return {
     id,
     date,
@@ -66,6 +67,7 @@ function mem(id: string, summary: string, date: string): MemoryObject {
     links: [],
     createdAt: date,
     updatedAt: date,
+    ...(source ? { metadata: { source } } : {}),
   } as unknown as MemoryObject;
 }
 
@@ -166,6 +168,46 @@ test("経緯メモ＋直近生報告が一緒に渡り、比較は義務にし�
   const section = buildRuleHistorySection(ctx);
   assert.match(section, /毎回比較を言わない/);
   assert.ok(section.length < 1600, `section=${section.length}字`);
+});
+
+test("配信文：出所を明示し、今の会話に無いことを理由に取り消させない（2026-12-23サンプル回帰）", () => {
+  const section = buildRuleHistorySection({
+    ruleTitle: "体重・トレーニング",
+    memo: "昨日は風邪気味でトレーニングなし。",
+    items: [
+      { date: "2026-12-22", excerpt: "73.7キロ　風邪気味なのでトレーニングなし", source: "conversation" },
+      { date: "2026-12-21", excerpt: "74.2kgだった", source: "memory" },
+    ],
+  });
+  // 出所の区別（逐語／要約）
+  assert.match(section, /2026-12-22（本人の発言）/);
+  assert.match(section, /2026-12-21（記録の要約）/);
+  // 記録にある範囲では事実として使ってよい／取り消し・謝罪を誘発しない
+  assert.match(section, /本人が過去に報告した内容の記録/);
+  assert.match(section, /今の会話に見えなくても事実として自然に使ってよい/);
+  assert.match(section, /取り消したり謝ったりしない/);
+  // 材料に無いことは作らない、は維持
+  assert.match(section, /記録に無い変化・理由・心情は作らない/);
+  // 物語系の但し書きは報告系には出さない
+  assert.doesNotMatch(section, /創作の続き材料/);
+});
+
+test("配信文：物語系では事実として使ってよいと言わない", () => {
+  const section = buildRuleHistorySection({
+    ruleTitle: "今日の物語",
+    memo: "主人公ミオが港町を出た。",
+    items: [{ date: "2026-12-22", excerpt: "ミオは灯台へ向かった", source: "conversation" }],
+    story: true,
+  });
+  assert.match(section, /創作の続き材料であり、本人の事実ではない/);
+  assert.doesNotMatch(section, /事実として自然に使ってよい/);
+  // sanitize を通しても story が保持される
+  const sanitized = sanitizeRuleHistoryContext({
+    ruleTitle: "今日の物語",
+    items: [{ date: "2026-12-22", excerpt: "ミオは灯台へ向かった", source: "conversation" }],
+    story: true,
+  });
+  assert.equal(sanitized?.story, true);
 });
 
 test("意思遮断に触れる経緯メモは配信しない", () => {
@@ -352,4 +394,36 @@ test("物語本文は160字で切れず、あらすじ材料と配信に展開�
   assert.ok((ctx?.items[0].excerpt.length ?? 0) > 160);
   const sanitized = sanitizeRuleHistoryContext(ctx);
   assert.ok((sanitized?.items[0].excerpt.length ?? 0) > 160);
+});
+
+test("AI生成の振り返りMemoryは経緯材料に入らない（本人の報告として事実化しない）", () => {
+  const reflection = mem("m-refl", "体重が減らないのは意志が弱いからだと感じているようだ", "2026-12-21T00:00:00.000Z", "system-generated");
+  const ctx = buildRuleHistoryContext(rule, {
+    memories: [reflection],
+    conversations: [],
+    excludeConversationId: "c-now",
+  });
+  assert.equal(ctx, null);
+  const materials = collectRuleMemoMaterials(rule, { memories: [reflection], conversations: [] });
+  assert.equal(materials.length, 0);
+});
+
+test("振り返りMemoryを材料にした既存の経緯メモは配信されない", () => {
+  const reflection = mem("m-refl", "体重が減らないのは意志が弱いからだと感じているようだ", "2026-12-21T00:00:00.000Z", "system-generated");
+  const withMemo = {
+    ...rule,
+    historyMemo: {
+      text: "意志が弱くて体重が減らないと感じている。",
+      updatedAt: "2026-12-21T01:00:00.000Z",
+      sourceMemoryIds: ["m-refl"],
+      sourceConversationIds: [],
+    },
+  };
+  const ctx = buildRuleHistoryContext(withMemo, {
+    memories: [reflection],
+    conversations: [],
+    excludeConversationId: "c-now",
+  });
+  assert.equal(ctx, null);
+  assert.equal(ruleHistoryUsableMemoryIds([reflection]).has("m-refl"), false);
 });

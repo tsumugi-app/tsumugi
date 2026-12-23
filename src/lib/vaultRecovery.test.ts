@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import type { Conversation, MemoryObject, Source } from "./types";
 import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 const { buildVaultRecoveryPlan, readRecoveryJson, readRecoveryLocalSnapshot } = require("./vaultRecovery") as typeof import("./vaultRecovery");
-const { conversationToMarkdown, memoryObjectToMarkdown, parseConversationMarkdown, sourceToMarkdown } = require("./markdown") as typeof import("./markdown");
+const { conversationToMarkdown, memoryObjectToMarkdown, memoryObjectToMarkdownWithoutRelatedLinks, parseConversationMarkdown, parseMemoryDayFile, sourceToMarkdown } = require("./markdown") as typeof import("./markdown");
 const { conversationsSemanticEqual, vaultRegistryBucketOf, hashVaultText } = require("./vault") as typeof import("./vault");
 const { makeNoteDeletionMarker, isNoteDeletionMarker } = require("./noteSource") as typeof import("./noteSource");
 const T = "2026-09-24T12:00:00.000Z";
@@ -615,4 +615,23 @@ test("空本文の記録（削除済みメモ等）は読めないファイル�
     assert.equal(rec!.vaultMarkdownExists, true, `${id} observed in vault`);
     assert.equal(rec!.semanticEqual, true, `${id} semantically equal`);
   }
+});
+
+test("手書き「関連：」末尾スペース付きブロックはRecoveryでも本文に残り、equivalent-existingにならない", async () => {
+  // キーワード foo に対し、生成セクションと末尾スペースだけ違う手書きブロック。
+  // 通常のday-file読みでは本文に残る。Recovery走査がブロックをtrimすると
+  // 生成物扱いで本文から落ち、異なる保存先記録を equivalent-existing と
+  // 誤分類していた（Codex [P2]、PR #151）。
+  const m = { ...memory("m-handwritten"), keywords: ["foo"] } as MemoryObject;
+  const legacy = memoryObjectToMarkdownWithoutRelatedLinks(m);
+  const handwritten = `${legacy}\n関連：\n- [[foo]]  \n`;
+  // 前提：通常parseでは手書きブロックが本文に残る
+  assert.match(parseMemoryDayFile(handwritten)[0].content, /関連：\n- \[\[foo\]\]$/);
+  const v = new ReadOnlyVault({ "Memories/2026-09-24.md": handwritten });
+  const p = await plan(v, local([], [m]));
+  const rec = p.records.find(r => r.recordId === "m-handwritten")!;
+  assert.ok(rec, "record present");
+  assert.equal(rec.vaultMarkdownExists, true);
+  assert.equal(rec.semanticEqual, false, "handwritten block must not be stripped in recovery");
+  assert.notEqual(rec.classification, "equivalent-existing");
 });

@@ -650,3 +650,22 @@ test("unit4-4 both-body generation conflict adopt-device: overlay released, devi
   const text = new TextDecoder().decode((await readBytesFrom(world.root, sourcePath44(id)))!);
   assert.match(text, /端末の世代/, "Vault file takes the device version");
 });
+
+test("保存先の版を採用：「関連：」セクションの無い旧形式ファイルでも採用できる", async () => {
+  // キーワードがあるのに生成セクションが無い旧形式ファイルで本文が手直し
+  // されている場合、新形式の直列化でセクションが付く分だけ採用ガードの
+  // 比較が落ち、手書き内容が全部残っていても「保存先を採用」が出せなく
+  // なっていた（Codex [P2]、PR #151）。
+  const world = makeWorld();
+  const id = "kd-legacy-adopt-vault";
+  const device = { ...kdRecord(id, `架空の本文（端末） ${id}`, "2026-10-21T00:00:00.000Z"), keywords: ["銭湯"] } as MemoryObject;
+  await db.putMemoryObjectWithOutbox(device, "memory", "2026-10-21T00:00:00.000Z");
+  const vault = { ...kdRecord(id, `架空の本文（保存先で手直し） ${id}`, `${KD_DAY}T01:00:00.000Z`), keywords: ["銭湯"] } as MemoryObject;
+  const legacyText = markdown.memoryObjectToMarkdownWithoutRelatedLinks(vault);
+  assert.ok(!legacyText.includes("関連："), "前提：旧形式にはセクションが無い");
+  await writeTextTo(world.root, KD_DAY_FILE, legacyText);
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  assert.equal(view.adoptVaultBlock, undefined, "旧形式というだけで採用が拒否されない");
+  assert.ok(view.choices.includes("adopt-vault"));
+});
