@@ -669,3 +669,24 @@ test("保存先の版を採用：「関連：」セクションの無い旧形�
   assert.equal(view.adoptVaultBlock, undefined, "旧形式というだけで採用が拒否されない");
   assert.ok(view.choices.includes("adopt-vault"));
 });
+
+test("保存先の版を採用：生成セクションと末尾スペースだけ違う手書きブロックが本文に残る", async () => {
+  // キーワード foo に対し、生成セクションと末尾スペースだけ違う手書き
+  // ブロック。通常のday-file読みでは本文に残る。競合解決のparseがtrim
+  // すると生成物扱いで本文から落ち、「保存先を採用」で手書きブロックが
+  // 端末の記録から消えていた（Codex [P2]、PR #164）。
+  const world = makeWorld();
+  const id = "kd-handwritten-adopt-vault";
+  const device = { ...kdRecord(id, `架空の本文（端末） ${id}`, "2026-10-21T00:00:00.000Z"), keywords: ["foo"] } as MemoryObject;
+  await db.putMemoryObjectWithOutbox(device, "memory", "2026-10-21T00:00:00.000Z");
+  const vault = { ...kdRecord(id, `架空の本文（保存先で手直し） ${id}`, `${KD_DAY}T01:00:00.000Z`), keywords: ["foo"] } as MemoryObject;
+  const handwritten = `${markdown.memoryObjectToMarkdownWithoutRelatedLinks(vault)}\n関連：\n- [[foo]]  \n`;
+  await writeTextTo(world.root, KD_DAY_FILE, handwritten);
+  const view = await conflict.inspectConflict(asRoot(world), { recordType: "memory", recordId: id });
+  assert.equal(view.state, "differs", JSON.stringify(view));
+  assert.ok(view.choices.includes("adopt-vault"), JSON.stringify(view));
+  const outcome = await conflict.resolveConflict(conflictEnv(world), view.snapshot!, "adopt-vault");
+  assert.equal(outcome.kind, "done", JSON.stringify(outcome));
+  const adopted = await db.getMemoryObject(id);
+  assert.match(adopted?.content ?? "", /関連：\n- \[\[foo\]\]$/, "手書きブロックが採用後の本文に残る");
+});

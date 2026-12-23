@@ -1492,6 +1492,35 @@ test("H2-2-all-correct: recordType/path/contentHash/mtime/memberIds/memberHashes
   assert.equal(result.status, "nothing-to-do", "全て正しいため、補うべきものが無い");
 });
 
+test("「関連：」導入前のmember hash（セクション無しの形）でもRecoveryが保留にならない", async () => {
+  // キーワードがある既存Memoryで、Registryが「関連：」表示セクション導入前
+  // に書かれた場合、member hashはセクション無しの形のhashになる。Recovery
+  // のRegistry検証が新形式hashとの完全一致だけを求めると、正しい旧hashを
+  // registry-member-hash-differsとして保留し、不足metadataを補えなかった
+  // （Codex [P2]、PR #164）。
+  const db = new FakeDb(); const vault = new FakeVault();
+  const m1 = memory("m1", { keywords: ["foo"] });
+  const dayPath = `Memories/${vaultMod.dayFileNameFor(T)}`;
+  const content = markdownMod.memoryObjectToMarkdownWithoutRelatedLinks(m1);
+  assert.ok(!content.includes("関連："), "前提：旧形式にはセクションが無い");
+  const parsedMember = markdownMod.parseMemoryDayFile(content)[0];
+  vault.put(dayPath, content);
+  vault.put(".tsumugi/index.json", JSON.stringify({ m1: dayPath }));
+  const month = T.slice(0, 7), day = T.slice(0, 10);
+  vault.put(`.tsumugi/history/${month}.json`, JSON.stringify({ version: 2, month, days: { [day]: { conversations: [], normalMemories: [{ id: "m1", types: parsedMember.types, preview: parsedMember.summary, createdAt: parsedMember.createdAt, date: parsedMember.date }], reflections: [] } } }));
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: 1, conversations: 0 } }, totalMemories: 1, totalConversations: 0 }));
+  db.memories.set("m1", m1);
+  const registryKey = `day:${day}`;
+  const bucket = vaultMod.vaultRegistryBucketOf(registryKey);
+  vault.put(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`, JSON.stringify({
+    schemaVersion: 1, bucket, records: { [registryKey]: dayPath },
+    files: { [dayPath]: { recordType: "memory-day", mtime: vault.mtimeOf(dayPath), size: content.length, contentHash: vaultMod.hashVaultText(content), memberIds: ["m1"], memberHashes: { m1: vaultMod.hashVaultText(markdownMod.memoryObjectToMarkdownWithoutRelatedLinks(parsedMember)) }, status: "ok" } },
+  }));
+  // 台帳だけ未同期＝これが唯一の不足。旧hashが受け入れられればrecoveredになる。
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+});
+
 // ---------------------------------------------------------------------------
 // Registry stat drift（CRLF化・外部コピー/復元）: memory-dayでは、contentHashとmemberHashesで
 // 内容の同一性が証明できる場合に限り、size/mtimeのずれは矛盾ではなくRegistry更新で直す。

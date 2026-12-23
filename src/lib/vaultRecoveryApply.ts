@@ -43,6 +43,7 @@ import {
 import {
   conversationToMarkdown,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
   serializeMemoryDayFile,
   sourceToMarkdown,
 } from "./markdown";
@@ -552,8 +553,15 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
     if (!isObj(entry.memberHashes)) memberHashConflict = "registry-memberhashes-missing";
     else {
       const expectedHashes = expectation.memberHashes ?? {};
+      const membersById = new Map((ctx.fileMembers ?? []).map((m) => [m.id, m]));
       for (const id of Object.keys(expectedHashes)) {
-        if ((entry.memberHashes as Obj)[id] !== expectedHashes[id]) { memberHashConflict = "registry-member-hash-differs"; break; }
+        const stored = (entry.memberHashes as Obj)[id];
+        // 「関連：」表示セクション導入前に記録されたmember hash（セクション
+        // 無しの形）も同じ版として受け入れる（他の比較経路と同じ二形対応。
+        // 形式の版の違いだけでRecoveryが保留にならないように）。
+        const member = membersById.get(id);
+        const legacyHash = member ? hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member)) : null;
+        if (stored !== expectedHashes[id] && stored !== legacyHash) { memberHashConflict = "registry-member-hash-differs"; break; }
       }
     }
   }

@@ -179,7 +179,11 @@ export function memoryRelatedLinksUpgradeForm(raw: string): string | null {
   if (bodyCore === section || bodyCore.endsWith(`\n\n${section}`)) return null;
   // serializerの形（本文＋"\n\n"＋セクション＋"\n"）に合わせる。旧形式は本文の後に
   // フレーミング改行1つで終わるため、末尾へ"\n"＋セクション＋"\n"を足すと一致する。
-  return normalized.endsWith("\n") ? `${normalized}\n${section}\n` : `${normalized}\n\n${section}\n`;
+  // 本文末尾の行末スペース（生成セクションと末尾スペースだけ違う手書きブロック等）は
+  // parse後のcontentでtrimされて直列化に残らないため、アップグレード形でも落とす
+  // （落とさないと、手書きブロックが本文に残る正しい直列化と比較が落ちる）。
+  const base = normalized.replace(/[ \t]+(\n*)$/, "$1");
+  return base.endsWith("\n") ? `${base}\n${section}\n` : `${base}\n\n${section}\n`;
 }
 
 function serializeMemoryObject(memoryObject: MemoryObject, relatedLinks: boolean): string {
