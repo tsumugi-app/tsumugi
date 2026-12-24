@@ -1166,6 +1166,19 @@ test("Schedule: 来月・今月 resolve at month precision from the statement da
     assert.equal("eventTime" in qualified, false, said);
     assert.equal("eventTimePrecision" in qualified, false, said);
   }
+  // 年の修飾が月日の直前でなくても、同じ文の中にあれば年を推測しない
+  const separatedQualifier = await etOf(
+    one("2026-01-10T03:00:00.000Z", "来年は12月30日に会う約束"),
+    { eventTimeSource: "none", eventTime: "2025-12-30", eventTimePrecision: "day" }
+  );
+  assert.equal("eventTime" in separatedQualifier, false);
+  assert.equal("eventTimePrecision" in separatedQualifier, false);
+  // 最も近い年は月差ではなく日付全体の距離で選ぶ
+  const nearest = await etOf(
+    one("2026-07-31T03:00:00.000Z", "1月1日に会う約束"),
+    { eventTimeSource: "none", eventTime: "2026-01-01", eventTimePrecision: "day" }
+  );
+  assert.equal(nearest.eventTime, "2027-01-01");
 });
 
 // ===========================================================================

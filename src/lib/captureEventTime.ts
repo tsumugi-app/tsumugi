@@ -95,16 +95,24 @@ function resolveYearlessEventTime(
     day !== null
       ? new RegExp(`(?<!\\d)${month}\\s*月\\s*${day}\\s*日|(?<!\\d)${month}\\s*/\\s*${day}(?!\\d)`, "g")
       : new RegExp(`(?<!\\d)${month}\\s*月(?!\\s*\\d\\s*日)`, "g");
-  // 「去年の12月30日」「2025年の12月30日」のように年の修飾が付いた表現は
-  // 年なし表現ではない。発言日から年を推測せず、具体化しない（fail-closed）。
-  const yearQualifier = /(?:一昨年|去年|昨年|今年|来年|再来年|翌年|前年|同年|\d{4}\s*(?:年|[/.\-]))[\sの、,]*$/;
+  // 「去年の12月30日」「来年は12月30日に会う」のように、同じ文の中で年の
+  // 修飾が付いた表現は年なし表現ではない。修飾が月日の直前でなくても、
+  // 発言日から年を推測せず、具体化しない（fail-closed）。
+  const yearQualifier = /(?:一昨年|去年|昨年|今年|来年|再来年|翌年|前年|同年|\d{4}\s*(?:年|[/.\-]))/;
   const basisDates = new Set<string>();
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
     const content = normalizeText(turn.content);
     let matched = false;
     for (const match of content.matchAll(pattern)) {
-      if (yearQualifier.test(content.slice(0, match.index))) return null;
+      const before = content.slice(0, match.index);
+      const sentenceStart = Math.max(
+        before.lastIndexOf("。"),
+        before.lastIndexOf("！"),
+        before.lastIndexOf("？"),
+        before.lastIndexOf("\n")
+      ) + 1;
+      if (yearQualifier.test(before.slice(sentenceStart))) return null;
       matched = true;
     }
     if (!matched) continue;
@@ -116,10 +124,15 @@ function resolveYearlessEventTime(
   if (basisDates.size !== 1) return null;
   const basis = [...basisDates][0];
   const basisYear = Number(basis.slice(0, 4));
-  const basisMonth = Number(basis.slice(5, 7));
-  let year = basisYear;
-  if (month - basisMonth > 6) year -= 1;
-  else if (basisMonth - month > 6) year += 1;
-  const value = day !== null ? `${year}-${monthPart}-${dayPart}` : `${year}-${monthPart}`;
-  return isValidEventTimeValue(value, precision) ? value : null;
+  const basisTime = Date.UTC(basisYear, Number(basis.slice(5, 7)) - 1, Number(basis.slice(8, 10)));
+  // 最も近い年は月差ではなく日付全体の距離で選ぶ（7月31日に述べた1月1日は翌年）。
+  let best: { value: string; distance: number } | null = null;
+  for (const year of [basisYear - 1, basisYear, basisYear + 1]) {
+    const value = day !== null ? `${year}-${monthPart}-${dayPart}` : `${year}-${monthPart}`;
+    if (!isValidEventTimeValue(value, precision)) continue;
+    const candidateTime = Date.UTC(year, month - 1, day ?? 1);
+    const distance = Math.abs(candidateTime - basisTime);
+    if (best === null || distance < best.distance) best = { value, distance };
+  }
+  return best?.value ?? null;
 }
