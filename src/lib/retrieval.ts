@@ -738,6 +738,35 @@ export function selectConversationDirectMatches(
   // 理由を尋ねる質問：話題に一致する本人の理由・訂正は、1位（質問の言い回しをなぞったAIの振り返りのこともある）より弱いだけでは外さない
   for (const entry of sorted) if (entry.reasonAnswer) keptIds.add(entry.memory.id);
   const kept = sorted.filter((entry) => keptIds.has(entry.memory.id));
+  // 会話の話題の継続（人物carryの話題版、2026-12-24サンプル）：話題語（「車」）は記録が多いほど
+  // 一般語として減点され、anchorも珍しさ条件で外れるため、話題が数ターン続くと候補記録
+  // （アウトランダー・NX）が毎ターン落ち続けた。空き枠があるときだけ、直前の発言までの話題
+  // キーワードを持つ記録を1件補う。最新発言が話題転換・長文の新規話題なら補わない。
+  if (!options.suppressAnchor && !personFocus && kept.length < limit && recentUserTurnsTexts.length >= 2 && !switchesTopic(trimmed)) {
+    // 話題転換より前の発言は捨てた話題。転換の次のターンで復活させない（Codex P2, PR #167）
+    const windowTurns = recentUserTurnsTexts.slice(-7, -1);
+    const lastSwitch = windowTurns.map((t, i) => (switchesTopic(t) ? i : -1)).filter((i) => i >= 0).pop();
+    const earlier = lastSwitch === undefined ? windowTurns : windowTurns.slice(lastSwitch + 1);
+    const continuationCue = /やっぱり|そう考えると|頭に浮か|過去に話した|前に話した|その車|それで|じゃあ/.test(trimmed);
+    const sharesWord = [...contentWords(trimmed)].some((w) => earlier.some((t) => t.includes(w)));
+    if (trimmed.length <= 60 || continuationCue || sharesWord) {
+      const generic = new Set([...GENERIC_CONTENT_WORDS, "こと", "もの", "ため", "話", "相談", "質問", "検討", "候補"]);
+      const carried = allScored
+        .filter((entry) => !keptIds.has(entry.memory.id) && !entry.demoted && !isReflectionMemory(entry.memory))
+        .map((entry) => {
+          const matched = entry.memory.keywords.filter(
+            (keyword) => keyword && !generic.has(keyword) && !trimmed.includes(keyword) && earlier.some((t) => t.includes(keyword))
+          );
+          return { entry, matched: matched.length };
+        })
+        .filter((c) => c.matched > 0)
+        .sort((a, b) => b.matched - a.matched || b.entry.queryScore - a.entry.queryScore || Date.parse(b.entry.memory.date) - Date.parse(a.entry.memory.date))[0];
+      if (carried) {
+        kept.push(carried.entry);
+        keptIds.add(carried.entry.memory.id);
+      }
+    }
+  }
   const droppedByRelativeStrength = sorted.filter((entry) => !keptIds.has(entry.memory.id));
 
   return { anchors, personFocus, consideredCount: allScored.length, kept, droppedByFloor, droppedByRelativeStrength };
