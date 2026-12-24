@@ -204,8 +204,7 @@ import ApiKeySetup from "./ApiKeySetup";
 import SettingsPanel from "./SettingsPanel";
 import { VaultManagementPanel } from "./VaultManagementPanel";
 import ImportPanel from "./ImportPanel";
-import { ProfileWillPanel } from "./ProfileWillPanel";
-import { PreferenceRulesPanel } from "./PreferenceRulesPanel";
+import { HomeMenuPanel } from "./HomeMenuPanel";
 // TEMP-TEST：20〜40秒の異常遅延の原因切り分け用診断パネル。`?debugLog=1`以外では何も描画しない。
 import DebugTimingPanel from "./DebugTimingPanel";
 // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用診断パネル。
@@ -893,10 +892,8 @@ export default function ChatScreen() {
   const [vaultManagementOpen, setVaultManagementOpen] = useState(false);
   /** 入力欄の＋ボタンで開閉するImportPanelの開閉状態。 */
   const [importOpen, setImportOpen] = useState(false);
-  /** 設定の「前提と記憶の意思」の入口から開くProfileWillPanel（前提・意思の管理画面）の開閉状態。ApiKeySetupと同じく設定の上に重ねて表示し、閉じると設定へ戻る。 */
-  const [profileWillOpen, setProfileWillOpen] = useState(false);
-  /** 設定の「希望ルール」の入口から開くPreferenceRulesPanel（一覧・オンオフ・削除）の開閉状態。 */
-  const [preferenceRulesOpen, setPreferenceRulesOpen] = useState(false);
+  /** ホーム右上の丸い透かしボタンから開く管理・確認の場所（前提・希望ルール・これからの予定）の開閉状態。設定にはAPIキー・データ等の裏側だけを残す（2026-12-24 オーナー決定）。 */
+  const [homeMenuOpen, setHomeMenuOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
   /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
@@ -5465,8 +5462,7 @@ export default function ChatScreen() {
     setNoteOpen(false);
     setNoteInitialId(undefined);
     setApiKeySetupProvider(null);
-    setProfileWillOpen(false);
-    setPreferenceRulesOpen(false);
+    setHomeMenuOpen(false);
     void refreshHomePreference(false).catch(() => undefined);
     setAboutOpen(false);
     if (!showEntryScreen) handleGoToTop();
@@ -6364,7 +6360,26 @@ export default function ChatScreen() {
   const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
 
   return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      {/* ホーム右上の静かな入口（2026-12-24 オーナー決定）：丸い透かしの中に三本線。
+          開くと前提・希望ルール・これからの予定の管理と確認の場所。目立たせない。 */}
+      {showEntryScreen && (
+        <button
+          type="button"
+          onClick={() => setHomeMenuOpen(true)}
+          aria-label="前提・ルール・これからの予定を見る"
+          data-testid="home-menu-button"
+          className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
+        >
+          <span aria-hidden="true" className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/35 bg-stone-100/20 dark:border-stone-500/35 dark:bg-stone-800/20">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M4 7h16" />
+              <path d="M4 12h16" />
+              <path d="M4 17h16" />
+            </svg>
+          </span>
+        </button>
+      )}
       {/*
         Vault境界の安全性（H4対応）：別タブでのVault切替をBroadcastChannel経由で検知した
         場合のバナー。UX通知専用（安全性の根拠にはしない。実際の保護は各Memory World操作
@@ -6377,7 +6392,7 @@ export default function ChatScreen() {
       )}
       {willContextStopped && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。設定の「前提と記憶の意思」で状態を確認できます。
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「前提と記憶の意思」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -7312,8 +7327,6 @@ export default function ChatScreen() {
             onHome={goHomeFromPanels}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
-            onOpenProfileWill={() => setProfileWillOpen(true)}
-            onOpenPreferenceRules={() => setPreferenceRulesOpen(true)}
             onSelectChatProvider={handleSelectChatProvider}
             onConnectVault={() => void handleConnectVault()}
             onReauthorizeVault={() => void handleReauthorizeVault()}
@@ -7505,17 +7518,11 @@ export default function ChatScreen() {
         </div>
       )}
 
-      {profileWillOpen && (
+      {homeMenuOpen && (
         <div className="fixed inset-0 z-50">
-          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />
-        </div>
-      )}
-
-      {preferenceRulesOpen && (
-        <div className="fixed inset-0 z-50">
-          <PreferenceRulesPanel
+          <HomeMenuPanel
             onClose={() => {
-              setPreferenceRulesOpen(false);
+              setHomeMenuOpen(false);
               void refreshHomePreference(false).catch(() => undefined);
             }}
             onHome={goHomeFromPanels}

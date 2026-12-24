@@ -44,6 +44,9 @@ import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memory
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
 import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
 import { buildRecentNotesContext, detectExplicitNoteMention, type RecentNotesContext } from "./recentNotes";
+import { buildScheduleContext, type ScheduleContext } from "./schedule";
+import { getJstTodayDateString } from "./jstDate";
+import { jstDateOf } from "./dateModel";
 import { resolveHomePersonalQuestion } from "./homePersonalQuestion";
 import type { NoteOverlayState } from "./noteInvalidation";
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
@@ -143,6 +146,8 @@ export interface AssembledChatContext {
   broadRecallContext: BroadRecallContext | null;
   /** 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ。無ければnullで従来と同一 */
   recentNotesContext: RecentNotesContext | null;
+  /** これからの予定（schedule.ts）：近い約束だけを背景として渡す。無ければnullで従来と同一 */
+  scheduleContext: ScheduleContext | null;
   memoryTimelineContext: SynthesisThemeContext[];
   personGraphContext: PersonContext[];
   /** この会話で保存拒否が検出されたときだけ：応答が保証範囲を超えて約束しないための見込み（検出されなければキー自体が無い） */
@@ -204,6 +209,16 @@ function withResolvedPersonBasicFacts(
   if (targets.length === 0) return views;
   const merged = [...targets, ...(views ?? []).filter((view) => !targets.some((t) => t.groupingKey === view.groupingKey))];
   return merged.slice(0, PERSON_VIEW_CONTEXT_LIMIT);
+}
+
+
+/** 予定配送の「今日」：今回の発言時刻のJST暦日（now の追加呼び出しを避け、発言時点に揃える）。 */
+function scheduleTodayJst(input: ChatContextInput): string {
+  for (let i = input.turns.length - 1; i >= 0; i--) {
+    const day = jstDateOf(input.turns[i].timestamp);
+    if (day) return day;
+  }
+  return getJstTodayDateString(new Date(input.now()));
 }
 
 function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
@@ -430,6 +445,7 @@ async function assembleChatContextWithWill(
     memoryAnalyticsContext: null,
     broadRecallContext: null,
     recentNotesContext: null,
+    scheduleContext: null,
     memoryTimelineContext: [],
     personGraphContext: [],
     reflectionTrace: null,
@@ -609,6 +625,16 @@ async function assembleChatContextWithWill(
     );
   }
 
+  // これからの予定：意思適用済みプールから、遮断対象を除いて近い約束だけを背景に渡す
+  let scheduleContext: ScheduleContext | null = null;
+  try {
+    scheduleContext = buildScheduleContext(pool, scheduleTodayJst(input), {
+      excludeMemory: (memory) => explicitSearchMemoryBlocked(memory, plan),
+    });
+  } catch (scheduleError) {
+    console.error("Failed to build schedule context", scheduleError);
+  }
+
   return {
     // 話題範囲有効時は、過去の本人発言テキスト（検索アンカー）からも対象ターンを外す。現在の発言は残す。
     recentUserTurnsTexts: plan.topic.hasTopicWill
@@ -628,6 +654,7 @@ async function assembleChatContextWithWill(
     memoryAnalyticsContext,
     broadRecallContext,
     recentNotesContext,
+    scheduleContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -729,6 +756,8 @@ async function assembleChatContextLegacy(
   let broadRecallContext: BroadRecallContext | null = null;
   // 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ、本文抜粋を渡す
   let recentNotesContext: RecentNotesContext | null = null;
+  // これからの予定（schedule.ts）：近い約束だけを背景として渡す
+  let scheduleContext: ScheduleContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -763,6 +792,11 @@ async function assembleChatContextLegacy(
       console.error("Failed to run explicit memory search", searchError);
     }
     topicContext = buildTopicContinuityPayload(allMemoriesForTopicContinuity, text);
+    try {
+      scheduleContext = buildScheduleContext(allMemoriesForTopicContinuity, scheduleTodayJst(input));
+    } catch (scheduleError) {
+      console.error("Failed to build schedule context", scheduleError);
+    }
     try {
       const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-6).map((turn) => turn.content).reverse();
       // 本人の意思（利用拒否・撤回）は読み取り時に適用する：保存された claim 自体は消さず、前提の計算からだけ外す。
@@ -868,6 +902,7 @@ async function assembleChatContextLegacy(
     memoryAnalyticsContext,
     broadRecallContext,
     recentNotesContext,
+    scheduleContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -892,6 +927,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
     ...(ctx.broadRecallContext ? { broadRecall: ctx.broadRecallContext } : {}),
     ...(ctx.recentNotesContext ? { recentNotes: { intent: ctx.recentNotesContext.intent, explicit: ctx.recentNotesContext.explicit, notes: ctx.recentNotesContext.notes } } : {}),
+    ...(ctx.scheduleContext ? { schedule: ctx.scheduleContext } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),

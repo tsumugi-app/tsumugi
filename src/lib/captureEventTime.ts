@@ -10,7 +10,7 @@
  */
 import { normalizeText } from "./profile";
 import { jstDateOf } from "./dateModel";
-import { isValidEventTimeSource, resolveEventTimeSourceDate } from "./eventTimeResolver";
+import { isValidEventTimeSource, isValidEventTimeValue, resolveEventTimeSource } from "./eventTimeResolver";
 import { validStatedAt } from "./markdown";
 
 interface TurnLike { role?: string; content?: unknown; timestamp?: unknown }
@@ -51,7 +51,8 @@ export function finalizeEventTimeForMemory(memory: Record<string, unknown>, evid
     void _llmEventTime; void _llmPrecision;
     const basisJstDate = resolveEventTimeQuoteBasisJstDate(evidenceTurns, eventTimeQuote);
     if (basisJstDate) {
-      return { ...withoutLlmTime, eventTime: resolveEventTimeSourceDate(basisJstDate, eventTimeSource), eventTimePrecision: "day" };
+      const resolved = resolveEventTimeSource(basisJstDate, eventTimeSource);
+      return { ...withoutLlmTime, eventTime: resolved.value, eventTimePrecision: resolved.precision };
     }
     return withoutLlmTime; // 根拠を検証できない → Event Timeを推測せず付けない（LLMの値も残さない）
   }
@@ -71,5 +72,67 @@ function keepOnlyExplicitAbsoluteEventTime(memory: Record<string, unknown>, evid
   if (year === undefined) return memory; // 形式不正はclient側の既存検証（isValidEventTimeValue）が落とす。ここでは従来どおり通す
   const marker = new RegExp(`(?<!\\d)${year}\\s*[年/.\\-]`);
   const grounded = evidenceTurns.some((turn) => turn.role === "user" && typeof turn.content === "string" && marker.test(normalizeText(turn.content)));
-  return grounded ? memory : withoutTime;
+  if (grounded) return memory;
+  // 年が明示されていない月日・月（「12月30日」「1月に」）は、発言自体に月（日）が
+  // 実在し、LLMの月（日）と一致する場合だけ、発言日の年から決定的に補う
+  // （2026-12-24：約束が日付レコードにならない問題への対応）。年は発言日に
+  // 最も近い年を選ぶ（12月に述べた1月は翌年、1月に述べた12月は前年）。
+  const resolved = resolveYearlessEventTime(eventTime, eventTimePrecision, evidenceTurns);
+  return resolved ? { ...withoutTime, eventTime: resolved, eventTimePrecision } : withoutTime;
+}
+
+function resolveYearlessEventTime(
+  eventTime: unknown,
+  precision: unknown,
+  evidenceTurns: readonly TurnLike[]
+): string | null {
+  if (precision !== "day" && precision !== "month") return null;
+  if (!isValidEventTimeValue(eventTime, precision)) return null;
+  const [, monthPart, dayPart] = eventTime.split("-");
+  const month = Number(monthPart);
+  const day = precision === "day" ? Number(dayPart) : null;
+  const pattern =
+    day !== null
+      ? new RegExp(`(?<!\\d)${month}\\s*月\\s*${day}\\s*日|(?<!\\d)${month}\\s*/\\s*${day}(?!\\d)`, "g")
+      : new RegExp(`(?<!\\d)${month}\\s*月(?!\\s*\\d\\s*日)`, "g");
+  // 「去年の12月30日」「来年は12月30日に会う」のように、同じ文の中で年の
+  // 修飾が付いた表現は年なし表現ではない。修飾が月日の直前でなくても、
+  // 発言日から年を推測せず、具体化しない（fail-closed）。
+  const yearQualifier = /(?:一昨年|去年|昨年|今年|来年|再来年|翌年|前年|同年|\d{4}\s*(?:年|[/.\-]))/;
+  const basisDates = new Set<string>();
+  for (const turn of evidenceTurns) {
+    if (turn.role !== "user" || typeof turn.content !== "string") continue;
+    const content = normalizeText(turn.content);
+    let matched = false;
+    for (const match of content.matchAll(pattern)) {
+      const before = content.slice(0, match.index);
+      const sentenceStart = Math.max(
+        before.lastIndexOf("。"),
+        before.lastIndexOf("！"),
+        before.lastIndexOf("？"),
+        before.lastIndexOf("\n")
+      ) + 1;
+      if (yearQualifier.test(before.slice(sentenceStart))) return null;
+      matched = true;
+    }
+    if (!matched) continue;
+    const instant = validStatedAt(turn.timestamp);
+    const basis = instant === undefined ? null : jstDateOf(instant);
+    if (basis === null) return null;
+    basisDates.add(basis);
+  }
+  if (basisDates.size !== 1) return null;
+  const basis = [...basisDates][0];
+  const basisYear = Number(basis.slice(0, 4));
+  const basisTime = Date.UTC(basisYear, Number(basis.slice(5, 7)) - 1, Number(basis.slice(8, 10)));
+  // 最も近い年は月差ではなく日付全体の距離で選ぶ（7月31日に述べた1月1日は翌年）。
+  let best: { value: string; distance: number } | null = null;
+  for (const year of [basisYear - 1, basisYear, basisYear + 1]) {
+    const value = day !== null ? `${year}-${monthPart}-${dayPart}` : `${year}-${monthPart}`;
+    if (!isValidEventTimeValue(value, precision)) continue;
+    const candidateTime = Date.UTC(year, month - 1, day ?? 1);
+    const distance = Math.abs(candidateTime - basisTime);
+    if (best === null || distance < best.distance) best = { value, distance };
+  }
+  return best?.value ?? null;
 }

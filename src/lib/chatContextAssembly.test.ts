@@ -319,7 +319,7 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
     if (topicError instanceof StaleVaultTabError) throw topicError;
     console.error("Failed to load topic continuity context", topicError);
   }
-  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, recentNotesContext: null, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
+  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, recentNotesContext: null, scheduleContext: null, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
 }
 type Legacy = Awaited<ReturnType<typeof legacyAssemble>>;
 /** BEFORE: the past-context part of the /api/chat body at main f55e738 (copied as is) */
@@ -700,6 +700,39 @@ test("home question: only the answer turn carries the question id; blocked categ
     const blockedWill = [{ id: "w-cat", kind: "refuse-use", slot: "preference:place", category: "preference", anchorTerms: ["落ち着く場所"], createdAt: "2026-10-20T00:00:00.000Z", updatedAt: "2026-10-20T00:00:00.000Z", status: "active" }] as unknown as import("./profileWill").ProfileWillRecord[];
     const blocked = await asm.assembleChatContext({ ...input, homeQuestionId: "place" }, { ...sources, loadProfileWill: async () => blockedWill }, f);
     assert.ok(!("homeQuestionId" in blocked), "a will-blocked category carries no scene line");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+
+test("schedule: near promises reach the prompt as background; far ones and will-blocked ones do not", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    const baseMem = world()[0];
+    const promise = (id: string, summary: string, eventTime: string) => ({
+      ...baseMem, id, summary, content: summary, eventTime, eventTimePrecision: "day" as const,
+      profileClaims: undefined, personMentions: undefined, topicEvents: undefined,
+    });
+    pool = [
+      promise("sched-near", "拓也とカフェに行く約束", "2026-10-26"),
+      promise("sched-far", "来年の旅行の約束", "2027-03-01"),
+    ];
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [{ role: "user", content: "明日どうしようかな", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const ctx = await asm.assembleChatContext(
+      { text: "明日どうしようかな", turns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.deepEqual(ctx.scheduleContext?.items.map((i) => i.summary), ["拓也とカフェに行く約束"]);
+    const p = await prompt(bodyOf("companion", turns, asm.chatContextRequestFields(ctx, { contextDedupe: false })));
+    assert.ok(p.systemInstruction.includes("これからの予定"), "the schedule section reaches the prompt");
+    assert.ok(p.systemInstruction.includes("拓也とカフェに行く約束"));
+    assert.ok(!p.systemInstruction.includes("来年の旅行の約束"), "far promises are not delivered");
   } finally {
     mock.timers.reset();
   }
