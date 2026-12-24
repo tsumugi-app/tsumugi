@@ -1195,6 +1195,9 @@ export default function ChatScreen() {
    * 最終防御。IndexedDB/Vaultへの保存自体はpending task待ちで守る）。
    */
   const vaultGenerationRef = useRef(0);
+  // 統一材料選定器の作業集合（会話内限定。第2段階・第2単位）。
+  // 実配送接続は ?materialSelection=1 のときだけ有効（既定は従来配送。本番切り替えは別途承認）。
+  const materialSelectionWorkingSetRef = useRef(new Map<string, string[]>());
 
   /**
    * 既に開始されている非同期処理（Promise）を、完了/失敗のどちらでも自動的に
@@ -5607,8 +5610,11 @@ export default function ChatScreen() {
       // 無効化を検査して、無効化材料に依存する応答を保存せず破棄する。
       const sendVaultGeneration = vaultGenerationRef.current;
       let noteMaterialIds = await loadUsableNoteMemoryIds();
+      const materialSelectionDelivery = (() => {
+        try { return new URLSearchParams(window.location.search).get("materialSelection") === "1"; } catch { return false; }
+      })();
       const assembleOnce = () => assembleChatContext(
-        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5626,6 +5632,9 @@ export default function ChatScreen() {
         if (!(await recentNoteProvenanceValidNow(assembled.recentNotesContext?.provenance))) {
           assembled = await assembleOnce();
         }
+      }
+      if (assembled.materialSelectionWorkingSetIds) {
+        materialSelectionWorkingSetRef.current.set(baseConversation.id, assembled.materialSelectionWorkingSetIds);
       }
       const {
         recentUserTurnsTexts,

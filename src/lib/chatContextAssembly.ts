@@ -71,6 +71,7 @@ import {
   type PreferenceRulesState,
 } from "./preferenceRules";
 import { buildRuleHistoryContext, type RuleHistoryContext } from "./ruleHistory";
+import { runMaterialSelectionShadow, selectMaterialForDelivery, type MaterialCandidate, type MaterialSelectionDiagnostic } from "./materialSelection";
 import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory, Source } from "./types";
 
 /** 端末の保存領域を読む部分（会話の画面は chatContextSources.ts の実物、テストは架空のデータ） */
@@ -125,6 +126,23 @@ export interface ChatContextInput {
   now: () => number;
   /** 診断（?debugLog=1）のときだけ：Profile 選択の事実ごとの判定（届いたか／なぜ落ちたか）を受け取る。送る内容・選択結果は変えない */
   onProfileSelectionExplanation?: (explanation: ProfileFactExplanation[]) => void;
+  /**
+   * 統一材料選定器の影運転（第2段階・第1単位、一時的な検証手段）。
+   * 渡されたときだけ計算し、診断（ID・理由コード・文字数のみ、本文なし）を返す。
+   * 配送内容は変えない。意思が読めない間（fail-closed）は実行しない。
+   * 採用後はこの経路を停止し、旧経路との二重運用を残さない。
+   */
+  onMaterialSelectionShadow?: (diagnostic: MaterialSelectionDiagnostic) => void;
+  /** 影運転の作業集合（会話内限定。前ターンの診断 workingSetIds をそのまま渡す） */
+  materialSelectionWorkingSetIds?: readonly string[];
+  materialSelectionBudgetChars?: number;
+  /**
+   * 統一材料選定器の実配送接続（第2段階・第2単位）。true のときだけ、前提と
+   * Retrieval の配送を統一選定器の選定（暫定予算1,200字・関連性ゲート）で
+   * 補い・整える。既定は無効＝従来配送のまま（旧経路への切り戻しはこのフラグ）。
+   * 本番切り替えは別途承認。意思が読めない間（fail-closed）は適用しない。
+   */
+  materialSelectionDelivery?: boolean;
   /** ホームのルールボタンで開始したターンだけ：発動する希望ルールの id */
   activatedPreferenceRuleId?: string;
   /** ホームの前提質問への回答の初回ターンだけ：質問ID（場面行の配信用。2ターン目以降は渡さない） */
@@ -184,6 +202,9 @@ export interface AssembledChatContext {
   preferenceRuleFiredId?: string;
   /** 前提質問への回答の初回ターンだけ：/api/chat へ渡す質問ID（無ければキー自体が無い） */
   homeQuestionId?: string;
+  /** 実配送接続時のみ（端末内のみ。/api/chat へは送らない）：選定診断と作業集合 */
+  materialSelectionDiagnostic?: MaterialSelectionDiagnostic;
+  materialSelectionWorkingSetIds?: string[];
 }
 
 /**
@@ -260,7 +281,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     }
   }
   const hasActiveWill = records.some((r) => r.status === "active");
-  const assembled =
+  let assembled =
     !failClosed && !hasActiveWill
       ? await assembleChatContextLegacy(
           input,
@@ -269,6 +290,53 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
           state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
         )
       : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  // 統一材料選定器の影運転：診断コールバックがあるときだけ、意思遮断済みプールで
+  // 選定を計算して比較する。配送は従来どおり。失敗しても会話送信を止めない。
+  if (!failClosed && (input.onMaterialSelectionShadow || input.materialSelectionDelivery)) {
+    // 切り戻しの安全性：従来配送（assembled）は既に意思遮断・fail-closed を
+    // 通した結果であり、選定器の失敗でそれを差し替えない。実配送接続は
+    // 意思遮断済みプールだけを入力とし、失敗時は従来配送をそのまま返す
+    // （遮断・削除済み材料が失敗経路で復活することはない）。
+    const legacyAssembled = assembled;
+    try {
+      const allMemories = await sources.loadMemories();
+      const plan = hasActiveWill ? prepareDeliveryWillPlan(records, allMemories) : null;
+      const pool = (plan ? memoryPoolDeliveryView(allMemories, plan) : allMemories).filter(
+        (memory) => memory.conversationId !== input.conversationId
+      );
+      if (input.materialSelectionDelivery) {
+        assembled = applyMaterialSelectionDelivery(legacyAssembled, pool, input, plan);
+      }
+      try {
+        input.onMaterialSelectionShadow?.(
+        runMaterialSelectionShadow({
+          pool,
+          userTexts: input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content),
+          budgetChars: input.materialSelectionBudgetChars,
+          previousWorkingSetIds: input.materialSelectionWorkingSetIds,
+          deliveredRoutePayloads: {
+            retrieved: assembled.retrievedMemories,
+            profile: assembled.profileContext,
+            topicTimeline: assembled.topicTimelineContext,
+            topic: assembled.topicContext,
+            broad: assembled.broadRecallContext,
+            explicit: assembled.explicitSearchContext,
+            person: assembled.personViewContext,
+            recentConversation: assembled.recentConversation,
+          },
+          })
+        );
+      } catch (shadowError) {
+        // 診断コールバックの失敗で、成立した配送（従来／選定器）を変えない。
+        if (shadowError instanceof StaleVaultTabError) throw shadowError;
+        console.error("Material selection shadow failed; delivery is unchanged", shadowError);
+      }
+    } catch (selectionError) {
+      if (selectionError instanceof StaleVaultTabError) throw selectionError;
+      assembled = legacyAssembled;
+      console.error("Material selection failed; legacy delivery is unchanged", selectionError);
+    }
+  }
   // ホーム前提質問：回答の初回ターンだけ質問IDを載せる（場面行は /api/chat が
   // カタログから組み立てる）。意思が読めない間・カテゴリが意思で遮断されている場合は
   // 載せない（fail-closed。通常ターンはキー自体が無く従来とバイト同一）。
@@ -384,6 +452,157 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   });
 }
 
+
+
+/** 前提+Retrieval の最終配送量見積もり（本文＋日時・出典・キーワード等のラベル分） */
+function premiseRetrievalDeliveryChars(profile: ProfileContext | null, retrieved: RetrievedMemory[]): number {
+  const profileChars = profile
+    ? [...profile.core, ...profile.relevant].reduce((sum, item) => sum + item.text.length + 10, 0)
+    : 0;
+  const retrievedChars = retrieved.reduce(
+    (sum, m) => sum + m.summary.length + (m.quote?.length ?? 0) + m.keywords.join(", ").length + 48,
+    0
+  );
+  return profileChars + retrievedChars;
+}
+
+/**
+ * 第2単位：統一選定器を前提とRetrievalの実配送へ接続する。
+ * - 安定前提core・起点Memory・訂正注記・明示要求など既存の保証は落とさない。
+ * - 選定された進行中の検討・候補・理由を、既存経路が落としていれば配送へ足す
+ *   （前提relevantとRetrieved Memoriesの既存の形で。新しい配送経路は作らない）。
+ * - 話題語だけに一致する低関連記録は、既存Retrievalが配送していても外す
+ *   （関連性と予算を分ける。予算の余りで配送しない）。
+ * - 前提+Retrievalの合計が暫定予算（既定1,200字、ラベル込み）を超えたら、
+ *   保証材料を除く低スコアから外す。訂正対は記録単位で一体に扱い、
+ *   片方だけの不正確な部分配送をしない。保証材料自体が予算を超える場合は
+ *   一体で配送し、超過は診断に残す。
+ * - 人物・話題経緯・明示検索・ルール等の対象外経路は変更しない。
+ *   明示検索で既に配送される記録はRetrievalへ重複追加しない。
+ * 意思遮断は呼び出し側の選定前プール濾過（pool）と、ここでの最終検査が担う。
+ */
+function applyMaterialSelectionDelivery(
+  assembled: AssembledChatContext,
+  pool: MemoryObject[],
+  input: ChatContextInput,
+  plan: ReturnType<typeof prepareDeliveryWillPlan> | null
+): AssembledChatContext {
+  const budgetChars = input.materialSelectionBudgetChars ?? 1200;
+  const selection = selectMaterialForDelivery({
+    pool,
+    userTexts: input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content),
+    budgetChars,
+    previousWorkingSetIds: input.materialSelectionWorkingSetIds,
+  });
+  const legacyPremiseRetrievalChars = premiseRetrievalDeliveryChars(assembled.profileContext, assembled.retrievedMemories);
+  const poolById = new Map(pool.map((m) => [m.id, m]));
+  const scoreOf = (candidate: MaterialCandidate) => selection.scoreByCandidateId.get(candidate.id) ?? 0;
+  const guaranteedRecord = (m: RetrievedMemory) =>
+    m.isOriginMemory === true || m.correctionNote !== undefined || m.linkReason !== undefined || m.id === input.promptedMemoryId;
+  const lowRelevanceIds = new Set(selection.lowRelevanceRecordIds);
+  let retrieved = assembled.retrievedMemories.filter((m) => guaranteedRecord(m) || !lowRelevanceIds.has(m.id));
+  const profile: ProfileContext = {
+    core: [...(assembled.profileContext?.core ?? [])],
+    relevant: [...(assembled.profileContext?.relevant ?? [])],
+  };
+  const addedPremiseTexts = new Map<string, number>(); // text -> score
+  const addedRecordScores = new Map<string, number>();
+  const mustIncludeRecordIds = new Set(
+    selection.candidates.filter((c) => c.mustInclude).flatMap((c) => c.sourceRecordIds)
+  );
+  const explicitIds = new Set(assembled.explicitSearchContext?.results.map((r) => r.id) ?? []);
+  const profileTexts = new Set([...profile.core, ...profile.relevant].map((item) => item.text));
+  // 前提候補（解決済み事実由来）：安定前提・進行中の検討を relevant へ。
+  // coreは既存保証のまま。時制・状態を失わない：予定は kind:"planned"＋
+  // 「予定：」表示で渡し、過去・置換済みは現在の前提として配送しない
+  // （過去の経緯は記録候補側で扱う）。
+  for (const candidate of selection.candidates) {
+    if (candidate.form !== "derived") continue;
+    if (candidate.temporalStatus === "former" || candidate.temporalStatus === "superseded") continue;
+    const planned = candidate.temporalStatus === "planned";
+    const text = planned && !candidate.text.startsWith("予定：") ? `予定：${candidate.text}` : candidate.text;
+    // 既存経路が同じ事実を配送済み（予定は期限注記付きの形もありうる）なら重複させない。
+    const alreadyDelivered = [...profileTexts].some(
+      (t) => t === text || t === candidate.text || t.startsWith(`${text}（`)
+    );
+    if (alreadyDelivered) continue;
+    if (plan && textContainsBlockedClaim(candidate.text, plan)) continue;
+    const category = candidate.meanings.find((m) => m.startsWith("premise:"))?.split(":")[1] ?? "preference";
+    profile.relevant.push({ text, category, kind: planned ? "planned" : "current" });
+    profileTexts.add(text);
+    addedPremiseTexts.set(text, scoreOf(candidate));
+  }
+  // 記録候補：記録単位に束ねて Retrieved Memories の既存の形で配送する。
+  const byRecord = new Map<string, MaterialCandidate[]>();
+  for (const candidate of selection.candidates) {
+    if (candidate.form === "derived") continue;
+    for (const id of candidate.sourceRecordIds) {
+      const list = byRecord.get(id) ?? [];
+      list.push(candidate);
+      byRecord.set(id, list);
+    }
+  }
+  for (const [recordId, candidates] of byRecord) {
+    const memory = poolById.get(recordId);
+    if (!memory || memory.conversationId === input.conversationId) continue;
+    const quote = candidates.find((c) => c.form === "verbatim" && !memory.summary.includes(c.text))?.text;
+    const existing = retrieved.find((m) => m.id === recordId);
+    if (existing) {
+      if (!existing.quote && quote) {
+        // 従来配送のオブジェクトを直接書き換えない（失敗時の切り戻しを汚さない）。
+        retrieved[retrieved.indexOf(existing)] = { ...existing, quote };
+      }
+      continue;
+    }
+    if (explicitIds.has(recordId)) continue; // 明示検索経路で配送済み。重複配送しない
+    retrieved.push({
+      id: memory.id,
+      date: memory.date,
+      ...(memory.eventTime ? { eventTime: memory.eventTime } : {}),
+      summary: memory.summary,
+      keywords: memory.keywords,
+      ...(memory.metadata?.source ? { source: memory.metadata.source } : {}),
+      ...(quote ? { quote } : {}),
+    });
+    addedRecordScores.set(recordId, Math.max(...candidates.map(scoreOf)));
+  }
+  if (plan) retrieved = finalCheckRetrievedMemories(retrieved, plan);
+  // 予算執行：保証材料（core・起点・訂正・mustInclude）を除く低スコアから外す。
+  const recordScore = (m: RetrievedMemory) =>
+    addedRecordScores.get(m.id) ??
+    Math.max(-1, ...selection.candidates.filter((c) => c.sourceRecordIds.includes(m.id)).map(scoreOf));
+  while (premiseRetrievalDeliveryChars(profile, retrieved) > budgetChars) {
+    const droppablePremise = profile.relevant
+      .filter((item) => addedPremiseTexts.has(item.text))
+      .sort((a, b) => (addedPremiseTexts.get(a.text) ?? 0) - (addedPremiseTexts.get(b.text) ?? 0))[0];
+    const droppableRecord = retrieved
+      .filter((m) => !guaranteedRecord(m) && !mustIncludeRecordIds.has(m.id))
+      .sort((a, b) => recordScore(a) - recordScore(b))[0];
+    if (!droppablePremise && !droppableRecord) break; // 保証材料のみで超過：一体で配送し診断に残す
+    const premiseScore = droppablePremise ? addedPremiseTexts.get(droppablePremise.text) ?? 0 : Infinity;
+    const recScore = droppableRecord ? recordScore(droppableRecord) : Infinity;
+    if (droppablePremise && premiseScore <= recScore) {
+      profile.relevant = profile.relevant.filter((item) => item !== droppablePremise);
+      addedPremiseTexts.delete(droppablePremise.text);
+    } else if (droppableRecord) {
+      retrieved = retrieved.filter((m) => m !== droppableRecord);
+      addedRecordScores.delete(droppableRecord.id);
+    }
+  }
+  const next: AssembledChatContext = {
+    ...assembled,
+    retrievedMemories: retrieved,
+    profileContext: profile.core.length + profile.relevant.length > 0 ? profile : null,
+  };
+  const diagnostic: MaterialSelectionDiagnostic = {
+    ...selection.diagnostic,
+    legacyPremiseRetrievalChars,
+    // 他経路（人物・話題経緯・明示検索・直前会話等）を含む最終総配送量の観測。
+    // 第2単位の予算は前提+Retrievalだけに適用されるため、全体予算の完成とは扱わない。
+    totalPastContextChars: JSON.stringify(chatContextRequestFields(next, { contextDedupe: false })).length,
+  };
+  return { ...next, materialSelectionDiagnostic: diagnostic, materialSelectionWorkingSetIds: diagnostic.workingSetIds };
+}
 
 /**
  * 直近ノート配信の組み立て（recentNotes.ts）。読み込み手段が無い場合・失敗した場合は
