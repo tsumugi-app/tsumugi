@@ -217,6 +217,20 @@ test("C3'：1回しか言われていない配偶者が core に届き、職業�
   assert.ok(sel2.relevant.some((i) => i.text === "仙台に家族がいる"));
 });
 
+test("車選びの相談では、好み・候補の前提が relevant に届く（2026-12-23サンプル回帰）", () => {
+  const prefClaim = (statement: string, statedAt: string, conv: string): ProfileClaim => ({
+    id: "cl" + ++seq, category: "preference", slot: "preference:車の候補", statement, tense: "current", change: "none",
+    stated: "explicit", quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt,
+    origin: "ai-extracted", schemaVersion: 1,
+  });
+  const facts = computeProfileFacts([
+    mem("m1", [prefClaim("車の本命候補はアウトランダーである", "2026-12-01T20:00:00.000Z", "convA")]),
+    mem("m2", [hhClaim("household:child:長男", "長男がいる", "2026-12-01T20:00:00.000Z", "convA")]),
+  ]);
+  const sel = selectProfileContext(facts, { userTexts: ["今車探してるけど家族で使うとしたら何がいいかなぁ。"], nowMs: Date.parse("2026-12-23T20:00:00.000Z") });
+  assert.ok([...sel.core, ...sel.relevant].some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel));
+});
+
 test("C3'：household:other は根拠が2会話あれば従来どおり core に入る", () => {
   const facts = computeProfileFacts([
     mem("m1", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-09-01T20:00:00.000Z", "convA")]),

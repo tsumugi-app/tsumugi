@@ -678,7 +678,9 @@ ${lines}
 
 これは、ユーザーが以前の会話で話した内容の記録（AIによる要約を含みうる）であり、確認済みの
 現在の外部事実ではない（Evidence Boundary参照）。現在の外部事実が必要なら今のターンのWeb検索
-結果にのみ基づく。${MEMORY_PAST_VIEW_NOTE}${memories.some((memory) => memory.quote || (memory.persons?.length ?? 0) > 0) ? MEMORY_CONTEXT_NOTE : ""}${buildLinkReasonSection(memories)}${buildOriginMemorySection(memories)}`;
+結果にのみ基づく。記録にある話題・候補・好みが今回の発言と重なるときは、初めて聞いた
+ことのように扱わず、覚えている相手として自然に受け止めてよい（例：以前の候補が今回も
+話題に出たら、その候補として反応する）。ただし要約を本人の逐語の発言として引用しない。${MEMORY_PAST_VIEW_NOTE}${memories.some((memory) => memory.quote || (memory.persons?.length ?? 0) > 0) ? MEMORY_CONTEXT_NOTE : ""}${buildLinkReasonSection(memories)}${buildOriginMemorySection(memories)}`;
 }
 
 /**

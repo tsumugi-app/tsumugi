@@ -1222,6 +1222,10 @@ const TRIGGERS: { pattern: RegExp; categories: string[] }[] = [
   { pattern: /仕事|職場|会社|上司|部下|同僚|転職|キャリア|残業|出勤|会議|業務|就職|退職|昇進|クライアント|取引先|独立|副業|プロジェクト|事業/, categories: ["occupation", "project", "goal"] },
   { pattern: /旅行|旅|出張|天気|引っ越|近所|通勤|通学|地元|観光|ホテル|電車|駅|地域|家賃|ドライブ|生活/, categories: ["residence", "household"] },
   { pattern: /食事|ご飯|ランチ|ディナー|買い物|買う|おすすめ|プレゼント|趣味|飲み物|コーヒー|お茶|レストラン|カフェ|服|好み|映画|音楽/, categories: ["preference"] },
+  // 車選び・大きな買い物の相談では、好み・候補（preference）と検討中の目標（goal/project）を届ける。
+  // 「家族で使う車」だけでは household しか発火せず、本命候補や好き嫌いが前提として届かなかった
+  // （2026-12-23 実機サンプル：エルグランドは出たが本命アウトランダーが出なかった）。
+  { pattern: /車|クルマ|自動車|買い替え|乗り換え|試乗|ディーラー|中古車|新車/, categories: ["preference", "goal", "project"] },
   { pattern: /目標|将来|やりたい|夢|計画|始めたい|いつか|勉強|資格|作りたい/, categories: ["goal", "project"] },
 ];
 
