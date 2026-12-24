@@ -305,7 +305,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         (memory) => memory.conversationId !== input.conversationId
       );
       if (input.materialSelectionDelivery) {
-        assembled = applyMaterialSelectionDelivery(legacyAssembled, pool, input, plan);
+        assembled = applyMaterialSelectionDelivery(legacyAssembled, pool, input, plan, categoryCurrentEndings(records));
       }
       try {
         input.onMaterialSelectionShadow?.(
@@ -485,11 +485,13 @@ function applyMaterialSelectionDelivery(
   assembled: AssembledChatContext,
   pool: MemoryObject[],
   input: ChatContextInput,
-  plan: ReturnType<typeof prepareDeliveryWillPlan> | null
+  plan: ReturnType<typeof prepareDeliveryWillPlan> | null,
+  endings: ReturnType<typeof categoryCurrentEndings>
 ): AssembledChatContext {
   const budgetChars = input.materialSelectionBudgetChars ?? 1200;
   const selection = selectMaterialForDelivery({
     pool,
+    categoryCurrentEndings: endings,
     userTexts: input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content),
     budgetChars,
     previousWorkingSetIds: input.materialSelectionWorkingSetIds,

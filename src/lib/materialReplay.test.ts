@@ -443,3 +443,34 @@ test("delivery: 削除された記録は作業集合に残っていても再配�
   assert.ok(!second.candidates.some((c) => c.sourceRecordIds.includes("car-cand")),
     "削除済み記録は作業集合から復活しない");
 });
+
+test("delivery: 無関係な話題へ訂正記録を持ち込まない（安全性・必須、Codex P2）", async () => {
+  const obs = await replay(WORLDS.job, ["今日はカレーを作ったよ"]);
+  assert.ok(!delivered(obs[0], "チームを離れたくなかった"),
+    `訂正保証は関連性が成立した材料にだけ効く: ${obs[0].retrievedIds}`);
+  const related = await replay(WORLDS.job, ["転職をやめた理由ってなんだっけ？"]);
+  assert.ok(delivered(related[0], "チームを離れたくなかった"), "関連する問いでは訂正対が届く");
+});
+
+test("delivery: 現在値の撤回で置換済みの旧値が現在として復活しない（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = [
+    { id: "osaka-home", day: "2026-11-01", summary: "大阪に住んでいると話した。", quote: "大阪に住んでいる",
+      keywords: ["引っ越し", "大阪", "住まい"],
+      profile: { category: "residence", slot: "residence:大阪", value: "大阪", statement: "大阪に住んでいる" } },
+    { id: "tokyo-home", day: "2026-11-20", summary: "東京へ転居したと話した。", quote: "東京へ転居した",
+      keywords: ["引っ越し", "東京", "住まい"],
+      profile: { category: "residence", slot: "residence:東京", value: "東京", statement: "東京に住んでいる", change: "began" } },
+  ];
+  const will = [{
+    id: "will-retract-tokyo", kind: "retract", slot: "residence:東京", category: "residence",
+    anchorTerms: ["東京"], createdAt: "2026-12-23T10:00:00.000Z", updatedAt: "2026-12-23T10:00:00.000Z",
+    status: "active", endedCategoryCurrentAt: "2026-12-23T10:00:00.000Z",
+    endedSupersededSlots: ["residence:大阪"],
+  }];
+  const obs = await replay(world, ["引っ越しの話なんだけど、今どこに住んでるんだっけ？"], { will });
+  const premiseTexts = obs[0].profileItems.map((i) => i.text);
+  assert.ok(!premiseTexts.some((t) => t.includes("大阪に住んでいる")),
+    `置換済みの大阪が現在の前提として復活しない: ${JSON.stringify(premiseTexts)}`);
+  assert.ok(!premiseTexts.some((t) => t.includes("東京に住んでいる")),
+    `撤回した東京も前提として配送されない: ${JSON.stringify(premiseTexts)}`);
+});

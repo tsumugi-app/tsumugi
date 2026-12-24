@@ -14,7 +14,7 @@
  * ここでは遮断済みプールだけを受け取る。fail-closed 時は呼び出し側が実行しない。
  */
 import type { MemoryObject } from "./types";
-import { computeProfileFacts, type ProfileStatus } from "./profile";
+import { computeProfileFacts, type CategoryCurrentEnding, type ProfileStatus } from "./profile";
 
 export type MaterialKind =
   | "stable-premise"        // 安定した前提
@@ -144,7 +144,10 @@ export function recentWindow(userTexts: readonly string[]): string[] {
  * 候補が選定器に届く前に失われないよう、ここでは上限を置かない。
  * 同じ元記録・同じ意味・同じ本文の重複だけを統合し、異なる意味は残す。
  */
-export function generateMaterialCandidates(pool: readonly MemoryObject[]): MaterialCandidate[] {
+export function generateMaterialCandidates(
+  pool: readonly MemoryObject[],
+  options?: { categoryCurrentEndings?: readonly CategoryCurrentEnding[] }
+): MaterialCandidate[] {
   const byKey = new Map<string, MaterialCandidate>();
   const add = (c: Omit<MaterialCandidate, "cost" | "routes">) => {
     const key = `${c.sourceRecordIds.join(",")}|${c.kind}|${c.meanings.join(",")}|${c.text}`;
@@ -164,7 +167,11 @@ export function generateMaterialCandidates(pool: readonly MemoryObject[]): Mater
     ...memory.keywords.map((k) => `kw:${k}`),
     ...((memory as { personMentions?: { groupingKey: string }[] }).personMentions ?? []).map((p) => `person:${p.groupingKey}`),
   ];
-  for (const fact of computeProfileFacts([...pool])) {
+  for (const fact of computeProfileFacts([...pool], {
+    // 現在値が本人の操作で終わった履歴を渡す。新しい現在値の claim が
+    // 意思遮断で除かれても、置換済みの旧値が現在値へ復活しない。
+    categoryCurrentEndings: options?.categoryCurrentEndings,
+  })) {
     const sourceRecordIds = [...new Set(fact.evidence.map((e) => e.memoryId))];
     const referents = [...new Set(sourceRecordIds.flatMap((id) => {
       const m = poolById.get(id);
@@ -327,8 +334,23 @@ function scoreCandidates(
 const RELEVANT_REASONS = ["referent-direct", "referent-window", "referent-text", "same-topic-bundle", "working-set-retained"];
 function selectWithinBudget(scored: Scored[], budgetChars: number): { selected: Scored[]; excluded: { s: Scored; reason: string }[]; floorChars: number } {
   // 目的・新しさだけでは関連材料にしない（別人物・別事柄の混入を防ぐ）
+  // 訂正対の保証は関連性が成立した材料にだけ適用する。無関係な話題へ
+  // 訂正記録が常時付いて回ったり、予算を強制超過したりしない。
+  // 対の片方（同じ記録・同じ組）が関連すれば、組全体を関連として扱う。
+  const directlyRelevant = scored.filter(
+    (s) => !s.lowRelevance && s.reasons.some((r) => RELEVANT_REASONS.includes(r))
+  );
+  const relevantRecordIds = new Set(directlyRelevant.flatMap((s) => s.candidate.sourceRecordIds));
+  const relevantPairIds = new Set(
+    directlyRelevant.map((s) => s.candidate.pairId).filter((id): id is string => Boolean(id))
+  );
   const relevant = scored.filter(
-    (s) => !s.lowRelevance && (s.candidate.mustInclude || s.reasons.some((r) => RELEVANT_REASONS.includes(r)))
+    (s) =>
+      !s.lowRelevance &&
+      (directlyRelevant.includes(s) ||
+        (s.candidate.mustInclude === true &&
+          (s.candidate.sourceRecordIds.some((id) => relevantRecordIds.has(id)) ||
+            (s.candidate.pairId !== undefined && relevantPairIds.has(s.candidate.pairId)))))
   );
   const floors = relevant.filter((s) => s.floor).sort((a, b) => b.score - a.score);
   const rest = relevant.filter((s) => !s.floor).sort((a, b) => b.score - a.score);
@@ -362,6 +384,8 @@ function selectWithinBudget(scored: Scored[], budgetChars: number): { selected: 
 
 export interface ShadowSelectionInput {
   pool: readonly MemoryObject[];
+  /** 現在値終了の履歴（意思記録由来）。前提候補の事実解決に必須 */
+  categoryCurrentEndings?: readonly CategoryCurrentEnding[];
   userTexts: readonly string[];
   budgetChars?: number;
   previousWorkingSetIds?: readonly string[];
@@ -382,7 +406,7 @@ function computeSelection(input: ShadowSelectionInput): SelectionComputation {
   const started = performance.now();
   const budgetChars = input.budgetChars ?? 1200;
   const purpose = detectPurpose(input.userTexts[input.userTexts.length - 1] ?? "");
-  const candidates = generateMaterialCandidates(input.pool);
+  const candidates = generateMaterialCandidates(input.pool, { categoryCurrentEndings: input.categoryCurrentEndings });
   const scored = scoreCandidates(candidates, input.userTexts, purpose, input.previousWorkingSetIds ?? []);
   const { selected, excluded, floorChars } = selectWithinBudget(scored, budgetChars);
   const budgetSweep = [600, 900, 1200, 1800, 2400].map((b) => {
