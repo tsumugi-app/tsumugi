@@ -24,7 +24,7 @@ import {
   isValidEventTimePrecision,
   isValidEventTimeSource,
   isValidEventTimeValue,
-  resolveEventTimeSourceDate,
+  resolveEventTimeSource,
 } from "./eventTimeResolver";
 import { jstDateOf } from "./dateModel";
 import {
@@ -707,8 +707,9 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
       // 解決できない（timestamp無効・欠落、同じquoteが異なる日に存在）場合は、validFromだけを持たない（claim自体は残す）。LLMの日付も使わない。
       const basisJstDate = profileQuoteBasisJstDate(matchedUserTurns);
       if (basisJstDate !== null) {
-        validFrom = resolveEventTimeSourceDate(basisJstDate, c.validFromSource);
-        validFromPrecision = "day";
+        const resolvedValidFrom = resolveEventTimeSource(basisJstDate, c.validFromSource);
+        validFrom = resolvedValidFrom.value;
+        validFromPrecision = resolvedValidFrom.precision;
       }
     } else if (
       typeof c.validFrom === "string" &&

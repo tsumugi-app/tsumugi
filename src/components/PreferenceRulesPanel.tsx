@@ -1,7 +1,8 @@
 "use client";
 
 /**
- * 希望ルールの一覧（設定の入口行から開く独立画面。ProfileWillPanel と同じ流儀）。
+ * 希望ルールの一覧（ホーム右上の丸いボタンから開く管理・確認の場所
+ * HomeMenuPanel の中。ProfileWillPanel と同じ流儀。単体でも開ける）。
  * 本人が明示した希望だけが並ぶ。内容・場面・根拠発言・時点が見え、オンオフ・削除ができる。
  * 置き換え済みも分かる形で残す（削除済みは表示しない）。
  */
@@ -20,7 +21,7 @@ function formatDate(iso: string): string {
   return Number.isNaN(d.getTime()) ? "" : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
+export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { onClose?: () => void; onHome?: () => void; embedded?: boolean }) {
   const [rules, setRules] = useState<PreferenceRule[]>([]);
   const [unreadable, setUnreadable] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -52,13 +53,8 @@ export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void;
     void reload();
   };
 
-  return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
-      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
-        <p className="text-lg text-stone-800 dark:text-stone-100">希望ルール</p>
-      </div>
-      <div className="flex-1 overflow-y-auto px-5 pb-8">
-        <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+  const content = (
+        <div className="flex flex-col gap-3">
           <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
             あなたが「次から〜して」「ルール化して」と明示した希望だけが、ここに残ります。通知はしません。
             場面に合う発言をしたときと、ホームのボタンを押したときだけ発動します。いつでも止めたり消したりできます。
@@ -112,8 +108,25 @@ export function PreferenceRulesPanel({ onClose, onHome }: { onClose: () => void;
             </div>
           ))}
         </div>
+  );
+
+  if (embedded) {
+    return (
+      <section className="flex flex-col gap-3">
+        <p className="text-sm text-stone-500 dark:text-stone-400">希望ルール</p>
+        {content}
+      </section>
+    );
+  }
+  return (
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">希望ルール</p>
       </div>
-      <PanelCloseButton onClick={onClose} onHome={onHome} />
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto w-full max-w-md">{content}</div>
+      </div>
+      <PanelCloseButton onClick={() => onClose?.()} onHome={onHome} />
     </div>
   );
 }

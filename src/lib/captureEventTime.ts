@@ -10,7 +10,7 @@
  */
 import { normalizeText } from "./profile";
 import { jstDateOf } from "./dateModel";
-import { isValidEventTimeSource, resolveEventTimeSourceDate } from "./eventTimeResolver";
+import { isValidEventTimeSource, isValidEventTimeValue, resolveEventTimeSource } from "./eventTimeResolver";
 import { validStatedAt } from "./markdown";
 
 interface TurnLike { role?: string; content?: unknown; timestamp?: unknown }
@@ -51,7 +51,8 @@ export function finalizeEventTimeForMemory(memory: Record<string, unknown>, evid
     void _llmEventTime; void _llmPrecision;
     const basisJstDate = resolveEventTimeQuoteBasisJstDate(evidenceTurns, eventTimeQuote);
     if (basisJstDate) {
-      return { ...withoutLlmTime, eventTime: resolveEventTimeSourceDate(basisJstDate, eventTimeSource), eventTimePrecision: "day" };
+      const resolved = resolveEventTimeSource(basisJstDate, eventTimeSource);
+      return { ...withoutLlmTime, eventTime: resolved.value, eventTimePrecision: resolved.precision };
     }
     return withoutLlmTime; // 根拠を検証できない → Event Timeを推測せず付けない（LLMの値も残さない）
   }
@@ -71,5 +72,45 @@ function keepOnlyExplicitAbsoluteEventTime(memory: Record<string, unknown>, evid
   if (year === undefined) return memory; // 形式不正はclient側の既存検証（isValidEventTimeValue）が落とす。ここでは従来どおり通す
   const marker = new RegExp(`(?<!\\d)${year}\\s*[年/.\\-]`);
   const grounded = evidenceTurns.some((turn) => turn.role === "user" && typeof turn.content === "string" && marker.test(normalizeText(turn.content)));
-  return grounded ? memory : withoutTime;
+  if (grounded) return memory;
+  // 年が明示されていない月日・月（「12月30日」「1月に」）は、発言自体に月（日）が
+  // 実在し、LLMの月（日）と一致する場合だけ、発言日の年から決定的に補う
+  // （2026-12-24：約束が日付レコードにならない問題への対応）。年は発言日に
+  // 最も近い年を選ぶ（12月に述べた1月は翌年、1月に述べた12月は前年）。
+  const resolved = resolveYearlessEventTime(eventTime, eventTimePrecision, evidenceTurns);
+  return resolved ? { ...withoutTime, eventTime: resolved, eventTimePrecision } : withoutTime;
+}
+
+function resolveYearlessEventTime(
+  eventTime: unknown,
+  precision: unknown,
+  evidenceTurns: readonly TurnLike[]
+): string | null {
+  if (precision !== "day" && precision !== "month") return null;
+  if (!isValidEventTimeValue(eventTime, precision)) return null;
+  const [, monthPart, dayPart] = eventTime.split("-");
+  const month = Number(monthPart);
+  const day = precision === "day" ? Number(dayPart) : null;
+  const pattern =
+    day !== null
+      ? new RegExp(`(?<!\\d)${month}\\s*月\\s*${day}\\s*日|(?<!\\d)${month}\\s*/\\s*${day}(?!\\d)`)
+      : new RegExp(`(?<!\\d)${month}\\s*月(?!\\s*\\d\\s*日)`);
+  const basisDates = new Set<string>();
+  for (const turn of evidenceTurns) {
+    if (turn.role !== "user" || typeof turn.content !== "string") continue;
+    if (!pattern.test(normalizeText(turn.content))) continue;
+    const instant = validStatedAt(turn.timestamp);
+    const basis = instant === undefined ? null : jstDateOf(instant);
+    if (basis === null) return null;
+    basisDates.add(basis);
+  }
+  if (basisDates.size !== 1) return null;
+  const basis = [...basisDates][0];
+  const basisYear = Number(basis.slice(0, 4));
+  const basisMonth = Number(basis.slice(5, 7));
+  let year = basisYear;
+  if (month - basisMonth > 6) year -= 1;
+  else if (basisMonth - month > 6) year += 1;
+  const value = day !== null ? `${year}-${monthPart}-${dayPart}` : `${year}-${monthPart}`;
+  return isValidEventTimeValue(value, precision) ? value : null;
 }

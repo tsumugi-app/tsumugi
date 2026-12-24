@@ -464,7 +464,7 @@ export function preferenceRuleUnresolvedLine(): string {
 }
 
 export function preferenceRuleCapLine(): string {
-  return `本人は継続的な希望を明示したが、希望ルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。設定の「希望ルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
+  return `本人は継続的な希望を明示したが、希望ルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。ホーム右上の丸いボタンから開く「希望ルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */

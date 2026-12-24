@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-// Profile premise panel (2026-12-04): the 「前提と記憶の意思」 section moved out of SettingsPanel's long scroll into its
-// own overlay panel. Settings keeps only an entry row; the panel opens above Settings (the ApiKeySetup pattern) and
-// closing it returns to Settings, not to the chat. The premise content itself is unchanged (here: no Memories are
-// seeded, so the panel shows its empty state). The AI is never called: /api/* are fictional stand-ins.
+// Profile premise panel: since 2026-12-24 the premise/rule management lives in the place opened
+// from the round watermark button at the home top-right, together with the schedule list.
+// Settings keeps only the back side (API keys, save destination, data). The premise content
+// itself is unchanged (here: no Memories are seeded, so it shows its empty state).
+// The AI is never called: /api/* are fictional stand-ins.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -35,7 +36,7 @@ async function openApp(page: Page) {
 }
 
 for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { width: 360, height: 780 }]] as const) {
-  test(`profile panel (${name}): Settings shows only the entry row; the panel opens above Settings and closing it returns to Settings`, async ({ page }) => {
+  test(`profile panel (${name}): Settings has no premise entry; the home menu button opens premises, rules and schedule together`, async ({ page }) => {
     await page.setViewportSize(size);
     await seed(page);
     await fakeApi(page);
@@ -43,34 +44,21 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
 
     const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
     await nav.getByRole("button", { name: "設定" }).click();
-
-    // Settings: the entry row is there (label + 確認する pill button, the Settings house style),
-    // and the premise content is NOT rendered inline any more
-    const entrySection = page.locator("section", { has: page.getByText("前提と記憶の意思", { exact: true }) });
-    const entry = entrySection.getByRole("button", { name: "確認する" });
-    await expect(entry).toBeVisible();
-    await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(1);
-    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toHaveCount(0);
-    await expect(page.getByText("現在の前提はありません。")).toHaveCount(0);
-
-    // open the panel: its header carries the same title (now twice in the DOM: entry row + panel header)
-    // and the premise content lives here (empty state, as no Memories are seeded)
-    await entry.click();
-    await expect(page.getByText("現在の前提はありません。")).toBeVisible();
-    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toBeVisible();
-    await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(2);
-
-    // close the panel (its × is the last panel-close in the DOM: the panel renders after Settings)
-    // → back at Settings, which is still open with its entry row
-    await page.getByTestId("panel-close").last().click();
-    await expect(page.getByText("現在の前提はありません。")).toHaveCount(0);
-    await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(1);
-    await expect(entry).toBeVisible();
-
-    // closing Settings from here returns to the chat entry screen
+    await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("希望ルール", { exact: true })).toHaveCount(0);
     await page.getByTestId("panel-close").first().click();
     await expect(page.getByText("今日は、どうする？")).toBeVisible();
-    await expect(entry).toHaveCount(0);
+
+    await page.getByTestId("home-menu-button").click();
+    await expect(page.getByText("前提と記憶の意思", { exact: true })).toBeVisible();
+    await expect(page.getByText("現在の前提はありません。")).toBeVisible();
+    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toBeVisible();
+    await expect(page.getByText("希望ルール", { exact: true })).toBeVisible();
+    await expect(page.getByText("これからの予定", { exact: true })).toBeVisible();
+
+    await page.getByTestId("panel-close").last().click();
+    await expect(page.getByText("今日は、どうする？")).toBeVisible();
+    await expect(page.getByText("現在の前提はありません。")).toHaveCount(0);
   });
 }
 
@@ -99,10 +87,7 @@ test("profile panel: wife, elder son and younger son premises stand side by side
   await fakeApi(page);
   await openApp(page);
 
-  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
-  await nav.getByRole("button", { name: "設定" }).click();
-  const entrySection = page.locator("section", { has: page.getByText("前提と記憶の意思", { exact: true }) });
-  await entrySection.getByRole("button", { name: "確認する" }).click();
+  await page.getByTestId("home-menu-button").click();
 
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
