@@ -1240,6 +1240,15 @@ test("形：旧形式の固定 slot claim は言明から事実ごとに読み�
   assert.equal(current.find((f) => f.statement === "長男がいる")?.evidence.length, 2);
 });
 
+test("候補形成：本命・候補の検討中statementが検証を通る（Codex P1, PR #167）", () => {
+  const a = run({ ...base, category: "preference", statement: "車の本命候補はアウトランダーである", key: "車の候補", quote: "本命はアウトランダー" }, "本命はアウトランダーなんだ。");
+  assert.equal(a.drafts.length, 1, JSON.stringify(a.dropped));
+  const b = run({ ...base, category: "preference", statement: "車の候補としてレクサスNXとアウトランダーを検討している", key: "車の候補", quote: "NXかアウトランダーで迷っている" }, "NXかアウトランダーで迷っている。");
+  assert.equal(b.drafts.length, 1, JSON.stringify(b.dropped));
+  const c = run({ ...base, category: "preference", statement: "ノアは好きじゃない", key: "車の好み", quote: "ノアは好きじゃない" }, "ノアは好きじゃないんだ。");
+  assert.equal(c.drafts.length, 1, JSON.stringify(c.dropped));
+});
+
 test("形：所有物・趣味も前提として保存される", () => {
   const car = run({ ...base, category: "preference", statement: "車を持っている", key: "車", quote: "自分の車で出かけた" }, "自分の車で出かけた。");
   assert.equal(car.drafts.length, 1);

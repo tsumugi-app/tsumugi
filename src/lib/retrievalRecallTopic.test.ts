@@ -337,4 +337,8 @@ test("9 会話の話題継続: 数ターン前の話題語を持つ候補記録�
   const turns2 = [...turns.slice(0, 3), "ところで、今日の夕飯どうしようかな。"];
   const sel2 = r.selectConversationDirectMatches(pool9, turns2[3], turns2, r.computeKeywordFrequency(pool9), 3);
   assert.ok(!sel2.kept.some((e) => e.memory.id === "cand"), JSON.stringify(sel2.kept.map((e) => e.memory.id)));
+  // 話題転換の次のターンでも捨てた話題を復活させない（Codex P2, PR #167）
+  const turns3 = [...turns2, "パスタにしようかな。"];
+  const sel3 = r.selectConversationDirectMatches(pool9, turns3[4], turns3, r.computeKeywordFrequency(pool9), 3);
+  assert.ok(!sel3.kept.some((e) => e.memory.id === "cand"), JSON.stringify(sel3.kept.map((e) => e.memory.id)));
 });

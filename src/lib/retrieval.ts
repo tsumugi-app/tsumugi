@@ -743,7 +743,10 @@ export function selectConversationDirectMatches(
   // （アウトランダー・NX）が毎ターン落ち続けた。空き枠があるときだけ、直前の発言までの話題
   // キーワードを持つ記録を1件補う。最新発言が話題転換・長文の新規話題なら補わない。
   if (!options.suppressAnchor && !personFocus && kept.length < limit && recentUserTurnsTexts.length >= 2 && !switchesTopic(trimmed)) {
-    const earlier = recentUserTurnsTexts.slice(-7, -1);
+    // 話題転換より前の発言は捨てた話題。転換の次のターンで復活させない（Codex P2, PR #167）
+    const windowTurns = recentUserTurnsTexts.slice(-7, -1);
+    const lastSwitch = windowTurns.map((t, i) => (switchesTopic(t) ? i : -1)).filter((i) => i >= 0).pop();
+    const earlier = lastSwitch === undefined ? windowTurns : windowTurns.slice(lastSwitch + 1);
     const continuationCue = /やっぱり|そう考えると|頭に浮か|過去に話した|前に話した|その車|それで|じゃあ/.test(trimmed);
     const sharesWord = [...contentWords(trimmed)].some((w) => earlier.some((t) => t.includes(w)));
     if (trimmed.length <= 60 || continuationCue || sharesWord) {
