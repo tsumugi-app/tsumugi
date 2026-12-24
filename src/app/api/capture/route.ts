@@ -155,10 +155,14 @@ Topic判定（重要。existingMemoryIdによるUPDATE/CREATE判定とは完全�
 Event Time判定（出来事の時間。existingMemoryId・topicDecisionとは別の軸、必須の軸）:
 - 「いつ話したか」（Conversation自体の時間）とは別に、「その記憶が表す出来事が実際に
   いつ起きた（起きる）か」を、Memory候補ごとに必ず1回判断する（省略しない）。
-- 【必須】まず、その記憶の中心的な出来事が「今日」「昨日」「一昨日」「明日」「明後日」の
-  いずれかに対応するかを判断し、eventTimeSourceへ必ず設定する。
+- 【必須】まず、その記憶の中心的な出来事が「今日」「昨日」「一昨日」「明日」「明後日」
+  「今月」「来月」のいずれかに対応するかを判断し、eventTimeSourceへ必ず設定する。
+  約束・予定（「明日カフェに行く」「来月写真展がある」等）も、その予定自体を
+  中心的な出来事として扱い、対応する表現を設定する。人物の話の中に出た予定を
+  人物情報としてだけ扱い、日付を落とさない。
   - 対応する場合：実際の日付は自分で計算せず、該当する表現（today/yesterday/
-    day-before-yesterday/tomorrow/day-after-tomorrow）だけを設定する。実際の日付は
+    day-before-yesterday/tomorrow/day-after-tomorrow/this-month/next-month）だけを
+    設定する。実際の日付は
     Tsumugi側が計算するため、eventTime/eventTimePrecisionは省略してよい。
   - 対応しない、または確信が持てない場合："none"を設定する（安全な既定値。少しでも
     根拠が薄ければ必ず"none"を選ぶ）。
@@ -186,9 +190,11 @@ Event Time判定（出来事の時間。existingMemoryId・topicDecisionとは�
   eventTimePrecisionを設定してよい（これは計算ではなく、会話に明示された内容の抽出）：
   - 「2024年に〜」「2026年8月に〜」のように年（および場合により月）が会話の中に明示的に
     書かれている場合は、その値をそのまま採用する。
-  - 「9月10日」のように年が明示されていない日付、および「去年」「今年」「来年」のような
-    相対的な年は、あなたには基準となる日付が与えられていないため、年を補ってはいけない。
-    eventTime・eventTimePrecisionとも設定しない（年が発言に明示されている場合だけ採用する）。
+  - 「9月10日」のように年が明示されていない月日、「1月」のような月だけの表現は、
+    月（日）が発言に明示されている場合に限り、eventTimeへ月日（月）だけが分かる形で
+    設定してよい（年はTsumugi側が発言日から決定的に補うため、年部分は発言に無い
+    年を断定する意味を持たない）。「去年」「今年」「来年」のような相対的な年だけの
+    表現では設定しない。
 - 存在しない時間精度を絶対に作らない。「2024年」から分かるのは年までであり、月・日は
   絶対に作らない。「2024年の夏」のように月未満の粒度（季節）しか分からない場合、無理に
   特定の月へ丸めず年精度（precision: "year"）にとどめる。
@@ -498,9 +504,9 @@ const MEMORIES_SCHEMA_BASE: AISchema = {
           },
           eventTimeSource: {
             type: "string",
-            enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "none"],
+            enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "this-month", "next-month", "none"],
             description:
-              "この記憶の中心的な出来事が「今日・昨日・一昨日・明日・明後日」のいずれかに" +
+              "この記憶の中心的な出来事が「今日・昨日・一昨日・明日・明後日・今月・来月」のいずれかに" +
               "対応するかを必ず判断して設定する（必須）。対応する場合はその表現を設定する" +
               "（日付そのものの計算はTsumugi側が行うため、ここでは表現の選択だけを行う。" +
               "eventTime/eventTimePrecisionは省略してよい）。対応しない・確信が持てない" +
@@ -582,7 +588,7 @@ Profile候補（本人が明示した安定した事実があれば、積極的�
 - residence・occupationにはvalueに短い値（例：「千葉」「A社 営業」）。householdにはrelation
   （partner/child/parent/sibling/pet/other）とkey（言明中の役割語。例：「妻」「長男」「次男」）。
   project・goal・preferenceにはkey（短い名詞句）。
-- validFromSource（今日・昨日・一昨日・明日・明後日）または validFrom+validFromPrecision（会話に明示された年月日のみ）は、
+- validFromSource（今日・昨日・一昨日・明日・明後日・今月・来月）または validFrom+validFromPrecision（会話に明示された年月日のみ）は、
   その変化・予定の時期が会話に明示されている場合だけ。分からなければ省略する。
 - 既存Memoryを更新する場合でも、今回の会話で新しく明示された前提だけを出す。この判断は、上のMemory抽出の判断
   （粒度・existingMemoryId・topicDecision・Event Time）に影響させない。`;
@@ -606,8 +612,8 @@ const PROFILE_CLAIMS_ITEM_SCHEMA: AISchema = {
       quote: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋（80字以内）" },
       validFromSource: {
         type: "string",
-        enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow"],
-        description: "変化・予定の時期が今日・昨日等で明示されている場合のみ",
+        enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "this-month", "next-month"],
+        description: "変化・予定の時期が今日・昨日・今月・来月等で明示されている場合のみ",
       },
       validFrom: { type: "string", description: "会話に明示された年月日のみ（YYYY-MM-DD / YYYY-MM / YYYY）" },
       validFromPrecision: { type: "string", enum: ["day", "month", "year"] },

@@ -1094,7 +1094,7 @@ test("EventTime 20: the prompt carries no global 'today' (Capture day / last mes
   await callRoute(one("2026-08-26T16:00:00.000Z", "昨日の話"), []);
   const { userContent, systemInstruction } = rec.requests[0];
   for (const needle of ["本日の日付", "この会話の日付", "2026-08-27", "2026-08-26", new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10)]) assert.ok(!userContent.includes(needle), `userContent has no date anchor: ${needle}`);
-  assert.ok(systemInstruction.includes("年を補ってはいけない"));
+  assert.ok(systemInstruction.includes("年はTsumugi側が発言日から決定的に補う"));
 });
 test("EventTime A: a later message never becomes the anchor of an earlier statement (来年 is not concretised)", async () => {
   const turns = [userAt("来年、引っ越そうかな", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("今日は仕事が忙しかった", "2026-10-08T03:00:00.000Z")];
@@ -1102,8 +1102,8 @@ test("EventTime A: a later message never becomes the anchor of an earlier statem
     const m = await etOf(turns, { evidenceUserMessageIndexes: idx, eventTimeSource: "none", eventTime: "2027", eventTimePrecision: "year" });
     assert.equal("eventTime" in m, false, "an LLM-supplied year that the user never said is dropped"); assert.equal("eventTimePrecision" in m, false);
   }
-  // 年なし日付・今年・去年も、具体化しない
-  for (const [said, et, prec] of [["10月5日に行った", "2026-10-05", "day"], ["今年行った", "2026", "year"], ["去年行った", "2025", "year"], ["去年の夏に行った", "2025", "year"]]) {
+  // 今年・去年は具体化しない（年なし月日は下のScheduleテストで発言日から解決する）
+  for (const [said, et, prec] of [["今年行った", "2026", "year"], ["去年行った", "2025", "year"], ["去年の夏に行った", "2025", "year"]]) {
     const m = await etOf(one("2026-10-08T03:00:00.000Z", said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
     assert.equal("eventTime" in m, false, said);
   }
@@ -1116,9 +1116,9 @@ test("EventTime B: an absolute date the user actually said is kept as before, wh
     const r = await etOf(one("2026-10-08T03:00:00.000Z", said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
     assert.equal(r.eventTime, et, said);
   }
-  // the year must be in the validated evidence: a year said only in a non-evidence turn does not count
+  // 年なし月日は evidence の発言日から解決する（非evidenceの年は使わない）
   const other = [userAt("10月4日に行った", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("2026年の話", "2026-10-08T03:00:00.000Z")];
-  assert.equal("eventTime" in (await etOf(other, { eventTimeSource: "none", eventTime: "2026-10-04", eventTimePrecision: "day" })), false);
+  assert.equal((await etOf(other, { eventTimeSource: "none", eventTime: "2026-10-04", eventTimePrecision: "day" })).eventTime, "2026-10-04");
 });
 test("EventTime C: changing the last user message's date does not change a fixed token's eventTime from an earlier evidence turn", async () => {
   const mk = (lastStamp: string) => [userAt("昨日、黄金湯に行った", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("別の話", lastStamp)];
@@ -1137,6 +1137,34 @@ test("EventTime D: changing the Capture day does not change the result (fixed to
       assert.equal((await etOf(turns, { eventTimeSource: "yesterday", eventTimeQuote: "昨日" })).eventTime, "2026-10-04", now);
       assert.equal((await etOf(turns, { eventTimeSource: "none", eventTime: "2026-10-03", eventTimePrecision: "day" })).eventTime, "2026-10-03", now);
     } finally { (globalThis as { Date: unknown }).Date = RealDate; }
+  }
+});
+
+test("Schedule: 来月・今月 resolve at month precision from the statement day; yearless month-day resolves to the nearest year", async () => {
+  const dec = "2026-12-24T03:00:00.000Z"; // JST 12/24
+  const next = await etOf(one(dec, "来月、写真展がある"), { eventTimeSource: "next-month", eventTimeQuote: "来月" });
+  assert.equal(next.eventTime, "2027-01"); assert.equal(next.eventTimePrecision, "month");
+  const thisM = await etOf(one(dec, "今月中に終わらせる"), { eventTimeSource: "this-month", eventTimeQuote: "今月" });
+  assert.equal(thisM.eventTime, "2026-12"); assert.equal(thisM.eventTimePrecision, "month");
+  const fitting = await etOf(one(dec, "12月30日に衣装合わせがある"), { eventTimeSource: "none", eventTime: "2026-12-30", eventTimePrecision: "day" });
+  assert.equal(fitting.eventTime, "2026-12-30");
+  const jan = await etOf(one(dec, "1月5日に会う約束"), { eventTimeSource: "none", eventTime: "2026-01-05", eventTimePrecision: "day" });
+  assert.equal(jan.eventTime, "2027-01-05", "December statement about January is next year");
+  const monthOnly = await etOf(one(dec, "1月に写真展がある"), { eventTimeSource: "none", eventTime: "2026-01", eventTimePrecision: "month" });
+  assert.equal(monthOnly.eventTime, "2027-01");
+  // 月日が発言に無い場合は具体化しない
+  const ungrounded = await etOf(one(dec, "そのうち会う約束"), { eventTimeSource: "none", eventTime: "2026-12-30", eventTimePrecision: "day" });
+  assert.equal("eventTime" in ungrounded, false);
+  // 年の修飾がある月日・月は、発言日から年を推測しない
+  for (const [said, et, prec] of [
+    ["去年の12月30日に行った", "2026-12-30", "day"],
+    ["来年の1月5日に会う約束", "2027-01-05", "day"],
+    ["今年の12月に終わらせる", "2026-12", "month"],
+    ["2025年の12月30日に行った", "2026-12-30", "day"],
+  ]) {
+    const qualified = await etOf(one(dec, said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
+    assert.equal("eventTime" in qualified, false, said);
+    assert.equal("eventTimePrecision" in qualified, false, said);
   }
 });
 

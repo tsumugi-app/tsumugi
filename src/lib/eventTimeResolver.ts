@@ -58,10 +58,12 @@ export type EventTimeSource =
   | "day-before-yesterday"
   | "tomorrow"
   | "day-after-tomorrow"
+  | "this-month"
+  | "next-month"
   | "none";
 
 /** "none"以外の5値（実際に日付計算が必要なもの）だけのoffsetテーブル。 */
-const EVENT_TIME_SOURCE_OFFSETS: Record<Exclude<EventTimeSource, "none">, number> = {
+const EVENT_TIME_SOURCE_OFFSETS: Record<Exclude<EventTimeSource, "none" | "this-month" | "next-month">, number> = {
   today: 0,
   yesterday: -1,
   "day-before-yesterday": -2,
@@ -69,7 +71,7 @@ const EVENT_TIME_SOURCE_OFFSETS: Record<Exclude<EventTimeSource, "none">, number
   "day-after-tomorrow": 2,
 };
 
-const EVENT_TIME_SOURCES: readonly EventTimeSource[] = [...Object.keys(EVENT_TIME_SOURCE_OFFSETS), "none"] as EventTimeSource[];
+const EVENT_TIME_SOURCES: readonly EventTimeSource[] = [...Object.keys(EVENT_TIME_SOURCE_OFFSETS), "this-month", "next-month", "none"] as EventTimeSource[];
 
 /** LLMが返したeventTimeSourceが、v1で対応する6値（固定語彙5つ＋"none"）のいずれかであることを検証する。 */
 export function isValidEventTimeSource(value: unknown): value is EventTimeSource {
@@ -82,8 +84,29 @@ export function isValidEventTimeSource(value: unknown): value is EventTimeSource
  * 先に判定し、"none"の場合はこの関数を呼ばない責務を持つ）。sourceは事前に
  * isValidEventTimeSource()で検証されている前提。
  */
-export function resolveEventTimeSourceDate(todayDateString: string, source: Exclude<EventTimeSource, "none">): string {
+export function resolveEventTimeSourceDate(
+  todayDateString: string,
+  source: Exclude<EventTimeSource, "none" | "this-month" | "next-month">
+): string {
   return addDaysToDateString(todayDateString, EVENT_TIME_SOURCE_OFFSETS[source]);
+}
+
+/**
+ * 固定語を値と精度で解決する（2026-12-24：予定の形成のため「今月」「来月」を追加。
+ * 月の予定は month 精度で持ち、存在しない日精度を作らない）。
+ */
+export function resolveEventTimeSource(
+  basisDateString: string,
+  source: Exclude<EventTimeSource, "none">
+): { value: string; precision: EventTimePrecision } {
+  if (source === "this-month" || source === "next-month") {
+    const [year, month] = basisDateString.split("-").map(Number);
+    const total = year * 12 + (month - 1) + (source === "next-month" ? 1 : 0);
+    const y = Math.floor(total / 12);
+    const m = String((total % 12) + 1).padStart(2, "0");
+    return { value: `${y}-${m}`, precision: "month" };
+  }
+  return { value: resolveEventTimeSourceDate(basisDateString, source), precision: "day" };
 }
 
 const EVENT_TIME_PRECISIONS: readonly EventTimePrecision[] = ["day", "month", "year"];

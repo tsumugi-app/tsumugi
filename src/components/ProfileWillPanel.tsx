@@ -1,7 +1,8 @@
 "use client";
 
 /**
- * Personal Profile の前提と、本人の意思の管理（設定の入口行から開く独立画面）。
+ * Personal Profile の前提と、本人の意思の管理（ホーム右上の丸いボタンから開く
+ * 管理・確認の場所 HomeMenuPanel の中。単体でも開ける）。
  * - 現在の前提（本人が会話や「書き留める」で述べた事実）の一覧と、反映する／しないの
  *   スイッチ（2026-12-23 オーナー決定：前提の「消す」は無く、スイッチのみ。反映しない
  *   前提はパネル下部に静かに並び、そこから反映に戻せる）。
@@ -12,8 +13,8 @@
  * 増えるほど設定が下に伸び続けるため、独立した画面に分けた（UI修正 2026-12-04）。前提・意思の
  * ロジック自体は従来どおりで、置き場所だけが変わっている。
  * スクロール構造は SettingsPanel / ImportPanel と同じ（見出し行を固定し、本体を画面全幅の
- * スクロール領域にする）。ApiKeySetupと同じく設定の上に重ねて表示され、閉じると設定へ戻る
- * （開閉状態はChatScreen.tsx側が持ち、ここはonCloseを受け取るだけ）。
+ * スクロール領域にする）。embedded のときは見出し・閉じるボタンを持たず、
+ * HomeMenuPanel の1セクションとして中身だけを出す（重複実装しない）。
  */
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import { useCallback, useEffect, useState } from "react";
@@ -40,7 +41,7 @@ const KIND_LABEL: Record<ProfileWillRecord["kind"], string> = {
   "refuse-delivery": "過去の記録の配送を止める",
 };
 
-export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onHome?: () => void }) {
+export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClose?: () => void; onHome?: () => void; embedded?: boolean }) {
   const [facts, setFacts] = useState<ProfileFact[]>([]);
   const [offFacts, setOffFacts] = useState<ProfilePanelFacts["notReflected"]>([]);
   const [records, setRecords] = useState<ProfileWillRecord[]>([]);
@@ -103,13 +104,8 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
   const representedRecordIds = new Set(offFacts.flatMap((o) => o.recordIds));
   const active = records.filter((r) => r.status === "active" && !representedRecordIds.has(r.id));
 
-  return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
-      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
-        <p className="text-lg text-stone-800 dark:text-stone-100">前提と記憶の意思</p>
-      </div>
-      <div className="flex-1 overflow-y-auto px-5 pb-8">
-        <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+  const content = (
+        <div className="flex flex-col gap-3">
           <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
             前提は、会話や「書き留める」であなた自身が述べた事実です。「反映しない」にすると、その事実は今後の会話で前提としては使われなくなります。記録自体は残り、下の「反映していない前提」からいつでも反映に戻せます。
             会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
@@ -188,8 +184,25 @@ export function ProfileWillPanel({ onClose, onHome }: { onClose: () => void; onH
             </div>
           )}
         </div>
+  );
+
+  if (embedded) {
+    return (
+      <section className="flex flex-col gap-3">
+        <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
+        {content}
+      </section>
+    );
+  }
+  return (
+    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100">前提と記憶の意思</p>
       </div>
-      <PanelCloseButton onClick={onClose} onHome={onHome} />
+      <div className="flex-1 overflow-y-auto px-5 pb-8">
+        <div className="mx-auto w-full max-w-md">{content}</div>
+      </div>
+      <PanelCloseButton onClick={() => onClose?.()} onHome={onHome} />
     </div>
   );
 }

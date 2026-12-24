@@ -58,8 +58,6 @@ export default function SettingsPanel({
   onHome,
   onDeleteApiKey,
   onOpenApiKeySetup,
-  onOpenProfileWill,
-  onOpenPreferenceRules,
   onSelectChatProvider,
   onConnectVault,
   onReauthorizeVault,
@@ -119,10 +117,8 @@ export default function SettingsPanel({
   onHome?: () => void;
   onDeleteApiKey: (provider: SupportedChatProvider) => void;
   onOpenApiKeySetup: (provider: SupportedChatProvider) => void;
-  /** 「前提と記憶の意思」の入口行から、その管理画面（ProfileWillPanel）を開く。件数の表示はこの画面では読み込まず、入口行だけを出す。 */
-  onOpenProfileWill: () => void;
-  /** 「希望ルール」の入口行から、その一覧画面（PreferenceRulesPanel）を開く。 */
-  onOpenPreferenceRules: () => void;
+  // 前提・希望ルールの管理入口はホーム右上の丸いボタンへ移した（2026-12-24 オーナー決定）。
+  // 設定にはAPIキー・保存先・データ等の裏側だけを残す。
   onSelectChatProvider: (provider: SupportedChatProvider) => void;
   onConnectVault: () => void;
   /** Android等：以前選択したフォルダへの書き込み許可がリロードで失効した状態から、同じhandleへ再許可を求める。 */
@@ -353,32 +349,6 @@ export default function SettingsPanel({
         </section>
 
         <InviteCodeSettings />
-
-        <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</span>
-            <button
-              type="button"
-              onClick={onOpenProfileWill}
-              className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-            >
-              確認する
-            </button>
-          </div>
-        </section>
-
-        <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-stone-500 dark:text-stone-400">希望ルール</span>
-            <button
-              type="button"
-              onClick={onOpenPreferenceRules}
-              className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-            >
-              確認する
-            </button>
-          </div>
-        </section>
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <p className="text-sm text-stone-500 dark:text-stone-400">保存先</p>
