@@ -58,6 +58,27 @@ test("schedule: a corrected promise (same summary, newer statement) replaces the
   assert.equal(items[0].date, "2026-12-30");
 });
 
+test("schedule: a correction into the past removes the older future promise", () => {
+  const items = extractUpcomingSchedule(
+    [
+      mem({ id: "old", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
+      mem({ id: "new", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
+    ],
+    TODAY
+  );
+  assert.deepEqual(items, []);
+  assert.equal(
+    buildScheduleContext(
+      [
+        mem({ id: "old", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
+        mem({ id: "new", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
+      ],
+      TODAY
+    ),
+    null
+  );
+});
+
 test("schedule: system-generated reflections and excluded (will-blocked) memories do not appear", () => {
   const reflection = mem({ id: "r", summary: "振り返りの中の予定", eventTime: "2026-12-30", eventTimePrecision: "day" });
   reflection.metadata = { ...reflection.metadata, source: "system-generated" };

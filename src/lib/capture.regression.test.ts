@@ -1155,6 +1155,17 @@ test("Schedule: 来月・今月 resolve at month precision from the statement da
   // 月日が発言に無い場合は具体化しない
   const ungrounded = await etOf(one(dec, "そのうち会う約束"), { eventTimeSource: "none", eventTime: "2026-12-30", eventTimePrecision: "day" });
   assert.equal("eventTime" in ungrounded, false);
+  // 年の修飾がある月日・月は、発言日から年を推測しない
+  for (const [said, et, prec] of [
+    ["去年の12月30日に行った", "2026-12-30", "day"],
+    ["来年の1月5日に会う約束", "2027-01-05", "day"],
+    ["今年の12月に終わらせる", "2026-12", "month"],
+    ["2025年の12月30日に行った", "2026-12-30", "day"],
+  ]) {
+    const qualified = await etOf(one(dec, said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
+    assert.equal("eventTime" in qualified, false, said);
+    assert.equal("eventTimePrecision" in qualified, false, said);
+  }
 });
 
 // ===========================================================================

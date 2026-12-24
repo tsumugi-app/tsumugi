@@ -67,7 +67,6 @@ export function extractUpcomingSchedule(
     const { eventTime, eventTimePrecision } = memory;
     if (!eventTime || (eventTimePrecision !== "day" && eventTimePrecision !== "month")) continue;
     if (!isValidEventTimeValue(eventTime, eventTimePrecision)) continue;
-    if (eventTimePrecision === "day" ? eventTime < todayJst : eventTime < todayMonth) continue;
     const summary = normalizeSummary(memory.summary ?? "");
     if (!summary) continue;
     if (options?.excludeMemory?.(memory)) continue;
@@ -82,7 +81,11 @@ export function extractUpcomingSchedule(
     const existing = bySummary.get(key);
     if (!existing || stated >= existing.stated) bySummary.set(key, { item, stated });
   }
-  const items = [...bySummary.values()].map((entry) => entry.item);
+  // 訂正（同じ要約の最新言明）を先に選び、その後で過去日付を外す。
+  // 未来→過去へ訂正された予定の古い未来日付を残さないため。
+  const items = [...bySummary.values()]
+    .map((entry) => entry.item)
+    .filter((item) => (item.precision === "day" ? item.date >= todayJst : item.date >= todayMonth));
   items.sort((a, b) => sortKey(a).localeCompare(sortKey(b)) || a.summary.localeCompare(b.summary));
   return items.slice(0, options?.limit ?? SCHEDULE_LIST_MAX);
 }

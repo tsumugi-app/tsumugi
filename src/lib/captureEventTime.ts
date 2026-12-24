@@ -93,12 +93,21 @@ function resolveYearlessEventTime(
   const day = precision === "day" ? Number(dayPart) : null;
   const pattern =
     day !== null
-      ? new RegExp(`(?<!\\d)${month}\\s*月\\s*${day}\\s*日|(?<!\\d)${month}\\s*/\\s*${day}(?!\\d)`)
-      : new RegExp(`(?<!\\d)${month}\\s*月(?!\\s*\\d\\s*日)`);
+      ? new RegExp(`(?<!\\d)${month}\\s*月\\s*${day}\\s*日|(?<!\\d)${month}\\s*/\\s*${day}(?!\\d)`, "g")
+      : new RegExp(`(?<!\\d)${month}\\s*月(?!\\s*\\d\\s*日)`, "g");
+  // 「去年の12月30日」「2025年の12月30日」のように年の修飾が付いた表現は
+  // 年なし表現ではない。発言日から年を推測せず、具体化しない（fail-closed）。
+  const yearQualifier = /(?:一昨年|去年|昨年|今年|来年|再来年|翌年|前年|同年|\d{4}\s*(?:年|[/.\-]))[\sの、,]*$/;
   const basisDates = new Set<string>();
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
-    if (!pattern.test(normalizeText(turn.content))) continue;
+    const content = normalizeText(turn.content);
+    let matched = false;
+    for (const match of content.matchAll(pattern)) {
+      if (yearQualifier.test(content.slice(0, match.index))) return null;
+      matched = true;
+    }
+    if (!matched) continue;
     const instant = validStatedAt(turn.timestamp);
     const basis = instant === undefined ? null : jstDateOf(instant);
     if (basis === null) return null;
