@@ -1225,9 +1225,75 @@ const TRIGGERS: { pattern: RegExp; categories: string[] }[] = [
   // 車選び・大きな買い物の相談では、好み・候補（preference）と検討中の目標（goal/project）を届ける。
   // 「家族で使う車」だけでは household しか発火せず、本命候補や好き嫌いが前提として届かなかった
   // （2026-12-23 実機サンプル：エルグランドは出たが本命アウトランダーが出なかった）。
-  { pattern: /車|クルマ|自動車|買い替え|乗り換え|試乗|ディーラー|中古車|新車/, categories: ["preference", "goal", "project"] },
+  { pattern: /車|クルマ|自動車|買い替え|乗り換え|試乗|ディーラー|中古車|新車|PHEV|プラグイン|充電|電源ポート|本命|候補|検討中/, categories: ["preference", "goal", "project"] },
   { pattern: /目標|将来|やりたい|夢|計画|始めたい|いつか|勉強|資格|作りたい/, categories: ["goal", "project"] },
 ];
+
+
+/**
+ * 話題語の言い換え。発言の語と前提の言明の語が違っても同じ話題として扱う
+ * （例：発言「プラグイン」→言明「PHEVのアウトランダーが本命候補」）。
+ * 車選びで、候補記録が語彙の違いだけで落ちた実機サンプル（2026-12-24）への対処。
+ */
+const TOPIC_SYNONYMS: Record<string, string[]> = {
+  "プラグイン": ["PHEV", "プラグインハイブリッド"],
+  "PHEV": ["プラグイン", "プラグインハイブリッド"],
+  "充電": ["PHEV", "EV", "電気自動車", "プラグイン"],
+  "電源ポート": ["PHEV", "EV", "充電", "プラグイン"],
+  "候補": ["本命", "検討"],
+  "本命": ["候補"],
+  "検討中": ["候補", "検討"],
+};
+
+/** 話題を明確に切り替える言い回し。最新発言にあれば、それ以前の発言の話題は引き継がない。 */
+const TOPIC_SWITCH = /ところで|話は変わる|話変わる|それはそうと|全然関係ない|関係ないけど|別の話|違う話/;
+
+/**
+ * relevant のスコア計算（selectProfileContext と explainProfileSelection で共有し、二重実装のずれを防ぐ）。
+ * - trigger：カテゴリ単位の発火（従来どおり +2）。ただし同じカテゴリの全事実が同点になるため、
+ *   話題語そのもの（言い換え含む）が言明・slot・value に含まれる事実へ topicHit +2 を足し、
+ *   無関係な好み（最近・複数会話で加点）が本命候補を枠から押し出さないようにする。
+ * - 話題は直近6発言まで引き継ぐ（「車を検討中」→数ターン後の「プラグイン」でも候補が届く）。
+ *   最新発言が話題転換なら引き継がない。
+ */
+function scoreRelevantFacts(
+  eligible: ProfileFact[],
+  texts: string[],
+  nowMs: number
+): { f: ProfileFact; trigger: boolean; lex: number; score: number }[] {
+  const window = (texts[0] && TOPIC_SWITCH.test(texts[0]) ? texts.slice(0, 1) : texts).slice(0, 6);
+  const triggered = new Set<string>();
+  const matchedWordsByCategory = new Map<string, Set<string>>();
+  for (const t of window) {
+    for (const trig of TRIGGERS) {
+      if (!trig.pattern.test(t)) continue;
+      trig.categories.forEach((c) => triggered.add(c));
+      for (const word of trig.pattern.source.split("|")) {
+        if (!t.includes(word)) continue;
+        for (const c of trig.categories) {
+          const set = matchedWordsByCategory.get(c) ?? new Set<string>();
+          set.add(word);
+          (TOPIC_SYNONYMS[word] ?? []).forEach((syn) => set.add(syn));
+          matchedWordsByCategory.set(c, set);
+        }
+      }
+    }
+  }
+  return eligible.map((f) => {
+    const factText = normalizeKey(`${f.statement}${f.value ?? ""}${slotKeyPart(f.slot)}`);
+    let lex = 0;
+    window.forEach((t, i) => {
+      const weight = i === 0 ? 1 : i <= 2 ? 0.5 : 0.25;
+      lex = Math.max(lex, fractionInText(factText, normalizeKey(t)) * weight);
+    });
+    const trigger = triggered.has(f.category);
+    const matched = matchedWordsByCategory.get(f.category);
+    const topicHit = matched ? [...matched].some((word) => factText.includes(normalizeKey(word))) : false;
+    const recency = nowMs - Date.parse(f.lastStatedAt) < 60 * 86400000 ? 0.5 : 0;
+    const score = (trigger ? 2 : 0) + (topicHit ? 2 : 0) + lex * 3 + Math.min(f.distinctConversations, 2) * 0.5 + recency - (f.status === "planned" ? 0.5 : 0);
+    return { f, trigger, lex, score };
+  });
+}
 
 /** 今回の発言が、その項目自体の「変化の完了」を述べている場合（単に話題にしているだけ・予定の話は含めない）。 */
 const CHANGE_MARKERS: Record<string, RegExp> = {
@@ -1371,24 +1437,8 @@ export function selectProfileContext(facts: ProfileFact[], input: { userTexts: s
   }
 
   // relevant：今回の話題に関連するものだけ
-  const triggered = new Set<string>();
-  texts.forEach((t, i) => {
-    if (i > 2) return;
-    for (const trig of TRIGGERS) if (trig.pattern.test(t)) trig.categories.forEach((c) => triggered.add(c));
-  });
-  const scored = eligible
-    .filter((f) => !coreSlots.has(f.slot))
-    .map((f) => {
-      const factText = normalizeKey(`${f.statement}${f.value ?? ""}`);
-      let lex = 0;
-      texts.slice(0, 3).forEach((t, i) => {
-        lex = Math.max(lex, fractionInText(factText, normalizeKey(t)) * (i === 0 ? 1 : 0.5));
-      });
-      const trigger = triggered.has(f.category);
-      const recency = nowMs - Date.parse(f.lastStatedAt) < 60 * 86400000 ? 0.5 : 0;
-      const score = (trigger ? 2 : 0) + lex * 3 + Math.min(f.distinctConversations, 2) * 0.5 + recency - (f.status === "planned" ? 0.5 : 0);
-      return { f, trigger, lex, score };
-    })
+  const scored = scoreRelevantFacts(eligible, texts, nowMs)
+    .filter((s) => !coreSlots.has(s.f.slot))
     .filter((s) => s.trigger || s.lex >= 0.34)
     .sort((a, b) => b.score - a.score || Date.parse(b.f.lastStatedAt) - Date.parse(a.f.lastStatedAt));
 
@@ -1504,23 +1554,9 @@ export function explainProfileSelection(facts: ProfileFact[], input: { userTexts
     coreChars += item.text.length;
   }
 
-  // relevant（selectProfileContext と同じスコア・閾値・上限）
-  const triggered = new Set<string>();
-  texts.forEach((t, i) => {
-    if (i > 2) return;
-    for (const trig of TRIGGERS) if (trig.pattern.test(t)) trig.categories.forEach((c) => triggered.add(c));
-  });
-  const scoredAll = eligible.map((f) => {
-    const factText = normalizeKey(`${f.statement}${f.value ?? ""}`);
-    let lex = 0;
-    texts.slice(0, 3).forEach((t, i) => {
-      lex = Math.max(lex, fractionInText(factText, normalizeKey(t)) * (i === 0 ? 1 : 0.5));
-    });
-    const trigger = triggered.has(f.category);
-    const recency = nowMs - Date.parse(f.lastStatedAt) < 60 * 86400000 ? 0.5 : 0;
-    const score = (trigger ? 2 : 0) + lex * 3 + Math.min(f.distinctConversations, 2) * 0.5 + recency - (f.status === "planned" ? 0.5 : 0);
-    return { f, trigger, lex, score };
-  });
+  // relevant（selectProfileContext と同じスコア・閾値・上限。計算は共有関数）
+  const scoredAll = scoreRelevantFacts(eligible, texts, nowMs);
+  const triggered = new Set(scoredAll.filter((s) => s.trigger).map((s) => s.f.category));
   const lexOf = new Map(scoredAll.map((s) => [s.f, s.lex]));
   const triggerOf = new Map(scoredAll.map((s) => [s.f, s.trigger]));
   const scored = scoredAll

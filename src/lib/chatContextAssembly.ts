@@ -536,7 +536,7 @@ async function assembleChatContextWithWill(
 
   let profileContext: ProfileContext | null = null;
   try {
-    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
+    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-6).map((turn) => turn.content).reverse();
     const facts = computeProfileFacts(pool, { categoryCurrentEndings: categoryCurrentEndings(records) });
     const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
     const selected = selectProfileContext(facts, { userTexts });
@@ -764,7 +764,7 @@ async function assembleChatContextLegacy(
     }
     topicContext = buildTopicContinuityPayload(allMemoriesForTopicContinuity, text);
     try {
-      const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
+      const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-6).map((turn) => turn.content).reverse();
       // 本人の意思（利用拒否・撤回）は読み取り時に適用する：保存された claim 自体は消さず、前提の計算からだけ外す。
       // そのため、古いデータを復元しても現在の意思で再び濾過され、拒否が巻き戻らない。
       // 意思記録が読み取れない場合は「記録なし」と取り違えず、このターンは前提自体を出さない

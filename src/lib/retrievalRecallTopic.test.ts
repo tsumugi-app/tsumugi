@@ -317,3 +317,24 @@ test("summary: before / after per case (count, ranks of the relevant records, sh
   console.log(md);
   assert.ok(rows.length > 0);
 });
+
+test("9 会話の話題継続: 数ターン前の話題語を持つ候補記録が空き枠に補われる（2026-12-24サンプル）", () => {
+  // 「車」keywordの記録が多い（頻出で減点・anchor対象外）状況
+  const many = Array.from({ length: 12 }, (_, i) =>
+    mem(`drive${i}`, "2026-08-01", `車で出かけた記録${i}`, ["車", "ドライブ"])
+  );
+  const candidate = mem("cand", "2026-11-01", "車の本命候補はプラグインのアウトランダーとレクサスNX", ["車", "アウトランダー", "NX", "PHEV"]);
+  const pool9 = [...many, candidate, ...unrelated];
+  const turns = [
+    "まだ車を検討中なんだけど、どうしようかなぁ。趣味に走るか、使い勝手をとるか。",
+    "正直実用に振り切った車は好きじゃないし乗りたくない",
+    "家に電源ポートがあるのよ。全く使ってないけど。",
+    "そう考えるとさぁ、やっぱりプラグインじゃないかなと。",
+  ];
+  const sel = r.selectConversationDirectMatches(pool9, turns[3], turns, r.computeKeywordFrequency(pool9), 3);
+  assert.ok(sel.kept.some((e) => e.memory.id === "cand"), JSON.stringify(sel.kept.map((e) => e.memory.id)));
+  // 話題転換したら補わない
+  const turns2 = [...turns.slice(0, 3), "ところで、今日の夕飯どうしようかな。"];
+  const sel2 = r.selectConversationDirectMatches(pool9, turns2[3], turns2, r.computeKeywordFrequency(pool9), 3);
+  assert.ok(!sel2.kept.some((e) => e.memory.id === "cand"), JSON.stringify(sel2.kept.map((e) => e.memory.id)));
+});

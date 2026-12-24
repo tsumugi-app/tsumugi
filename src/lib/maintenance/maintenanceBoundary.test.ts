@@ -227,6 +227,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // retrieved memories are byte-identical, no storage format change.
   const precisionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedPrecisionLines.json"), "utf8")).lines);
   const precision = (l: string) => precisionLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (candidate recall, owner direction 2026-12-24): presented Retrieved Memories /
+  // topic candidates / topic history may be used as grounds within the record, and Capture
+  // forms named candidates under consideration (本命・選択肢) and likes/dislikes as preference
+  // premises (never as decided facts). Exact added / removed lines of the chat route and the
+  // capture route only (never a pattern); no storage format change.
+  const candidateRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedCandidateRecallLines.json"), "utf8")).lines);
+  const candidateRecall = (l: string) => candidateRecallLines.has(l[0] + l.slice(1).trim());
+  const candidateRecallRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => candidateRecall(l));
   // Reviewed (home personal question premise formation, owner direction 2026-12-20): the
   // answer's first turn carries the question id so the chat route renders a short scene
   // line (receive briefly, restate, close; no deepening questions), the conversation keeps
@@ -278,7 +286,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/rule-memo/route.ts", "src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f) && !premiseShapeRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f) && !premiseShapeRoute(f) && !candidateRecallRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -379,7 +387,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const entryUnit2 = (l: string) => entryUnit2Lines.has(l[0] + l.slice(1).trim());
   // Reviewed (conversation voice): prompt text lives in lib/conversationVoice.ts; the route only resolves it, appends it, and may raise the thinking floor
   const conversationVoiceLine = /conversationVoice|voice\.|Conversation voice|^-\$\{sanitizedExplicitSearch && sanitizedMemoryAnalytics \?/;
-  for (const l of chatRouteDiff) assert.ok(precision(l) || ruleHistory(l) || providedKeyQuota(l) || homeQuestion(l) || recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
+  for (const l of chatRouteDiff) assert.ok(candidateRecall(l) || precision(l) || ruleHistory(l) || providedKeyQuota(l) || homeQuestion(l) || recentNotes(l) || broadRecall(l) || preferenceRules(l) || appCapabilities(l) || personBasicFacts(l) || conversationCandidate(l) || searchFix(l) || recordAltProtection(l) || linkFailure(l) || annotation(l) || evidenceAdoption(l) || recordStage1(l) || searchState(l) || aiSelection(l) || errorDisplay(l) || modelSelection(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || contextDedupe(l) || explicitReason(l) || insightFix(l) || profilePremise(l) || /synthesis|Synthesis|memoryTimeline|Memory Timeline|^-\s+const \{ persona, turns, |^-\s+const systemInstruction = `/.test(l) || conversationVoiceLine.test(l), "unexpected chat route change: " + l);
   // Capture: the only allowed change is the reviewed own-conversation filter (capture-isolation); anything else is a boundary violation
   const captureDiff = git("diff", "-U0", ...range, "--", "src/lib/capture.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   for (let i = captureDiff.length - 1; i >= 0; i--) if (profilePremise(captureDiff[i])) captureDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)

@@ -231,6 +231,43 @@ test("車選びの相談では、好み・候補の前提が relevant に届く�
   assert.ok([...sel.core, ...sel.relevant].some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel));
 });
 
+test("車の話題が数ターン続いても本命候補が届き、無関係な好みに枠を奪われない（2026-12-24サンプル回帰）", () => {
+  const pref = (slot: string, statement: string, statedAt: string, conv: string): ProfileClaim => ({
+    id: "cl" + ++seq, category: "preference", slot, statement, tense: "current", change: "none",
+    stated: "explicit", quote: statement, statedAt, sourceConversationId: conv, recordedAt: statedAt,
+    origin: "ai-extracted", schemaVersion: 1,
+  });
+  const facts = computeProfileFacts([
+    // 本命候補：1会話だけ・やや古い
+    mem("m1", [pref("preference:車の候補", "PHEVのアウトランダーが本命候補である", "2026-11-01T20:00:00.000Z", "convA")]),
+    mem("m2", [pref("preference:好きな車", "好きな車はランクル300と250である", "2026-12-23T20:00:00.000Z", "convB")]),
+    // 無関係な好み：直近・複数会話で従来は候補より上位に来た
+    mem("m3", [pref("preference:コーヒー", "コーヒーが好きである", "2026-12-20T20:00:00.000Z", "convC")]),
+    mem("m4", [pref("preference:コーヒー", "コーヒーが好きである", "2026-12-22T20:00:00.000Z", "convD")]),
+    mem("m5", [pref("preference:音楽", "ジャズが好きである", "2026-12-20T20:00:00.000Z", "convC")]),
+    mem("m6", [pref("preference:音楽", "ジャズが好きである", "2026-12-22T20:00:00.000Z", "convD")]),
+    mem("m7", [pref("preference:映画", "映画が好きである", "2026-12-20T20:00:00.000Z", "convC")]),
+    mem("m8", [pref("preference:映画", "映画が好きである", "2026-12-22T20:00:00.000Z", "convD")]),
+    // coreが3件埋まり、relevantは3件まで
+    mem("m9", [hhClaim("household:partner", "妻がいる", "2026-12-01T20:00:00.000Z", "convA")]),
+    mem("m10", [hhClaim("household:child:長男", "長男がいる", "2026-12-01T20:00:00.000Z", "convA")]),
+    mem("m11", [hhClaim("household:child:次男", "次男がいる", "2026-12-01T20:00:00.000Z", "convA")]),
+  ]);
+  const nowMs = Date.parse("2026-12-24T11:07:00.000Z");
+  // 「車」は4発言前。最新は「プラグイン」（言明側はPHEV表記）
+  const sel = selectProfileContext(facts, {
+    userTexts: ["そう考えるとさぁ、やっぱりプラグインじゃないかなと。", "家に電源ポートがあるのよ。全く使ってないけど。", "正直実用に振り切った車は好きじゃないし乗りたくない", "まだ車を検討中なんだけど、どうしようかなぁ。趣味に走るか、使い勝手をとるか。"],
+    nowMs,
+  });
+  assert.ok(sel.relevant.some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel));
+  // 話題転換したら古い話題の前提は引き継がない
+  const sel2 = selectProfileContext(facts, {
+    userTexts: ["ところで、今日の夕飯どうしようかな。", "まだ車を検討中なんだけど、どうしようかなぁ。"],
+    nowMs,
+  });
+  assert.ok(!sel2.relevant.some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel2));
+});
+
 test("C3'：household:other は根拠が2会話あれば従来どおり core に入る", () => {
   const facts = computeProfileFacts([
     mem("m1", [hhClaim("household:other:家族", "仙台に家族がいる", "2026-09-01T20:00:00.000Z", "convA")]),
