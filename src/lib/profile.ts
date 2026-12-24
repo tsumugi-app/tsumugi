@@ -1262,7 +1262,10 @@ function scoreRelevantFacts(
   texts: string[],
   nowMs: number
 ): { f: ProfileFact; trigger: boolean; lex: number; score: number }[] {
-  const window = (texts[0] && TOPIC_SWITCH.test(texts[0]) ? texts.slice(0, 1) : texts).slice(0, 6);
+  // 話題転換より古い発言は捨てた話題。転換の次のターンで復活させない（Codex P2, PR #167）。
+  // texts は新しい順。直近の転換発言までは残し（転換先の話題）、それより古い発言は切る。
+  const switchAt = texts.findIndex((t) => TOPIC_SWITCH.test(t));
+  const window = (switchAt >= 0 ? texts.slice(0, switchAt + 1) : texts).slice(0, 6);
   const triggered = new Set<string>();
   const matchedWordsByCategory = new Map<string, Set<string>>();
   for (const t of window) {

@@ -266,6 +266,12 @@ test("車の話題が数ターン続いても本命候補が届き、無関係�
     nowMs,
   });
   assert.ok(!sel2.relevant.some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel2));
+  // 話題転換の次のターンでも捨てた話題の前提を復活させない（Codex P2, PR #167）
+  const sel3 = selectProfileContext(facts, {
+    userTexts: ["パスタにしようかな。", "そうだね。", "ところで、今日の夕飯どうしようかな。", "まだ車を検討中なんだ。"],
+    nowMs,
+  });
+  assert.ok(!sel3.relevant.some((i) => i.text.includes("アウトランダー")), JSON.stringify(sel3));
 });
 
 test("C3'：household:other は根拠が2会話あれば従来どおり core に入る", () => {
