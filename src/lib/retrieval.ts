@@ -1398,23 +1398,51 @@ async function ensureOriginMemoryIncluded(
 }
 
 /**
+ * P1-F 最終検査（共有）：最終結果の中に同じ会話の本人の記録があるReflectionを外す。
+ * 本人の説明に同じ会話のAI解釈を重ねないための不変条件で、選定経路によらず
+ * 追加・予算調整が終わった最終結果へ適用する（統一材料選定器の追加分も含む）。
+ * きっかけの記憶（isOriginMemory）は外さない。振り返り自体を尋ねたターンは
+ * 呼び出し側が適用しない（asksAboutReflection。既存の例外）。
+ * `coveringMemories` は最終結果の外で既に配送される本人の記録（明示検索等）。
+ */
+export function excludeReflectionsCoveredByOwnRecords(
+  results: RetrievedMemory[],
+  memoryOf: (id: string) => MemoryObject | undefined,
+  coveringMemories: readonly MemoryObject[] = []
+): RetrievedMemory[] {
+  if (!results.some((r) => r.source === "system-generated")) return results;
+  const ownConversations = new Set(
+    [...results.map((r) => memoryOf(r.id)), ...coveringMemories]
+      .filter((m): m is MemoryObject => Boolean(m) && !isReflectionMemory(m as MemoryObject))
+      .map((m) => m.conversationId)
+      .filter((id): id is string => Boolean(id))
+  );
+  if (ownConversations.size === 0) return results;
+  return results.filter((r) => {
+    const memory = memoryOf(r.id);
+    return !(
+      memory && isReflectionMemory(memory) && !r.isOriginMemory &&
+      memory.conversationId && ownConversations.has(memory.conversationId)
+    );
+  });
+}
+
+/**
  * P1-F：会話のRetrievalの最後に、結果全体（Link経由・きっかけの記憶も含む）で同じ会話の本人の記録があるReflectionを外す。
  * きっかけの記憶（isOriginMemory）は外さない。結果は数件なので、Memoryは1件ずつ読む。
  */
 async function dropReflectionsCoveredByOwnRecords(results: RetrievedMemory[], trace: ReflectionTrace): Promise<RetrievedMemory[]> {
   if (!results.some((r) => r.source === "system-generated")) return results;
   const memories = await Promise.all(results.map((r) => getMemoryObject(r.id)));
-  const ownConversations = new Set(memories.filter((m): m is MemoryObject => Boolean(m) && !isReflectionMemory(m as MemoryObject)).map((m) => m.conversationId).filter(Boolean));
-  const removed = new Set<string>();
-  results.forEach((r, i) => {
-    const m = memories[i];
-    if (m && isReflectionMemory(m) && !r.isOriginMemory && m.conversationId && ownConversations.has(m.conversationId)) removed.add(r.id);
-  });
-  if (removed.size === 0) return results;
-  trace.deferred = trace.deferred.filter((id) => !removed.has(id));
+  const byId = new Map(results.map((r, i) => [r.id, memories[i]] as const));
+  const kept = excludeReflectionsCoveredByOwnRecords(results, (id) => byId.get(id));
+  if (kept.length === results.length) return results;
+  const keptIds = new Set(kept.map((r) => r.id));
+  const removed = results.filter((r) => !keptIds.has(r.id)).map((r) => r.id);
+  trace.deferred = trace.deferred.filter((id) => keptIds.has(id));
   const already = new Set(trace.dropped.map((d) => d.memoryId));
   for (const id of removed) if (!already.has(id)) trace.dropped.push({ memoryId: id, why: "同じ会話の本人の記録が選ばれている" });
-  return results.filter((r) => !removed.has(r.id));
+  return kept;
 }
 
 export interface CorrectionFinalizationOptions {

@@ -9,7 +9,7 @@
  *   この関数の外のモジュールが自分で読む時刻は、ここでは固定しない（テストは Date を固定して揃える）。
  * - AI は呼ばない。保存もしない（合成の仮説を見せた記録だけは、切り出す前と同じ位置で sources.recordSynthesisShown を呼ぶ）。
  */
-import { finalizeCorrectionInvariants, isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { asksAboutReflection, excludeReflectionsCoveredByOwnRecords, finalizeCorrectionInvariants, isAboutPerson, isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
 import { isRecordRequestTurn } from "./correction";
 import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
@@ -598,11 +598,45 @@ function applyMaterialSelectionDelivery(
     }
   }
   // 最終検査群は、追加・低関連除外・予算調整が終わった最終結果へまとめて適用する。
-  // 選定器が足した記録にも訂正の注記・ペアリング（finalizeCorrectionInvariants）を
-  // 効かせ、打ち消された古い理由が単独で配送されないようにする。訂正記録の追加で
-  // 予算を超える場合は、安全性を優先して一体で配送する（超過は診断の総量に残る）。
-  // 明示検索で既に配送される訂正記録は重複追加しない（対は明示検索側で届いている）。
+  // 順序は既存Retrievalの最終段と同じ（人物の適格性→Reflection除外→訂正確定→意思）。
+  // 選定器の追加処理が、既存経路が意図的に外した材料を復活させないためで、
+  // 個別の材料種別への場当たり対応ではなく、最終結果への一括適用として置く。
   {
+    // 人物の適格性：人物が特定できたターンでは、別の人物だけの記録を候補に入れない
+    // （既存Retrieval・Link経由と同じ規則）。選定器が足した記録にだけ適用し、
+    // 既存経路の保証材料（起点・訂正・Link）と既存配送は変えない。
+    const recentUserTurnsTexts = input.turns
+      .filter((turn) => turn.role === "user")
+      .map((turn) => turn.content.trim())
+      .filter(Boolean);
+    const person = resolveTurnPerson(pool, input.text.trim(), recentUserTurnsTexts);
+    if (person) {
+      const isAboutTarget = (memory: MemoryObject) => person.targetKeys.some((key) => isAboutPerson(memory, key));
+      const aboutOther = (memory: MemoryObject) =>
+        person.keys.some((key) => !person.targetKeys.includes(key) && isAboutPerson(memory, key));
+      retrieved = retrieved.filter((m) => {
+        if (!addedRecordScores.has(m.id) || guaranteedRecord(m)) return true;
+        const memory = poolById.get(m.id);
+        return !memory || !(aboutOther(memory) && !isAboutTarget(memory));
+      });
+    }
+    // Reflection除外：同じ会話の本人の記録が最終結果（明示検索で配送済みの分も含む）に
+    // あるReflectionは、本人の説明にAI解釈を重ねないため外す。振り返り自体を
+    // 尋ねたターンは既存の例外どおり適用しない。
+    if (!asksAboutReflection(input.text.trim())) {
+      const explicitMemories = [...explicitIds]
+        .map((id) => poolById.get(id))
+        .filter((m): m is MemoryObject => Boolean(m));
+      retrieved = excludeReflectionsCoveredByOwnRecords(
+        retrieved,
+        (id) => poolById.get(id),
+        explicitMemories
+      );
+    }
+    // 訂正の注記・ペアリング（finalizeCorrectionInvariants）を選定器が足した記録にも
+    // 効かせ、打ち消された古い理由が単独で配送されないようにする。訂正記録の追加で
+    // 予算を超える場合は、安全性を優先して一体で配送する（超過は診断の総量に残る）。
+    // 明示検索で既に配送される訂正記録は重複追加しない（対は明示検索側で届いている）。
     const preFinalIds = new Set(retrieved.map((m) => m.id));
     const recentUserTexts = input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content);
     retrieved = finalizeCorrectionInvariants(retrieved, pool, {

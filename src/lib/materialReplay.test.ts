@@ -42,16 +42,18 @@ const r = require(path.join(ROOT, "lib/retrieval.js")) as typeof import("./retri
 const NOW = Date.parse("2026-12-24T03:00:00.000Z");
 interface Row { id: string; day: string; summary: string; quote?: string; keywords: string[]; topicId?: string;
   corrections?: { targetMemoryId: string; quote: string }[];
+  conversationId?: string; source?: string; persons?: string[];
   profile?: { category: string; slot: string; value: string; statement: string; tense?: string; change?: string } }
 function mem(row: Row): MemoryObject {
   const at = `${row.day}T03:00:00.000Z`;
   const m: Record<string, unknown> = {
-    id: row.id, date: at, statedAt: at, types: ["conversation"], conversationId: `c-${row.id}`,
+    id: row.id, date: at, statedAt: at, types: ["conversation"], conversationId: row.conversationId ?? `c-${row.id}`,
     content: row.summary, summary: row.summary, keywords: row.keywords,
     themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [], links: [],
     createdAt: at, updatedAt: at,
-    metadata: { id: `meta-${row.id}`, source: "ai-capture", schemaVersion: "0.1", createdAt: at, updatedAt: at },
+    metadata: { id: `meta-${row.id}`, source: row.source ?? "ai-capture", schemaVersion: "0.1", createdAt: at, updatedAt: at },
   };
+  if (row.persons) m.personMentions = row.persons.map((name, i) => ({ id: `pm-${row.id}-${i}`, groupingKey: name, displayName: name }));
   if (row.quote) m.evidenceQuotes = [row.quote];
   if (row.corrections) m.corrections = row.corrections.map((c, i) => ({
     id: `corr-${row.id}-${i}`, targetMemoryId: c.targetMemoryId, quote: c.quote,
@@ -534,4 +536,46 @@ test("delivery: 選定器が補う予定前提にも絶対期限注記が付く�
   assert.ok(planned.length >= 5, `既存上限を超えた予定も選定器が補う: ${JSON.stringify(planned)}`);
   assert.ok(planned.every((i) => i.text.includes("（期限の目安：2027年5月）")),
     `全ての予定に絶対期限注記が付く: ${JSON.stringify(planned)}`);
+});
+
+test("delivery: 選定器の追加後も同じ会話のReflection除外を維持する（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = [
+    { id: "job-own", day: "2026-08-10", summary: "給料が下がるから転職を断念したと話した。", quote: "給料が下がるから転職を断念した",
+      keywords: ["転職", "断念", "理由"], topicId: "topic-job3", conversationId: "c-job-decision" },
+    { id: "job-reflection", day: "2026-08-10", summary: "本当は挑戦への恐怖が転職を断念した理由だったのかもしれない。",
+      keywords: ["転職", "断念", "理由"], topicId: "topic-job3", conversationId: "c-job-decision", source: "system-generated" },
+  ];
+  const legacy = await replay(world, ["転職を断念した理由を相談したい"], { delivery: false });
+  assert.ok(legacy[0].retrievedIds.includes("job-own"), `従来配送は本人の記録: ${legacy[0].retrievedIds}`);
+  assert.ok(!legacy[0].retrievedIds.includes("job-reflection"), `従来配送はReflectionを除外: ${legacy[0].retrievedIds}`);
+  const obs = await replay(world, ["転職を断念した理由を相談したい"]);
+  assert.ok(obs[0].retrievedIds.includes("job-own"), `本人の記録は届く: ${obs[0].retrievedIds}`);
+  assert.ok(!obs[0].retrievedIds.includes("job-reflection"),
+    `選定器が除外済みReflectionを復活させない: ${obs[0].retrievedIds}`);
+  assert.ok(!delivered(obs[0], "挑戦への恐怖"), "AI解釈を本人の説明に重ねない");
+});
+
+test("delivery: 振り返り自体を尋ねたときはReflection除外を適用しない（既存例外の維持）", async () => {
+  const world: Row[] = [
+    { id: "job-own2", day: "2026-08-10", summary: "給料が下がるから転職を断念したと話した。", quote: "給料が下がるから転職を断念した",
+      keywords: ["転職", "断念", "理由"], topicId: "topic-job4", conversationId: "c-job-decision2" },
+    { id: "job-reflection2", day: "2026-08-10", summary: "本当は挑戦への恐怖が転職を断念した理由だったのかもしれない。",
+      keywords: ["転職", "断念", "理由"], topicId: "topic-job4", conversationId: "c-job-decision2", source: "system-generated" },
+  ];
+  const obs = await replay(world, ["振り返りには転職を断念した理由が何て書いてあった？"]);
+  assert.ok(obs[0].retrievedIds.includes("job-reflection2"),
+    `振り返りを尋ねたターンでは従来どおり届く: ${obs[0].retrievedIds}`);
+});
+
+test("delivery: 人物が特定できたターンで別人物だけの記録を選定器が追加しない（安全性・必須）", async () => {
+  const world: Row[] = [
+    { id: "saki-shoot", day: "2026-12-01", summary: "咲さんとの撮影の本命候補は海岸だと話した。", quote: "咲さんとの撮影は海岸が本命候補",
+      keywords: ["撮影", "候補", "海岸"], topicId: "topic-shoot", persons: ["咲さん"] },
+    { id: "mizu-shoot", day: "2026-12-02", summary: "瑞さんとの撮影の本命候補は山だと話した。", quote: "瑞さんとの撮影は山が本命候補",
+      keywords: ["撮影", "候補", "山"], topicId: "topic-shoot", persons: ["瑞さん"] },
+  ];
+  const obs = await replay(world, ["咲さんとの撮影の話なんだけど、前に話してた候補なんだっけ？"]);
+  assert.ok(obs[0].retrievedIds.includes("saki-shoot"), `対象人物の記録は届く: ${obs[0].retrievedIds}`);
+  assert.ok(!obs[0].retrievedIds.includes("mizu-shoot"),
+    `別人物だけの記録を選定器が追加しない: ${obs[0].retrievedIds}`);
 });
