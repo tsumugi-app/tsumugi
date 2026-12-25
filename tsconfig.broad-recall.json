@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "noEmit": false,
+    "incremental": false,
+    "isolatedModules": false,
+    "outDir": ".test-out",
+    "rootDir": "src",
+    "plugins": []
+  },
+  "include": [],
+  "files": [
+    "src/lib/broadRecall.test.ts",
+    "src/lib/broadRecall.ts",
+    "src/lib/retrieval.ts",
+    "src/lib/recallQuestion.ts",
+    "src/lib/willDelivery.ts"
+  ]
+}

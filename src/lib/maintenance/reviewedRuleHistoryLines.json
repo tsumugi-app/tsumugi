@@ -1,0 +1,19 @@
+{
+  "lines": [
+    "+/** ルール履歴（optional）。ルール発火ターンだけクライアントが渡す直近の同種報告。無ければ従来とバイト単位で同じプロンプト。 */",
+    "+// 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）",
+    "+await updateRuleMemoAfterTurn(assembled.preferenceRuleFiredId, updated.id).catch(() => undefined);",
+    "+buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)) +",
+    "+buildRuleHistorySection(sanitizeRuleHistoryContext(preferenceRuleHistory)),",
+    "+const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, memoryTimeline, personContext, preferenceRules, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {",
+    "+if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId || assembled.preferenceRuleFiredId)) {",
+    "+if (assembled.preferenceRuleFiredId) {",
+    "+import { buildRuleHistorySection, sanitizeRuleHistoryContext } from \"@/lib/ruleHistory\";",
+    "+import { updateRuleMemoAfterTurn } from \"@/lib/ruleMemoDevice\";",
+    "+preferenceRuleHistory?: unknown;",
+    "+}",
+    "-buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)),",
+    "-const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, memoryTimeline, personContext, preferenceRules, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {",
+    "-if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId)) {"
+  ]
+}

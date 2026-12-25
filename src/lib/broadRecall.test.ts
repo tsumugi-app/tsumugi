@@ -1,0 +1,409 @@
+/**
+ * 広域想起（broadRecall.ts）のテスト。
+ * 実例（2026-12-19）：「今まで話してきた内容から探してみてほしい」で車・ガンダム等の
+ * 過去話題が渡らず直前話題のみに狭まった失敗を回帰テスト化する。
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildBroadRecallContext, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
+import { isReflectiveQuery, selectConversationDirectMatches } from "./retrieval";
+import { isRecallQuestion, recallTopicOf } from "./recallQuestion";
+import { explicitSearchMemoryBlocked, finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
+import type { MemoryObject } from "./types";
+import type { ProfileWillRecord } from "./profileWill";
+
+let seq = 0;
+function mem(keywords: string[], summary: string, date = "2026-09-10T03:00:00.000Z", conversationId?: string): MemoryObject {
+  seq += 1;
+  return {
+    id: `M${seq}`, date, types: ["diary"], conversationId: conversationId ?? `C${seq}`,
+    content: summary, summary, keywords, themeIds: [], personIds: [], emotionIds: [], goalIds: [], ideaIds: [], eventIds: [], links: [],
+    createdAt: date, updatedAt: date,
+    metadata: { id: `M${seq}`, schemaVersion: "0.1", source: "ai-capture", createdAt: date, updatedAt: date },
+  } as unknown as MemoryObject;
+}
+
+function personMem(name: string, keywords: string[], summary: string, date: string): MemoryObject {
+  const m = mem(keywords, summary, date);
+  (m as unknown as Record<string, unknown>).personMentions = [{
+    id: `pm-${m.id}`, groupingKey: name, displayName: name, assertion: "mention", stated: "explicit",
+    quote: summary, statedAt: date, sourceConversationId: m.conversationId, recordedAt: date,
+    origin: "ai-extracted", schemaVersion: 1,
+  }];
+  return m;
+}
+
+function fixture(): MemoryObject[] {
+  seq = 0;
+  return [
+    mem(["体重", "トレーニング"], "体重74.1kg、トレーニングなしの日", "2026-12-19T03:00:00.000Z"),
+    mem(["体重"], "体重の推移を見た", "2026-12-18T03:00:00.000Z"),
+    mem(["車", "SUV"], "SUV候補を比べた。ランクル300とGXが好き", "2026-12-19T01:00:00.000Z"),
+    mem(["車"], "車の補助金の話", "2026-12-13T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムの話で盛り上がった", "2026-12-11T03:00:00.000Z"),
+    mem(["日常"], "日常の記録", "2026-12-10T03:00:00.000Z"),
+    mem(["カフェ"], "松戸のカフェを探した", "2026-12-15T03:00:00.000Z"),
+    personMem("咲さん", ["距離"], "咲さんとの距離を考えた", "2026-12-17T03:00:00.000Z"),
+    personMem("咲さん", ["関係"], "一度変わった距離をもう一度近づけたい", "2026-12-18T03:00:00.000Z"),
+    personMem("咲さん", ["気持ち"], "咲さんが笑顔で話しかけてくれた", "2026-12-18T05:00:00.000Z"),
+  ];
+}
+
+test("実例4ターン：3ターン目で広域想起が発火し、車・ガンダムが話題索引に入る", () => {
+  const turns = [
+    "noteのネタになりそうなテーマありそう？",
+    "いや、ダイエットの話だけじゃなく。",
+    "今まで話してきた内容から探してみてほしい",
+    "いや、車の話とかガンダムの話とかあるでしょ。",
+  ];
+  assert.equal(detectBroadRecallKind(turns[0], []), "creative", "1ターン目は創作要求として発火（第2弾）");
+  assert.equal(detectBroadRecallRequest(turns[1], [turns[0]]), false, "「ダイエットの話だけじゃなく」は広げ要求の形でないため発火しない");
+  assert.equal(detectBroadRecallRequest(turns[2], turns.slice(0, 2)), true, "3ターン目で発火");
+  const ctx = buildBroadRecallContext(fixture(), turns[2], turns.slice(0, 2), { excludeConversationId: "NOW" });
+  assert.ok(ctx);
+  const keywords = ctx!.topics.map((t) => t.keyword);
+  assert.ok(keywords.includes("車"), `車が索引に入る: ${keywords}`);
+  assert.ok(keywords.includes("ガンダム"), `ガンダムが索引に入る: ${keywords}`);
+  assert.ok(!keywords.includes("日常"), "一般語は索引に載せない");
+  const saki = ctx!.topics.find((t) => t.kind === "person");
+  assert.ok(saki && saki.keyword === "咲さん", `人物話題が索引に入る: ${JSON.stringify(ctx!.topics)}`);
+  assert.equal(saki!.conversationCount, 3);
+  assert.ok(saki!.representativeSummary.includes("笑顔"), "人物の代表要約は最新の記録");
+  assert.equal(ctx!.suppressWebSearch, true, "明示的な記憶内探索では検索を抑止");
+  const car = ctx!.topics.find((t) => t.keyword === "車")!;
+  assert.equal(car.conversationCount, 2);
+  assert.ok(car.representativeSummary.includes("ランクル300"), "代表要約は最新の記録");
+  assert.ok(ctx!.topics.length <= 10);
+});
+
+test("誤発火なし：通常相談・日常会話・否定では材料が付かない", () => {
+  for (const text of ["今日は疲れた", "車を買おうか迷っている", "過去の話はやめて", "明日の天気は？", "アイデアが浮かんだ", "旅行のアイデアをWebで調べて"]) {
+    assert.equal(detectBroadRecallRequest(text, []), false, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
+  }
+  // 対象限定の現在情報要求は広域想起にしない（Web検索を抑止しないため）
+  for (const text of ["以前話した車の最新価格を教えて", "前に話したカフェの営業時間を教えて", "過去に話したあの店の在庫を確認して", "以前話した会社についてWebで調べて教えて", "以前話したスマホの新製品について教えて", "以前話した会社について調べて教えて", "過去に話したあの製品をネットで検索して教えて", "過去に話した車の最新価格を探して", "過去に話した車の新型はもう出た？"]) {
+    assert.equal(detectBroadRecallRequest(text, []), false, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
+  }
+  // 全体探索が明示されていれば現在情報の語があっても広域想起
+  assert.equal(detectBroadRecallRequest("記憶の中から最新のネタを探して考えてほしい"), true);
+  assert.equal(detectBroadRecallRequest("記憶の中から探して考えてほしい"), true);
+  assert.equal(detectBroadRecallRequest("記憶の中から調べて考えてほしい"), true);
+  assert.equal(detectBroadRecallRequest("これまで話したことからテーマを選んで"), true);
+});
+
+test("明示的な記憶探索の形：「記録の中を」「記録を振り返って」等もmemoryで発火する", () => {
+  // Codex再レビュー指摘（PR #141、対象は#140の検出器）の3例
+  for (const text of ["記録の中を探して", "記憶の中を探して考えてほしい", "記録を振り返って"]) {
+    assert.equal(detectBroadRecallKind(text), "memory", text);
+    assert.equal(buildBroadRecallContext(fixture(), text, [])?.suppressWebSearch, true, text);
+  }
+  // 自然な変形（の中を／の中から／を × 探す・振り返る・思い出す・考える・選ぶ・調べる）
+  for (const text of [
+    "記録の中から探して",
+    "記憶を振り返って",
+    "蓄積の中を探して",
+    "記録の中を探して考えて",
+    "蓄積の中を振り返って",
+    "記録の中を思い出して",
+    "記憶の中を選んで考えて",
+    "記録の中を調べて考えてほしい",
+    "記録を探して",
+    "記録を思い出して",
+    "蓄積を振り返って",
+  ]) {
+    assert.equal(detectBroadRecallKind(text), "memory", text);
+  }
+  // 誤発火なし：対象限定の現在情報要求・明示外部検索・否定・単なる言及
+  for (const text of [
+    "以前話した車の最新価格を探して",
+    "Webで調べて",
+    "記録は振り返らないで",
+    "探さないで",
+    "記録の中を探さないで",
+    "記録の中を探してほしくない",
+    "記録を振り返らなくていい",
+    "記録を付けた",
+    "記憶が曖昧",
+    "男子100mの最新の世界記録を探して",
+    "世界記録を探して",
+  ]) {
+    assert.equal(detectBroadRecallRequest(text, []), false, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, []), null, text);
+  }
+});
+
+test("否定の範囲：検索側の否定では記憶探索を落とさない", () => {
+  assert.equal(detectBroadRecallKind("Web検索は必要ないので、今までの会話からアイデアを出して"), "memory");
+  assert.equal(detectBroadRecallRequest("記録の中を探してほしくない", []), false);
+  assert.equal(detectBroadRecallRequest("記録を振り返る必要はない", []), false);
+});
+
+test("isReflectiveQuery：「今まで」＋依頼形で枠が広がる", () => {
+  assert.equal(isReflectiveQuery("今まで話してきた内容から探してみてほしい"), true);
+  assert.equal(isReflectiveQuery("今日は疲れた"), false);
+});
+
+test("話題名指し：「車の話とかガンダムの話とかあるでしょ」が想起質問になる", () => {
+  const text = "いや、車の話とかガンダムの話とかあるでしょ。";
+  assert.equal(isRecallQuestion(text), true);
+  const topic = recallTopicOf(text);
+  assert.ok(topic?.terms.includes("車"));
+  assert.ok(topic?.terms.includes("ガンダム"));
+});
+
+test("広域想起では直近アンカー加点が止まる", () => {
+  const pool = fixture();
+  const recent = ["体重とトレーニングの話", "体重74.1キロ、トレーニングなし"];
+  const freq = new Map<string, number>();
+  for (const m of pool) for (const k of m.keywords) freq.set(k, (freq.get(k) ?? 0) + 1);
+  const withAnchor = selectConversationDirectMatches(pool, "今まで話してきた内容から探してみてほしい", recent, freq, 6);
+  const suppressed = selectConversationDirectMatches(pool, "今まで話してきた内容から探してみてほしい", recent, freq, 6, null, null, { suppressAnchor: true });
+  assert.ok(withAnchor.anchors.length > 0, "前提：アンカーが立つ");
+  assert.deepEqual(suppressed.anchors, []);
+  assert.ok(suppressed.kept.every((e) => e.anchorBonus === 0));
+});
+
+test("意思遮断：遮断話題が索引・件数・期間に出ない", () => {
+  const canary = "造語カナリア話題";
+  const pool = [...fixture(), mem([canary], `${canary}の記録`, "2026-12-01T03:00:00.000Z")];
+  const record = {
+    id: "will-topic-1", kind: "refuse-delivery", anchorTerms: [],
+    createdAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+    status: "active", targetTerms: [canary],
+  } as unknown as ProfileWillRecord;
+  const plan = prepareDeliveryWillPlan([record], pool);
+  const view = memoryPoolDeliveryView(pool, plan);
+  const ctx = finalCheckBroadRecall(
+    buildBroadRecallContext(view, "今まで話してきた内容から探してみてほしい", [], { excludeConversationId: "NOW" }),
+    plan
+  );
+  assert.ok(ctx);
+  assert.ok(!JSON.stringify(ctx).includes(canary), "遮断話題が索引のどこにも現れない");
+  // 最終検査単体でも落とす（二重防御）
+  const raw = buildBroadRecallContext(pool, "今まで話してきた内容から探してみてほしい", [], { excludeConversationId: "NOW" });
+  assert.ok(JSON.stringify(raw).includes(canary), "前提：未濾過では出る");
+  assert.ok(!JSON.stringify(finalCheckBroadRecall(raw, plan)).includes(canary));
+});
+
+test("sanitize：不正payloadはnull、話題は10件・要約80字で切る", () => {
+  assert.equal(sanitizeBroadRecallContext(null), null);
+  assert.equal(sanitizeBroadRecallContext({ intent: "x" }), null);
+  const ctx = buildBroadRecallContext(fixture(), "今まで話してきた内容から探してみてほしい", [])!;
+  const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)));
+  assert.deepEqual(round?.topics.map((t) => t.keyword), ctx.topics.map((t) => t.keyword));
+});
+
+test("意思遮断P1回帰：80字を超える遮断言明が代表要約の切り捨てで漏れない", () => {
+  const statement = "造語カナリア言明" + "あ".repeat(93); // 101字
+  const claimMemory = mem(["家族"], statement, "2026-12-05T03:00:00.000Z");
+  (claimMemory as unknown as Record<string, unknown>).profileClaims = [{
+    id: "claim-long", category: "household", slot: "household:child", value: "x",
+    statement, tense: "current", change: "new", stated: "explicit",
+    quote: statement, statedAt: "2026-12-05T03:00:00.000Z",
+    sourceConversationId: "C-old", recordedAt: "2026-12-05T03:00:00.000Z",
+    origin: "capture", schemaVersion: 1,
+  }];
+  const pool = [...fixture(), claimMemory];
+  const record = {
+    id: "will-long-1", kind: "refuse-profile", slot: "household:child", category: "household",
+    anchorTerms: ["家族"], createdAt: "2026-12-06T00:00:00.000Z",
+    updatedAt: "2026-12-06T00:00:00.000Z", status: "active",
+  } as unknown as ProfileWillRecord;
+  const plan = prepareDeliveryWillPlan([record], pool);
+  const view = memoryPoolDeliveryView(pool, plan);
+  const ctx = finalCheckBroadRecall(
+    buildBroadRecallContext(view, "今まで話してきた内容から探してみてほしい", [], {
+      excludeConversationId: "NOW",
+      excludeRepresentative: (m) => explicitSearchMemoryBlocked(m, plan),
+    }),
+    plan
+  );
+  assert.ok(ctx);
+  assert.ok(!JSON.stringify(ctx).includes("造語カナリア言明"), "遮断言明の先頭80字も漏れない");
+});
+
+test("訂正P2回帰：訂正で打ち消された記録が代表要約にならない", () => {
+  const old = mem(["転職", "お金"], "転職の理由はお金の不安", "2026-11-01T03:00:00.000Z");
+  const fixing = mem(["転職", "仕事内容"], "転職の理由は仕事内容への不満", "2026-12-01T03:00:00.000Z");
+  (fixing as unknown as Record<string, unknown>).corrections = [{
+    id: "corr-1", targetMemoryId: old.id, quote: "理由はお金じゃなく仕事内容",
+    statedAt: "2026-12-01T03:00:00.000Z", sourceConversationId: fixing.conversationId,
+    recordedAt: "2026-12-01T03:00:00.000Z", schemaVersion: 1,
+  }];
+  const ctx = buildBroadRecallContext([...fixture(), old, fixing], "今まで話してきた内容から探してみてほしい", [], { excludeConversationId: "NOW" })!;
+  const money = ctx.topics.find((t) => t.keyword === "お金");
+  assert.ok(!money || !money.representativeSummary.includes("お金の不安"), "訂正前の理由が代表にならない");
+  const job = ctx.topics.find((t) => t.keyword === "転職");
+  assert.ok(job && job.representativeSummary.includes("仕事内容"), "訂正側が代表になる");
+});
+
+test("第2弾実例：アイデア単独・以外・人物枠", () => {
+  // 「なんかアイデア出して」単独で発火し、検索は抑止しない
+  assert.equal(detectBroadRecallKind("なんかアイデア出して"), "creative");
+  const creative = buildBroadRecallContext(fixture(), "なんかアイデア出して", [], { excludeConversationId: "NOW" });
+  assert.ok(creative);
+  assert.equal(creative!.suppressWebSearch, false, "創作要求ではWeb検索を抑止しない");
+  assert.ok(creative!.topics.some((t) => t.kind === "person" && t.keyword === "咲さん"), "創作要求でも人物枠が入る");
+  // 「車とガンダム以外なんか無かったっけ？」は直近の創作入口で再発火し、除外対象が下位に回る
+  const turns = ["noteのネタになりそうなテーマありそう？", "車とガンダム以外なんか無かったっけ？"];
+  assert.equal(detectBroadRecallKind(turns[1], [turns[0]]), "creative");
+  const expanded = buildBroadRecallContext(fixture(), turns[1], [turns[0]], { excludeConversationId: "NOW" });
+  assert.ok(expanded);
+  const names = expanded!.topics.map((t) => t.keyword);
+  assert.ok(names.includes("咲さん"), `以外に応えて人物話題が出る: ${names}`);
+  const sakiIdx = names.indexOf("咲さん");
+  for (const excluded of ["車", "ガンダム"]) {
+    const idx = names.indexOf(excluded);
+    assert.ok(idx === -1 || idx > sakiIdx, `除外対象 ${excluded} は下位: ${names}`);
+  }
+  // 除外対象の会話数が多くても、最終並びで上位に戻らない
+  seq = 0;
+  const demoteFixture = [
+    mem(["車"], "車の話1", "2026-12-01T03:00:00.000Z"),
+    mem(["車"], "車の話2", "2026-12-02T03:00:00.000Z"),
+    mem(["車"], "車の話3", "2026-12-03T03:00:00.000Z"),
+    mem(["カフェ"], "カフェの話", "2026-12-04T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムの話", "2026-12-05T03:00:00.000Z"),
+  ];
+  const demotedCtx = buildBroadRecallContext(demoteFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(demotedCtx);
+  const demotedNames = demotedCtx!.topics.map((t) => t.keyword);
+  assert.equal(demotedNames[demotedNames.length - 1], "車", `除外対象は最下位: ${demotedNames}`);
+  // 多様性枠（古い話題）でも除外対象が代替話題を押し出さない
+  seq = 0;
+  const diversityFixture = [
+    mem(["車"], "古い車の話", "2026-01-01T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) => mem([`話題${i}`], `話題${i}の話`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`)),
+  ];
+  const diversityCtx = buildBroadRecallContext(diversityFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(diversityCtx);
+  assert.ok(!diversityCtx!.topics.some((t) => t.keyword === "車"), `除外対象が多様性枠に入らない: ${diversityCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(diversityCtx!.topics.length, 10);
+  // 除外対象が人物の場合、人物枠の予約が非除外キーワード話題を押し出さない
+  seq = 0;
+  const personExclusionFixture = [
+    personMem("咲さん", ["距離"], "咲さんとの距離を考えた", "2026-12-17T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) => mem([`話題${i}`], `話題${i}の話`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`)),
+  ];
+  const personExclusionCtx = buildBroadRecallContext(personExclusionFixture, "咲さん以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(personExclusionCtx);
+  assert.ok(!personExclusionCtx!.topics.some((t) => t.keyword === "咲さん"), `除外人物が枠を予約しない: ${personExclusionCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(personExclusionCtx!.topics.length, 10, "非除外話題10件で索引が埋まる");
+  // 枠が埋まらないときは除外人物も埋め合わせで入る（下位）
+  seq = 0;
+  const personFillerFixture = [
+    personMem("咲さん", ["距離"], "咲さんとの距離を考えた", "2026-12-17T03:00:00.000Z"),
+    mem(["カフェ"], "カフェの話", "2026-12-04T03:00:00.000Z"),
+  ];
+  const personFillerCtx = buildBroadRecallContext(personFillerFixture, "咲さん以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(personFillerCtx);
+  const fillerNames = personFillerCtx!.topics.map((t) => t.keyword);
+  assert.equal(fillerNames[fillerNames.length - 1], "咲さん", `除外人物は埋め合わせで最下位: ${fillerNames}`);
+  // 非除外人物が予約枠を超える場合、除外キーワードが残りの非除外人物を押し出さない
+  seq = 0;
+  const keywordExclusionFixture = [
+    mem(["車"], "車の話", "2026-12-01T03:00:00.000Z"),
+    ...Array.from({ length: 10 }, (_, i) =>
+      personMem(`人物${i}さん`, ["日常"], `人物${i}さんとの話`, `2026-12-${String(i + 2).padStart(2, "0")}T03:00:00.000Z`)
+    ),
+  ];
+  const keywordExclusionCtx = buildBroadRecallContext(keywordExclusionFixture, "車以外なんか無い？", ["なんかアイデア出して"], { excludeConversationId: "NOW" });
+  assert.ok(keywordExclusionCtx);
+  assert.ok(!keywordExclusionCtx!.topics.some((t) => t.keyword === "車"), `除外キーワードが非除外人物を押し出さない: ${keywordExclusionCtx!.topics.map((t) => t.keyword)}`);
+  assert.equal(keywordExclusionCtx!.topics.length, 10, "非除外人物10件で索引が埋まる");
+  assert.ok(keywordExclusionCtx!.topics.every((t) => t.kind === "person"), "索引は人物話題のみ");
+  // 文脈なしの「以外」は発火しない
+  assert.equal(detectBroadRecallRequest("車以外なんか無い？", []), false);
+  // 明示外部検索・現在情報は創作要求でも発火しない
+  assert.equal(detectBroadRecallRequest("旅行のアイデアをWebで調べて出して"), false);
+  assert.equal(detectBroadRecallKind("最新のスマホのアイデア出して"), "creative", "現在情報寄りの創作要求は索引＋Web併用");
+});
+
+test("人物枠：表記ゆれは統合せず、同名キーワードは人物側に寄せる", () => {
+  seq = 0;
+  const pool = [
+    personMem("咲さん", ["咲"], "咲さんの話1", "2026-12-01T03:00:00.000Z"),
+    personMem("咲さん", ["距離"], "咲さんの話2", "2026-12-02T03:00:00.000Z"),
+    personMem("さきさん", ["距離"], "さきさんの話", "2026-12-03T03:00:00.000Z"),
+    mem(["車"], "車の話", "2026-12-04T03:00:00.000Z"),
+  ];
+  const ctx = buildBroadRecallContext(pool, "今まで話してきた内容から探して", [], { excludeConversationId: "NOW" })!;
+  const persons = ctx.topics.filter((t) => t.kind === "person").map((t) => t.keyword);
+  assert.ok(persons.includes("咲さん") && persons.includes("さきさん"), `表記ゆれは別枠のまま: ${persons}`);
+  assert.ok(!ctx.topics.some((t) => t.kind === "keyword" && t.keyword === "咲"), "同名キーワードは人物側に寄せて重複しない");
+});
+
+test("意思遮断：遮断人物は名前・件数・期間・代表要約のどこにも出ない", () => {
+  const canary = "造語カナリアさん";
+  const pool = [...fixture(), personMem(canary, ["距離"], `${canary}の記録`, "2026-12-01T03:00:00.000Z")];
+  const record = {
+    id: "will-person-1", kind: "refuse-delivery", anchorTerms: [],
+    createdAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z",
+    status: "active", targetTerms: [canary],
+  } as unknown as ProfileWillRecord;
+  const plan = prepareDeliveryWillPlan([record], pool);
+  const view = memoryPoolDeliveryView(pool, plan);
+  const ctx = finalCheckBroadRecall(
+    buildBroadRecallContext(view, "今まで話してきた内容から探して", [], {
+      excludeConversationId: "NOW",
+      excludeRepresentative: (m) => explicitSearchMemoryBlocked(m, plan),
+    }),
+    plan
+  );
+  assert.ok(ctx);
+  assert.ok(!JSON.stringify(ctx).includes(canary), "遮断人物が索引のどこにも現れない");
+  const raw = buildBroadRecallContext(pool, "今まで話してきた内容から探して", [], { excludeConversationId: "NOW" });
+  assert.ok(JSON.stringify(raw).includes(canary), "前提：未濾過では出る");
+  assert.ok(!JSON.stringify(finalCheckBroadRecall(raw, plan)).includes(canary), "最終検査でも落とす");
+});
+
+test("選定是正：一般語が候補枠を消費せず、8位の継続話題が残る", () => {
+  seq = 0;
+  const pool: MemoryObject[] = [];
+  // 一般語を大量に置いても、実話題が候補20件から押し出されない
+  for (const g of ["日常", "生活", "気持ち", "感情", "悩み", "迷い", "内省", "将来", "振り返り", "予定", "週末", "今日", "昨日", "最近", "夜", "朝", "平日"]) {
+    for (let i = 0; i < 5; i++) pool.push(mem([g], `${g}の記録${i}`, "2026-12-01T03:00:00.000Z"));
+  }
+  const topics = ["話題1", "話題2", "話題3", "話題4", "話題5", "話題6", "話題7", "話題8", "話題9", "話題10", "話題11"];
+  topics.forEach((t, i) => {
+    for (let j = 0; j < topics.length - i; j++) pool.push(mem([t], `${t}の記録${j}`, "2026-12-10T03:00:00.000Z"));
+  });
+  pool.push(mem(["古い話題"], "古い話題の記録", "2026-01-01T03:00:00.000Z"));
+  const ctx = buildBroadRecallContext(pool, "今まで話してきた内容から探して", [], { excludeConversationId: "NOW" })!;
+  const names = ctx.topics.map((t) => t.keyword);
+  assert.ok(names.includes("話題8"), `8位の継続話題が残る: ${names}`);
+  assert.ok(names.includes("古い話題"), `古い話題も1件混ざる: ${names}`);
+  assert.ok(!names.includes("日常"), "一般語は載らない");
+});
+
+test("sanitize：kind・suppressWebSearchを保持し、旧payloadは抑止側に倒す", () => {
+  const ctx = buildBroadRecallContext(fixture(), "なんかアイデア出して", [])!;
+  const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)));
+  assert.equal(round?.suppressWebSearch, false);
+  assert.ok(round?.topics.some((t) => t.kind === "person"));
+  const legacy = JSON.parse(JSON.stringify(ctx));
+  delete legacy.suppressWebSearch;
+  assert.equal(sanitizeBroadRecallContext(legacy)?.suppressWebSearch, true, "旧payloadは従来どおり抑止");
+});
+
+
+test("検索抑止の分岐：明示的な記憶内探索だけ抑止し、流行り等はWeb併用", () => {
+  // 明示的な記憶内探索 → memory（検索抑止）
+  for (const text of ["今までの会話からアイデア出して", "記憶からネタを探して", "過去に話した内容からテーマを選んで", "今まで話してきた内容から探してみてほしい"]) {
+    assert.equal(detectBroadRecallKind(text), "memory", text);
+    assert.equal(buildBroadRecallContext(fixture(), text, [])?.suppressWebSearch, true, text);
+  }
+  // アイデア単独・流行り・現在情報寄り → creative（索引は渡すが検索は抑止しない）
+  for (const text of ["なんかアイデア出して", "流行りのネタ出して", "流行りのテーマでアイデアほしい", "トレンドを踏まえたアイデア出して"]) {
+    assert.equal(detectBroadRecallKind(text), "creative", text);
+    const ctx = buildBroadRecallContext(fixture(), text, []);
+    assert.ok(ctx && ctx.topics.length > 0, `索引は渡る: ${text}`);
+    assert.equal(ctx?.suppressWebSearch, false, text);
+  }
+  // 対象限定の現在情報要求・明示外部検索は発火しない
+  for (const text of ["以前話した車の最新価格を教えて", "流行りの店をWebで調べて"]) {
+    assert.equal(detectBroadRecallRequest(text), false, text);
+  }
+});
