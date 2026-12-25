@@ -30,6 +30,7 @@ import { debugLogEnabled } from "./generationDebugLog";
 import { APP_BUILD_ID } from "./recoveryBackgroundCheck";
 import { syncPeopleOnStartup } from "./personAliasDevice";
 import { syncProfileWillOnStartup } from "./profileWillDevice";
+import { syncPreferenceRulesOnStartup } from "./preferenceRulesDevice";
 
 type BootstrapFn = (root: FileSystemDirectoryHandle) => Promise<SaveFoundationBootstrapResult>;
 
@@ -41,6 +42,8 @@ const defaultBootstrapFn: BootstrapFn = async (root) => {
   await syncPeopleOnStartup(root);
   // Personal Profile 本人の意思の記録（.tsumugi/profile-will.json）も、同じ起動時同期で端末と Vault を揃える。
   await syncProfileWillOnStartup(root);
+  // 希望ルール（.tsumugi/preference-rules.json）も、同じ起動時同期で端末と Vault を揃える。
+  await syncPreferenceRulesOnStartup(root);
   return result;
 };
 

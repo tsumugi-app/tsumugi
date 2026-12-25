@@ -179,6 +179,8 @@
     "-</button>",
     "+testId=\"conversation-close\"",
     "+className=\"absolute top-1/2 right-0 -translate-y-1/2\"",
-    "+/>"
+    "+/>",
+    "-const outcome = boundaryOutcomeRef.current;",
+    "-outcome = boundaryOutcomeRef.current;"
   ]
 }

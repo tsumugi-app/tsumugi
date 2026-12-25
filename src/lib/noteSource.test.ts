@@ -312,6 +312,33 @@ test("isSourceLegitimateSuccessor: 同一記録の新しい版だけtrue", () =>
   assert.equal(note.isSourceLegitimateSuccessor(imported, { ...imported, content: "b", updatedAt: T2 }), true);
 });
 
+test("noteDeletionMarkerOverwriteIsUnconfirmed: 削除確認版より新しいVault版・同版食い違い・ガード無しは未確認、確認版そのものと古い版とマーカーは上書き可", () => {
+  const confirmed = note.createNoteSource("確認した本文", T, "note-guard");
+  const guard = { deletedSourceUpdatedAt: T, deletedSourceHash: note.noteContentHash("確認した本文") };
+  // 確認した版そのもの
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(confirmed, guard), false);
+  // 別端末が削除前に保存した新しい版（マーカーよりは古いので successor に見える）
+  const newer = note.updateNoteSource(confirmed, "別端末の本文", T2);
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(newer, guard), true);
+  // 同じ updatedAt で本文が違う版
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed({ ...confirmed, content: "食い違う本文" }, guard), true);
+  // ハッシュが記録されていない同版は証明できないので未確認側
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(confirmed, { deletedSourceUpdatedAt: T }), true);
+  // 確認版より古い未投影の版は置き換えてよい（削除計画と同じ規則）
+  const older = { ...confirmed, content: "古い本文", updatedAt: "2026-01-01T00:00:00.000Z" };
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(older, guard), false);
+  // ガード自体が無い（確認された版が存在しない）場合は fail-closed
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(confirmed, undefined), true);
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(confirmed, null), true);
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(confirmed, {}), true);
+  // 壊れた時刻も fail-closed
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed({ ...confirmed, updatedAt: "not-a-date" }, guard), true);
+  // Vault側が既にマーカーならこのガードでは止めない（マーカー伝播）
+  const marker = note.makeNoteDeletionMarker(newer, T2);
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(marker, guard), false);
+  assert.equal(note.noteDeletionMarkerOverwriteIsUnconfirmed(marker, undefined), false);
+});
+
 // ===========================================================================
 // 削除マーカー（単位4-1 §2.2）
 // ===========================================================================

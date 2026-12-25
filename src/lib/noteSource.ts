@@ -352,3 +352,42 @@ export function isSourceLegitimateSuccessor(onDisk: Source, canonical: Source): 
   const canonicalMs = Date.parse(canonical.updatedAt);
   return Number.isFinite(onDiskMs) && Number.isFinite(canonicalMs) && canonicalMs > onDiskMs;
 }
+
+/** The version the user confirmed deleting, as recorded on the note cascade tombstone. */
+export interface NoteDeletionGuard {
+  deletedSourceUpdatedAt?: string;
+  deletedSourceHash?: string;
+}
+
+/**
+ * Whether replacing the Vault copy `onDisk` with the deletion marker would destroy a
+ * revision the user never confirmed deleting (unit 4-2, Codex P1 on PR #130).
+ *
+ * The marker's `updatedAt` is the deletion time, so a revision saved by another
+ * device after the local copy but before the deletion still looks like a legitimate
+ * successor to the background marker writers (legacy flush / outbox projection) and
+ * would be overwritten silently, even though the deletion plan itself refuses it
+ * (`source-changed` in vaultDeletion.ts) and leaves it to the incomplete-deletion
+ * review. Both background writers therefore apply this guard before overwriting a
+ * non-marker Vault copy; only the explicit "continue deleting" re-confirmation
+ * (which runs the deletion plan, not these writers) may include a changed copy.
+ *
+ * A copy older than the confirmed version is a stale, not-yet-projected revision and
+ * may be replaced (same rule as the deletion plan). A missing guard means no version
+ * was ever confirmed for this marker, so any body copy is unconfirmed: fail closed.
+ * A marker copy itself is never protected by this guard (marker over marker is the
+ * deletion propagating, decided by the successor check).
+ */
+export function noteDeletionMarkerOverwriteIsUnconfirmed(
+  onDisk: Source,
+  guard: NoteDeletionGuard | null | undefined,
+): boolean {
+  if (isNoteDeletionMarker(onDisk)) return false;
+  if (!guard?.deletedSourceUpdatedAt) return true;
+  const onDiskMs = Date.parse(onDisk.updatedAt);
+  const confirmedMs = Date.parse(guard.deletedSourceUpdatedAt);
+  if (!Number.isFinite(onDiskMs) || !Number.isFinite(confirmedMs)) return true;
+  if (onDiskMs > confirmedMs) return true;
+  if (onDiskMs === confirmedMs && guard.deletedSourceHash !== noteContentHash(onDisk.content)) return true;
+  return false;
+}

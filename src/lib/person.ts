@@ -36,6 +36,7 @@
  * このモジュールはサーバー（/api/capture）とクライアントの両方から使う純粋関数だけを持つ。
  */
 import { normalizeKey, normalizeText } from "./profile";
+import { computePersonBasicFacts, PERSON_FACT_LIMITS, PERSON_RELATION_WORDS } from "./personBasicFacts";
 import { PERSON_RELATIONS, type ConversationTurn, type ID, type MemoryObject, type PersonMention, type PersonRelation, type PersonRelationCorrection } from "./types";
 
 export const PERSON_MEMORY_LIMITS = {
@@ -54,23 +55,6 @@ export const PERSON_MEMORY_LIMITS = {
 
 const PERSON_RELATION_SET: readonly string[] = PERSON_RELATIONS;
 
-/**
- * 各relationカテゴリの代表的な語彙。profile.tsの`RELATION_CUES`（HouseholdRelation用）と
- * 同じ考え方だが、PersonRelationは家族に限らず同僚・上司・友人・知人も含むため独立して持つ
- * （HouseholdRelationとは別の型であり、意図的にimportし直さない）。
- */
-const PERSON_RELATION_WORDS: Record<PersonRelation, RegExp> = {
-  spouse: /妻|夫|配偶者|パートナー|奥さん|旦那/,
-  child: /子|息子|娘|長男|長女|次男|次女|三男|三女/,
-  parent: /父|母|親|お父さん|お母さん/,
-  sibling: /兄|弟|姉|妹|兄弟|姉妹/,
-  pet: /犬|猫|ペット|飼|うさぎ|インコ/,
-  colleague: /同僚|仕事仲間/,
-  boss: /上司|部長|課長|社長|マネージャー/,
-  friend: /友人|友達|親友/,
-  acquaintance: /知り合い|知人/,
-  other: /祖父|祖母|叔父|叔母|甥|姪|先輩|後輩/,
-};
 
 /**
  * Correctionの判定に使う、relationの明示的な否定を表す狭いnegation particleのみ。
@@ -405,6 +389,11 @@ export interface PersonView {
   relationContested: boolean;
   /** このgroupingKeyを持つ全MemoryのID（重複排除、出現順）。 */
   memoryIds: ID[];
+  /**
+   * 人物基本事実シート v1：現在渡してよい基本事実の配信文（1行、時点つき）。
+   * 基本事実が無い・競合中だけの人物では未設定（キー自体を持たない）。
+   */
+  basicFacts?: string[];
 }
 
 /**
@@ -467,6 +456,29 @@ export function computePersonViews(memories: MemoryObject[]): PersonView[] {
 
     views.push({ groupingKey, displayName, relation, relationContested: contested, memoryIds });
   }
+
+  // 人物基本事実シート v1：基本事実の配信文を相乗りさせる。mentionが無く基本事実だけの
+  // 人物も、基本事実が渡せる場合に限ってビューを作る（relationはclaimの明示分だけ。
+  // 食い違うrelationがあれば渡さない）。
+  const basicFactsByGroup = new Map(computePersonBasicFacts(memories).map((f) => [f.groupingKey, f]));
+  for (const view of views) {
+    const facts = basicFactsByGroup.get(view.groupingKey);
+    if (facts && facts.line) view.basicFacts = [facts.line];
+  }
+  const seenGroups = new Set(views.map((v) => v.groupingKey));
+  for (const facts of basicFactsByGroup.values()) {
+    if (seenGroups.has(facts.groupingKey) || !facts.line) continue;
+    const claims = memories.flatMap((m) => (m.personFactClaims ?? []).filter((c) => c.groupingKey === facts.groupingKey).map((c) => ({ memoryId: m.id, claim: c })));
+    const relations = [...new Set(claims.map((c) => c.claim.relation).filter((r): r is PersonRelation => r !== undefined))];
+    views.push({
+      groupingKey: facts.groupingKey,
+      displayName: facts.displayName,
+      ...(relations.length === 1 ? { relation: relations[0] } : {}),
+      relationContested: relations.length > 1,
+      memoryIds: [...new Set(claims.map((c) => c.memoryId))],
+      basicFacts: [facts.line],
+    });
+  }
   return views;
 }
 
@@ -497,12 +509,20 @@ export function sanitizePersonViewContext(raw: unknown): PersonView[] {
     if (typeof v.relationContested !== "boolean") continue;
     if (!Array.isArray(v.memoryIds)) continue;
     const relation = v.relation !== undefined && isValidRelation(v.relation) ? v.relation : undefined;
+    // 基本事実は配信文の文字列だけを受け取り、件数・文字数の上限をここでも再度守る
+    const basicFacts = Array.isArray(v.basicFacts)
+      ? v.basicFacts
+          .filter((line): line is string => typeof line === "string" && line.trim().length > 0)
+          .slice(0, 2)
+          .map((line) => line.slice(0, PERSON_FACT_LIMITS.deliveryMaxChars))
+      : [];
     out.push({
       groupingKey: v.groupingKey.slice(0, PERSON_MEMORY_LIMITS.displayNameMax),
       displayName: v.displayName.slice(0, PERSON_MEMORY_LIMITS.displayNameMax),
       ...(relation !== undefined ? { relation } : {}),
       relationContested: v.relationContested,
       memoryIds: v.memoryIds.filter((id): id is string => typeof id === "string").slice(0, 50),
+      ...(basicFacts.length > 0 ? { basicFacts } : {}),
     });
   }
   return out;

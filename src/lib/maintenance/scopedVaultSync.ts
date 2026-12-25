@@ -17,7 +17,7 @@ import {
 } from "../vault";
 import { isMemorySame, memoryDayFilePath, reconcileConversationOutboxEntry, reconcileMemoryOutboxEntry, registerProjectionDryRun } from "../vaultProjection";
 import { ShadowVault } from "../shadowVault";
-import { conversationToMarkdown, memoryObjectToMarkdown, parseMemoryDayFile } from "../markdown";
+import { conversationToMarkdown, memoryObjectToMarkdown, memoryObjectToMarkdownWithoutRelatedLinks, parseMemoryDayFile } from "../markdown";
 import { IncompleteVaultWorldError, StaleVaultTabError, runVaultWorldExclusive } from "../vaultWorldLock";
 import { withVaultSaveLock } from "../vaultSaveLock";
 import { conversationEntryTypeOf } from "../conversationEntryKind";
@@ -269,7 +269,8 @@ export async function diagnoseTargets(manifest: MaintenanceManifest, root: FileS
       registryKey = dayFileRegistryKey(mem.date.slice(0, 10));
       const plain = memoryObjectToMarkdown(mem);
       const norm = memoryObjectToMarkdown({ ...mem, metadata: { ...mem.metadata, sourceType: normalizedSourceType(mem.metadata.source, mem.metadata.sourceType) } });
-      expectedHash = [hashVaultText(plain), hashVaultText(norm)];
+      // 「関連：」表示セクション導入前に記録されたhash（セクション無しの形）も期待値に含める
+      expectedHash = [hashVaultText(plain), hashVaultText(norm), hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(mem)), hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks({ ...mem, metadata: { ...mem.metadata, sourceType: normalizedSourceType(mem.metadata.source, mem.metadata.sourceType) } }))];
     }
     // --- ledger and Outbox
     const ledger = await getVaultSyncState(ledgerKey(t));

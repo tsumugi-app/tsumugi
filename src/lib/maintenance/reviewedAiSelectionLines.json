@@ -143,6 +143,16 @@
 "+options?: AiRequestOptions",
 "-const judgments = await judgeCandidates(newMemory, candidates, options?.requireUserKey);",
 "+const judgments = await judgeCandidates(newMemory, candidates, options);",
-"-if (next === \"openai\" && !keyStatusByProvider.openai) return;"
+"-if (next === \"openai\" && !keyStatusByProvider.openai) return;",
+"-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from \"@/lib/ai/resolve\";",
+"+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from \"@/lib/ai/resolve\";",
+"-model: resolveModel(providerName, resolveUserModel(request, providerName)),",
+"+model: resolveModel(providerName, resolveBackgroundModelOverride(request, providerName)),",
+"-import { resolveApiKey, resolveRequestedProvider, resolveUserModel } from \"@/lib/ai/resolve\";",
+"+import { resolveApiKey, resolveRequestedProvider, resolveBackgroundModelOverride } from \"@/lib/ai/resolve\";",
+"-const mentions = await checkSubjectMentions(subject, turns, apiKey, providerName, resolveUserModel(request, providerName));",
+"+const mentions = await checkSubjectMentions(subject, turns, apiKey, providerName, resolveBackgroundModelOverride(request, providerName));",
+"-const interpretation = await interpretFact(fact, apiKey, providerName, resolveUserModel(request, providerName));",
+"+const interpretation = await interpretFact(fact, apiKey, providerName, resolveBackgroundModelOverride(request, providerName));"
 ]
 }

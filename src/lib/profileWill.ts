@@ -24,7 +24,11 @@
  */
 
 // slot の統合判定とグループ化だけは profile.ts と共有する（統合される範囲と意思の届く範囲を一致させるため）
-import { assignCanonicalSlots, slotsMergeTogether } from "./profile";
+// 旧形式 claim の実効 slot 導出（effectiveProfileSlot）も共有する：パネル表示・意思記録は実効 slot
+// （例：household:partner:配偶者）で行われるため、照合対象の旧形式 claim（household:partner、
+// 言明「妻がいる」）も同じ正規化を通さないと、記録が届かず「反映しない」が効かなくなる。
+import { assignCanonicalSlots, computeProfileFacts, effectiveProfileSlot, isLegacyPrimarySlot, slotsMergeTogether, type CategoryCurrentEnding, type ProfileFact } from "./profile";
+import type { MemoryObject } from "./types";
 
 export type ProfileWillKind = "refuse-profile" | "refuse-use" | "retract" | "refuse-delivery";
 
@@ -40,6 +44,18 @@ export interface ProfileWillRecord {
   category?: string;
   /** 照合用の正規化キー断片のみ（文面は保持しない）。話題範囲記録では照合根拠にしない。 */
   anchorTerms: string[];
+  /**
+   * 住まい・職業の現在値だった事実を、本人が反映しないことにした時刻
+   * （既存の撤回記録では、撤回した時刻）。その事実によって置換済みになっていた旧値が、
+   * claim の遮断で現在値へ戻らないよう、旧値が失効した履歴だけを残す（事実の内容は保持しない）。
+   */
+  endedCategoryCurrentAt?: string;
+  /**
+   * 上の操作時点で置換済みだった事実の slot 一覧（slot だけ。文面は保持しない）。
+   * この一覧の事実だけが現在値へ戻らず、並んで現在値だった別の事実は残る。
+   * 一覧が無い旧形式の記録は、カテゴリ全体の現在値を終わらせる従来の意味で読む。
+   */
+  endedSupersededSlots?: string[];
   createdAt: string;
   updatedAt: string;
   sourceConversationId?: string;
@@ -159,12 +175,27 @@ export function parseProfileWillStateDetailed(raw: unknown): { state: ProfileWil
     if (r.status !== "active" && r.status !== "released" && r.status !== "removed") { droppedCount++; continue; }
     const topicFields = parseTopicFields(r);
     if (topicFields === null) { droppedCount++; continue; }
+    // 現在値終了の履歴は、読めない形なら記録ごと検証落ちにする（履歴を黙って落として
+    // 置換済みの旧値を現在値へ戻さない。fail-closed 側の読み取りで止まる）。
+    if (r.endedCategoryCurrentAt !== undefined && (typeof r.endedCategoryCurrentAt !== "string" || !Number.isFinite(Date.parse(r.endedCategoryCurrentAt)))) {
+      droppedCount++;
+      continue;
+    }
+    if (
+      r.endedSupersededSlots !== undefined &&
+      (!Array.isArray(r.endedSupersededSlots) || !r.endedSupersededSlots.every((t) => typeof t === "string" && t.length > 0))
+    ) {
+      droppedCount++;
+      continue;
+    }
     records.push({
       id: r.id,
       kind: r.kind as ProfileWillKind,
       ...(typeof r.slot === "string" && r.slot ? { slot: r.slot } : {}),
       ...(typeof r.category === "string" && r.category ? { category: r.category } : {}),
       anchorTerms: Array.isArray(r.anchorTerms) ? r.anchorTerms.filter((t): t is string => typeof t === "string" && t.length > 0).slice(0, 8) : [],
+      ...(typeof r.endedCategoryCurrentAt === "string" ? { endedCategoryCurrentAt: r.endedCategoryCurrentAt } : {}),
+      ...(Array.isArray(r.endedSupersededSlots) ? { endedSupersededSlots: r.endedSupersededSlots.slice(0, 64) } : {}),
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
       ...(typeof r.sourceConversationId === "string" && r.sourceConversationId ? { sourceConversationId: r.sourceConversationId } : {}),
@@ -212,6 +243,43 @@ export function serializeProfileWillState(state: ProfileWillState): string {
   return JSON.stringify({ version: 1, records: state.records });
 }
 
+/**
+ * 現在値だった住まい・職業の事実を反映しないことにする場合に、意思記録へ
+ * 付ける終了履歴。操作時点で置換済みだった事実の一覧（fact.supersededSlots）を
+ * 一緒に残し、その事実だけが現在値へ戻らないようにする。現在値でない事実
+ * （予定など）や他のカテゴリでは付けない（予定の大阪を反映しなくても現在の東京は終わらない）。
+ */
+export function endedCategoryCurrentMarker(
+  fact: { status: string; category: string; supersededSlots?: string[] },
+  now: string
+): { endedCategoryCurrentAt: string; endedSupersededSlots: string[] } | undefined {
+  if (fact.status !== "current" || (fact.category !== "residence" && fact.category !== "occupation")) return undefined;
+  return { endedCategoryCurrentAt: now, endedSupersededSlots: [...(fact.supersededSlots ?? [])] };
+}
+
+/**
+ * 意思記録から、現在値終了の履歴の一覧を導出する（computeProfileFacts へ渡す）。
+ * 有効な記録の履歴は効く。既存の撤回記録は、解除されても失効の履歴として残す
+ * （解除は再形成の許可であって、置換済みの旧値を現在値に戻す操作ではない）。
+ * 利用拒否の解除では、保存されていた現在値がそのまま戻るため履歴は効かせない。
+ * 記録自体を消した（removed）場合は履歴も消える。
+ */
+export function categoryCurrentEndings(records: readonly ProfileWillRecord[]): CategoryCurrentEnding[] {
+  const out: CategoryCurrentEnding[] = [];
+  for (const r of records) {
+    if (!r.endedCategoryCurrentAt || !r.category) continue;
+    if (r.category !== "residence" && r.category !== "occupation") continue;
+    if (r.status !== "active" && !(r.kind === "retract" && r.status === "released")) continue;
+    out.push({
+      category: r.category,
+      ...(r.slot ? { slot: r.slot } : {}),
+      endedAt: r.endedCategoryCurrentAt,
+      ...(r.endedSupersededSlots !== undefined ? { supersededSlots: r.endedSupersededSlots } : {}),
+    });
+  }
+  return out;
+}
+
 // 照合（anchor の類似度は、このモジュール内で完結させる）
 function normalizeForMatch(s: string): string {
   return s.normalize("NFKC").replace(/\s+/g, "");
@@ -238,21 +306,68 @@ export interface WillMatchTarget {
   key?: string;
 }
 
+/** 住まい・職業の個別事実の値の正規化（slot 導出の表記ゆれ寄せと揃える）。 */
+function normalizeFactValue(category: string, value: string): string {
+  const v = normalizeForMatch(value);
+  if (category === "residence") {
+    const stripped = v.replace(/(都|府|県|市)$/, "");
+    if (stripped.length >= 2) return stripped;
+  }
+  return v;
+}
+
 /**
  * claim が意思記録に一致するか。slot 一致を主軸に、anchor 断片との一致（カテゴリを跨ぐ再抽出にも効く）も見る。
  * 多値カテゴリでは、computeProfileFacts が表記ゆれで統合する slot 同士も一致とみなす
  * （slotsMergeTogether を共有）。統合される前提には意思が届き、統合されない別の前提には届かない。
  * 拒否の照合は、誤って広く当たる側に倒す（外したい場合は再許可の経路がある）。
+ * ただし住まい・職業の個別事実（residence:京都 等）の意思は、正規化済み slot で照合する：
+ * 同じカテゴリの別の値へ anchor の部分一致・類似度で広げない（京都を反映しなくしたら東京都まで
+ * 対象になる、という別事実への波及を防ぐ）。同カテゴリでは値の完全一致（表記ゆれ寄せ込み）
+ * だけを anchor の受け皿とし、カテゴリを跨ぐ再抽出への anchor は従来どおり効く。
  */
 export function willMatchesTarget(record: ProfileWillRecord, target: WillMatchTarget): boolean {
   if (record.status !== "active") return false;
   // 話題範囲記録は前提範囲の照合には使わない（既存記録の意味を遡及拡大しない。anchor も無視する）
   if (record.kind === "refuse-delivery") return false;
-  if (record.slot && record.slot === target.slot) return true;
-  if (record.slot && slotsMergeTogether(record.slot, target.slot)) return true;
+  // 対象 claim にも実効 slot の正規化を適用する（旧形式 household:partner「妻がいる」→
+  // household:partner:配偶者）。パネルは実効 slot で表示し意思もその slot で記録するため、
+  // 生の slot のままでは言明に「配偶者」の文字列が無い旧 claim に記録が届かない。
+  const targetSlot = effectiveProfileSlot(target);
+  if (record.slot && record.slot === targetSlot) return true;
+  if (record.slot && slotsMergeTogether(record.slot, targetSlot)) return true;
+  // 旧形式の固定 slot の記録（household:child 等）は、その relation の個別事実すべてに届く
+  // （当時の拒否は子ども全体への拒否だったため、意味を狭めない）。
+  if (record.slot && targetSlot.startsWith(`${record.slot}:`)) return true;
+  // 旧形式の住まい・職業の記録（residence:primary 等）も、そのカテゴリの事実すべてに届く
+  // （当時の拒否・撤回は住まい／職業全体へのものだったため、意味を狭めない。
+  // 話題語からの単独拒否「住所のことは覚えないで」もこの形で記録される）。
+  if (record.slot && isLegacyPrimarySlot(record.slot) && targetSlot.startsWith(`${record.slot.split(":")[0]}:`)) return true;
+  // 個別事実の記録（household:child:長男）は、旧形式 claim（household:child）には
+  // 言明・key にその事実キーが現れる場合だけ届く（次男の旧 claim まで消さない）。
+  // 実効 slot で一致する分は上で拾えるため、ここは言明に役割語が無く key だけに
+  // 事実キーが残っている旧 claim 向けの受け皿。
+  if (record.slot && record.slot.startsWith(`${target.slot}:`)) {
+    const factKey = record.slot.slice(target.slot.length + 1);
+    const text = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+    if (factKey && text.includes(normalizeForMatch(factKey))) return true;
+  }
   const targetText = normalizeForMatch([target.statement, target.value ?? "", target.key ?? ""].join("\n"));
+  // 住まい・職業の個別事実の記録（旧形式のカテゴリ全体への記録は除く）では、
+  // 同じカテゴリの対象に anchor の部分一致・類似度を使わない。
+  const recordCategory = record.slot?.split(":")[0];
+  const individualFactCategory =
+    record.slot && !isLegacyPrimarySlot(record.slot) && (recordCategory === "residence" || recordCategory === "occupation")
+      ? recordCategory
+      : null;
+  const targetCategory = target.category || targetSlot.split(":")[0];
   for (const term of record.anchorTerms) {
     const t = normalizeForMatch(term);
+    if (individualFactCategory && targetCategory === individualFactCategory) {
+      // 同カテゴリでは値の完全一致だけ（slot が表記ゆれでずれた同じ事実の受け皿）。
+      if (target.value && normalizeFactValue(individualFactCategory, target.value) === normalizeFactValue(individualFactCategory, term)) return true;
+      continue;
+    }
     if (t.length >= 2 && (targetText.includes(t) || textSimilarity(t, targetText) >= 0.6)) return true;
   }
   return false;
@@ -292,7 +407,10 @@ function canonicalMapFor(claims: readonly WillMatchTarget[], groupContext?: read
     .map((c, i) => ({ c, i }))
     .sort((x, y) => compareForGrouping(x.c as unknown as GroupOrderable, y.c as unknown as GroupOrderable) || x.i - y.i)
     .map((x) => x.c);
-  return assignCanonicalSlots(ordered.map((c) => ({ slot: c.slot, category: c.category })));
+  // グループ化も実効 slot で行う（computeProfileFacts と同じ読み替え）。旧形式 claim と
+  // 新形式 claim が同じ前提グループに入り、実効 slot で記録された意思が両方に届く。
+  // 返る Map のキーは実効 slot。引く側も effectiveProfileSlot を通すこと。
+  return assignCanonicalSlots(ordered.map((c) => ({ slot: effectiveProfileSlot(c), category: c.category })));
 }
 
 /**
@@ -305,7 +423,17 @@ function groupTargetsOf(record: ProfileWillRecord, canonicalBySlot: Map<string, 
   const targets = new Set<string>();
   if (!record.slot || record.status !== "active") return targets;
   for (const [slot, canonical] of canonicalBySlot) {
-    if (record.slot === slot || slotsMergeTogether(record.slot, slot)) targets.add(canonical);
+    // 旧形式の固定 slot の記録は、その relation の個別事実グループすべてを対象にする。
+    // canonicalBySlot のキーは実効 slot のため、個別事実の記録（household:partner:配偶者）は
+    // 旧形式 claim（household:partner「妻がいる」）のグループにも一致で届く。別の事実の
+    // グループ（household:child:次男 等）には届かない。
+    if (
+      record.slot === slot ||
+      slotsMergeTogether(record.slot, slot) ||
+      slot.startsWith(`${record.slot}:`) ||
+      // 旧形式の住まい・職業の記録はカテゴリ全体を対象にする（意味を狭めない）
+      (isLegacyPrimarySlot(record.slot) && slot.startsWith(`${record.slot.split(":")[0]}:`))
+    ) targets.add(canonical);
   }
   return targets;
 }
@@ -338,7 +466,7 @@ export function draftBlockedByWill(
   if (matchesAny(records, ["refuse-profile", "retract"], draft)) return true;
   if (!groupContext || groupContext.length === 0) return false;
   const canonicalBySlot = canonicalMapFor([draft], groupContext);
-  const draftCanonical = canonicalBySlot.get(draft.slot);
+  const draftCanonical = canonicalBySlot.get(effectiveProfileSlot(draft));
   if (draftCanonical === undefined) return false;
   return records.some(
     (r) => (r.kind === "refuse-profile" || r.kind === "retract") && groupTargetsOf(r, canonicalBySlot).has(draftCanonical)
@@ -373,7 +501,7 @@ export function prepareWillApplication(
 export function filterClaimsWithWillPlan<T extends WillMatchTarget>(claims: readonly T[], plan: WillApplicationPlan): T[] {
   if (plan.records.length === 0) return [...claims];
   return claims.filter((c) => {
-    const canonical = plan.canonicalBySlot.get(c.slot);
+    const canonical = plan.canonicalBySlot.get(effectiveProfileSlot(c));
     for (let i = 0; i < plan.records.length; i++) {
       const r = plan.records[i];
       if (r.kind !== "refuse-use" && r.kind !== "refuse-profile" && r.kind !== "retract") continue;
@@ -399,6 +527,54 @@ export function applyWillToClaims<T extends WillMatchTarget>(
   if (records.length === 0) return [...claims];
   const universe = groupContext && groupContext.length > 0 ? [...groupContext, ...claims] : claims;
   return filterClaimsWithWillPlan(claims, prepareWillApplication(records, universe));
+}
+
+
+/** 前提パネル表示用：反映している前提と、反映していない（refuse-use）前提。 */
+export interface ProfilePanelFacts {
+  reflected: ProfileFact[];
+  notReflected: { fact: ProfileFact; recordIds: string[] }[];
+}
+
+/**
+ * パネル表示の前提を計算する（2026-12-23 オーナー決定：前提の「消す」は無く、
+ * 反映する／しないのスイッチのみ）。
+ * - reflected：全ての意思を適用した現在値・予定（会話配送と同じ見え方）。
+ * - notReflected：refuse-use だけを外して計算すると現在値・予定になるのに、
+ *   reflected には出ていない前提。パネル下部に静かに並べ、そこから反映に戻せる。
+ *   既存の撤回（retract）・保存拒否（refuse-profile）で外れている前提は、ここには
+ *   出さない（従来どおり効き、戻す入口は意思記録の一覧の解除）。
+ * 終了履歴も同じ切り分けで適用する：refuse-use の終了履歴を外して計算することで、
+ * 反映していない住まい・職業そのものが一覧に出る（置換済みの旧値は reflected 側で
+ * 復活しないまま）。
+ */
+export function profilePanelFacts(
+  memories: readonly MemoryObject[],
+  records: readonly ProfileWillRecord[]
+): ProfilePanelFacts {
+  const allClaims = memories.flatMap((m) => m.profileClaims ?? []);
+  const factsWith = (recs: readonly ProfileWillRecord[]): ProfileFact[] => {
+    const plan = recs.length > 0 ? prepareWillApplication(recs, allClaims) : null;
+    const filtered = plan
+      ? memories.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], plan) }))
+      : [...memories];
+    return computeProfileFacts(filtered, { categoryCurrentEndings: categoryCurrentEndings(recs) }).filter(
+      (f) => f.status === "current" || f.status === "planned"
+    );
+  };
+  const reflected = factsWith(records);
+  const reflectedKeys = new Set(reflected.map((f) => `${f.slot}:${f.status}`));
+  const withoutRefuseUse = records.filter((r) => r.kind !== "refuse-use");
+  const refuseUseRecords = records.filter((r) => r.kind === "refuse-use" && r.status === "active");
+  const notReflected: ProfilePanelFacts["notReflected"] = [];
+  for (const fact of factsWith(withoutRefuseUse)) {
+    if (reflectedKeys.has(`${fact.slot}:${fact.status}`)) continue;
+    const recordIds = refuseUseRecords
+      .filter((r) => willMatchesTarget(r, { slot: fact.slot, category: fact.category, statement: fact.statement, value: fact.value }))
+      .map((r) => r.id);
+    if (recordIds.length > 0) notReflected.push({ fact, recordIds });
+  }
+  return { reflected, notReflected };
 }
 
 /**
@@ -616,7 +792,7 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
     (c) =>
       !refused.has(c) &&
       !probes.some((p, i) => {
-        const canonical = canonicalBySlot.get(c.slot);
+        const canonical = canonicalBySlot.get(effectiveProfileSlot(c));
         return (canonical !== undefined && probeTargets[i].has(canonical)) || willMatchesTarget(p, c);
       })
   );
@@ -626,18 +802,30 @@ export function resolveCaptureRefusals<T extends WillMatchTarget & { quote: stri
 /** 記録の追加（純粋関数）。同じ slot・anchor の有効な記録が既にあれば、そのまま返す。 */
 export function addWillRecord(
   state: ProfileWillState,
-  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string },
+  input: { kind: ProfileWillKind; slot?: string; category?: string; anchorTerms: string[]; sourceConversationId?: string; endedCategoryCurrentAt?: string; endedSupersededSlots?: string[] },
   deps: { newId: () => string; now: string }
 ): { state: ProfileWillState; record: ProfileWillRecord } {
   const probe: WillMatchTarget = { slot: input.slot ?? "", category: input.category ?? "", statement: input.anchorTerms[0] ?? "" };
   const existing = state.records.find((r) => r.kind === input.kind && r.status === "active" && willMatchesTarget(r, probe));
-  if (existing) return { state, record: existing };
+  if (existing) {
+    // 既存記録に現在値終了の履歴が無ければ後付けする（履歴を失って旧値を復活させない）
+    if (!input.endedCategoryCurrentAt || existing.endedCategoryCurrentAt) return { state, record: existing };
+    const updated: ProfileWillRecord = {
+      ...existing,
+      endedCategoryCurrentAt: input.endedCategoryCurrentAt,
+      ...(input.endedSupersededSlots !== undefined ? { endedSupersededSlots: [...input.endedSupersededSlots] } : {}),
+      updatedAt: deps.now,
+    };
+    return { state: { version: 1, records: state.records.map((r) => (r.id === existing.id ? updated : r)) }, record: updated };
+  }
   const record: ProfileWillRecord = {
     id: deps.newId(),
     kind: input.kind,
     ...(input.slot ? { slot: input.slot } : {}),
     ...(input.category ? { category: input.category } : {}),
     anchorTerms: input.anchorTerms.filter((t) => t.length > 0).slice(0, 8),
+    ...(input.endedCategoryCurrentAt ? { endedCategoryCurrentAt: input.endedCategoryCurrentAt } : {}),
+    ...(input.endedSupersededSlots !== undefined ? { endedSupersededSlots: [...input.endedSupersededSlots] } : {}),
     createdAt: deps.now,
     updatedAt: deps.now,
     ...(input.sourceConversationId ? { sourceConversationId: input.sourceConversationId } : {}),
