@@ -15,7 +15,7 @@ import type { AIProviderName } from "./ai/types";
 import { type VaultOutboxEntry, vaultOutboxIdFor, buildOutboxEntryForUpdate } from "./vaultOutbox";
 import { type VaultIdentityRecord, VAULT_IDENTITY_RECORD_ID } from "./vaultIdentity";
 import type { MigrationJournalEntry } from "./vaultMigrationJournal";
-import { isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState, withNoteMemorize } from "./noteSource";
+import { isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, makeNoteDeletionMarker, noteContentHash, readNoteCaptureState, withNoteCaptureState, withNoteMemorize, type NoteDeletionGuard } from "./noteSource";
 import { invalidatedNoteMaterialIds, isNoteDerivedMemory, usableNoteMemoryIds } from "./noteMemory";
 import {
   appendNoteCleanupEntry, parseNoteCleanupWorklist, removeNoteCleanupEntry, serializeNoteCleanupWorklist,
@@ -595,6 +595,18 @@ export async function getTombstone(kind: TombstoneKind, id: string): Promise<Tom
   const map = parseTombstoneMap(await db.get("settings", TOMBSTONES_KEY));
   if (map === null) throw new TombstoneStoreCorruptError();
   return map[tombstoneId(kind, id)];
+}
+/**
+ * The confirmed-deletion guard for a note marker write (unit 4-2): the version the
+ * user confirmed deleting, from the source cascade tombstone. Undefined when there
+ * is no such tombstone (or it carries no confirmed version) — the background marker
+ * writers then refuse to overwrite any body copy (fail closed; see
+ * noteDeletionMarkerOverwriteIsUnconfirmed). A corrupt tombstone store throws.
+ */
+export async function getNoteDeletionGuard(id: string): Promise<NoteDeletionGuard | undefined> {
+  const t = await getTombstone("source", id);
+  if (!t || t.cascade !== true || !t.deletedSourceUpdatedAt) return undefined;
+  return { deletedSourceUpdatedAt: t.deletedSourceUpdatedAt, deletedSourceHash: t.deletedSourceHash };
 }
 /** true when the record is tombstoned, and also when the tombstone store is unreadable (fail closed) */
 export async function isTombstoned(kind: TombstoneKind, id: string): Promise<boolean> {
@@ -2564,6 +2576,51 @@ export async function readBackupDeviceSnapshot(): Promise<BackupDeviceSnapshot> 
 }
 
 /**
+ * 「控えから戻す」（空の状態への取り込み）専用：バックアップの端末データを、対象store全体を
+ * 1つのreadwrite transactionで置き換える。呼び出し側（vaultRestoreIntoEmpty.ts）が「この端末に
+ * 記録が無いこと」とZIPの中身の検証を済ませていることが前提で、ここでは併合・照合はしない
+ * （記録そのものは控えの時点のまま書き戻すだけ。Outbox・意思記録・削除記録・設定も同じ
+ * transactionで揃って戻るため、途中状態は残らない）。
+ * - 認証情報（APIキー等）と `preserveSettingKeys`（epoch等の端末固有の調整用キー）は、今の端末の
+ *   値を残す。控え側に同名キーがあっても使わない（認証情報は控えに含まれないのが正常）。
+ * - `dropSettingKeys` は控え側からも今の端末からも持ち込まない（旧端末の処理途中状態など）。
+ * - `handles`（保存先フォルダのhandle）には触れない。
+ */
+export async function replaceBackupDeviceStores(
+  stores: Record<BackupDeviceStore, { key: IDBValidKey; value: unknown }[]>,
+  options: { preserveSettingKeys: readonly string[]; dropSettingKeys: readonly string[] }
+): Promise<{ preservedCredentialKeys: number }> {
+  const db = await getDB();
+  const tx = db.transaction([...BACKUP_DEVICE_STORES], "readwrite");
+  let preservedCredentialKeys = 0;
+  try {
+    const settings = tx.objectStore("settings");
+    const [currentKeys, currentValues] = await Promise.all([settings.getAllKeys(), settings.getAll()]);
+    const preserve = new Set(options.preserveSettingKeys);
+    const drop = new Set(options.dropSettingKeys);
+    const kept = currentKeys
+      .map((key, i) => ({ key, value: currentValues[i] as unknown }))
+      .filter((row) => isCredentialSettingKey(row.key) || preserve.has(String(row.key)));
+    preservedCredentialKeys = kept.filter((row) => isCredentialSettingKey(row.key)).length;
+    const keptKeys = new Set(kept.map((row) => String(row.key)));
+    // keyPathを持つstoreは値の中のidがキーになる（明示キーを渡すと実ブラウザで例外になる）
+    const keyPathStores = new Set<BackupDeviceStore>(["conversations", "memoryObjects", "sources", "vaultOutbox", "vaultIdentity", "migrationJournal"]);
+    for (const name of BACKUP_DEVICE_STORES) {
+      const store = tx.objectStore(name);
+      for (const key of await store.getAllKeys()) await store.delete(key);
+      for (const row of stores[name]) {
+        if (name === "settings" && (isCredentialSettingKey(row.key) || drop.has(String(row.key)) || keptKeys.has(String(row.key)))) continue;
+        if (keyPathStores.has(name)) await store.put(row.value as never);
+        else await store.put(row.value as never, row.key as never);
+      }
+    }
+    for (const row of kept) await settings.put(row.value as never, row.key as never);
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return { preservedCredentialKeys };
+}
+
+/**
  * Projectionの比較ルールのversionごとに「held outboxを再評価済みか」を記録する（settingsの1キー。DB schema変更なし）。
  * ルールが変わらない限り、heldは毎起動では再試行されない。
  */
@@ -3498,6 +3555,50 @@ export async function writeProfileWillUnavailableRaw(vaultId: string, unavailabl
   const db = await getDB();
   if (unavailable) await db.put("settings", "1", profileWillUnavailableKey(vaultId));
   else await db.delete("settings", profileWillUnavailableKey(vaultId));
+}
+
+// 希望ルール（preferenceRules.ts）も意思記録と同じ置き方：端末側は settings store に
+// Vault ごとのキーで持ち、Vault 側は .tsumugi/preference-rules.json と同期する。
+const preferenceRulesStateKey = (vaultId: string) => `preferenceRules:v1:${vaultId}`;
+export async function readPreferenceRulesRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", preferenceRulesStateKey(vaultId));
+}
+export async function updatePreferenceRulesRaw<T>(vaultId: string, fn: (raw: unknown) => { value: string; result: T }): Promise<T> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  let result: T;
+  try {
+    const out = fn(await tx.objectStore("settings").get(preferenceRulesStateKey(vaultId)));
+    await tx.objectStore("settings").put(out.value, preferenceRulesStateKey(vaultId));
+    result = out.result;
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
+  return result!;
+}
+const preferenceRulesUnavailableKey = (vaultId: string) => `preferenceRulesUnavailable:v1:${vaultId}`;
+export async function readPreferenceRulesUnavailableRaw(vaultId: string): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", preferenceRulesUnavailableKey(vaultId));
+}
+export async function writePreferenceRulesUnavailableRaw(vaultId: string, unavailable: boolean): Promise<void> {
+  const db = await getDB();
+  if (unavailable) await db.put("settings", "1", preferenceRulesUnavailableKey(vaultId));
+  else await db.delete("settings", preferenceRulesUnavailableKey(vaultId));
+}
+
+// ホームのパーソナル質問の表示状態（homePersonalQuestion.ts）。表示制御であり
+// ユーザーデータではないため端末だけに持つ（lastPromptedMemoryIds と同じ扱い）。
+const HOME_QUESTION_STATE_KEY = "homePersonalQuestion:v1";
+export async function loadHomeQuestionStateRaw(): Promise<unknown> {
+  const db = await getDB();
+  return db.get("settings", HOME_QUESTION_STATE_KEY);
+}
+export async function saveHomeQuestionStateRaw(json: string) {
+  const db = await getDB();
+  await db.put("settings", json, HOME_QUESTION_STATE_KEY);
 }
 
 const REALTIME_DIARY_AUTO_SETTINGS_KEY = "realtimeDiaryAuto:settings";

@@ -239,7 +239,7 @@ const FIXED_VOCABULARY_SLOTS: ReadonlySet<string> = new Set([
 ]);
 const displaySlotOf = (e: ProfileFactExplanation): string => {
   if (FIXED_VOCABULARY_SLOTS.has(e.slot)) return e.slot;
-  if (e.slot.startsWith("household:other:")) return "household:other:…";
+  if (e.slot.startsWith("household:")) return `household:${e.slot.split(":")[1] ?? ""}:…`;
   return `${e.category}:…`;
 };
 

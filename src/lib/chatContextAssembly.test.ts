@@ -69,6 +69,7 @@ const { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT } = require(path.join(ROOT
 const { computeTopicTimelines, TOPIC_TIMELINE_BUDGET } = require(path.join(ROOT, "lib/topicEvent.js")) as typeof import("./topicEvent");
 const { buildExplicitSearchContext } = require(path.join(ROOT, "lib/memorySearch.js")) as typeof import("./memorySearch");
 const { buildMemoryAnalyticsContext } = require(path.join(ROOT, "lib/memoryAnalytics.js")) as typeof import("./memoryAnalytics");
+const { buildBroadRecallContext } = require(path.join(ROOT, "lib/broadRecall.js")) as typeof import("./broadRecall");
 const { safeSelectTimelineForTurn } = require(path.join(ROOT, "lib/memorySynthesis.js")) as typeof import("./memorySynthesis");
 const { selectPersonContextsForTurn, withoutCoveredPersonViews } = require(path.join(ROOT, "lib/personContext.js")) as typeof import("./personContext");
 const { turnsForAi } = require(path.join(ROOT, "lib/aiReplyOutcome.js")) as typeof import("./aiReplyOutcome");
@@ -235,6 +236,7 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
   // Memory Analytics Phase 1：保存済みMemory全体の集計（キーワードランキング）を求める発言のときだけ、code側で集計する。
   // 優先順位は Memory Analytics → Explicit Search → 通常Retrieval。Analyticsが成立した発言は、Explicit Searchとして処理しない。
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
+  let broadRecallContext: import("./broadRecall").BroadRecallContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -248,6 +250,11 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
       memoryAnalyticsContext = buildMemoryAnalyticsContext(allMemoriesForTopicContinuity, text, { excludeConversationId: baseConversation.id });
     } catch (analyticsError) {
       console.error("Failed to run memory analytics", analyticsError);
+    }
+    try {
+      broadRecallContext = buildBroadRecallContext(allMemoriesForTopicContinuity, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: baseConversation.id });
+    } catch (broadRecallError) {
+      console.error("Failed to build broad recall context", broadRecallError);
     }
     try {
       if (memoryAnalyticsContext === null) {
@@ -312,12 +319,12 @@ async function legacyAssemble(env: { text: string; baseConversation: { id: strin
     if (topicError instanceof StaleVaultTabError) throw topicError;
     console.error("Failed to load topic continuity context", topicError);
   }
-  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
+  return { recentUserTurnsTexts, retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, recentNotesContext: null, scheduleContext: null, memoryTimelineContext, personGraphContext, reflectionTrace: reflectionTrace as ReflectionTrace | null, memoriesForProvenance };
 }
 type Legacy = Awaited<ReturnType<typeof legacyAssemble>>;
 /** BEFORE: the past-context part of the /api/chat body at main f55e738 (copied as is) */
 function legacyFields(v: Legacy, generationId: string | undefined, contextDedupeOn: boolean): Record<string, unknown> {
-  const { retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, memoryTimelineContext, personGraphContext } = v;
+  const { retrievedMemories, recentConversation, topicContext, profileContext, personViewContext, topicTimelineContext, explicitSearchContext, memoryAnalyticsContext, broadRecallContext, memoryTimelineContext, personGraphContext } = v;
   return {
           retrievedMemories,
           ...(recentConversation ? { recentConversation } : {}),
@@ -327,6 +334,7 @@ function legacyFields(v: Legacy, generationId: string | undefined, contextDedupe
           ...(topicTimelineContext ? { topicTimeline: topicTimelineContext } : {}),
           ...(explicitSearchContext ? { explicitSearch: explicitSearchContext } : {}),
           ...(memoryAnalyticsContext ? { memoryAnalytics: memoryAnalyticsContext } : {}),
+          ...(broadRecallContext ? { broadRecall: broadRecallContext } : {}),
           ...(memoryTimelineContext.length > 0 ? { memoryTimeline: memoryTimelineContext } : {}),
           ...(personGraphContext.length > 0 ? { personContext: personGraphContext } : {}),
           ...(generationId ? { debugGenerationId: generationId } : {}),
@@ -498,15 +506,15 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   // 単位4-5：組み立て自体は1か所（assembleOnce）。fetch直前に材料集合の変化を
   // 検知した場合だけ、同じ組み立てをもう1回呼ぶ（上限1回の再組み立て）。
   assert.equal(screen.split("assembleChatContext(").length - 1, 1);
-  assert.equal(screen.split("await assembleOnce()").length - 1, 2);
+  assert.equal(screen.split("await assembleOnce()").length - 1, 3, "初回＋材料集合変化時の再組み立て＋直近ノート由来無効化時の再組み立て");
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
-  assert.ok(screen.includes("now: Date.now }"), "the screen passes the real clock");
+  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId, homeQuestionId }"), "the screen passes the real clock");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
   for (const gone of ["retrieveRelevantMemories(", "buildRecentConversationPayload(", "selectPersonContextsForTurn(", "safeSelectTimelineForTurn(", "synthesisContextForTurn(", "memoryGraphEnabled()", "memoryTimelineEnabled()", "memorySynthesisEnabled()"]) {
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);
   }
   const device = fs.readFileSync(path.join(ROOT, "../src/lib/chatContextSources.ts"), "utf8");
-  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()"]) {
+  for (const wire of ["retrieve: (text, options) => retrieveRelevantMemories(text, options)", "loadConversations: () => withVaultWorldRead(() => getAllConversations())", "loadMemories: () => withVaultWorldRead(() => loadUsableMemoryPool())", "memoryGraph: () => memoryGraphEnabled()", "memoryTimeline: () => memoryTimelineEnabled()", "memorySynthesis: () => memorySynthesisEnabled()", "diagnostics: () => debugLogEnabled()", "loadPreferenceRules: () => withVaultWorldRead(() => loadPreferenceRulesState())"]) {
     assert.ok(device.includes(wire), wire);
   }
   const code = (f: string) => fs.readFileSync(path.join(ROOT, "../src/lib", f), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
@@ -542,7 +550,7 @@ test("profile selection explanation: only with diagnostics on, and it changes no
     const sel = selectProfileContext(facts, { userTexts: [c.turns[0]], nowMs: NOW });
     const deliveredTexts = [...sel.core, ...sel.relevant].map((i) => i.text);
     assert.equal(exps.length, 1, "the fictional world has exactly one profile fact");
-    assert.equal(exps[0].slot, "residence:primary");
+    assert.equal(exps[0].slot, "residence:駅近"); // 住まいは事実ごとの slot（旧形式 claim の読み替え）
     assert.equal(exps[0].delivered !== null, deliveredTexts.some((t) => t.includes("駅に近い部屋")), "the verdict agrees with the selection");
   } finally {
     mock.timers.reset();
@@ -603,4 +611,129 @@ test("settings copy: the will panel states the same deletion scope as the refusa
   assert.ok(!panel.includes("完全に消すには"), "the panel never claims that deleting the record erases the topic completely");
   assert.ok(panel.includes("そこから作られた記憶・前提は消えます"), "the panel states what deleting the record removes");
   assert.ok(panel.includes("別の会話で触れた同じ話題"), "the panel states what deleting the record does not remove");
+});
+
+test("person basic facts: a resolved person delivers age with as-of even when no retrieved memory mentions them", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    const factMemory = {
+      ...world()[0],
+      id: "mem-jinan",
+      summary: "次男の夜泣きの話",
+      content: "次男の夜泣きの話",
+      keywords: ["夜泣き"],
+      personMentions: [{
+        id: "pm-jinan", groupingKey: "次男", displayName: "次男", relation: "child", assertion: "mention", stated: "explicit",
+        quote: "次男はまだ0歳で", statedAt: "2026-10-20T12:00:00.000Z", sourceConversationId: "conv-old",
+        recordedAt: "2026-10-20T12:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+      }],
+      personFactClaims: [{
+        id: "pf-jinan", groupingKey: "次男", displayName: "次男", kind: "age", ageYears: 0, relation: "child", stated: "explicit",
+        quote: "次男はまだ0歳で", statedAt: "2026-10-20T12:00:00.000Z", sourceConversationId: "conv-old",
+        recordedAt: "2026-10-20T12:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+      }],
+    } as unknown as MemoryObject;
+    pool = [factMemory];
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    // Retrieval selects nothing: delivery must come from person resolution, not from a retrieved mention
+    const sources = {
+      retrieve: async () => [],
+      loadConfirmedAliasLists: base.loadConfirmedAliasLists,
+      loadConversations: base.getAllConversations,
+      loadMemories: base.getAllMemoryObjects,
+      synthesisContextForTurn: base.synthesisContextForTurn,
+      recordSynthesisShown: base.recordSynthesisShown,
+    };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [{ role: "user", content: "次男が熱を出して泣き叫んでいる", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const ctx = await asm.assembleChatContext(
+      { text: "次男が熱を出して泣き叫んでいる", turns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.equal(ctx.personViewContext?.length, 1);
+    assert.deepEqual(ctx.personViewContext?.[0].basicFacts, ["0歳（2026年10月時点）"]);
+    const p = await prompt(bodyOf("companion", turns, asm.chatContextRequestFields(ctx, { contextDedupe: false })));
+    assert.ok(p.systemInstruction.includes("- 次男：子、0歳（2026年10月時点）"), "the prompt carries the age with its as-of month");
+
+    // a turn about nobody known delivers no person view (unchanged behaviour)
+    const plainTurns: ConversationTurn[] = [{ role: "user", content: "今日はいい天気だね", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const plain = await asm.assembleChatContext(
+      { text: "今日はいい天気だね", turns: plainTurns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.equal(plain.personViewContext, null);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("home question: only the answer turn carries the question id; blocked category and unknown id carry nothing", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    pool = world();
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [
+      { role: "ai", content: "好きな場所や、落ち着く場所はある？", timestamp: "2026-10-25T12:00:00.000Z" },
+      { role: "user", content: "車の中が落ち着く。", timestamp: "2026-10-25T12:00:10.000Z" },
+    ];
+    const input = { text: "車の中が落ち着く。", turns, conversationId: "conv-now", persona: "analyst" as Persona, now: () => Date.now() };
+    const plain = await asm.assembleChatContext(input, sources, f);
+    assert.ok(!("homeQuestionId" in plain), "normal turn has no home question key");
+    assert.ok(!("homeQuestion" in asm.chatContextRequestFields(plain, { contextDedupe: false })));
+    const answer = await asm.assembleChatContext({ ...input, homeQuestionId: "place" }, sources, f);
+    assert.equal(answer.homeQuestionId, "place");
+    const fields = asm.chatContextRequestFields(answer, { contextDedupe: false });
+    assert.equal(fields.homeQuestion, "place");
+    const p = await prompt(bodyOf("analyst", turns, fields));
+    assert.ok(p.systemInstruction.includes("ホームの前提質問への回答"), "the scene line reaches the prompt");
+    assert.ok(p.systemInstruction.includes("深掘りの質問は重ねない"));
+    const pPlain = await prompt(bodyOf("analyst", turns, asm.chatContextRequestFields(plain, { contextDedupe: false })));
+    assert.ok(!pPlain.systemInstruction.includes("ホームの前提質問への回答"), "normal turn prompt is unchanged");
+    const unknown = await asm.assembleChatContext({ ...input, homeQuestionId: "nope" }, sources, f);
+    assert.ok(!("homeQuestionId" in unknown), "unknown id carries nothing");
+    const blockedWill = [{ id: "w-cat", kind: "refuse-use", slot: "preference:place", category: "preference", anchorTerms: ["落ち着く場所"], createdAt: "2026-10-20T00:00:00.000Z", updatedAt: "2026-10-20T00:00:00.000Z", status: "active" }] as unknown as import("./profileWill").ProfileWillRecord[];
+    const blocked = await asm.assembleChatContext({ ...input, homeQuestionId: "place" }, { ...sources, loadProfileWill: async () => blockedWill }, f);
+    assert.ok(!("homeQuestionId" in blocked), "a will-blocked category carries no scene line");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+
+test("schedule: near promises reach the prompt as background; far ones and will-blocked ones do not", async () => {
+  mock.timers.enable({ apis: ["Date"], now: NOW });
+  try {
+    const baseMem = world()[0];
+    const promise = (id: string, summary: string, eventTime: string) => ({
+      ...baseMem, id, summary, content: summary, eventTime, eventTimePrecision: "day" as const,
+      profileClaims: undefined, personMentions: undefined, topicEvents: undefined,
+    });
+    pool = [
+      promise("sched-near", "拓也とカフェに行く約束", "2026-10-26"),
+      promise("sched-far", "来年の旅行の約束", "2027-03-01"),
+    ];
+    const flags = { memoryGraph: false, memoryTimeline: false, memorySynthesis: false, diagnostics: false, contextDedupe: false };
+    const base = device(flags, []);
+    const sources = { retrieve: base.retrieveRelevantMemories, loadConfirmedAliasLists: base.loadConfirmedAliasLists, loadConversations: base.getAllConversations, loadMemories: base.getAllMemoryObjects, synthesisContextForTurn: base.synthesisContextForTurn, recordSynthesisShown: base.recordSynthesisShown };
+    const f = { memoryGraph: base.memoryGraphEnabled, memoryTimeline: base.memoryTimelineEnabled, memorySynthesis: base.memorySynthesisEnabled, diagnostics: base.generationDebugLogEnabled };
+    const turns: ConversationTurn[] = [{ role: "user", content: "明日どうしようかな", timestamp: "2026-10-25T12:00:00.000Z" }];
+    const ctx = await asm.assembleChatContext(
+      { text: "明日どうしようかな", turns, conversationId: "conv-now", persona: "companion", now: () => Date.now() },
+      sources,
+      f
+    );
+    assert.deepEqual(ctx.scheduleContext?.items.map((i) => i.summary), ["拓也とカフェに行く約束"]);
+    const p = await prompt(bodyOf("companion", turns, asm.chatContextRequestFields(ctx, { contextDedupe: false })));
+    assert.ok(p.systemInstruction.includes("これからの予定"), "the schedule section reaches the prompt");
+    assert.ok(p.systemInstruction.includes("拓也とカフェに行く約束"));
+    assert.ok(!p.systemInstruction.includes("来年の旅行の約束"), "far promises are not delivered");
+  } finally {
+    mock.timers.reset();
+  }
 });

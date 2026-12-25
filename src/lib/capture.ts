@@ -23,7 +23,7 @@ import type { Conversation, ConversationTurn, EventTimePrecision, EvidenceQuoteP
 import { isValidEventTimePrecision, isValidEventTimeValue } from "./eventTimeResolver";
 import { PROFILE_LIMITS, draftsToClaims, mergeProfileClaims, normalizeText, sanitizeStoredProfileClaims, validateProfileCandidates, type ProfileDropReason } from "./profile";
 import { REFUSAL_MARKER, draftBlockedByWill, resolveCaptureRefusals, type ProfileWillKind, type ProfileWillRecord } from "./profileWill";
-import { memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
+import { householdPersonBlocked, memoryPoolDeliveryView, prepareDeliveryWillPlan, textContainsBlockedClaim } from "./willDelivery";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentions,
@@ -31,6 +31,13 @@ import {
   sanitizeStoredPersonMentions,
   validatePersonMentionCandidates,
 } from "./person";
+import {
+  PERSON_FACT_LIMITS,
+  draftsToPersonFactClaims,
+  mergePersonFactClaims,
+  sanitizeStoredPersonFactClaims,
+  validatePersonFactCandidates,
+} from "./personBasicFacts";
 import {
   TOPIC_EVENT_LIMITS,
   draftsToTopicEvents,
@@ -116,6 +123,11 @@ interface ExtractedMemory {
    * 再検証してから使う（idやgroupingKey等はTsumugi側が決定的に付与する）。無い会話では未設定。
    */
   personMentions?: unknown;
+  /**
+   * 人物基本事実シート v1（optional）。/api/captureが検証済みの候補を返す。ここでも同じ関数で
+   * 再検証してから使う（idやgroupingKey等はTsumugi側が決定的に付与する）。無い会話では未設定。
+   */
+  personFactClaims?: unknown;
   /**
    * Topic / Current State v1（optional）。/api/captureが検証済みのquote文字列配列を返す。
    * ここでも同じ関数で再検証してから使う（id・topicId等はTsumugi側が決定的に付与する）。
@@ -413,8 +425,11 @@ async function extractMemories(
   onRequestSent?: () => void,
   ai?: AiRequestOptions,
   // 由来の明示（入り口再編・単位3）。"note" のときサーバはメモ本文として扱い、
-  // 前提・人物・話題イベントの形成指示を付けない（v1はMemory形成のみ）。
-  origin?: "note"
+  // 人物・話題イベントの形成指示を付けない（前提形成は有効。2026-12-22）。
+  origin?: "note",
+  // ホーム前提質問への回答として始まった会話だけ：質問ID。サーバは前提候補を
+  // 積極検討する指示を添える（検証は従来どおり）。
+  homeQuestionId?: string
 ): Promise<ExtractionResult> {
   // an automatic run: no usable key at this moment, no request. The mark makes the server refuse too, so its own key is never used.
   // the AI the user chose, with its own key only; nothing is sent if the choice changed since the run began (`ai.provider`)
@@ -439,6 +454,7 @@ async function extractMemories(
     body: JSON.stringify({
       persona,
       ...(origin ? { origin } : {}),
+      ...(homeQuestionId ? { homeQuestion: homeQuestionId } : {}),
       turns,
       ...(debugId ? { captureDebug: true } : {}),
       existingMemories: existingMemoryObjects.map(toRef),
@@ -519,7 +535,7 @@ export interface CaptureResult {
  *   sourceDetail複写か）。メモ由来は conversationId を持たない
  * - 既存MemoryのUPDATE可否。メモは世代交代（新規作成＋正の集合の入れ替え）
  *   であり、旧世代を上書きしないため UPDATE 対象は常に空
- * - 前提・人物・話題イベントの形成。メモ v1 は Memory 形成のみ（後続開発）
+ * - 前提・人物・話題イベントの形成。メモ由来は前提形成のみ有効で、人物・話題は後続開発
  * - 本文中の保存拒否表現からの意思形成。メモ本文は引用等を含みうるため
  *   v1 では行わない（既存の意思記録の適用は行う）
  * - 訂正リンク検出。メモ由来Memoryは訂正の対象にも起点にもしない
@@ -529,7 +545,10 @@ interface CaptureCoreOptions {
   origin: CaptureOrigin;
   /** Memory.date（記録日時）。会話は startedAt、メモは作成日時。出来事の日時とは分ける */
   memoryDate: string;
-  formProfilePersonTopic: boolean;
+  /** 前提形成（メモ由来でも有効）。 */
+  formProfile: boolean;
+  /** 人物・人物基本事実・話題イベント形成（メモ由来では無効）。 */
+  formPersonTopic: boolean;
   detectRefusals: boolean;
   detectCorrections: boolean;
 }
@@ -577,7 +596,8 @@ export async function captureNote(
     captureConversationImpl(subject, [], relatedForExtraction, extraction, undefined, options?.profileWillUnavailable ? null : (options?.profileWill ?? []), [], {
       origin: { kind: "note", sourceId: source.id },
       memoryDate: source.createdAt,
-      formProfilePersonTopic: false,
+      formProfile: true,
+      formPersonTopic: false,
       detectRefusals: false,
       detectCorrections: false,
     })
@@ -614,7 +634,7 @@ export async function captureConversation(
       const willPlan = prepareDeliveryWillPlan(options?.profileWill ?? [], [...ownMemoryObjects, ...relatedMemoryObjects]);
       relatedForExtraction = memoryPoolDeliveryView(relatedMemoryObjects, willPlan).filter((memory) => !textContainsBlockedClaim(memory.summary, willPlan));
     }
-    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey });
+    const extraction = await extractMemories(conversation.persona, turnsForAi(conversation.turns), ownMemoryObjects, relatedForExtraction, debugId, options?.signal, options?.onRequestSent, { provider: options?.provider, requireUserKey: options?.requireUserKey }, undefined, conversation.homeQuestion?.id);
     // 保存時の拒否チェック（グループ単位）は未濾過の claim 文脈で行う。AI へ渡す関連情報は
     // 上の濾過ビューだが、濾過で claim が消えると、共有グループ経由で届くはずの拒否が
     // 保存時に届かず、拒否された前提が再保存される（再形成経路）。この文脈はローカルの
@@ -641,7 +661,8 @@ async function captureConversationImpl(
   core: CaptureCoreOptions = {
     origin: { kind: "conversation" },
     memoryDate: conversation.startedAt,
-    formProfilePersonTopic: true,
+    formProfile: true,
+    formPersonTopic: true,
     detectRefusals: true,
     detectCorrections: true,
   }
@@ -744,7 +765,7 @@ async function captureConversationImpl(
   const profileAcceptedClaimIds = new Set<string>();
   let profileRefusalRemoved = 0;
   function buildProfileClaimsFor(item: ExtractedMemory) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（前提形成は後続開発）
+    if (!core.formProfile) return [];
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
     const validated = validateProfileCandidates(item.profileClaims, {
@@ -777,7 +798,7 @@ async function captureConversationImpl(
   let personProposed = 0;
   let personAccepted = 0;
   function buildPersonMentionsFor(item: ExtractedMemory) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（人物形成は後続開発）
+    if (!core.formPersonTopic) return []; // メモ由来では人物形成はしない（後続開発）
     if (item.personMentions === undefined) return [];
     const validated = validatePersonMentionCandidates(item.personMentions, {
       turns: conversation.turns,
@@ -790,6 +811,44 @@ async function captureConversationImpl(
     return draftsToPersonMentions(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
   }
 
+  // 人物基本事実シート v1：Person Memoryと同じ二重検証パターン。本人の意思については、
+  // 明示拒否・撤回で遮断された人物（旧形式は関係全体、新形式は対象人物だけ）と話題範囲の人物対象（person-background／
+  // person-topic）に当たる基本事実は保存しない。前提パネルの反映スイッチ（refuse-use）は
+  // 前提のみに効くため、基本事実の保存・配送には連動しない。意思が読めない間は保存しない側に倒す
+  // （Profile claimと同じfail-closed。配送時の遮断と合わせて二重に守る）。
+  let personFactBudget = PERSON_FACT_LIMITS.perCapture;
+  let personFactProposed = 0;
+  let personFactAccepted = 0;
+  function buildPersonFactClaimsFor(item: ExtractedMemory) {
+    if (!core.formPersonTopic) return []; // メモ由来では人物形成はしない（後続開発）
+    if (profileWillRecords === null) return [];
+    if (item.personFactClaims === undefined) return [];
+    const validated = validatePersonFactCandidates(item.personFactClaims, {
+      turns: conversation.turns,
+      maxItems: Math.min(PERSON_FACT_LIMITS.perMemoryItem, Math.max(0, personFactBudget)),
+      fallbackStatedAt,
+    });
+    personFactProposed += validated.proposed;
+    personFactBudget -= validated.drafts.length;
+    const claims = draftsToPersonFactClaims(validated.drafts, { conversationId: conversation.id, recordedAt: timestamp, newId: ulid });
+    if (profileWillRecords.length === 0) {
+      personFactAccepted += claims.length;
+      return claims;
+    }
+    const willPlan = prepareDeliveryWillPlan(profileWillRecords, []);
+    const kept = claims.filter(
+      (c) =>
+        !householdPersonBlocked(willPlan, c) &&
+        !willPlan.topic.persons.some(
+          (person) =>
+            c.groupingKey === person.personKey ||
+            person.confirmedNames.some((n) => n.normalize("NFKC").replace(/\s+/g, "") === c.displayName.normalize("NFKC").replace(/\s+/g, ""))
+        )
+    );
+    personFactAccepted += kept.length;
+    return kept;
+  }
+
   // Topic / Current State v1：Profile/Person Memoryと同じ二重検証パターンに加え、
   // 「resolvedTopicIdが存在する場合のみ保存する」という決定的なゲートを持つ
   // （topicEvent.ts参照）。topicIdが確定しない（Topic Continuityがuncertainと判定した）
@@ -798,7 +857,7 @@ async function captureConversationImpl(
   let topicProposed = 0;
   let topicAccepted = 0;
   function buildTopicEventsFor(item: ExtractedMemory, resolvedTopicId: string | undefined) {
-    if (!core.formProfilePersonTopic) return []; // メモ v1 はMemory形成のみ（話題イベント形成は後続開発）
+    if (!core.formPersonTopic) return []; // メモ由来では話題イベント形成はしない（後続開発）
     if (item.topicEvents === undefined) return [];
     if (resolvedTopicId === undefined) return [];
     const validated = validateTopicEventQuotes(item.topicEvents, {
@@ -930,6 +989,7 @@ async function captureConversationImpl(
 
     const newProfileClaims = buildProfileClaimsFor(item);
     const newPersonMentions = buildPersonMentionsFor(item);
+    const newPersonFactClaims = buildPersonFactClaimsFor(item);
     const newTopicEvents = buildTopicEventsFor(item, resolvedTopicId);
     const validatedIndexes = validatedIndexesFor(item);
     const { quotes: newEvidenceQuotes, quoteIndexes: newQuoteIndexes, quoteSpans: newQuoteSpans } = buildEvidenceQuotesFor(item, validatedIndexes, validatedExcerptsByItem[itemIndex]);
@@ -974,6 +1034,8 @@ async function captureConversationImpl(
       const mergedProfileClaims = mergeProfileClaims(existing.profileClaims ? sanitizeStoredProfileClaims(existing.profileClaims) : undefined, newProfileClaims);
       // Person Memory v1：同じく追加のみ。既存のmention（Correction含む）は削除・編集しない。
       const mergedPersonMentions = mergePersonMentions(existing.personMentions ? sanitizeStoredPersonMentions(existing.personMentions) : undefined, newPersonMentions);
+      // 人物基本事実シート v1：同じく追加のみ。既存のclaimは削除・編集しない。
+      const mergedPersonFactClaims = mergePersonFactClaims(existing.personFactClaims ? sanitizeStoredPersonFactClaims(existing.personFactClaims) : undefined, newPersonFactClaims);
       // Topic / Current State v1：同じく追加のみ。既存のeventは削除・編集しない。
       const mergedTopicEvents = mergeTopicEvents(existing.topicEvents ? sanitizeStoredTopicEvents(existing.topicEvents) : undefined, newTopicEvents);
       return {
@@ -987,6 +1049,7 @@ async function captureConversationImpl(
         eventTimePrecision: resolvedEventTime.eventTimePrecision,
         ...(mergedProfileClaims.length > 0 ? { profileClaims: mergedProfileClaims } : {}),
         ...(mergedPersonMentions.length > 0 ? { personMentions: mergedPersonMentions } : {}),
+        ...(mergedPersonFactClaims.length > 0 ? { personFactClaims: mergedPersonFactClaims } : {}),
         ...(mergedTopicEvents.length > 0 ? { topicEvents: mergedTopicEvents } : {}),
         ...(mergedEvidenceQuotes.length > 0 ? { evidenceQuotes: mergedEvidenceQuotes } : {}),
         ...(mergedEvidenceSelection.length > 0 ? { evidenceSelection: mergedEvidenceSelection } : {}),
@@ -1026,6 +1089,7 @@ async function captureConversationImpl(
       ...(statedAt !== undefined ? { statedAt } : {}),
       ...(newProfileClaims.length > 0 ? { profileClaims: newProfileClaims } : {}),
       ...(newPersonMentions.length > 0 ? { personMentions: newPersonMentions } : {}),
+      ...(newPersonFactClaims.length > 0 ? { personFactClaims: newPersonFactClaims } : {}),
       ...(newTopicEvents.length > 0 ? { topicEvents: newTopicEvents } : {}),
       ...(newEvidenceQuotes.length > 0 ? { evidenceQuotes: newEvidenceQuotes } : {}),
       ...(newEvidenceSelection.length > 0 ? { evidenceSelection: newEvidenceSelection } : {}),
@@ -1072,6 +1136,8 @@ async function captureConversationImpl(
   if (profileProposed > 0) logTimingEvent("Capture profileClaims", { proposed: profileProposed, accepted: profileAccepted });
   // 品質の観測用（件数のみ。会話・mention内容は含めない）
   if (personProposed > 0) logTimingEvent("Capture personMentions", { proposed: personProposed, accepted: personAccepted });
+  // 品質の観測用（件数のみ。会話・claim内容は含めない）
+  if (personFactProposed > 0) logTimingEvent("Capture personFactClaims", { proposed: personFactProposed, accepted: personFactAccepted });
   // 品質の観測用（件数のみ。会話・quote内容は含めない）
   if (topicProposed > 0) logTimingEvent("Capture topicEvents", { proposed: topicProposed, accepted: topicAccepted });
 

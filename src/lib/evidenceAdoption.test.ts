@@ -148,7 +148,7 @@ test("意思検査の全件走査：遮断 claim が13件目の quote にあっ�
     } as never],
   });
   const will: ProfileWillRecord = {
-    id: "will-1", kind: "refuse-use", slot: "household:child", category: "household",
+    id: "will-1", kind: "refuse-profile", slot: "household:child", category: "household",
     anchorTerms: ["子ども"], createdAt: "2026-01-02T00:00:00.000Z",
     updatedAt: "2026-01-02T00:00:00.000Z", status: "active",
   };

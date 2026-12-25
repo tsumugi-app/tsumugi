@@ -62,7 +62,7 @@ const fakeProvider = {
 };
 let debugEpoch = 1;
 const stubs: Record<string, unknown> = {
-  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveRequestedProvider: () => "gemini" },
+  "@/lib/ai/resolve": { getProvider: () => fakeProvider, resolveApiKey: () => "k", resolveModel: () => "m", resolveUserModel: () => undefined, resolveBackgroundModelOverride: () => undefined, resolveRequestedProvider: () => "gemini" },
   "./db": new Proxy({ loadApiKey: async () => "k", loadSelectedAi: async () => ({ provider: "gemini", key: "k" }), getAllMemoryObjects: async () => rec.allMemories, getAllSources: async () => rec.allSources, readNoteInvalidationSnapshot: async () => ({ overlay: { vaultId: null, epoch: 0, entries: {} }, confirmed: { vaultId: null, epoch: 0, sourceIds: [] }, vaultId: null, epoch: 0 }) }, { get: (t: Record<string, unknown>, k: string) => (k in t ? t[k] : async () => undefined) }),
   "./vault": { isReflectionSummary: (m: { metadata: { source: string } }) => m.metadata.source === "system-generated" },
   "./vaultWorldLock": { getTabVaultEpoch: () => debugEpoch, withVaultWorldRead: async <T,>(fn: () => Promise<T>) => fn() },
@@ -563,10 +563,10 @@ test("Capture Debug: Profile section aggregates the gate's drop reasons and coun
   assert.equal(await captureDebug.getCaptureDebugText(), "");
   assert.equal((off.memoryObjects[0] as Json).profileClaims !== undefined, true);
   const offClaims = (off.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims;
-  assert.deepEqual(offClaims.map((c) => c.slot), ["household:partner"], "only the spouse claim is stored (residence is will-blocked)");
+  assert.deepEqual(offClaims.map((c) => c.slot), ["household:partner:配偶者"], "only the spouse claim is stored (residence is will-blocked)");
   await withCaptureDebug(async () => {
     const on = await runWithCannedResponse();
-    assert.deepEqual((on.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims.map((c) => c.slot), ["household:partner"], "the debug does not change what is stored");
+    assert.deepEqual((on.memoryObjects[0] as unknown as { profileClaims: Json[] }).profileClaims.map((c) => c.slot), ["household:partner:配偶者"], "the debug does not change what is stored");
     const entry = debugEntry(await captureDebug.getCaptureDebugText());
     // 件数と理由だけの節（deepEqual で、本文・quote が含まれないことも固定する）
     assert.deepEqual(entry.profile, {
@@ -1094,7 +1094,7 @@ test("EventTime 20: the prompt carries no global 'today' (Capture day / last mes
   await callRoute(one("2026-08-26T16:00:00.000Z", "昨日の話"), []);
   const { userContent, systemInstruction } = rec.requests[0];
   for (const needle of ["本日の日付", "この会話の日付", "2026-08-27", "2026-08-26", new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10)]) assert.ok(!userContent.includes(needle), `userContent has no date anchor: ${needle}`);
-  assert.ok(systemInstruction.includes("年を補ってはいけない"));
+  assert.ok(systemInstruction.includes("年はTsumugi側が発言日から決定的に補う"));
 });
 test("EventTime A: a later message never becomes the anchor of an earlier statement (来年 is not concretised)", async () => {
   const turns = [userAt("来年、引っ越そうかな", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("今日は仕事が忙しかった", "2026-10-08T03:00:00.000Z")];
@@ -1102,8 +1102,8 @@ test("EventTime A: a later message never becomes the anchor of an earlier statem
     const m = await etOf(turns, { evidenceUserMessageIndexes: idx, eventTimeSource: "none", eventTime: "2027", eventTimePrecision: "year" });
     assert.equal("eventTime" in m, false, "an LLM-supplied year that the user never said is dropped"); assert.equal("eventTimePrecision" in m, false);
   }
-  // 年なし日付・今年・去年も、具体化しない
-  for (const [said, et, prec] of [["10月5日に行った", "2026-10-05", "day"], ["今年行った", "2026", "year"], ["去年行った", "2025", "year"], ["去年の夏に行った", "2025", "year"]]) {
+  // 今年・去年は具体化しない（年なし月日は下のScheduleテストで発言日から解決する）
+  for (const [said, et, prec] of [["今年行った", "2026", "year"], ["去年行った", "2025", "year"], ["去年の夏に行った", "2025", "year"]]) {
     const m = await etOf(one("2026-10-08T03:00:00.000Z", said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
     assert.equal("eventTime" in m, false, said);
   }
@@ -1116,9 +1116,9 @@ test("EventTime B: an absolute date the user actually said is kept as before, wh
     const r = await etOf(one("2026-10-08T03:00:00.000Z", said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
     assert.equal(r.eventTime, et, said);
   }
-  // the year must be in the validated evidence: a year said only in a non-evidence turn does not count
+  // 年なし月日は evidence の発言日から解決する（非evidenceの年は使わない）
   const other = [userAt("10月4日に行った", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("2026年の話", "2026-10-08T03:00:00.000Z")];
-  assert.equal("eventTime" in (await etOf(other, { eventTimeSource: "none", eventTime: "2026-10-04", eventTimePrecision: "day" })), false);
+  assert.equal((await etOf(other, { eventTimeSource: "none", eventTime: "2026-10-04", eventTimePrecision: "day" })).eventTime, "2026-10-04");
 });
 test("EventTime C: changing the last user message's date does not change a fixed token's eventTime from an earlier evidence turn", async () => {
   const mk = (lastStamp: string) => [userAt("昨日、黄金湯に行った", "2026-10-05T03:00:00.000Z"), aiAt("…", "2026-10-05T03:01:00.000Z"), userAt("別の話", lastStamp)];
@@ -1138,6 +1138,47 @@ test("EventTime D: changing the Capture day does not change the result (fixed to
       assert.equal((await etOf(turns, { eventTimeSource: "none", eventTime: "2026-10-03", eventTimePrecision: "day" })).eventTime, "2026-10-03", now);
     } finally { (globalThis as { Date: unknown }).Date = RealDate; }
   }
+});
+
+test("Schedule: 来月・今月 resolve at month precision from the statement day; yearless month-day resolves to the nearest year", async () => {
+  const dec = "2026-12-24T03:00:00.000Z"; // JST 12/24
+  const next = await etOf(one(dec, "来月、写真展がある"), { eventTimeSource: "next-month", eventTimeQuote: "来月" });
+  assert.equal(next.eventTime, "2027-01"); assert.equal(next.eventTimePrecision, "month");
+  const thisM = await etOf(one(dec, "今月中に終わらせる"), { eventTimeSource: "this-month", eventTimeQuote: "今月" });
+  assert.equal(thisM.eventTime, "2026-12"); assert.equal(thisM.eventTimePrecision, "month");
+  const fitting = await etOf(one(dec, "12月30日に衣装合わせがある"), { eventTimeSource: "none", eventTime: "2026-12-30", eventTimePrecision: "day" });
+  assert.equal(fitting.eventTime, "2026-12-30");
+  const jan = await etOf(one(dec, "1月5日に会う約束"), { eventTimeSource: "none", eventTime: "2026-01-05", eventTimePrecision: "day" });
+  assert.equal(jan.eventTime, "2027-01-05", "December statement about January is next year");
+  const monthOnly = await etOf(one(dec, "1月に写真展がある"), { eventTimeSource: "none", eventTime: "2026-01", eventTimePrecision: "month" });
+  assert.equal(monthOnly.eventTime, "2027-01");
+  // 月日が発言に無い場合は具体化しない
+  const ungrounded = await etOf(one(dec, "そのうち会う約束"), { eventTimeSource: "none", eventTime: "2026-12-30", eventTimePrecision: "day" });
+  assert.equal("eventTime" in ungrounded, false);
+  // 年の修飾がある月日・月は、発言日から年を推測しない
+  for (const [said, et, prec] of [
+    ["去年の12月30日に行った", "2026-12-30", "day"],
+    ["来年の1月5日に会う約束", "2027-01-05", "day"],
+    ["今年の12月に終わらせる", "2026-12", "month"],
+    ["2025年の12月30日に行った", "2026-12-30", "day"],
+  ]) {
+    const qualified = await etOf(one(dec, said), { eventTimeSource: "none", eventTime: et, eventTimePrecision: prec });
+    assert.equal("eventTime" in qualified, false, said);
+    assert.equal("eventTimePrecision" in qualified, false, said);
+  }
+  // 年の修飾が月日の直前でなくても、同じ文の中にあれば年を推測しない
+  const separatedQualifier = await etOf(
+    one("2026-01-10T03:00:00.000Z", "来年は12月30日に会う約束"),
+    { eventTimeSource: "none", eventTime: "2025-12-30", eventTimePrecision: "day" }
+  );
+  assert.equal("eventTime" in separatedQualifier, false);
+  assert.equal("eventTimePrecision" in separatedQualifier, false);
+  // 最も近い年は月差ではなく日付全体の距離で選ぶ
+  const nearest = await etOf(
+    one("2026-07-31T03:00:00.000Z", "1月1日に会う約束"),
+    { eventTimeSource: "none", eventTime: "2026-01-01", eventTimePrecision: "day" }
+  );
+  assert.equal(nearest.eventTime, "2027-01-01");
 });
 
 // ===========================================================================
@@ -1775,21 +1816,38 @@ test("単位3: メモCaptureは sourceId＋明示識別を持ち、会話血統�
   assert.ok(firstReq.userContent.includes(body));
 });
 
-test("単位3: v1はMemory形成のみ——LLMが前提・人物・話題を返しても形成しない。意思形成もしない", async () => {
+test("単位3: メモ由来でも前提は形成する。人物・話題は形成せず、意思形成もしない", async () => {
   const body = "妻と話した。もうこの話は覚えないでほしいと引用した。田中さんと来週会う。";
   const full = JSON.stringify({
-    memories: [{ ...BASE, content: "妻と話し、田中さんと来週会う予定を書いた", summary: "妻との話と田中さんとの予定", keywords: ["妻", "田中さん"], evidenceUserMessageIndexes: [0] }],
-    profileClaims: [{ claim: "覚えないでほしい", kind: "refusal" }],
-    personMentions: [{ name: "田中さん" }],
-    topicEvents: [{ topic: "予定" }],
+    memories: [{ ...BASE, content: "妻と話し、田中さんと来週会う予定を書いた", summary: "妻との話と田中さんとの予定", keywords: ["妻", "田中さん"], evidenceUserMessageIndexes: [0],
+      profileClaims: [{ category: "household", relation: "partner", key: "妻", statement: "妻がいる", tense: "current", change: "none", stated: "explicit", quote: "妻と話した" }],
+      personMentions: [{ displayName: "田中さん", quote: "田中さんと来週会う" }],
+      topicEvents: [{ quote: "田中さんと来週会う" }],
+    }],
   });
   const { out, firstReq } = await runNoteCapture(noteSource("NOTE-2", body), null, { script: [{ text: full }] });
   assert.equal(out.memoryObjects.length, 1);
   const m = out.memoryObjects[0] as Json;
-  assert.equal(m.profileClaims, undefined, "前提claimを形成しない");
+  const claims = m.profileClaims as Json[] | undefined;
+  assert.equal(claims?.length, 1, "書き留める由来でも前提claimを形成する");
+  assert.equal(claims?.[0].slot, "household:partner:配偶者");
   assert.deepEqual(m.personIds, [], "人物言及を形成しない");
   assert.equal((out as Json).profileWillRefusals, undefined, "メモ本文から意思を形成しない");
-  assert.ok(!firstReq.userContent.includes("profileClaims"), "サーバ側でも前提形成の指示を出さない");
+  assert.ok(firstReq.systemInstruction.includes("積極的に候補に入れる"), "前提形成の指示が出る");
+});
+
+test("前提の形: 書き留めるに長男・次男を書くと別々の前提が形成される", async () => {
+  const body = "長男が熱を出した。次男はまだ0歳で、夜中に何度も起きる。";
+  const { out } = await runNoteCapture(noteSource("NOTE-2B", body), [
+    { ...BASE, content: "長男が熱を出し、次男は0歳で夜中に起きると書いた", summary: "長男の熱と次男", keywords: ["長男", "次男"], evidenceUserMessageIndexes: [0],
+      profileClaims: [
+        { category: "household", relation: "child", key: "長男", statement: "長男がいる", tense: "current", change: "none", stated: "explicit", quote: "長男が熱を出した" },
+        { category: "household", relation: "child", key: "次男", statement: "次男がいる", tense: "current", change: "none", stated: "explicit", quote: "次男はまだ0歳で" },
+      ] },
+  ]);
+  const m = out.memoryObjects[0] as Json;
+  const claims = (m.profileClaims as Json[] | undefined) ?? [];
+  assert.deepEqual(claims.map((c) => c.slot).sort(), ["household:child:次男", "household:child:長男"]);
 });
 
 test("単位3: 旧世代MemoryをexistingMemoryIdで指しても上書きせず、新世代として形成する", async () => {

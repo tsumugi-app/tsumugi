@@ -9,14 +9,18 @@
  *   この関数の外のモジュールが自分で読む時刻は、ここでは固定しない（テストは Date を固定して揃える）。
  * - AI は呼ばない。保存もしない（合成の仮説を見せた記録だけは、切り出す前と同じ位置で sources.recordSynthesisShown を呼ぶ）。
  */
-import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
 import { computeProfileFacts, explainProfileSelection, selectProfileContext, type ProfileContext, type ProfileFactExplanation } from "./profile";
-import { detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
+import { categoryCurrentEndings, detectRefusalNotice, filterClaimsWithWillPlan, prepareWillApplication, type ProfileWillRecord, type RefusalNotice } from "./profileWill";
 import {
   explicitSearchMemoryBlocked,
   filterHistoryTurnsForDelivery,
+  finalCheckBroadRecall,
+  finalCheckRecentNotes,
+  recentNoteContentBlocked,
   finalCheckExplicitSearch,
   finalCheckMemoryAnalytics,
   finalCheckRecentConversation,
@@ -29,6 +33,8 @@ import {
   memoryPoolDeliveryView,
   prepareDeliveryWillPlan,
   provisionalWillRecordsFromTurns,
+  textContainsBlockedClaim,
+  topicTextBlocked,
   willReadStateIsFailClosed,
   type WillReadState,
 } from "./willDelivery";
@@ -36,12 +42,36 @@ import { computePersonViews, PERSON_VIEW_CONTEXT_LIMIT, type PersonView } from "
 import { computeTopicTimelines, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "./topicEvent";
 import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memorySearch";
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
+import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
+import { buildRecentNotesContext, detectExplicitNoteMention, type RecentNotesContext } from "./recentNotes";
+import { buildScheduleContext, type ScheduleContext } from "./schedule";
+import { getJstTodayDateString } from "./jstDate";
+import { jstDateOf } from "./dateModel";
+import { resolveHomePersonalQuestion } from "./homePersonalQuestion";
+import type { NoteOverlayState } from "./noteInvalidation";
 import { safeSelectTimelineForTurn, type SynthesisThemeContext } from "./memorySynthesis";
 import { selectPersonContextsForTurn, withoutCoveredPersonViews, type PersonContext } from "./personContext";
 import { StaleVaultTabError } from "./vaultWorldLock";
 import { applyRecordWillFinalCheck, type RecordDraft } from "./recordDraft";
 import type { ReflectionTrace } from "./chatContextProvenance";
-import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory } from "./types";
+import {
+  activeRules,
+  continuingRuleFromTurns,
+  detectPreferenceRuleCandidate,
+  isReferentialRuleizeRequest,
+  preferenceRuleAlreadyLine,
+  preferenceRuleCapLine,
+  preferenceRuleCreatedLine,
+  preferenceRuleUnresolvedLine,
+  preferenceRuleDeliveryLine,
+  ruleBlockedByWill,
+  selectSceneRule,
+  preferenceRuleWouldExceedCap,
+  type PreferenceRuleCandidate,
+  type PreferenceRulesState,
+} from "./preferenceRules";
+import { buildRuleHistoryContext, type RuleHistoryContext } from "./ruleHistory";
+import type { Conversation, ConversationTurn, MemoryObject, Persona, RetrievedMemory, Source } from "./types";
 
 /** 端末の保存領域を読む部分（会話の画面は chatContextSources.ts の実物、テストは架空のデータ） */
 export interface ChatContextSources {
@@ -61,6 +91,14 @@ export interface ChatContextSources {
   /** null は「読み取りに失敗して分からない」：過去文脈を出さない側に倒す（fail-closed）。
    * 状態形（WillReadState）も受け付ける：記録なし／読める／一部だけ読めない／読めない、を区別する。 */
   loadProfileWill?: () => Promise<ProfileWillRecord[] | WillReadState | null>;
+  /** 希望ルールの状態。任意：無い場合はルール配信・形成をしない（評価フィクスチャは従来どおり）。
+   * null は「読めない」：発火・形成を止める（fail-closed）。 */
+  loadPreferenceRules?: () => Promise<PreferenceRulesState | null>;
+  /** 直近ノート配信（recentNotes.ts）の材料。任意：無い場合は配信しない（評価フィクスチャは従来どおり）。
+   * overlayがnullは破損＝fail-closedで配信しない。 */
+  loadRecentNotes?: () => Promise<{ sources: Source[]; overlay: NoteOverlayState | null } | null>;
+  /** 実行中のメモ形成を上限付きで待つ。明示言及ターンだけ組み立て前に呼ぶ。 */
+  waitForPendingNoteCapture?: (timeoutMs: number) => Promise<void>;
 }
 
 /**
@@ -87,6 +125,10 @@ export interface ChatContextInput {
   now: () => number;
   /** 診断（?debugLog=1）のときだけ：Profile 選択の事実ごとの判定（届いたか／なぜ落ちたか）を受け取る。送る内容・選択結果は変えない */
   onProfileSelectionExplanation?: (explanation: ProfileFactExplanation[]) => void;
+  /** ホームのルールボタンで開始したターンだけ：発動する希望ルールの id */
+  activatedPreferenceRuleId?: string;
+  /** ホームの前提質問への回答の初回ターンだけ：質問ID（場面行の配信用。2ターン目以降は渡さない） */
+  homeQuestionId?: string;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -100,6 +142,12 @@ export interface AssembledChatContext {
   topicTimelineContext: TopicTimeline[] | null;
   explicitSearchContext: ExplicitSearchContext | null;
   memoryAnalyticsContext: MemoryAnalyticsContext | null;
+  /** 広域想起（broadRecall.ts）：過去全体から探す場面だけ。無ければnullで従来と同一 */
+  broadRecallContext: BroadRecallContext | null;
+  /** 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ。無ければnullで従来と同一 */
+  recentNotesContext: RecentNotesContext | null;
+  /** これからの予定（schedule.ts）：近い約束だけを背景として渡す。無ければnullで従来と同一 */
+  scheduleContext: ScheduleContext | null;
   memoryTimelineContext: SynthesisThemeContext[];
   personGraphContext: PersonContext[];
   /** この会話で保存拒否が検出されたときだけ：応答が保証範囲を超えて約束しないための見込み（検出されなければキー自体が無い） */
@@ -124,6 +172,53 @@ export interface AssembledChatContext {
    * fail-closed では現在の発言のみ（過去文脈を止め、現在の会話は続ける）。
    */
   deliveryTurns?: ConversationTurn[];
+  /** 希望ルールが発火・形成・ボタン発動したターンだけ：/api/chat へ渡す1行（無ければキー自体が無い） */
+  preferenceRuleLines?: string[];
+  /** ルール発火ターンだけ：直近の同種報告（ruleHistory.ts。無ければキー自体が無い） */
+  preferenceRuleHistory?: RuleHistoryContext;
+  /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
+  preferenceRuleCandidate?: PreferenceRuleCandidate;
+  /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
+  preferenceRuleActivatedDailyId?: string;
+  /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
+  preferenceRuleFiredId?: string;
+  /** 前提質問への回答の初回ターンだけ：/api/chat へ渡す質問ID（無ければキー自体が無い） */
+  homeQuestionId?: string;
+}
+
+/**
+ * 人物基本事実シート v1：このターンの人物が特定でき（resolveTurnPerson）、その人物に
+ * 基本事実がある場合は、検索で選ばれた記録にメンションが無くても基本事実を渡す
+ * （「次男が熱を出して…」で年齢を踏まえられるように）。基本事実が無い人物については
+ * 従来どおり（relation表示の配信範囲は変えない）。意思遮断は呼び出し側の
+ * プール濾過と最終検査が担う（ここでは遮断を迂回しない）。
+ */
+function withResolvedPersonBasicFacts(
+  views: PersonView[] | null,
+  allViews: PersonView[],
+  pool: MemoryObject[],
+  text: string,
+  recentUserTurnsTexts: string[],
+  aliases: string[][]
+): PersonView[] | null {
+  const resolution = resolveTurnPerson(pool, text, recentUserTurnsTexts, aliases);
+  if (!resolution) return views;
+  const targets = allViews.filter(
+    (view) => view.basicFacts && view.basicFacts.length > 0 && resolution.targetKeys.includes(personNameKey(view.displayName))
+  );
+  if (targets.length === 0) return views;
+  const merged = [...targets, ...(views ?? []).filter((view) => !targets.some((t) => t.groupingKey === view.groupingKey))];
+  return merged.slice(0, PERSON_VIEW_CONTEXT_LIMIT);
+}
+
+
+/** 予定配送の「今日」：今回の発言時刻のJST暦日（now の追加呼び出しを避け、発言時点に揃える）。 */
+function scheduleTodayJst(input: ChatContextInput): string {
+  for (let i = input.turns.length - 1; i >= 0; i--) {
+    const day = jstDateOf(input.turns[i].timestamp);
+    if (day) return day;
+  }
+  return getJstTodayDateString(new Date(input.now()));
 }
 
 function normalizeWillReadState(raw: ProfileWillRecord[] | WillReadState | null): WillReadState {
@@ -154,16 +249,169 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     state?.status === "readable" || state?.status === "partially-unreadable" ? state.records : [];
   const records = [...persisted, ...provisional];
   const failClosed = state !== null && willReadStateIsFailClosed(state);
-  const hasActiveWill = records.some((r) => r.status === "active");
-  if (!failClosed && !hasActiveWill) {
-    return assembleChatContextLegacy(
-      input,
-      sources,
-      flags,
-      state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
-    );
+  // 直近ノート：明示言及ターン（「さっき書き留めるで言ったけど」）では、実行中の
+  // メモ形成が着地すれば通常配送に乗るため上限付きで待つ（応答を止めない上限必須）。
+  // 着地しなくても本文抜粋の配信が受け皿になる。意思が読めない間は過去文脈を止める。
+  if (!failClosed && sources.waitForPendingNoteCapture && detectExplicitNoteMention(input.text)) {
+    try {
+      await sources.waitForPendingNoteCapture(10_000);
+    } catch {
+      // 待機の失敗で会話送信を止めない
+    }
   }
-  return assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  const hasActiveWill = records.some((r) => r.status === "active");
+  const assembled =
+    !failClosed && !hasActiveWill
+      ? await assembleChatContextLegacy(
+          input,
+          sources,
+          flags,
+          state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
+        )
+      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+  // ホーム前提質問：回答の初回ターンだけ質問IDを載せる（場面行は /api/chat が
+  // カタログから組み立てる）。意思が読めない間・カテゴリが意思で遮断されている場合は
+  // 載せない（fail-closed。通常ターンはキー自体が無く従来とバイト同一）。
+  const homeQuestion = !failClosed && input.homeQuestionId ? resolveHomePersonalQuestion(input.homeQuestionId) : null;
+  const homeQuestionBlocked =
+    homeQuestion !== null && records.some((r) => r.status === "active" && r.category === homeQuestion.category);
+  const withHomeQuestion = (ctx: AssembledChatContext): AssembledChatContext =>
+    homeQuestion && !homeQuestionBlocked ? { ...ctx, homeQuestionId: homeQuestion.id } : ctx;
+  // 希望ルール：意思が読めない間は発火・形成しない（fail-closed）。読み込み手段が無い
+  // 場合（評価フィクスチャ）は従来どおり何も足さない。通常ターンはキー自体が無く、
+  // /api/chat へのペイロードもプロンプトも従来とバイト同一になる。
+  if (failClosed || !sources.loadPreferenceRules) return withHomeQuestion(assembled);
+  let rulesState: PreferenceRulesState | null = null;
+  try {
+    rulesState = await sources.loadPreferenceRules();
+  } catch {
+    rulesState = null;
+  }
+  if (!rulesState) return withHomeQuestion(assembled);
+  const lines: string[] = [];
+  let candidate: PreferenceRuleCandidate | undefined;
+  let activatedDailyId: string | undefined;
+  const activated = input.activatedPreferenceRuleId
+    ? rulesState.rules.find(
+        (r) => r.id === input.activatedPreferenceRuleId && r.status === "active" && r.enabled && !ruleBlockedByWill(r, records)
+      )
+    : undefined;
+  let firedRule: typeof activated;
+  if (activated) {
+    firedRule = activated;
+    lines.push(preferenceRuleDeliveryLine(activated, "activated"));
+    if (activated.kind === "daily") activatedDailyId = activated.id;
+  } else {
+    const previousUserTexts = input.turns
+      .filter((turn) => turn.role === "user")
+      .map((turn) => turn.content.trim())
+      .filter(Boolean);
+    if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
+    const detected =
+      rulesState.persistenceAvailable === false
+        ? null
+        : detectPreferenceRuleCandidate(input.text, { previousUserTexts });
+    if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
+      const active = activeRules(rulesState);
+      const duplicate = active.some((r) => r.instruction === detected.instruction);
+      if (duplicate) {
+        lines.push(preferenceRuleAlreadyLine(detected));
+      } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
+        lines.push(preferenceRuleCapLine());
+      } else {
+        candidate = detected;
+        lines.push(preferenceRuleCreatedLine(detected));
+      }
+    } else if (!detected && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
+      lines.push(preferenceRuleUnresolvedLine());
+    }
+    if (lines.length === 0) {
+      const scene = selectSceneRule(input.text, rulesState.rules, records);
+      if (scene) {
+        firedRule = scene;
+        lines.push(preferenceRuleDeliveryLine(scene, "scene"));
+      } else {
+        // ルールボタンから入った会話の後続ターン：トリガー語が無くても同じルールと
+        // 経緯を配信し続ける（経緯が途切れると、モデルが経緯由来の正しい言及を
+        // 「今の会話で確認できない」と取り消す。2026-12-23 実機サンプル）。
+        const continuing = continuingRuleFromTurns(previousUserTexts, rulesState.rules, records);
+        if (continuing) {
+          firedRule = continuing;
+          lines.push(preferenceRuleDeliveryLine(continuing, "activated"));
+          if (continuing.kind === "daily") activatedDailyId = continuing.id;
+        }
+      }
+    }
+  }
+  if (lines.length === 0 && !candidate && !activatedDailyId) return withHomeQuestion(assembled);
+  // ルール履歴：発火ターンだけ直近の同種報告を添える（昨日の報告と繋げるため）。
+  // 読み込み失敗時は履歴なしで従来どおり（ルール本文の配信は止めない）。
+  let preferenceRuleHistory: RuleHistoryContext | null = null;
+  if (firedRule) {
+    try {
+      const [memories, conversations] = await Promise.all([
+        sources.loadMemories(),
+        sources.loadConversations(),
+      ]);
+      const plan = records.some((r) => r.status === "active")
+        ? prepareDeliveryWillPlan(records, memories)
+        : null;
+      preferenceRuleHistory = buildRuleHistoryContext(firedRule, {
+        // Memory単位の意思遮断（targetRecordIds等）も適用する。テキスト判定だけでは漏れる
+        memories: plan ? memoryPoolDeliveryView(memories, plan) : memories,
+        conversations,
+        excludeConversationId: input.conversationId,
+        deliveredMemoryIds: new Set(assembled.retrievedMemories.map((m) => m.id)),
+        ...(plan
+          ? {
+              excludeText: (text: string) =>
+                textContainsBlockedClaim(text, plan) || topicTextBlocked(text, plan),
+            }
+          : {}),
+      });
+    } catch (historyError) {
+      if (historyError instanceof StaleVaultTabError) throw historyError;
+      console.error("Failed to build rule history context", historyError);
+    }
+  }
+  return withHomeQuestion({
+    ...assembled,
+    ...(lines.length > 0 ? { preferenceRuleLines: lines } : {}),
+    ...(preferenceRuleHistory ? { preferenceRuleHistory } : {}),
+    ...(firedRule ? { preferenceRuleFiredId: firedRule.id } : {}),
+    ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
+    ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
+  });
+}
+
+
+/**
+ * 直近ノート配信の組み立て（recentNotes.ts）。読み込み手段が無い場合・失敗した場合は
+ * nullで従来どおり。意思がある場合は本文全文で選定前除外し、最終検査も通す。
+ */
+async function recentNotesForTurn(
+  input: ChatContextInput,
+  sources: ChatContextSources,
+  recentUserTurnsTexts: string[],
+  deliveredMemoryIds: ReadonlySet<string>,
+  plan?: Parameters<typeof finalCheckRecentNotes>[1]
+): Promise<RecentNotesContext | null> {
+  if (!sources.loadRecentNotes) return null;
+  try {
+    const loaded = await sources.loadRecentNotes();
+    if (!loaded) return null;
+    const built = buildRecentNotesContext(loaded.sources, loaded.overlay, input.text, {
+      nowMs: input.now(),
+      recentUserTexts: recentUserTurnsTexts.slice(0, -1),
+      deliveredMemoryIds,
+      ...(plan ? { excludeNote: (source: Source) => recentNoteContentBlocked(source.content, plan) } : {}),
+    });
+    return plan ? finalCheckRecentNotes(built, plan) : built;
+  } catch (error) {
+    if (error instanceof StaleVaultTabError) throw error;
+    console.error("Failed to build recent notes context", error);
+    return null;
+  }
 }
 
 async function assembleChatContextWithWill(
@@ -195,6 +443,9 @@ async function assembleChatContextWithWill(
     topicTimelineContext: null,
     explicitSearchContext: null,
     memoryAnalyticsContext: null,
+    broadRecallContext: null,
+    recentNotesContext: null,
+    scheduleContext: null,
     memoryTimelineContext: [],
     personGraphContext: [],
     reflectionTrace: null,
@@ -261,6 +512,27 @@ async function assembleChatContextWithWill(
   } catch (analyticsError) {
     console.error("Failed to run memory analytics", analyticsError);
   }
+  // 広域想起：意思適用済みプールから組み立て、最終検査で遮断話題を落とす（件数・期間の漏れ防止）
+  let broadRecallContext: BroadRecallContext | null = null;
+  try {
+    broadRecallContext = finalCheckBroadRecall(
+      buildBroadRecallContext(pool, text, recentUserTurnsTexts.slice(0, -1), {
+        excludeConversationId: input.conversationId,
+        // 代表要約は80字に切られるため、遮断判定は切る前の全文（summary・content・quote）で行う
+        excludeRepresentative: (memory) => explicitSearchMemoryBlocked(memory, plan),
+      }),
+      plan
+    );
+  } catch (broadRecallError) {
+    console.error("Failed to build broad recall context", broadRecallError);
+  }
+  const recentNotesContext = await recentNotesForTurn(
+    input,
+    sources,
+    recentUserTurnsTexts,
+    new Set(retrievedMemories.map((memory) => memory.id)),
+    plan
+  );
   let explicitSearchContext: ExplicitSearchContext | null = null;
   try {
     if (memoryAnalyticsContext === null) {
@@ -280,8 +552,8 @@ async function assembleChatContextWithWill(
 
   let profileContext: ProfileContext | null = null;
   try {
-    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
-    const facts = computeProfileFacts(pool);
+    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-6).map((turn) => turn.content).reverse();
+    const facts = computeProfileFacts(pool, { categoryCurrentEndings: categoryCurrentEndings(records) });
     const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
     const selected = selectProfileContext(facts, { userTexts });
     if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
@@ -304,10 +576,17 @@ async function assembleChatContextWithWill(
     const relevantGroupingKeys = new Set(
       relevantMemories.flatMap((memory) => (memory.personMentions ?? []).map((mention) => mention.groupingKey))
     );
-    if (relevantGroupingKeys.size > 0) {
-      const views = computePersonViews(pool).filter((view) => relevantGroupingKeys.has(view.groupingKey));
-      if (views.length > 0) personViewContext = finalCheckPersonViews(views.slice(0, PERSON_VIEW_CONTEXT_LIMIT), plan);
-    }
+    const allViews = computePersonViews(pool);
+    const views = allViews.filter((view) => relevantGroupingKeys.has(view.groupingKey));
+    const withFacts = withResolvedPersonBasicFacts(
+      views.length > 0 ? views.slice(0, PERSON_VIEW_CONTEXT_LIMIT) : null,
+      allViews,
+      pool,
+      text,
+      recentUserTurnsTexts,
+      personAliases
+    );
+    if (withFacts && withFacts.length > 0) personViewContext = finalCheckPersonViews(withFacts, plan);
     const relevantTopicIds = [
       ...new Set(relevantMemories.map((memory) => memory.topicId).filter((id): id is string => Boolean(id))),
     ].slice(0, TOPIC_TIMELINE_BUDGET.maxTopics);
@@ -346,6 +625,16 @@ async function assembleChatContextWithWill(
     );
   }
 
+  // これからの予定：意思適用済みプールから、遮断対象を除いて近い約束だけを背景に渡す
+  let scheduleContext: ScheduleContext | null = null;
+  try {
+    scheduleContext = buildScheduleContext(pool, scheduleTodayJst(input), {
+      excludeMemory: (memory) => explicitSearchMemoryBlocked(memory, plan),
+    });
+  } catch (scheduleError) {
+    console.error("Failed to build schedule context", scheduleError);
+  }
+
   return {
     // 話題範囲有効時は、過去の本人発言テキスト（検索アンカー）からも対象ターンを外す。現在の発言は残す。
     recentUserTurnsTexts: plan.topic.hasTopicWill
@@ -363,6 +652,9 @@ async function assembleChatContextWithWill(
     topicTimelineContext,
     explicitSearchContext,
     memoryAnalyticsContext,
+    broadRecallContext,
+    recentNotesContext,
+    scheduleContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -460,6 +752,12 @@ async function assembleChatContextLegacy(
   // Memory Analytics Phase 1：保存済みMemory全体の集計（キーワードランキング）を求める発言のときだけ、code側で集計する。
   // 優先順位は Memory Analytics → Explicit Search → 通常Retrieval。Analyticsが成立した発言は、Explicit Searchとして処理しない。
   let memoryAnalyticsContext: MemoryAnalyticsContext | null = null;
+  // 広域想起（broadRecall.ts）：過去全体から探す場面だけ、話題の索引を渡す
+  let broadRecallContext: BroadRecallContext | null = null;
+  // 直近ノート（recentNotes.ts）：書き留めた直後の場面だけ、本文抜粋を渡す
+  let recentNotesContext: RecentNotesContext | null = null;
+  // これからの予定（schedule.ts）：近い約束だけを背景として渡す
+  let scheduleContext: ScheduleContext | null = null;
   // Memory Timeline（試験接続・既定OFF）：関連があり、通常のRetrievalに不足する経緯だけ。同じMemory一覧を再利用（追加のIDB読み込み・API呼び出し・保存は無い）。
   let memoryTimelineContext: SynthesisThemeContext[] = [];
   // Memory Graph P1-A（試験・既定OFF）：話題の人物の背景（結論・理由・後からの説明・予定と結果）。同じMemory一覧から端末内で組み立てる（AI呼び出し・保存は無い）
@@ -476,6 +774,17 @@ async function assembleChatContextLegacy(
       console.error("Failed to run memory analytics", analyticsError);
     }
     try {
+      broadRecallContext = buildBroadRecallContext(allMemoriesForTopicContinuity, text, recentUserTurnsTexts.slice(0, -1), { excludeConversationId: input.conversationId });
+    } catch (broadRecallError) {
+      console.error("Failed to build broad recall context", broadRecallError);
+    }
+    recentNotesContext = await recentNotesForTurn(
+      input,
+      sources,
+      recentUserTurnsTexts,
+      new Set(retrievedMemories.map((memory) => memory.id))
+    );
+    try {
       if (memoryAnalyticsContext === null) {
         explicitSearchContext = buildExplicitSearchContext(allMemoriesForTopicContinuity, text, { excludeConversationId: input.conversationId });
       }
@@ -484,7 +793,12 @@ async function assembleChatContextLegacy(
     }
     topicContext = buildTopicContinuityPayload(allMemoriesForTopicContinuity, text);
     try {
-      const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-3).map((turn) => turn.content).reverse();
+      scheduleContext = buildScheduleContext(allMemoriesForTopicContinuity, scheduleTodayJst(input));
+    } catch (scheduleError) {
+      console.error("Failed to build schedule context", scheduleError);
+    }
+    try {
+      const recentUserTexts = input.turns.filter((turn) => turn.role === "user").slice(-6).map((turn) => turn.content).reverse();
       // 本人の意思（利用拒否・撤回）は読み取り時に適用する：保存された claim 自体は消さず、前提の計算からだけ外す。
       // そのため、古いデータを復元しても現在の意思で再び濾過され、拒否が巻き戻らない。
       // 意思記録が読み取れない場合は「記録なし」と取り違えず、このターンは前提自体を出さない
@@ -504,7 +818,7 @@ async function assembleChatContextLegacy(
         const factsMemories = willPlan
           ? allMemoriesForTopicContinuity.map((m) => ({ ...m, profileClaims: filterClaimsWithWillPlan(m.profileClaims ?? [], willPlan) }))
           : allMemoriesForTopicContinuity;
-        const facts = computeProfileFacts(factsMemories);
+        const facts = computeProfileFacts(factsMemories, { categoryCurrentEndings: categoryCurrentEndings(willRecordsList) });
         const userTexts = recentUserTexts.length > 0 ? recentUserTexts : [text];
         const selected = selectProfileContext(facts, { userTexts });
         if (selected.core.length + selected.relevant.length > 0) profileContext = selected;
@@ -530,10 +844,16 @@ async function assembleChatContextLegacy(
       const relevantGroupingKeys = new Set(
         relevantMemories.flatMap((memory) => (memory.personMentions ?? []).map((mention) => mention.groupingKey))
       );
-      if (relevantGroupingKeys.size > 0) {
-        const views = computePersonViews(allMemoriesForTopicContinuity).filter((view) => relevantGroupingKeys.has(view.groupingKey));
-        if (views.length > 0) personViewContext = views.slice(0, PERSON_VIEW_CONTEXT_LIMIT);
-      }
+      const allViews = computePersonViews(allMemoriesForTopicContinuity);
+      const views = allViews.filter((view) => relevantGroupingKeys.has(view.groupingKey));
+      personViewContext = withResolvedPersonBasicFacts(
+        views.length > 0 ? views.slice(0, PERSON_VIEW_CONTEXT_LIMIT) : null,
+        allViews,
+        allMemoriesForTopicContinuity,
+        text,
+        recentUserTurnsTexts,
+        personAliases
+      );
       const relevantTopicIds = [
         ...new Set(relevantMemories.map((memory) => memory.topicId).filter((id): id is string => Boolean(id))),
       ].slice(0, TOPIC_TIMELINE_BUDGET.maxTopics);
@@ -580,6 +900,9 @@ async function assembleChatContextLegacy(
     topicTimelineContext,
     explicitSearchContext,
     memoryAnalyticsContext,
+    broadRecallContext,
+    recentNotesContext,
+    scheduleContext,
     memoryTimelineContext,
     personGraphContext,
     reflectionTrace,
@@ -602,8 +925,14 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.topicTimelineContext ? { topicTimeline: ctx.topicTimelineContext } : {}),
     ...(ctx.explicitSearchContext ? { explicitSearch: ctx.explicitSearchContext } : {}),
     ...(ctx.memoryAnalyticsContext ? { memoryAnalytics: ctx.memoryAnalyticsContext } : {}),
+    ...(ctx.broadRecallContext ? { broadRecall: ctx.broadRecallContext } : {}),
+    ...(ctx.recentNotesContext ? { recentNotes: { intent: ctx.recentNotesContext.intent, explicit: ctx.recentNotesContext.explicit, notes: ctx.recentNotesContext.notes } } : {}),
+    ...(ctx.scheduleContext ? { schedule: ctx.scheduleContext } : {}),
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
+    ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),
+    ...(ctx.preferenceRuleHistory ? { preferenceRuleHistory: ctx.preferenceRuleHistory } : {}),
+    ...(ctx.homeQuestionId ? { homeQuestion: ctx.homeQuestionId } : {}),
     ...(opts.generationId ? { debugGenerationId: opts.generationId } : {}),
     ...(opts.contextDedupe ? { contextDedupe: true } : {}),
   };
