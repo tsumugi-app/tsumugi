@@ -1,4 +1,5 @@
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import { buildRevisitPromptRecord } from "@/lib/revisitPromptSafety";
 
 export const runtime = "nodejs";
@@ -73,6 +74,9 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "prompt");
+  if (quota.response) return quota.response;
+
 
   const { summary, content, keywords, date, eventTime, eventTimePrecision } = (await request.json()) as {
     summary: string;
@@ -101,7 +105,7 @@ export async function POST(request: Request) {
   let response: { text: string };
   try {
     response = await provider.generateText({
-      model: resolveModel(providerName, resolveUserModel(request, providerName)),
+      model: resolveModel(providerName, resolveBackgroundModelOverride(request, providerName)),
       apiKey,
       systemInstruction: SYSTEM_PROMPT,
       userContent: record,

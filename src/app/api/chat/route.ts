@@ -10,12 +10,20 @@ import type { ConversationTurn, Persona, PersonRelation, RetrievedMemory } from 
 import type { AIProviderName, StreamChunk } from "@/lib/ai/types";
 import { decideSearchState } from "@/lib/needsWebSearch";
 import { buildLinkFailureSceneSection } from "@/lib/linkFailureScene";
+import { buildAppSelfDescriptionSection } from "@/lib/appCapabilities";
+import { buildPreferenceRuleSection, sanitizePreferenceRuleLines } from "@/lib/preferenceRules";
+import { buildRuleHistorySection, sanitizeRuleHistoryContext } from "@/lib/ruleHistory";
+import { buildHomeQuestionSection, resolveHomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import { LeadingTimeLabelStripper, stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { sanitizeProfileContext, type ProfileContext } from "@/lib/profile";
 import type { RefusalNotice } from "@/lib/profileWill";
 import { sanitizePersonViewContext, type PersonView } from "@/lib/person";
 import { sanitizeExplicitSearchContext, type ExplicitSearchContext } from "@/lib/memorySearch";
 import { sanitizeMemoryAnalyticsContext, type MemoryAnalyticsContext } from "@/lib/memoryAnalytics";
+import { sanitizeBroadRecallContext, type BroadRecallContext } from "@/lib/broadRecall";
+import { sanitizeRecentNotesContext, type RecentNotesContext } from "@/lib/recentNotes";
+import { sanitizeScheduleContext, scheduleDateLabel, type ScheduleContext } from "@/lib/schedule";
+import { getJstTodayDateString } from "@/lib/jstDate";
 import { sanitizeTopicTimelineContext, selectTimelineEventsForBudget, TOPIC_TIMELINE_BUDGET, type TopicTimeline } from "@/lib/topicEvent";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
 import { encodeWebSearchActivityEnvelope, synthesizeSearchObservation, type WebSearchActivity } from "@/lib/webSearchActivity";
@@ -34,6 +42,7 @@ import {
   resolveRequestedProvider,
   resolveUserModel,
 } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota, PROVIDED_OUTPUT_TOKEN_LIMIT } from "@/lib/providedKeyQuota";
 
 export const runtime = "nodejs";
 
@@ -411,6 +420,11 @@ const EVIDENCE_BOUNDARY_SECTION = `
 
 ## 根拠の役割分担（常に適用）
 - ユーザーについての根拠：今回のユーザー発言、「直前の会話」の「ユーザー：」、ユーザーについての前提。
+  今回提示されているRetrieved Memories・継続中の話題候補・話題経緯も、記録の範囲では根拠として使ってよい
+  （要約はAIが整理した記録であり、本人の逐語の発言として引用しない。内容そのものは使ってよい）。
+- 提示された記録・前提に基づく内容は、今の会話に見えないことや要約の形であることを理由に、
+  「確認できない」と取り消したり謝ったりしない。自分の前の発言が提示材料と合っているなら訂正しない。
+  ユーザーが「過去に話した」と指したら、まず提示材料の中にその候補・話題が無いか確かめてから答える。
 - 過去の記憶・話題候補はAI要約を含みうる。解釈的な表現を、確認済みの事実として断定しない。
 - 今回・「直前の会話」の「Tsumugi：」は流れを理解する文脈。その発言だけを根拠に、ユーザーの事実・感情・意図・好み・性格・関係を確定しない（ユーザー自身の発言に根拠があれば使ってよい）。
 - 今の回答での仮説や見方は妨げない。過去のTsumugiの解釈を、確認済みのユーザー事実にしない。
@@ -621,6 +635,46 @@ ${lines}
 - キーワードはAIがMemoryへ付けた語で、表記の違い（例：「リュウ」と「リュウさん」）は別の語として数えている。必要なら一言触れてよい。`;
 }
 
+/**
+ * 広域想起（broadRecall.ts）。蓄積したMemory全体から探して考えてほしい場面だけ、話題の索引を渡す。
+ * 索引に無い話題が存在しないことにはならず、代表要約の範囲を超えて細部を語らせない。
+ */
+function buildBroadRecallSection(ctx: BroadRecallContext | null): string {
+  if (ctx === null) return "";
+  const header = `\n\n## 話題の索引（蓄積した記憶全体から）\n\nユーザーは、今まで話してきた内容全体から探して考えてほしいと求めている。以下は、保存済みMemory全体（対象Memory ${ctx.scope.memoryCount}件、会話 ${ctx.scope.conversationCount}件）からプログラムで作った話題の索引である。直前の話題だけに寄せず、話題を横断して探し、考え、アウトプットするための材料として使う。`;
+  if (ctx.topics.length === 0) {
+    return `${header}\n索引に載せられる話題はまだ無い。無いことを、保存されているMemoryの範囲で事実として伝える。話題を補って作らない。`;
+  }
+  const lines = ctx.topics
+    .map((t) => `- ${t.kind === "person" ? `人物：${t.keyword}` : t.keyword}（${t.conversationCount}会話、${t.firstDate ?? "?"}〜${t.lastDate ?? "?"}）${t.representativeSummary ? `代表: ${t.representativeSummary}` : ""}`)
+    .join("\n");
+  return `${header}\n${lines}\n\nこの索引への回答のルール：\n- これは話題の索引の上位の抜粋であり、全話題の一覧ではない。ここに無い話題が存在しないことにはならない。「確認できる話題は○つ」「話していない」「記録にない」のように列挙・断定しない。\n- 人物話題は表示名と代表要約だけが材料であり、関係の種類や気持ちを断定しない。\n- 代表要約の範囲を超えて、過去の発言・出来事の細部を語らない。細部が必要なら、索引を入口に話題を絞って聞き返すか、要約の範囲で提案する。\n- 直前の話題だけに狭めず、複数の話題を横断して候補・視点・つながりを出す。解釈・提案は述べてよいが、記録に基づく事実とは区別する。\n- 内部のMemory ID・実装の説明は出さない。`;
+}
+
+
+/**
+ * 直近ノート（recentNotes.ts）。「書き留める」で書いた直後に話す場面だけ、本文抜粋を渡す。
+ * 形成前・未形成のノートも含むため、Memoryとして確定した記録とは区別して扱わせる。
+ */
+function buildRecentNotesSection(ctx: RecentNotesContext | null): string {
+  if (ctx === null) return "";
+  const lines = ctx.notes
+    .map((n) => `- ${n.writtenAt ? `（${n.writtenAt} に書き留め）` : "（書き留め）"}${n.excerpt}`)
+    .join("\n");
+  return `\n\n## 直近の書き留め（本人が最近書いたメモ）\n\nユーザーは、最近「書き留める」で書いた内容に触れている。以下はその本文の抜粋である。同じことを聞き直さず、この内容を踏まえて応答する。\n${lines}\n\nこの抜粋への回答のルール：\n- これは本人が書いた原文の抜粋であり、抜粋の範囲を超えて細部を補って語らない。\n- 書いた時刻は記録の時刻であり、出来事の日時とは限らない。\n- 内部の実装の説明は出さない。`;
+}
+
+/**
+ * これからの予定（schedule.ts）。近い約束だけを背景として渡す。毎回読み上げる
+ * ためのものではなく、関係するときに使える形にする。
+ */
+function buildScheduleSection(ctx: ScheduleContext | null): string {
+  if (ctx === null) return "";
+  const today = getJstTodayDateString();
+  const lines = ctx.items.map((item) => `- ${scheduleDateLabel(item, today)}：${item.summary}`).join("\n");
+  return `\n\n## これからの予定（本人が話していた約束）\n\n以下は、本人が以前の会話や書き留めで述べていた、近い将来の予定である。会話の背景として踏まえてよい。\n${lines}\n\nこの予定への扱い：\n- 毎回読み上げたり、関係のない話題へ無理に持ち出したりしない。話題に関係するとき、または本人が予定に触れたときに自然に使う。\n- 日付と要約の範囲を超えて細部を補って語らない。予定が変わっている可能性もあるため、断定しすぎない。\n- 内部の実装の説明は出さない。`;
+}
+
 function buildRetrievedMemoriesSection(memories: RetrievedMemory[]): string {
   if (memories.length === 0) return "";
 
@@ -642,7 +696,9 @@ ${lines}
 
 これは、ユーザーが以前の会話で話した内容の記録（AIによる要約を含みうる）であり、確認済みの
 現在の外部事実ではない（Evidence Boundary参照）。現在の外部事実が必要なら今のターンのWeb検索
-結果にのみ基づく。${MEMORY_PAST_VIEW_NOTE}${memories.some((memory) => memory.quote || (memory.persons?.length ?? 0) > 0) ? MEMORY_CONTEXT_NOTE : ""}${buildLinkReasonSection(memories)}${buildOriginMemorySection(memories)}`;
+結果にのみ基づく。記録にある話題・候補・好みが今回の発言と重なるときは、初めて聞いた
+ことのように扱わず、覚えている相手として自然に受け止めてよい（例：以前の候補が今回も
+話題に出たら、その候補として反応する）。ただし要約を本人の逐語の発言として引用しない。${MEMORY_PAST_VIEW_NOTE}${memories.some((memory) => memory.quote || (memory.persons?.length ?? 0) > 0) ? MEMORY_CONTEXT_NOTE : ""}${buildLinkReasonSection(memories)}${buildOriginMemorySection(memories)}`;
 }
 
 /**
@@ -833,7 +889,11 @@ function buildPersonViewSection(views: PersonView[]): string {
   const lines = views
     .map((view) => {
       const relationLabel = view.relation && !view.relationContested ? PERSON_RELATION_LABEL[view.relation] : undefined;
-      return relationLabel ? `- ${view.displayName}：${relationLabel}` : `- ${view.displayName}`;
+      // 人物基本事実シート v1：年齢・生年月・学年・所属を時点つきで1行に添える
+      // （年齢は言われた時点の値であり、現在値へ換算しない）。
+      const facts = (view.basicFacts ?? []).join("、");
+      const parts = [relationLabel, facts].filter(Boolean).join("、");
+      return parts ? `- ${view.displayName}：${parts}` : `- ${view.displayName}`;
     })
     .join("\n");
   return `
@@ -905,8 +965,11 @@ export async function POST(request: Request) {
       { status: 401 }
     );
   }
+  const quota = await checkProvidedKeyQuota(request, providerName, "conversation", "chat");
+  if (quota.response) return quota.response;
 
-  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, memoryTimeline, personContext, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
+
+  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, schedule, memoryTimeline, personContext, preferenceRules, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
     conversationVoiceMode?: unknown;
     persona: Persona;
@@ -926,6 +989,12 @@ export async function POST(request: Request) {
     explicitSearch?: ExplicitSearchContext;
     /** Memory Analytics Phase 1（optional）。ユーザーが保存済みMemory全体の集計（キーワードランキング）を求める発言のときだけ、クライアントがcodeで集計して渡す。 */
     memoryAnalytics?: MemoryAnalyticsContext;
+    /** 広域想起（optional）。過去全体から探す場面だけクライアントが渡す話題の索引。 */
+    broadRecall?: BroadRecallContext;
+    /** 直近ノート（optional）。書き留めた直後の場面だけクライアントが渡す本文抜粋。 */
+    recentNotes?: RecentNotesContext;
+    /** これからの予定（optional）。近い約束だけをクライアントが渡す。無ければ従来と同一。 */
+    schedule?: ScheduleContext;
     /** Memory Timeline（試験接続・既定OFF、optional）。今回の話題に関係し、通常のRetrievalに不足する経緯だけ（最大2テーマ）。無ければ従来とバイト単位で同じプロンプト。Synthesis（実験）の整理も同じ形で載せられる。 */
     memoryTimeline?: unknown;
     /** Memory Graph P1-A（試験接続・既定OFF、optional）。話題の人物の背景（personContext.ts）。無ければ従来とバイト単位で同じプロンプト。 */
@@ -940,6 +1009,12 @@ export async function POST(request: Request) {
     debugGenerationId?: string;
     /** P1-H 段階2-A（既定OFF、optional）。trueのときだけ、完全な重複（contextDedupe.ts）を外してプロンプトを組み立てる。無ければ従来とバイト単位で同じプロンプト。 */
     contextDedupe?: unknown;
+    /** 希望ルール（optional）。発火・形成・ボタン発動のターンだけクライアントが1行渡す。無ければ従来とバイト単位で同じプロンプト。 */
+    preferenceRules?: unknown;
+    /** ルール履歴（optional）。ルール発火ターンだけクライアントが渡す直近の同種報告。無ければ従来とバイト単位で同じプロンプト。 */
+    preferenceRuleHistory?: unknown;
+    /** ホーム前提質問（optional）。回答の初回ターンだけクライアントが質問IDを渡す。場面行はカタログから組み立てる。無ければ従来とバイト単位で同じプロンプト。 */
+    homeQuestion?: unknown;
   };
 
   if (!turns || turns.length === 0) {
@@ -966,9 +1041,16 @@ export async function POST(request: Request) {
   // 質問であり、外部の現在情報は不要。「今までよく出てきたキーワードTOP10は？」のようにneedsWebSearchが反応する語（TOP10等）を含んでも、
   // Web検索を有効にしない（有効だと、集計結果ではなくWeb検索結果を根拠に答えてしまう）。Analyticsが無いターンは従来どおり。
   const sanitizedMemoryAnalytics = sanitizeMemoryAnalyticsContext(memoryAnalytics);
+  const sanitizedBroadRecall = sanitizeBroadRecallContext(broadRecall);
+  const sanitizedRecentNotes = sanitizeRecentNotesContext(recentNotes);
+  const sanitizedSchedule = sanitizeScheduleContext(schedule);
   const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);
-  const searchNeeded = searchState.searchable && sanitizedMemoryAnalytics === null;
-  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null;
+  // 広域想起でも、創作要求単独（suppressWebSearch=false）では検索を抑止しない（外部情報が要る創作相談を邪魔しない）。
+  const broadRecallSuppressesSearch = sanitizedBroadRecall !== null && sanitizedBroadRecall.suppressWebSearch !== false;
+  // 「流行りの」等の創作要求は、索引とWeb検索を併用する（検索判定の語彙に無いためここで有効化）。
+  const creativeTrendSearch = sanitizedBroadRecall !== null && sanitizedBroadRecall.suppressWebSearch === false && /流行|トレンド/.test(latestUserMessage);
+  const searchNeeded = (searchState.searchable || creativeTrendSearch) && sanitizedMemoryAnalytics === null && !broadRecallSuppressesSearch;
+  const searchDetectorFired = searchState.reason === "detector" && sanitizedMemoryAnalytics === null && !broadRecallSuppressesSearch;
 
   // Test 31：今回生成するAIターンが、明示的な記録依頼への応答かどうかを、
   // ユーザー発言の時点で確定させる。この結果はisRecordTurnとしてレスポンス
@@ -1081,8 +1163,11 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const explicitSearchSection = buildExplicitSearchSection(sanitizedExplicitSearch);
   const memoryAnalyticsSection = buildMemoryAnalyticsSection(sanitizedMemoryAnalytics);
+  const broadRecallSection = buildBroadRecallSection(sanitizedBroadRecall);
+  const recentNotesSection = buildRecentNotesSection(sanitizedRecentNotes);
+  const scheduleSection = buildScheduleSection(sanitizedSchedule);
 
-  const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection];
+  const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection, broadRecallSection, recentNotesSection, scheduleSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
   // REORG candidate core (staging trial): A/A'/B/E + materials byte-identical + scene blocks.
   // Record section stays always-on (intermediate form); envelope stays conditional as in production.
@@ -1100,6 +1185,9 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       profileSection,
       explicitSearchSection,
       memoryAnalyticsSection,
+      broadRecallSection,
+      recentNotesSection,
+      scheduleSection,
       memoriesSectionForPersona,
     ],
     recordSection: RECORD_MODE_SECTION,
@@ -1109,13 +1197,17 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       refusalNoticeSection,
       voice.ownPastPriorityNote(!hasNoPastContext),
       voice.noPastContextNote(hasNoPastContext),
-      voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && !searchNeeded),
+      voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && sanitizedBroadRecall === null && sanitizedRecentNotes === null && sanitizedSchedule === null && !searchNeeded),
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_CANDIDATE_REGISTRATION : "",
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_CANDIDATE_REGISTRATION : "",
       webSearchInstruction,
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
+      buildAppSelfDescriptionSection(latestUserMessage),
+      buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)) +
+      buildRuleHistorySection(sanitizeRuleHistoryContext(preferenceRuleHistory)),
+      buildHomeQuestionSection(resolveHomePersonalQuestion(homeQuestion)),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
     ],
@@ -1129,7 +1221,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // Conversation・Topic Continuity Contextがあるターンも、Memoryがあるターンと同様に
   // 「継続の理解」に思考予算が要るため floor 512 とする。
   const thinkingBudget = computeThinkingBudget(latestUserMessage, {
-    hasRetrievedMemories: retrievedMemoriesSection.length > 0 || explicitSearchSection.length > 0 || memoryAnalyticsSection.length > 0,
+    hasRetrievedMemories: retrievedMemoriesSection.length > 0 || explicitSearchSection.length > 0 || memoryAnalyticsSection.length > 0 || broadRecallSection.length > 0 || recentNotesSection.length > 0 || scheduleSection.length > 0,
     hasRecentConversation: recentConversationSection.length > 0,
     hasTopicContext: topicContinuitySection.length > 0,
   });
@@ -1182,7 +1274,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       // thinkingとレスポンス本文は同じmaxOutputTokensの枠を共有するため、
       // thinkingBudget（最大768）を差し引いても本文に十分な余裕が残る値にする。
       // 実機で「6行程度の日記」でも途中で切れる不具合があったため引き上げた。
-      maxOutputTokens: 4096,
+      // 提供キーでは1回あたり原価の天井として出力上限を下げる（自分のキーは従来値）。
+      maxOutputTokens: quota.provided ? PROVIDED_OUTPUT_TOKEN_LIMIT : 4096,
       providerOptions: { gemini: { thinkingBudget } },
       // provider非依存の要求フラグ（types.ts参照）。「GeminiならGoogle Search、OpenAIなら
       // OpenAI Web Search」のようなprovider分岐はここには作らない。各providerがこの
@@ -1221,7 +1314,8 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
           provider: providerName,
           model: resolveModel(providerName, resolveUserModel(request, providerName)),
           thinkingBudget,
-          maxOutputTokens: 4096,
+          // 提供キーでは1回あたり原価の天井として出力上限を下げる（自分のキーは従来値）。
+      maxOutputTokens: quota.provided ? PROVIDED_OUTPUT_TOKEN_LIMIT : 4096,
           searchNeeded,
         },
         serverAccepted: {

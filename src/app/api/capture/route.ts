@@ -3,18 +3,26 @@ import { computeEvidenceExcerpts } from "@/lib/evidenceExcerpt";
 import type { CaptureDebugAttempt } from "@/lib/captureDebug";
 import { PERSON_RELATIONS, type ConversationTurn, type MemoryType, type Persona } from "@/lib/types";
 import type { AISchema } from "@/lib/ai/schema";
-import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveUserModel } from "@/lib/ai/resolve";
+import { getProvider, resolveApiKey, resolveModel, resolveRequestedProvider, resolveBackgroundModelOverride } from "@/lib/ai/resolve";
+import { checkProvidedKeyQuota } from "@/lib/providedKeyQuota";
 import type { AIProviderName } from "@/lib/ai/types";
 import { stripLeadingTimeLabels } from "@/lib/timeLabel";
 import { captureContextLineForAiTurn } from "@/lib/recordAltProtection";
 import { finalizeEventTimeForMemory } from "@/lib/captureEventTime";
 import { PROFILE_LIMITS, draftsToCandidates, validateProfileCandidates, type ProfileDropReason } from "@/lib/profile";
+import { homeQuestionCaptureNote, resolveHomePersonalQuestion } from "@/lib/homePersonalQuestion";
 import {
   PERSON_MEMORY_LIMITS,
   draftsToPersonMentionCandidates,
   validatePersonMentionCandidates,
   type PersonMentionDropReason,
 } from "@/lib/person";
+import {
+  PERSON_FACT_LIMITS,
+  draftsToPersonFactCandidates,
+  validatePersonFactCandidates,
+  type PersonFactDropReason,
+} from "@/lib/personBasicFacts";
 import {
   TOPIC_EVENT_LIMITS,
   draftsToTopicEventQuotes,
@@ -147,10 +155,14 @@ Topic判定（重要。existingMemoryIdによるUPDATE/CREATE判定とは完全�
 Event Time判定（出来事の時間。existingMemoryId・topicDecisionとは別の軸、必須の軸）:
 - 「いつ話したか」（Conversation自体の時間）とは別に、「その記憶が表す出来事が実際に
   いつ起きた（起きる）か」を、Memory候補ごとに必ず1回判断する（省略しない）。
-- 【必須】まず、その記憶の中心的な出来事が「今日」「昨日」「一昨日」「明日」「明後日」の
-  いずれかに対応するかを判断し、eventTimeSourceへ必ず設定する。
+- 【必須】まず、その記憶の中心的な出来事が「今日」「昨日」「一昨日」「明日」「明後日」
+  「今月」「来月」のいずれかに対応するかを判断し、eventTimeSourceへ必ず設定する。
+  約束・予定（「明日カフェに行く」「来月写真展がある」等）も、その予定自体を
+  中心的な出来事として扱い、対応する表現を設定する。人物の話の中に出た予定を
+  人物情報としてだけ扱い、日付を落とさない。
   - 対応する場合：実際の日付は自分で計算せず、該当する表現（today/yesterday/
-    day-before-yesterday/tomorrow/day-after-tomorrow）だけを設定する。実際の日付は
+    day-before-yesterday/tomorrow/day-after-tomorrow/this-month/next-month）だけを
+    設定する。実際の日付は
     Tsumugi側が計算するため、eventTime/eventTimePrecisionは省略してよい。
   - 対応しない、または確信が持てない場合："none"を設定する（安全な既定値。少しでも
     根拠が薄ければ必ず"none"を選ぶ）。
@@ -178,9 +190,11 @@ Event Time判定（出来事の時間。existingMemoryId・topicDecisionとは�
   eventTimePrecisionを設定してよい（これは計算ではなく、会話に明示された内容の抽出）：
   - 「2024年に〜」「2026年8月に〜」のように年（および場合により月）が会話の中に明示的に
     書かれている場合は、その値をそのまま採用する。
-  - 「9月10日」のように年が明示されていない日付、および「去年」「今年」「来年」のような
-    相対的な年は、あなたには基準となる日付が与えられていないため、年を補ってはいけない。
-    eventTime・eventTimePrecisionとも設定しない（年が発言に明示されている場合だけ採用する）。
+  - 「9月10日」のように年が明示されていない月日、「1月」のような月だけの表現は、
+    月（日）が発言に明示されている場合に限り、eventTimeへ月日（月）だけが分かる形で
+    設定してよい（年はTsumugi側が発言日から決定的に補うため、年部分は発言に無い
+    年を断定する意味を持たない）。「去年」「今年」「来年」のような相対的な年だけの
+    表現では設定しない。
 - 存在しない時間精度を絶対に作らない。「2024年」から分かるのは年までであり、月・日は
   絶対に作らない。「2024年の夏」のように月未満の粒度（季節）しか分からない場合、無理に
   特定の月へ丸めず年精度（precision: "year"）にとどめる。
@@ -490,9 +504,9 @@ const MEMORIES_SCHEMA_BASE: AISchema = {
           },
           eventTimeSource: {
             type: "string",
-            enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "none"],
+            enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "this-month", "next-month", "none"],
             description:
-              "この記憶の中心的な出来事が「今日・昨日・一昨日・明日・明後日」のいずれかに" +
+              "この記憶の中心的な出来事が「今日・昨日・一昨日・明日・明後日・今月・来月」のいずれかに" +
               "対応するかを必ず判断して設定する（必須）。対応する場合はその表現を設定する" +
               "（日付そのものの計算はTsumugi側が行うため、ここでは表現の選択だけを行う。" +
               "eventTime/eventTimePrecisionは省略してよい）。対応しない・確信が持てない" +
@@ -529,8 +543,9 @@ const MEMORIES_SCHEMA_BASE: AISchema = {
 
 /**
  * Personal Profile v1（optional出力）。既存のCapture呼び出しに、Profile候補（profileClaims）を任意で出させる。
- * 既存のMemory抽出（件数・NEW/UPDATE・topicDecision・summary/content・Event Time）を悪化させないことが最優先のため、
- * 無い会話では出力しない（0件が正常）。環境変数`PROFILE_CLAIMS_ENABLED=false`（または0）で、プロンプト・schema・
+ * 本人が明示した安定した事実は積極的に候補化させる（2026-12-22：抑制が強すぎて前提が増えなかった）。
+ * 既存のMemory抽出（件数・NEW/UPDATE・topicDecision・summary/content・Event Time）を悪化させないことは維持する。
+ * 環境変数`PROFILE_CLAIMS_ENABLED=false`（または0）で、プロンプト・schema・
  * 出力の全てを従来と同一に戻せる（品質が悪化した場合のキルスイッチ）。
  */
 function profileClaimsEnabled(): boolean {
@@ -540,27 +555,40 @@ function profileClaimsEnabled(): boolean {
 
 const PROFILE_PROMPT_SECTION = `
 
-Profile候補（任意。ほとんどの会話では出力しない。0件が正常）:
-- Memory候補ごとに、ユーザー本人の「安定した前提」がUSER'S ACTUAL STATEMENTSに明示されている場合だけ、
-  profileClaimsに候補を入れてよい。無い会話（雑談・質問・一時的な相談など）では省略する。無理に作らない。
+Profile候補（本人が明示した安定した事実があれば、積極的に候補に入れること）:
+- Memory候補ごとに、ユーザー本人の「安定した前提」がUSER'S ACTUAL STATEMENTSに明示されている場合は、
+  profileClaimsに候補を入れること。前提とは、配偶者・子ども等の家族構成、所有するもの、趣味・好み、
+  住まい、仕事、継続的な取り組み、長期的な目標のような、本人の生活の土台になる事実である。
+  日常の話題の中で本人が当然のこととして述べた事実（例：「長男が熱を出した」→長男がいる、
+  「妻と買い物に行った」→妻がいる、「自分の車で出かけた」→車を持っている）も、
+  本人が明示した事実として候補にしてよい。事実が何も明示されていない会話では省略する。
 - 出してよいcategoryはこの6つだけ。residence（居住地域。市区町村まで。詳細な住所は不可）／
   occupation（職業・勤務先）／household（家族構成上の「存在」の事実だけ。配偶者・パートナー、子ども、親、
   兄弟姉妹、ペット。関係の良し悪し・感情・価値観は不可）／project（継続的な取り組み）／goal（長期的な目標）／
-  preference（本人が明確に述べた好み）。
+  preference（本人が明確に述べた好み・趣味・所有物）。
+- 検討中の候補・本命・選択肢も前提にする：本人が名前を挙げて検討している対象（例：「本命はアウトランダー」
+  「NXかアウトランダーで迷っている」）は、preferenceとしてkeyを「車の候補」のように話題＋候補とし、
+  statementは候補であることが分かる形（例：「車の本命候補はアウトランダーである」
+  「車の候補としてレクサスNXとアウトランダーを検討している」）で出す。決まっていないことを
+  決まった事実にしない。好き嫌い（「ノアは好きじゃない」「ミニバンは好きじゃない」）もpreferenceで出す。
 - 根拠はユーザー本人の発言だけ。quoteはUSER'S ACTUAL STATEMENTSからの逐語の抜粋（80字以内）。AIの発言・提案・
-  要約・形容は根拠にしない。ユーザー以外の人の話、仮定・冗談・創作・伝聞・迷い（「〜かも」「〜しようかな」）は出さない。
+  要約・形容は根拠にしない。ユーザー以外の人の話、仮定・冗談・創作・伝聞・対象の無い迷い（「〜かも」「〜しようかな」だけ）は出さない。
+  ただし名前のある候補同士で迷っている状態は、検討中であること自体が事実なので上の候補として出す。
+  引用文・他人の言葉を、本人の事実として扱わない。
 - 推測しない。性格・価値観・感情・恐れ・大切にしていること・人物像（例：「家族を大切にしている」「〜がつらい」
   「家庭を壊したくない」）は出さない。健康・宗教・性的指向・政治・お金の詳細・家庭の事情などの機微な情報も出さない。
-  迷ったら出さない。
-- statementは時間に依存しない短い言明（例：「千葉に住んでいる」）。「今」「最近」「来月」などの相対的な時間語は含めない。
+- statementは時間に依存しない短い言明（例：「千葉に住んでいる」「長男がいる」「車を持っている」）。
+  「今」「最近」「来月」などの相対的な時間語は含めない。
 - 1つの候補には1つの事実だけを書く。複数の人物・複数の事実を1つのstatementにまとめない
-  （例：「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。
+  （例：「長男と次男がいる」は、長男の存在と次男の存在を別々の候補に分ける。
+  「父と同居しており、娘がいる」は、同居の事実と娘の存在を別々の候補に分ける）。
 - tense: current（今そうである）／former（以前はそうだった）／planned（予定・決まっている未来）。
   change: none／began（「〜した・〜になった」と変化の完了を述べている）／ended（「〜をやめた・辞めた」と終了を述べている）。
   stated は常に "explicit"。
 - residence・occupationにはvalueに短い値（例：「千葉」「A社 営業」）。householdにはrelation
-  （partner/child/parent/sibling/pet/other）。project・goal・preferenceにはkey（短い名詞句）。
-- validFromSource（今日・昨日・一昨日・明日・明後日）または validFrom+validFromPrecision（会話に明示された年月日のみ）は、
+  （partner/child/parent/sibling/pet/other）とkey（言明中の役割語。例：「妻」「長男」「次男」）。
+  project・goal・preferenceにはkey（短い名詞句）。
+- validFromSource（今日・昨日・一昨日・明日・明後日・今月・来月）または validFrom+validFromPrecision（会話に明示された年月日のみ）は、
   その変化・予定の時期が会話に明示されている場合だけ。分からなければ省略する。
 - 既存Memoryを更新する場合でも、今回の会話で新しく明示された前提だけを出す。この判断は、上のMemory抽出の判断
   （粒度・existingMemoryId・topicDecision・Event Time）に影響させない。`;
@@ -568,13 +596,13 @@ Profile候補（任意。ほとんどの会話では出力しない。0件が正
 const PROFILE_CLAIMS_ITEM_SCHEMA: AISchema = {
   type: "array",
   description:
-    "任意。ユーザー本人が明示した安定した前提（居住・職業・家族構成・継続的な取り組み・長期的な目標・明確な好み）の候補。" +
-    "無い会話では省略する（0件が正常）。推測・感情・価値観・機微な情報は出さない",
+    "ユーザー本人が明示した安定した前提（居住・職業・家族構成・継続的な取り組み・長期的な目標・明確な好み・趣味・所有物）の候補。" +
+    "明示された事実があれば積極的に入れる。無い会話では省略する。推測・感情・価値観・機微な情報は出さない",
   items: {
     type: "object",
     properties: {
       category: { type: "string", enum: ["residence", "occupation", "household", "project", "goal", "preference"] },
-      key: { type: "string", description: "project・goal・preferenceの短い名詞句（householdでrelationがotherの場合も）" },
+      key: { type: "string", description: "project・goal・preferenceの短い名詞句。householdでは言明中の役割語（例：妻／長男／次男）" },
       relation: { type: "string", enum: ["partner", "child", "parent", "sibling", "pet", "other"], description: "householdのみ" },
       value: { type: "string", description: "residence・occupationの短い値（例：千葉／A社 営業）" },
       statement: { type: "string", description: "時間に依存しない短い言明（60字以内）" },
@@ -584,8 +612,8 @@ const PROFILE_CLAIMS_ITEM_SCHEMA: AISchema = {
       quote: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋（80字以内）" },
       validFromSource: {
         type: "string",
-        enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow"],
-        description: "変化・予定の時期が今日・昨日等で明示されている場合のみ",
+        enum: ["today", "yesterday", "day-before-yesterday", "tomorrow", "day-after-tomorrow", "this-month", "next-month"],
+        description: "変化・予定の時期が今日・昨日・今月・来月等で明示されている場合のみ",
       },
       validFrom: { type: "string", description: "会話に明示された年月日のみ（YYYY-MM-DD / YYYY-MM / YYYY）" },
       validFromPrecision: { type: "string", enum: ["day", "month", "year"] },
@@ -649,6 +677,57 @@ const PERSON_MENTION_ITEM_SCHEMA: AISchema = {
 };
 
 /**
+ * 人物基本事実シート v1（optional出力）。既存のCapture呼び出しに、第三者の基本事実候補
+ * （personFactClaims：年齢・生年月・学年・所属）を任意で出させる。Person Mentions
+ * （誰が登場したか）とは別軸——ここで扱うのは、その人物についてUserが明示した属性だけ。
+ * 既存のMemory抽出・Profile・Person Memoryを悪化させないことが最優先のため、無い会話では
+ * 出力しない（0件が正常）。環境変数`PERSON_FACTS_ENABLED=false`（または0）で、プロンプト・
+ * schema・出力の全てを従来と同一に戻せる（品質が悪化した場合のキルスイッチ、同じ仕組み）。
+ */
+function personFactsEnabled(): boolean {
+  const v = (process.env.PERSON_FACTS_ENABLED ?? "").trim().toLowerCase();
+  return v !== "false" && v !== "0" && v !== "off";
+}
+
+const PERSON_FACTS_PROMPT_SECTION = `
+
+Person Basic Facts候補（任意。ほとんどの会話では出力しない。0件が正常）:
+- Memory候補ごとに、第三者についてUserが明示した基本事実がある場合だけ、personFactClaimsに
+  候補を入れてよい。kindはこの4つだけ。age（年齢。「次男は0歳」「生後6か月」）／
+  birth（生年月。「2026年5月生まれ」。birthYearMonthは"2026-05"、年だけなら"2026"）／
+  grade（学年。「小学3年」「年長」）／affiliation（所属の短い名前。保育園・学校・勤務先等）。
+- displayNameはUserが実際に使った呼び方をそのまま使う。quoteはUSER'S ACTUAL STATEMENTSからの
+  逐語の抜粋で、対象人物の呼び方と、値そのもの（「0歳」「2026年5月」「小学3年」所属名）の
+  両方を含むこと。根拠はUser本人の発言だけ。AIの発言・要約・推測を根拠にしない。
+- 推測しない。性格・感情・人物像・関係の良し悪し・健康・宗教・詳細住所は出さない。
+  過去の値（「1歳のとき」）・未来の値（「来月1歳になる」）・迷い（「〜かも」）も出さない。
+  迷ったら出さない。
+- 1つの候補には1つの事実だけを書く。年齢と学年など複数の事実は別々の候補に分ける。
+  relationは分かる範囲でのみ設定する（Person Mentionsと同じカテゴリ）。`;
+
+const PERSON_FACT_ITEM_SCHEMA: AISchema = {
+  type: "array",
+  description:
+    "任意。第三者についてUserが明示した基本事実（年齢・生年月・学年・所属）の候補。" +
+    "無い会話では省略する（0件が正常）。推測・性格・感情・健康などの機微情報は出さない",
+  items: {
+    type: "object",
+    properties: {
+      displayName: { type: "string", description: "Userが実際に使った呼び方（例：次男／さきさん／上司）" },
+      relation: { type: "string", enum: [...PERSON_RELATIONS], description: "Userとの関係。分かる範囲でのみ" },
+      kind: { type: "string", enum: ["age", "birth", "grade", "affiliation"] },
+      ageYears: { type: "number", description: "kind=ageのみ。言われた時点の満年齢（0〜120）" },
+      ageMonths: { type: "number", description: "kind=ageのみ。月齢部分（0〜11。明示された場合のみ）" },
+      birthYearMonth: { type: "string", description: "kind=birthのみ。生年月（YYYY-MM、年だけならYYYY）" },
+      grade: { type: "string", description: "kind=gradeのみ。学年（例：小学3年／年長）" },
+      affiliation: { type: "string", description: "kind=affiliationのみ。所属の短い名前（quoteに逐語で現れるもの）" },
+      quote: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋（呼び方と値の両方を含む）" },
+    },
+    required: ["displayName", "kind", "quote"],
+  },
+};
+
+/**
  * Topic / Current State v1（optional出力）。既存のCapture呼び出しに、既存の継続的テーマ
  * （topicId）についての出来事・状態のgrounded evidence候補（topicEvents）を任意で出させる。
  * Person Memoryとは明確に別軸——ここで扱うのはUser逐語の`quote`だけで、AI生成の要約・
@@ -681,14 +760,15 @@ const TOPIC_EVENT_ITEM_SCHEMA: AISchema = {
   items: { type: "string", description: "USER'S ACTUAL STATEMENTSからの逐語の抜粋" },
 };
 
-function buildMemoriesSchema(includeProfile: boolean, includePersonMemory: boolean, includeTopicEvents: boolean): AISchema {
-  if (!includeProfile && !includePersonMemory && !includeTopicEvents) return MEMORIES_SCHEMA_BASE;
+function buildMemoriesSchema(includeProfile: boolean, includePersonMemory: boolean, includeTopicEvents: boolean, includePersonFacts: boolean): AISchema {
+  if (!includeProfile && !includePersonMemory && !includeTopicEvents && !includePersonFacts) return MEMORIES_SCHEMA_BASE;
   const clone = JSON.parse(JSON.stringify(MEMORIES_SCHEMA_BASE)) as {
     properties: { memories: { items: { properties: Record<string, unknown> } } };
   };
   if (includeProfile) clone.properties.memories.items.properties.profileClaims = PROFILE_CLAIMS_ITEM_SCHEMA;
   if (includePersonMemory) clone.properties.memories.items.properties.personMentions = PERSON_MENTION_ITEM_SCHEMA;
   if (includeTopicEvents) clone.properties.memories.items.properties.topicEvents = TOPIC_EVENT_ITEM_SCHEMA;
+  if (includePersonFacts) clone.properties.memories.items.properties.personFactClaims = PERSON_FACT_ITEM_SCHEMA;
   return clone as unknown as AISchema;
 }
 
@@ -778,6 +858,34 @@ function finalizeTopicEventsForMemory(
   return result.drafts.length > 0 ? { ...rest, topicEvents: draftsToTopicEventQuotes(result.drafts) } : rest;
 }
 
+/**
+ * Person Basic Facts候補を、決定的に検証する（LLMの出力は候補にすぎない）。クライアントは
+ * 同じ検証を再度行う。検証を通らなかった候補だけを破棄し、Memory自体には影響しない。
+ * 破棄の内訳は件数のみを返す（personBasicFacts.ts参照）。
+ */
+function finalizePersonFactClaimsForMemory(
+  memory: Record<string, unknown>,
+  turns: ConversationTurn[],
+  budget: { remaining: number },
+  stats: { proposed: number; accepted: number; dropped: Partial<Record<PersonFactDropReason, number>>; stripped: number }
+): Record<string, unknown> {
+  const { personFactClaims, ...rest } = memory;
+  if (personFactClaims === undefined) return rest;
+  const result = validatePersonFactCandidates(personFactClaims, {
+    turns,
+    maxItems: Math.min(PERSON_FACT_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
+    fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
+  });
+  stats.proposed += result.proposed;
+  stats.accepted += result.drafts.length;
+  for (const [reason, count] of Object.entries(result.dropped)) {
+    stats.dropped[reason as PersonFactDropReason] = (stats.dropped[reason as PersonFactDropReason] ?? 0) + (count ?? 0);
+  }
+  stats.stripped += result.stripped;
+  budget.remaining -= result.drafts.length;
+  return result.drafts.length > 0 ? { ...rest, personFactClaims: draftsToPersonFactCandidates(result.drafts) } : rest;
+}
+
 export async function POST(request: Request) {
   // 送り先は、利用者が選んで要求が名指ししたAIだけ。名指しが無ければ何も送らない（既定のAIは無い）。
   const requestedProvider = resolveRequestedProvider(request);
@@ -801,15 +909,20 @@ export async function POST(request: Request) {
   // attemptExtraction()（下のクロージャ）で使うため、undefinedを含まない型として確定させる。
   const apiKey: string = resolvedApiKey;
 
-  const { persona, turns, existingMemories, relatedMemories, captureDebug, origin } = (await request.json()) as {
+  const quota = await checkProvidedKeyQuota(request, providerName, "background", "capture");
+  if (quota.response) return quota.response;
+
+  const { persona, turns, existingMemories, relatedMemories, captureDebug, origin, homeQuestion } = (await request.json()) as {
     captureDebug?: boolean;
     persona: Persona;
     turns: ConversationTurn[];
     existingMemories?: ExistingMemoryRef[];
     relatedMemories?: RelatedMemoryRef[];
     // 由来の明示（入り口再編・単位3）。"note" は「書き留める」メモ本文のCaptureで、
-    // 会話ではない。前提・人物・話題イベントの形成指示は付けない（v1はMemory形成のみ）。
+    // 会話ではない。前提形成は有効（2026-12-22）。人物・話題イベントの形成指示は付けない。
     origin?: string;
+    // ホーム前提質問への回答として始まった会話だけ：質問ID。前提候補の積極検討を指示する。
+    homeQuestion?: unknown;
   };
   const isNoteOrigin = origin === "note";
 
@@ -829,18 +942,21 @@ export async function POST(request: Request) {
     : `会話中のペルソナ: ${PERSONA_LABEL[persona] ?? persona}\n\n---\n\n${buildTranscript(turns, userMessages)}${buildExistingMemoriesSection(existingMemories ?? [])}${buildRelatedMemoriesSection(relatedMemories ?? [])}`;
 
   const provider = getProvider(providerName);
-  // メモ v1 はMemory形成のみ。前提・人物・話題イベントの形成は後続開発として、
-  // サーバ側でも指示とschemaの両方から外す（クライアント側でも保存しない）。
-  const profileEnabled = !isNoteOrigin && profileClaimsEnabled();
+  // メモ由来でも前提形成は有効にする（本文は本人の明示文。引用・他人の言葉の誤認は
+  // transcript の注意書きと逐語検証で抑える）。人物・話題イベントは後続開発として外す。
+  const profileEnabled = profileClaimsEnabled();
   const personEnabled = !isNoteOrigin && personMemoryEnabled();
   const topicEnabled = !isNoteOrigin && topicStateEnabled();
+  const personFactsOn = !isNoteOrigin && personFactsEnabled();
 
+  const homeQuestionItem = profileEnabled ? resolveHomePersonalQuestion(homeQuestion) : null;
   const systemInstruction =
     SYSTEM_PROMPT +
-    (profileEnabled ? PROFILE_PROMPT_SECTION : "") +
+    (profileEnabled ? PROFILE_PROMPT_SECTION + (homeQuestionItem ? homeQuestionCaptureNote(homeQuestionItem) : "") : "") +
     (personEnabled ? PERSON_MENTIONS_PROMPT_SECTION : "") +
-    (topicEnabled ? TOPIC_EVENTS_PROMPT_SECTION : "");
-  const schema = buildMemoriesSchema(profileEnabled, personEnabled, topicEnabled);
+    (topicEnabled ? TOPIC_EVENTS_PROMPT_SECTION : "") +
+    (personFactsOn ? PERSON_FACTS_PROMPT_SECTION : "");
+  const schema = buildMemoriesSchema(profileEnabled, personEnabled, topicEnabled, personFactsOn);
 
   // Each attempt uses the same canonical User array and strict index validator.
   const debugAttempts: CaptureDebugAttempt[] = [];
@@ -866,7 +982,7 @@ export async function POST(request: Request) {
     let response: { text: string };
     try {
       response = await provider.generateStructured({
-        model: resolveModel(providerName, resolveUserModel(request, providerName)),
+        model: resolveModel(providerName, resolveBackgroundModelOverride(request, providerName)),
         apiKey,
         systemInstruction,
         userContent: transcript + repairContext,
@@ -1002,6 +1118,8 @@ ${JSON.stringify(invalidCandidates)}
     const personBudget = { remaining: PERSON_MEMORY_LIMITS.perCapture };
     const personStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<PersonMentionDropReason, number>>, relationStripped: 0 };
     const topicBudget = { remaining: TOPIC_EVENT_LIMITS.perCapture };
+    const personFactBudget = { remaining: PERSON_FACT_LIMITS.perCapture };
+    const personFactStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<PersonFactDropReason, number>>, stripped: 0 };
     const topicStats = { proposed: 0, accepted: 0, dropped: {} as Partial<Record<TopicEventDropReason, number>> };
     const finalizedMemories = memories.map((memory) => {
       if (!isRecord(memory)) return memory;
@@ -1028,6 +1146,15 @@ ${JSON.stringify(invalidCandidates)}
         // 無効時は、personMentionsを一切返さない（従来と同一の出力）
         const { personMentions: _ignoredPerson, ...rest } = withTopic;
         void _ignoredPerson;
+        withPerson = rest;
+      }
+
+      if (personFactsOn) {
+        withPerson = finalizePersonFactClaimsForMemory(withPerson, turns, personFactBudget, personFactStats);
+      } else {
+        // 無効時は、personFactClaimsを一切返さない（従来と同一の出力）
+        const { personFactClaims: _ignoredFacts, ...rest } = withPerson;
+        void _ignoredFacts;
         withPerson = rest;
       }
 
@@ -1087,6 +1214,21 @@ ${JSON.stringify(invalidCandidates)}
         (topicDropReasonsPart ? `;dropReasons=${topicDropReasonsPart}` : "");
     } else {
       headers["X-Tsumugi-Topic-Events"] = "enabled=0";
+    }
+    // 観測性のみ（Person Mentionsと同じ設計）：kill switchの実際の状態（enabled=0/1）を
+    // 含め、常にヘッダを返す。有効時はproposed/accepted/dropped・drop理由ごとの内訳
+    // （PersonFactDropReasonの値ごとの件数のみ、内容は含めない）を必ず付ける。
+    if (personFactsOn) {
+      const personFactDroppedTotal = Object.values(personFactStats.dropped).reduce((n, v) => n + (v ?? 0), 0);
+      const personFactDropReasonsPart = Object.entries(personFactStats.dropped)
+        .map(([reason, count]) => `${reason}:${count}`)
+        .join(",");
+      headers["X-Tsumugi-Person-Facts"] =
+        `enabled=1;proposed=${personFactStats.proposed};accepted=${personFactStats.accepted};dropped=${personFactDroppedTotal}` +
+        (personFactDropReasonsPart ? `;dropReasons=${personFactDropReasonsPart}` : "") +
+        (personFactStats.stripped > 0 ? `;stripped=${personFactStats.stripped}` : "");
+    } else {
+      headers["X-Tsumugi-Person-Facts"] = "enabled=0";
     }
     // Capture結果の区別用（件数のみ。会話・quote・Memory本文は含めない）。クライアントは
     // 「正常に0件」「候補は出たがvalidationで全drop」「一部drop」を、この値で区別する
