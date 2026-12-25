@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import type { Conversation, MemoryObject, Source } from "./types";
 import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 const { buildVaultRecoveryPlan, readRecoveryJson, readRecoveryLocalSnapshot } = require("./vaultRecovery") as typeof import("./vaultRecovery");
-const { conversationToMarkdown, memoryObjectToMarkdown, parseConversationMarkdown, sourceToMarkdown } = require("./markdown") as typeof import("./markdown");
+const { conversationToMarkdown, memoryObjectToMarkdown, memoryObjectToMarkdownWithoutRelatedLinks, parseConversationMarkdown, parseMemoryDayFile, sourceToMarkdown } = require("./markdown") as typeof import("./markdown");
 const { conversationsSemanticEqual, vaultRegistryBucketOf, hashVaultText } = require("./vault") as typeof import("./vault");
+const { makeNoteDeletionMarker, isNoteDeletionMarker } = require("./noteSource") as typeof import("./noteSource");
 const T = "2026-09-24T12:00:00.000Z";
 const meta = { id: "meta", source: "ai-capture", schemaVersion: "1", createdAt: T, updatedAt: T };
 const conversation = (id = "c1"): Conversation => ({ id, persona: "companion", status: "captured", startedAt: T, endedAt: T,
@@ -585,4 +586,52 @@ test("旧形式のMarkdown：turnTimesの無いファイル、空の発言の無
   // 発言の無い会話
   const none = { ...conversation(), turns: [] } as Conversation;
   assert.deepEqual(parseConversationMarkdown(conversationToMarkdown(none))!.turns, []);
+});
+
+test("空本文の記録（削除済みメモ等）は読めないファイルにならない", async () => {
+  // 削除済みメモ（書き留める）のマーカー：本文が空で、シリアライズ結果は
+  // `## Content` の直後に空行だけが続く。走査側の trim で見出し直後の改行が
+  // 消え、種別判定（`## Content\n` の有無）に落ちて unreadable になっていた。
+  // カレンダー（履歴）画面からの削除が作る形そのもの
+  const deletedNote = makeNoteDeletionMarker({
+    id: "s-deleted-note", sourceType: "note", title: "架空のメモ", content: "架空の本文",
+    sourceDetail: { format: "note/1", currentMemoryIds: "[]" },
+    createdAt: T, updatedAt: T,
+  } as Source, T);
+  assert.equal(isNoteDeletionMarker(deletedNote), true);
+  const emptyMemory = { ...memory("m-empty"), content: "", summary: "" } as MemoryObject;
+  const emptyConversation = { ...conversation("c-empty"), turns: [] } as Conversation;
+  const v = new ReadOnlyVault({
+    "Sources/2026-09-24-s-deleted-note.md": sourceToMarkdown(deletedNote),
+    "Memories/2026-09-24.md": memoryObjectToMarkdown(emptyMemory),
+    "Conversations/c-empty.md": conversationToMarkdown(emptyConversation),
+  });
+  const p = await plan(v, { conversations: [emptyConversation], memories: [emptyMemory], sources: [deletedNote], sync: {} });
+  assert.deepEqual(p.issues.filter(i => i.error === "markdown-parse-or-shape-failure"), [],
+    "empty-body records must not be reported as unreadable files");
+  for (const id of ["s-deleted-note", "m-empty", "c-empty"]) {
+    const rec = p.records.find(r => r.recordId === id);
+    assert.ok(rec, `${id} record present`);
+    assert.equal(rec!.vaultMarkdownExists, true, `${id} observed in vault`);
+    assert.equal(rec!.semanticEqual, true, `${id} semantically equal`);
+  }
+});
+
+test("手書き「関連：」末尾スペース付きブロックはRecoveryでも本文に残り、equivalent-existingにならない", async () => {
+  // キーワード foo に対し、生成セクションと末尾スペースだけ違う手書きブロック。
+  // 通常のday-file読みでは本文に残る。Recovery走査がブロックをtrimすると
+  // 生成物扱いで本文から落ち、異なる保存先記録を equivalent-existing と
+  // 誤分類していた（Codex [P2]、PR #151）。
+  const m = { ...memory("m-handwritten"), keywords: ["foo"] } as MemoryObject;
+  const legacy = memoryObjectToMarkdownWithoutRelatedLinks(m);
+  const handwritten = `${legacy}\n関連：\n- [[foo]]  \n`;
+  // 前提：通常parseでは手書きブロックが本文に残る
+  assert.match(parseMemoryDayFile(handwritten)[0].content, /関連：\n- \[\[foo\]\]$/);
+  const v = new ReadOnlyVault({ "Memories/2026-09-24.md": handwritten });
+  const p = await plan(v, local([], [m]));
+  const rec = p.records.find(r => r.recordId === "m-handwritten")!;
+  assert.ok(rec, "record present");
+  assert.equal(rec.vaultMarkdownExists, true);
+  assert.equal(rec.semanticEqual, false, "handwritten block must not be stripped in recovery");
+  assert.notEqual(rec.classification, "equivalent-existing");
 });

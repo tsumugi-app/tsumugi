@@ -205,6 +205,12 @@ test("表示: 本文に引用リンクがあれば末尾一覧は出さず、無
   assert.deepEqual(shouldShowSearchCitationList("おすすめです。営業時間は7時からです。", activity), citations);
   // 出典自体が無い → 出さない
   assert.equal(shouldShowSearchCitationList("おすすめです。", undefined), null);
+  // 前方一致の別ページ・別クエリでは一覧を消さない（Codex P2, PR #132）
+  const queryCitations = [{ url: "https://example.com/article?id=123", origin: "provider" as const, title: "A" }];
+  const queryActivity = { execution: "executed" as const, executionCount: 1, citations: queryCitations };
+  assert.deepEqual(shouldShowSearchCitationList("[x](https://example.com/article?id=456)", queryActivity), queryCitations);
+  assert.deepEqual(shouldShowSearchCitationList("[x](https://example.com/article-other)", queryActivity), queryCitations);
+  assert.equal(shouldShowSearchCitationList("[x](https://example.com/article?id=123&utm_source=openai)", queryActivity), null);
 });
 
 test("envelope: チャンク境界が区切りの途中でも断片は表示に混ざらない", () => {

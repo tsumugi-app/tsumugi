@@ -254,9 +254,15 @@ export async function buildVaultRecoveryPlan(root: FileSystemDirectoryHandle, lo
   }
   const observed: Observed[] = []; const allPaths = new Set<string>();
   let scanCompleted = true, scannedMarkdownCount = 0;
+  // 走査は「対象の列挙」と「読み取り＋判定」を分ける。列挙順（issues・observed の
+  // 順序を含む判定結果）は従来どおりに保ち、ファイル読み取りだけを小さな
+  // バッチで並行化する（OPFS では1ファイルごとの待ち時間が支配的で、数百件を
+  // 順に読むと確認のたびに数秒かかるため）。
+  type ScanTask = { issue: RecoveryRead } | { path: string; handle: FileSystemFileHandle };
+  const scanTasks: ScanTask[] = [];
   const walk = async (dir: FileSystemDirectoryHandle, prefix: string, depth: number): Promise<void> => {
     signal?.throwIfAborted();
-    if (depth > 64) { scanCompleted = false; issues.push({ path: prefix, status: "invalid", error: "depth-limit" }); return; }
+    if (depth > 64) { scanCompleted = false; scanTasks.push({ issue: { path: prefix, status: "invalid", error: "depth-limit" } }); return; }
     try {
       for await (const [name, handle] of dir.entries()) {
         signal?.throwIfAborted();
@@ -269,20 +275,29 @@ export async function buildVaultRecoveryPlan(root: FileSystemDirectoryHandle, lo
         // 一切影響しない。
         if (name.startsWith(HIDDEN_PREFIX)) continue;
         const path = prefix ? `${prefix}/${name}` : name;
-        if (allPaths.has(path)) { issues.push({ path, status: "invalid", error: "duplicate-path" }); continue; }
+        if (allPaths.has(path)) { scanTasks.push({ issue: { path, status: "invalid", error: "duplicate-path" } }); continue; }
         allPaths.add(path);
         if (handle.kind === "directory") { await walk(handle as FileSystemDirectoryHandle, path, depth + 1); continue; }
         if (!name.toLowerCase().endsWith(".md")) continue;
         scannedMarkdownCount++;
-        let raw: string;
-        try { raw = await (await (handle as FileSystemFileHandle).getFile()).text(); }
-        catch (e) { issues.push({ path, status: "read-error", error: errorName(e) }); continue; }
+        scanTasks.push({ path, handle: handle as FileSystemFileHandle });
+      }
+    } catch (e) { signal?.throwIfAborted(); scanCompleted = false; scanTasks.push({ issue: { path: prefix || "/", status: "read-error", error: errorName(e) } }); }
+  };
+  await walk(root, "", 0);
+  const processFile = (path: string, raw: string): void => {
         try {
           // A-02（保存・復旧システム監査P1）：CRLFのMarkdownもLFと同一に読む
           // （エントリ区切り・frontmatter・本文見出しの判定を改行コードで変えない）。
           const text = raw.replace(/\r\n/g, "\n");
           // Check each member, rather than parseMemoryDayFile's fail-soft filter.
-          const blocks = text.split("\n<!-- tsumugi:entry -->\n\n").map(s => s.trim()).filter(Boolean);
+          // 先頭の空白だけを取り除き、末尾は保持する：本文末尾の手書きテキスト
+          // （「関連：」生成セクションと末尾スペースだけ違うもの等）を、parse側の
+          // 完全一致判定より前にtrimで消してしまうと、通常のday-file読みでは
+          // 残る手書きブロックがRecoveryでだけ生成物扱いになり、異なる保存先
+          // 記録を equivalent-existing と誤分類しうる（parseMemoryDayFileWithDiagnostics
+          // と同じ規則）。
+          const blocks = text.split("\n<!-- tsumugi:entry -->\n\n").map(s => s.replace(/^\s+/, "")).filter(s => s.trim().length > 0);
           if (blocks.length === 0) throw new Error("empty-markdown");
           const fileRecords: Observed[] = [];
           // A-01：Tsumugi所有と分かるが読めないblockが1つでもあれば、このファイルは
@@ -321,9 +336,25 @@ export async function buildVaultRecoveryPlan(root: FileSystemDirectoryHandle, lo
                 if (fm[field] !== undefined && (typeof fm[field] !== "string" || !Array.isArray(JSON.parse(fm[field] as string)))) throw new Error("invalid-encoded-field");
               }
               let type: RecordType, data: Data | null;
-              if (body.includes("## Transcript\n\n")) { type = "conversation"; data = parseConversationMarkdown(block); }
-              else if (body.includes("## Summary\n")) { data = parseRecoveryMemoryMarkdown(block); type = data && isReflectionSummary(data) ? "reflection" : "memory"; }
-              else if (body.includes("## Content\n") && typeof fm.sourceType === "string") { type = "source"; data = parseSourceMarkdown(block); }
+              // 種別は本文の構造見出しで判定する。空本文の記録（削除済みメモの
+              // マーカー等）はシリアライズ結果が見出し＋空行で終わり、上の trim で
+              // 見出し直後の改行が消えるため、見出しが本文末尾にある形も受ける
+              // （受けないと自前で書いたファイルが読めない扱いになり、削除しても
+              // 書き戻されて警告が消えない）。本文中に同名の見出し行があっても
+              // 誤判定しないよう、最初に現れる構造見出しで決める。
+              const headingAt = (name: string) => {
+                const m = new RegExp(`(^|\\n)## ${name}(\\n|$)`).exec(body);
+                return m ? m.index + m[1].length : -1;
+              };
+              const headings = [
+                { kind: "conversation" as const, at: headingAt("Transcript") },
+                { kind: "memory" as const, at: headingAt("Summary") },
+                { kind: "source" as const, at: headingAt("Content") },
+              ].filter(h => h.at >= 0).sort((a, b) => a.at - b.at);
+              const heading = headings[0]?.kind;
+              if (heading === "conversation") { type = "conversation"; data = parseConversationMarkdown(block); }
+              else if (heading === "memory") { data = parseRecoveryMemoryMarkdown(block); type = data && isReflectionSummary(data) ? "reflection" : "memory"; }
+              else if (heading === "source" && typeof fm.sourceType === "string") { type = "source"; data = parseSourceMarkdown(block); }
               else throw new Error("unsupported-record");
               if (!data || !data.id || !dateOK(data.createdAt) || !dateOK(data.updatedAt) || !dateOK(recordDate(type, data))) throw new Error("invalid-record");
               fileRecords.push({ type, data, path, day: recordDate(type, data).slice(0, 10), text: block });
@@ -335,10 +366,23 @@ export async function buildVaultRecoveryPlan(root: FileSystemDirectoryHandle, lo
           observed.push(...fileRecords);
           if (brokenOwnedBlock) issues.push({ path, status: "invalid", error: "markdown-parse-or-shape-failure" });
         } catch { issues.push({ path, status: "invalid", error: "markdown-parse-or-shape-failure" }); }
-      }
-    } catch (e) { signal?.throwIfAborted(); scanCompleted = false; issues.push({ path: prefix || "/", status: "read-error", error: errorName(e) }); }
   };
-  await walk(root, "", 0);
+  const READ_BATCH = 16;
+  for (let start = 0; start < scanTasks.length; start += READ_BATCH) {
+    signal?.throwIfAborted();
+    const batch = scanTasks.slice(start, start + READ_BATCH);
+    const raws = await Promise.all(batch.map(async (task) => {
+      if ("issue" in task) return null;
+      try { return { raw: await (await task.handle.getFile()).text() }; }
+      catch (e) { return { error: errorName(e) }; }
+    }));
+    batch.forEach((task, i) => {
+      if ("issue" in task) { issues.push(task.issue); return; }
+      const result = raws[i]!;
+      if ("error" in result) { issues.push({ path: task.path, status: "read-error", error: result.error }); return; }
+      processFile(task.path, result.raw);
+    });
+  }
   signal?.throwIfAborted();
   const locals: { type: RecordType; data: Data }[] = [
     ...local.conversations.map(data => ({ type: "conversation" as const, data })),

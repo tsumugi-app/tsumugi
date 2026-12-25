@@ -20,10 +20,10 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot } from "./db";
+import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
 import { noteWriteBackBlockNow } from "./noteMemoryPool";
 import { applicableOverlayEntry, isNoteWriteBackHeldReason, SOURCE_DELETED_OVERLAY_REASON } from "./noteInvalidation";
-import { isNoteDeletionMarker, isNoteSource, noteContentHash, readNoteCaptureState } from "./noteSource";
+import { isNoteDeletionMarker, isNoteSource, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
 import { conversationEntryTypeOf } from "./conversationEntryKind";
 import type { VaultOutboxEntry, ProjectionStepName, ProjectionStepState } from "./vaultOutbox";
 import type { VaultIdentityRecord } from "./vaultIdentity";
@@ -32,6 +32,8 @@ import {
   conversationToMarkdown,
   parseConversationMarkdown,
   memoryObjectToMarkdown,
+  memoryObjectToMarkdownWithoutRelatedLinks,
+  memoryRelatedLinksUpgradeForm,
   parseMemoryObjectMarkdown,
   parseMemoryDayFile,
   sourceToMarkdown,
@@ -703,9 +705,15 @@ function memoryEntryMarkdown(m: MemoryObject): string {
   return memoryObjectToMarkdown({ ...m, metadata: { ...m.metadata, sourceType: normalizedSourceType(m.metadata.source, m.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } });
 }
 
-/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている */
+/** Registryのmember hashは、新しい保存（`memoryEntryMarkdown`）と従来の書き込み（`memoryObjectToMarkdown`）のどちらの形でも書かれている。
+ * 本文末尾の「関連：」表示セクション導入前に書かれたhash（セクション無しの形）も同じ記録の版として受け入れる。 */
 function memberHashMatches(stored: unknown, member: MemoryObject): boolean {
-  return typeof stored === "string" && (stored === hashVaultText(memoryEntryMarkdown(member)) || stored === hashVaultText(memoryObjectToMarkdown(member)));
+  if (typeof stored !== "string") return false;
+  const normalized = { ...member, metadata: { ...member.metadata, sourceType: normalizedSourceType(member.metadata.source, member.metadata.sourceType) as MemoryObject["metadata"]["sourceType"] } };
+  return stored === hashVaultText(memoryEntryMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdown(member))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(normalized))
+    || stored === hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member));
 }
 
 export function isMemorySame(onDisk: MemoryObject, canonical: MemoryObject): boolean {
@@ -748,6 +756,14 @@ export function isMemoryLegitimateSuccessor(onDisk: MemoryObject, canonical: Mem
   // conflict / HOLD（安全側）に残す。statedAtを持つMemoryがまだ無い間は、この条件は常に偽で挙動は変わらない。
   const vaultStatedAt = validStatedAt(onDisk.statedAt);
   if (vaultStatedAt !== undefined && validStatedAt(canonical.statedAt) !== vaultStatedAt) return false;
+  // 人物基本事実シート v1：Vault側にある基本事実claimを、canonicalが同じidで持っていない限り、
+  // successorとして上書きして消さない（基本事実を知らない旧buildが書き戻したcanonicalで
+  // 記録が失われないように。statedAtと同じ保護。conflict / HOLDの安全側に残す）。
+  const vaultFactIds = (onDisk.personFactClaims ?? []).map((c) => c.id);
+  if (vaultFactIds.length > 0) {
+    const canonicalFactIds = new Set((canonical.personFactClaims ?? []).map((c) => c.id));
+    if (vaultFactIds.some((id) => !canonicalFactIds.has(id))) return false;
+  }
   // Temporal Phase 1A.5：statedAtだけが欠落したVault memberは、canonicalから再投影できる安全なsuccessor（下記）。
   if (isMemoryStatedAtOnlyMissing(onDisk, canonical)) return true;
   if (onDisk.date.slice(0, 10) !== canonical.date.slice(0, 10)) return false;
@@ -1097,6 +1113,12 @@ export interface SingleFileRecordConfig<T extends { id: string; createdAt: strin
    * Registry hash証明（実ファイル＝Tsumugiが最後に書いた版）を別途要求する。
    */
   isLegitimateSuccessor: ((onDisk: T, canonical: T) => boolean) | null;
+  /**
+   * Extra overwrite refusal checked before the successor rule (Source deletion
+   * marker guard, unit 4-2): true means the on-disk copy must not be overwritten
+   * by this background projection even as a legitimate successor; held as conflict.
+   */
+  overwriteRefused?: (onDisk: T, canonical: T) => Promise<boolean>;
   /** Historyへ計上するrecord type（Reflectionのみ）。Sourceは存在しないため省略する。 */
   historyRowFor?: (canonical: T) => { day: string; preview: string; createdAt: string };
   getCanonical: (id: string) => Promise<T | undefined>;
@@ -1122,7 +1144,13 @@ async function decideSingleFileMarkdown<T extends { id: string; createdAt: strin
   }
   const parsed = config.parseMarkdown(read.text);
   if (read.text === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
+  // 「関連：」表示セクションの無い旧形式Memory（振り返り）は、セクションだけを
+  // 付けた形が期待内容と一致すれば同じ内容（形式の版の違いだけでconflictにしない）。
+  if (memoryRelatedLinksUpgradeForm(read.text) === expectedContent) return { kind: "no-op", path, onDisk: parsed ?? canonical };
   if (!parsed) throw new ProjectionConflictError(`${config.recordType}-markdown-unreadable`);
+  if (config.overwriteRefused && await config.overwriteRefused(parsed, canonical)) {
+    throw new ProjectionConflictError(`${config.recordType}-markdown-conflict`);
+  }
   if (config.isLegitimateSuccessor && config.isLegitimateSuccessor(parsed, canonical)) {
     if (!singleFileRewriteIsSafe(read.text, expectedContent, { hash: hashVaultText, registeredHash: await registeredContentHash(env, config.registryKeyFor(canonical), path), evolvingKeys: MEMORY_EVOLVING_KEYS, body: "same", reserialized: config.toMarkdown(parsed) })) throw new ProjectionConflictError(`${config.recordType}-markdown-edited-conflict`);
     return { kind: "update", path };
@@ -1161,7 +1189,19 @@ async function decideAndProjectSingleFileRegistry<T extends { id: string; create
   const files = read.state === "ok" && isObj(read.value.files) ? (read.value.files as Record<string, unknown>) : {};
   const currentPath = records[registryKey];
   const content = config.toMarkdown(canonical);
-  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: hashVaultText(content), memberIds: [registryKey], status: "ok" as const };
+  // RegistryのcontentHashはLF正規化形のハッシュ（A-02の規則）。本文にCRLFを
+  // 含む記録でも、記録側と最終検証側で同じ正規化を使う。
+  // 「関連：」表示セクションの無い旧形式ファイルがno-opで残る場合は、新形式
+  // 直列化ではなく実ファイル（LF正規化形）のhashを記録する。実体と違うhashを
+  // 記録すると、最終検証が一致せず保留が解けなくなるため。
+  let expectedHash = hashVaultText(content.replace(/\r\n/g, "\n"));
+  if (!fileWritten) {
+    const physical = await readTextAt(env, path);
+    if (physical.state === "ok" && physical.text !== content && memoryRelatedLinksUpgradeForm(physical.text) === content) {
+      expectedHash = hashVaultText(physical.text.replace(/\r\n/g, "\n"));
+    }
+  }
+  const expected = { recordType: config.recordType, mtime: 0, size: 0, contentHash: expectedHash, memberIds: [registryKey], status: "ok" as const };
   const currentEntry = typeof currentPath === "string" ? files[currentPath] : undefined;
   const alreadyCorrect =
     currentPath === path &&
@@ -1230,7 +1270,11 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const expectedContent = config.toMarkdown(canonical);
   const markdownRead = await readTextAt(env, path);
-  if (markdownRead.state !== "ok" || markdownRead.text !== expectedContent) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
+  // 「関連：」表示セクションの無い旧形式ファイルは、セクションだけを付けた形が
+  // 期待内容と一致すれば同じ内容として検証を通す（no-opで残した実体を認める）。
+  const physicalMatches = markdownRead.state === "ok"
+    && (markdownRead.text === expectedContent || memoryRelatedLinksUpgradeForm(markdownRead.text) === expectedContent);
+  if (!physicalMatches) return { ok: false, reason: `verify-${config.recordType}-markdown-mismatch` };
 
   const registryKey = config.registryKeyFor(canonical);
   const bucket = vaultRegistryBucketOf(registryKey);
@@ -1239,7 +1283,8 @@ async function finalVerifySingleFile<T extends { id: string; createdAt: string; 
   const records = isObj(registryRead.value.records) ? registryRead.value.records : {};
   const files = isObj(registryRead.value.files) ? registryRead.value.files : {};
   const entry = records[registryKey] === path ? files[path] : undefined;
-  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(expectedContent)) return { ok: false, reason: "verify-registry-mismatch" };
+  // RegistryのcontentHashは実ファイル（LF正規化形）のhashであること
+  if (!isObj(entry) || entry.status !== "ok" || entry.contentHash !== hashVaultText(markdownRead.text.replace(/\r\n/g, "\n"))) return { ok: false, reason: "verify-registry-mismatch" };
 
   const indexRead = await readJsonAt(env, INDEX_PATH);
   if (indexRead.state !== "ok" || indexRead.value[canonical.id] !== path) return { ok: false, reason: "verify-index-mismatch" };
@@ -1406,13 +1451,22 @@ const sourceConfig: SingleFileRecordConfig<Source> = {
     }
   },
   isLegitimateSuccessor: isSourceLegitimateSuccessor,
+  // Deletion-marker guard (unit 4-2): a Vault revision newer than the version the
+  // user confirmed deleting (saved by another device before the deletion) is never
+  // overwritten by marker projection; it stays for the incomplete-deletion review,
+  // whose explicit re-confirmation runs the deletion plan instead.
+  overwriteRefused: async (onDisk, canonical) =>
+    isNoteDeletionMarker(canonical)
+    && noteDeletionMarkerOverwriteIsUnconfirmed(onDisk, await getNoteDeletionGuard(canonical.id)),
   getCanonical: getSource,
 };
 
 export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
   // 削除済み（tombstone）のSourceはVaultへ書き戻さない。ただし厳密な削除
   // マーカーは tombstone の Vault 表現そのものなので、通常の successor＋
-  // Registry 証明で投影する（単位4-1 §2.1）。tombstone store 破損時は
+  // Registry 証明で投影する（単位4-1 §2.1）。ただし削除確認版より新しい
+  // Vault版は未確認として上書きせず conflict で保留する（単位4-2 ガード）。
+  // tombstone store 破損時は
   // fail-closed でマーカー例外も開かない。非マーカー canonical が削除
   // overlay の下にある間も本文を書き戻さない。
   const canonical = await getSource(entry.recordId);
