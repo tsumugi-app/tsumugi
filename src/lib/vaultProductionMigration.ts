@@ -648,9 +648,13 @@ export async function runProductionBootstrapMigration(env: ProductionMigrationEn
 
     // each folder is listed and read ONCE for this pass; the per-record classification below looks its file up in what was read
     const passFiles: PassFiles = new Map();
-    const conversationFiles = await collectFolder(env.root, "Conversations");
-    const memoryFiles = await collectFolder(env.root, "Memories");
-    const sourceFiles = await collectFolder(env.root, "Sources");
+    // 読み込み時間対応：3フォルダの列挙・読みを並行化する（各フォルダの失敗は
+    // collectFolderがnullに落とす従来の意味論のまま。結果・順序は不変）。
+    const [conversationFiles, memoryFiles, sourceFiles] = await Promise.all([
+      collectFolder(env.root, "Conversations"),
+      collectFolder(env.root, "Memories"),
+      collectFolder(env.root, "Sources"),
+    ]);
     rememberFiles(passFiles, conversationFiles);
     rememberFiles(passFiles, memoryFiles);
     rememberFiles(passFiles, sourceFiles);
