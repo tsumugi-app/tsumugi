@@ -1396,6 +1396,40 @@ function isNamedHouseholdSlot(slot: string): boolean {
   return m !== null;
 }
 
+/** 前提配送の適格性で落ちる理由（selectProfileContext と統一材料選定器で共有する）。 */
+export type ProfileFactIneligibility =
+  | "change-suppressed" | "contested" | "status-ineligible" | "stale-plan" | "planned-relative";
+
+/**
+ * 解決済み事実が今回の会話へ前提として配送できるか。
+ * - 今回の発言がそのカテゴリ自体の変更を述べている場合は注入しない
+ * - 予定は鮮度（90日・期限）と相対表現の扱いを既存配送と同じにする
+ * - 過去・置換済みは現在の前提として注入しない
+ * 統一材料選定器が派生前提を足すときも、関連性だけでなくこの適格性を通す。
+ */
+export function profileFactIneligibility(
+  fact: ProfileFact,
+  currentText: string,
+  nowMs: number
+): ProfileFactIneligibility | null {
+  const current = currentText.normalize("NFKC");
+  const suppressed = Object.entries(CHANGE_MARKERS).some(
+    ([category, re]) => category === fact.category && re.test(current)
+  );
+  if (suppressed) return "change-suppressed";
+  if (fact.status === "current") return fact.contested ? "contested" : null;
+  if (fact.status === "planned") {
+    if (isStalePlan(fact, nowMs)) return "stale-plan";
+    const statement = fact.statement.normalize("NFKC");
+    // 期限句を持つ言明は、相対語があること自体では落とさない（期限は保持される前提）
+    if (!GOAL_DEADLINE_PATTERN.test(statement) && RELATIVE_WORD_FOR_PLANNED.test(statement)) {
+      return "planned-relative";
+    }
+    return null;
+  }
+  return "status-ineligible";
+}
+
 /**
  * 今回の会話へ渡すProfileを選ぶ。coreは、名前のある関係の家族構成（存在の明示で足りる）と、
  * 十分な根拠がある家族構成・職業だけ（最大3件・120字。条件を満たさなければ0件）。
@@ -1408,18 +1442,7 @@ export function selectProfileContext(facts: ProfileFact[], input: { userTexts: s
   const texts = input.userTexts.map((t) => t.normalize("NFKC")).filter((t) => t.length > 0);
   const current = texts[0] ?? "";
 
-  // 今回の発言が、その項目自体の変更を述べている場合は、そのcategoryのProfileは今回だけ注入しない（矛盾を避ける）
-  const suppressed = new Set(Object.entries(CHANGE_MARKERS).filter(([, re]) => re.test(current)).map(([category]) => category));
-
-  const eligible = facts.filter((f) => {
-    if (suppressed.has(f.category)) return false;
-    if (f.status === "current") return !f.contested;
-    if (f.status === "planned") {
-      // 期限句を持つ言明は、相対語があること自体では落とさない（期限は保持される前提）
-      return !isStalePlan(f, nowMs) && (GOAL_DEADLINE_PATTERN.test(f.statement.normalize("NFKC")) || !RELATIVE_WORD_FOR_PLANNED.test(f.statement.normalize("NFKC")));
-    }
-    return false; // former / superseded は注入しない
-  });
+  const eligible = facts.filter((f) => profileFactIneligibility(f, current, nowMs) === null);
 
   // core：名前のある関係の家族構成は、逐語で検証された存在の明示だけでも昇格させる（1回しか言われていない配偶者を落とさない）。
   // それ以外は、十分な根拠（2会話以上、または明示的な変化）を満たす家族構成・職業だけ。条件を満たさなければ0件。
@@ -1506,22 +1529,11 @@ export function explainProfileSelection(facts: ProfileFact[], input: { userTexts
   const texts = input.userTexts.map((t) => t.normalize("NFKC")).filter((t) => t.length > 0);
   const current = texts[0] ?? "";
 
-  // selectProfileContext と同じ：今回の発言が項目自体の変更を述べている category は注入しない
-  const suppressed = new Set(Object.entries(CHANGE_MARKERS).filter(([, re]) => re.test(current)).map(([category]) => category));
-
-  // 適格性の判定（selectProfileContext の eligible フィルタと同じ条件を、理由つきでなぞる）
+  // 適格性の判定（selectProfileContext と共有する profileFactIneligibility）
   const ineligible = new Map<ProfileFact, ProfileSelectionDropReason>();
   for (const f of facts) {
-    if (suppressed.has(f.category)) {
-      ineligible.set(f, "change-suppressed");
-    } else if (f.status === "current") {
-      if (f.contested) ineligible.set(f, "contested");
-    } else if (f.status === "planned") {
-      if (isStalePlan(f, nowMs)) ineligible.set(f, "stale-plan");
-      else if (!GOAL_DEADLINE_PATTERN.test(f.statement.normalize("NFKC")) && RELATIVE_WORD_FOR_PLANNED.test(f.statement.normalize("NFKC"))) ineligible.set(f, "planned-relative");
-    } else {
-      ineligible.set(f, "status-ineligible");
-    }
+    const reason = profileFactIneligibility(f, current, nowMs);
+    if (reason) ineligible.set(f, reason);
   }
   const eligible = facts.filter((f) => !ineligible.has(f));
 

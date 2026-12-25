@@ -311,6 +311,8 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         input.onMaterialSelectionShadow?.(
         runMaterialSelectionShadow({
           pool,
+          categoryCurrentEndings: categoryCurrentEndings(records),
+          nowMs: input.now(),
           userTexts: input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content),
           budgetChars: input.materialSelectionBudgetChars,
           previousWorkingSetIds: input.materialSelectionWorkingSetIds,
@@ -492,6 +494,7 @@ function applyMaterialSelectionDelivery(
   const selection = selectMaterialForDelivery({
     pool,
     categoryCurrentEndings: endings,
+    nowMs: input.now(),
     userTexts: input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content),
     budgetChars,
     previousWorkingSetIds: input.materialSelectionWorkingSetIds,

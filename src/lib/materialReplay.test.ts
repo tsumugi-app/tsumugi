@@ -474,3 +474,23 @@ test("delivery: 現在値の撤回で置換済みの旧値が現在として復�
   assert.ok(!premiseTexts.some((t) => t.includes("東京に住んでいる")),
     `撤回した東京も前提として配送されない: ${JSON.stringify(premiseTexts)}`);
 });
+
+test("delivery: 古い予定・変更発言と矛盾する前提を復活させない（安全性・必須、Codex P2）", async () => {
+  const stalePlan: Row[] = [
+    { id: "stale-plan", day: "2026-08-01", summary: "大阪へ引っ越す予定だと話した。", quote: "大阪へ引っ越すって決めたんだ",
+      keywords: ["引っ越し", "大阪"],
+      profile: { category: "residence", slot: "residence:大阪", value: "大阪", statement: "大阪へ引っ越す", tense: "planned" } },
+  ];
+  const obs = await replay(stalePlan, ["引っ越しの話なんだけど、予定はどうなってる？"]);
+  assert.ok(!obs[0].profileItems.some((i) => i.text.includes("大阪へ引っ越す")),
+    `90日を超えた予定は前提として配送しない: ${JSON.stringify(obs[0].profileItems)}`);
+
+  const moved: Row[] = [
+    { id: "osaka-now", day: "2026-11-01", summary: "大阪に住んでいると話した。", quote: "大阪に住んでいる",
+      keywords: ["引っ越し", "大阪", "住まい"],
+      profile: { category: "residence", slot: "residence:大阪", value: "大阪", statement: "大阪に住んでいる" } },
+  ];
+  const obs2 = await replay(moved, ["大阪から東京へ引っ越したよ"]);
+  assert.ok(!obs2[0].profileItems.some((i) => i.text.includes("大阪に住んでいる")),
+    `変更を述べたターンでは旧前提を注入しない: ${JSON.stringify(obs2[0].profileItems)}`);
+});

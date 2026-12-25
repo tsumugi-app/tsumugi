@@ -14,7 +14,7 @@
  * ここでは遮断済みプールだけを受け取る。fail-closed 時は呼び出し側が実行しない。
  */
 import type { MemoryObject } from "./types";
-import { computeProfileFacts, type CategoryCurrentEnding, type ProfileStatus } from "./profile";
+import { computeProfileFacts, profileFactIneligibility, type CategoryCurrentEnding, type ProfileStatus } from "./profile";
 
 export type MaterialKind =
   | "stable-premise"        // 安定した前提
@@ -146,7 +146,12 @@ export function recentWindow(userTexts: readonly string[]): string[] {
  */
 export function generateMaterialCandidates(
   pool: readonly MemoryObject[],
-  options?: { categoryCurrentEndings?: readonly CategoryCurrentEnding[] }
+  options?: {
+    categoryCurrentEndings?: readonly CategoryCurrentEnding[];
+    /** 前提適格性（鮮度・相対表現・変更発言の抑制）の判定に使う今回の発言と現在時刻 */
+    currentText?: string;
+    nowMs?: number;
+  }
 ): MaterialCandidate[] {
   const byKey = new Map<string, MaterialCandidate>();
   const add = (c: Omit<MaterialCandidate, "cost" | "routes">) => {
@@ -172,6 +177,15 @@ export function generateMaterialCandidates(
     // 意思遮断で除かれても、置換済みの旧値が現在値へ復活しない。
     categoryCurrentEndings: options?.categoryCurrentEndings,
   })) {
+    // 前提適格性：既存配送が意図的に伏せる事実（古い予定・相対表現の予定・
+    // 今回の変更発言と矛盾する現在値）を、関連性だけで復活させない。
+    // 過去・置換済みは状態保持のため候補に残すが、前提としては配送しない。
+    if (
+      (fact.status === "current" || fact.status === "planned") &&
+      profileFactIneligibility(fact, options?.currentText ?? "", options?.nowMs ?? Date.now()) !== null
+    ) {
+      continue;
+    }
     const sourceRecordIds = [...new Set(fact.evidence.map((e) => e.memoryId))];
     const referents = [...new Set(sourceRecordIds.flatMap((id) => {
       const m = poolById.get(id);
@@ -386,6 +400,8 @@ export interface ShadowSelectionInput {
   pool: readonly MemoryObject[];
   /** 現在値終了の履歴（意思記録由来）。前提候補の事実解決に必須 */
   categoryCurrentEndings?: readonly CategoryCurrentEnding[];
+  /** 前提適格性の鮮度判定に使う現在時刻 */
+  nowMs?: number;
   userTexts: readonly string[];
   budgetChars?: number;
   previousWorkingSetIds?: readonly string[];
@@ -406,7 +422,11 @@ function computeSelection(input: ShadowSelectionInput): SelectionComputation {
   const started = performance.now();
   const budgetChars = input.budgetChars ?? 1200;
   const purpose = detectPurpose(input.userTexts[input.userTexts.length - 1] ?? "");
-  const candidates = generateMaterialCandidates(input.pool, { categoryCurrentEndings: input.categoryCurrentEndings });
+  const candidates = generateMaterialCandidates(input.pool, {
+    categoryCurrentEndings: input.categoryCurrentEndings,
+    currentText: input.userTexts[input.userTexts.length - 1] ?? "",
+    nowMs: input.nowMs,
+  });
   const scored = scoreCandidates(candidates, input.userTexts, purpose, input.previousWorkingSetIds ?? []);
   const { selected, excluded, floorChars } = selectWithinBudget(scored, budgetChars);
   const budgetSweep = [600, 900, 1200, 1800, 2400].map((b) => {
