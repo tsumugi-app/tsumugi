@@ -11,6 +11,10 @@ process.env.OPENAI_API_KEY = "fictional-server-openai-key"; // must never be use
 const USER_GEMINI = "fictional-user-gemini-key";
 const USER_OPENAI = "fictional-user-openai-key";
 const SERVER_OPENAI = process.env.OPENAI_API_KEY as string;
+process.env.OPENAI_MODEL = "fictional-operator-model";
+process.env.OPENAI_BACKGROUND_MODEL = "fictional-background-model";
+delete process.env.GEMINI_MODEL;
+delete process.env.GEMINI_BACKGROUND_MODEL;
 
 const ROOT = path.join(__dirname, "..");
 const reached: string[] = [];
@@ -146,18 +150,19 @@ for (const name of Object.keys(ROUTES)) {
       assert.ok(reachedModels.length > 0, "the AI was called");
       assert.ok(reachedModels.every((m) => m === "gemini-3.1-flash-lite"), `the default served: ${reachedModels}`);
     });
-    test(`${name}: on the provided OpenAI key the chosen model is ignored; the operator default serves`, async () => {
+    test(`${name}: on the provided OpenAI key the chosen model is ignored; the operator model serves (background routes: the background model)`, async () => {
       const r = await call(name, { [P]: "openai", [M]: USER_MODEL });
       assert.deepEqual(r.reached, [`openai:${SERVER_OPENAI}`]);
       assert.ok(reachedModels.length > 0, "the AI was called");
-      assert.ok(reachedModels.every((m) => m === "gpt-6-luna"), `the default served: ${reachedModels}`);
+      const expected = ["chat", "diary"].includes(name) ? "fictional-operator-model" : "fictional-background-model";
+      assert.ok(reachedModels.every((m) => m === expected), `the operator model served: ${reachedModels}`);
     });
   }
 }
-test("resolveModel: the user's choice wins; the OpenAI default is gpt-6-luna", () => {
+test("resolveModel: the user's choice wins; then the operator env model", () => {
   const resolve = require(path.join(ROOT, "lib/ai/resolve.js")) as typeof import("./ai/resolve");
   assert.equal(resolve.resolveModel("openai", "chosen-model"), "chosen-model");
-  assert.equal(resolve.resolveModel("openai"), "gpt-6-luna");
+  assert.equal(resolve.resolveModel("openai"), "fictional-operator-model", "OPENAI_MODEL env serves when no choice");
   assert.equal(resolve.resolveModel("gemini"), "gemini-3.1-flash-lite");
   assert.equal(resolve.resolveModel("gemini", "chosen-gemini"), "chosen-gemini");
 });
@@ -169,6 +174,15 @@ test("resolveUserModel: only a request carrying the chosen AI's own key yields t
   assert.equal(resolve.resolveUserModel(req({ [G]: USER_GEMINI, [M]: "gpt-6-luna" }), "openai"), undefined, "another AI's key does not count");
   assert.equal(resolve.resolveUserModel(req({ [O]: USER_OPENAI }), "openai"), undefined, "no model chosen");
   assert.equal(resolve.resolveUserModel(req({ [O]: USER_OPENAI, [M]: "x".repeat(201) }), "openai"), undefined, "an implausible length is no choice");
+});
+test("resolveBackgroundModelOverride: provided key uses the background env model; own key respects the user's choice; unset env falls back", () => {
+  const resolve = require(path.join(ROOT, "lib/ai/resolve.js")) as typeof import("./ai/resolve");
+  const req = (headers: Record<string, string>) => new Request("http://localhost", { headers });
+  assert.equal(resolve.resolveBackgroundModelOverride(req({ [M]: USER_MODEL }), "openai"), "fictional-background-model", "provided key: background env model, user choice ignored");
+  assert.equal(resolve.resolveBackgroundModelOverride(req({ [O]: USER_OPENAI, [M]: USER_MODEL }), "openai"), USER_MODEL, "own key: the user's choice is respected");
+  assert.equal(resolve.resolveBackgroundModelOverride(req({ [O]: USER_OPENAI }), "openai"), undefined, "own key, no choice:the previous resolution serves");
+  assert.equal(resolve.resolveBackgroundModelOverride(req({}), "gemini"), undefined, "background env unset:the previous resolution serves");
+  assert.equal(resolve.resolveModel("gemini", resolve.resolveBackgroundModelOverride(req({}), "gemini")), "gemini-3.1-flash-lite", "unset background env is identical to before");
 });
 
 // --- the model list for the setup panel: fetched with the user's own key only, filtered to chat models ---

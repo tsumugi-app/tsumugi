@@ -2,11 +2,14 @@
 
 import { PanelCloseButton } from "@/components/PanelCloseButton";
 import AutoCaptureSettings from "./AutoCaptureSettings";
+import InviteCodeSettings from "./InviteCodeSettings";
 import RealtimeDiaryAutoSettings from "./RealtimeDiaryAutoSettings";
 import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
 import RecoveryMemoryDiagnosticPanel from "./RecoveryMemoryDiagnosticPanel";
+import VaultAttentionFileSection from "./VaultAttentionFileSection";
 import VaultBackupSection from "./VaultBackupSection";
+import VaultRestoreIntoEmptySection, { VaultRestoreIntoEmptyOpfsSection } from "./VaultRestoreIntoEmptySection";
 import VaultConflictSection from "./VaultConflictSection";
 import type {
   DataActionFeedback,
@@ -55,7 +58,6 @@ export default function SettingsPanel({
   onHome,
   onDeleteApiKey,
   onOpenApiKeySetup,
-  onOpenProfileWill,
   onSelectChatProvider,
   onConnectVault,
   onReauthorizeVault,
@@ -94,6 +96,7 @@ export default function SettingsPanel({
   autoRepairOutcomeAt = null,
   vaultStatusCheckedAt = null,
   onRecheckRecovery,
+  onAttentionFileDeleted,
   onRunRecoveryDryRun,
   onExecuteRecoveryApply,
   legacyHeldCleanupStatus,
@@ -114,8 +117,8 @@ export default function SettingsPanel({
   onHome?: () => void;
   onDeleteApiKey: (provider: SupportedChatProvider) => void;
   onOpenApiKeySetup: (provider: SupportedChatProvider) => void;
-  /** 「前提と記憶の意思」の入口行から、その管理画面（ProfileWillPanel）を開く。件数の表示はこの画面では読み込まず、入口行だけを出す。 */
-  onOpenProfileWill: () => void;
+  // 前提・希望ルールの管理入口はホーム右上の丸いボタンへ移した（2026-12-24 オーナー決定）。
+  // 設定にはAPIキー・保存先・データ等の裏側だけを残す。
   onSelectChatProvider: (provider: SupportedChatProvider) => void;
   onConnectVault: () => void;
   /** Android等：以前選択したフォルダへの書き込み許可がリロードで失効した状態から、同じhandleへ再許可を求める。 */
@@ -183,6 +186,8 @@ export default function SettingsPanel({
   vaultStatusCheckedAt?: number | null;
   /** 「もう一度確認する」（READ ONLY）。 */
   onRecheckRecovery: () => void;
+  /** 読めないファイルを削除した後：整合性の再確認と、外部変更表示の測り直し。 */
+  onAttentionFileDeleted?: () => void;
   onRunRecoveryDryRun: () => void;
   onExecuteRecoveryApply: () => void;
   /**
@@ -343,18 +348,7 @@ export default function SettingsPanel({
           </div>
         </section>
 
-        <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</span>
-            <button
-              type="button"
-              onClick={onOpenProfileWill}
-              className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-            >
-              確認する
-            </button>
-          </div>
-        </section>
+        <InviteCodeSettings />
 
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <p className="text-sm text-stone-500 dark:text-stone-400">保存先</p>
@@ -1220,6 +1214,9 @@ export default function SettingsPanel({
               {recoveryUserView.kind === "attention" && onResolveConflict && conflictRefs.length > 0 && (
                 <VaultConflictSection root={vaultHandle} conflicts={conflictRefs} activeConversationId={activeConversationId} disabled={vaultActionsDisabled || recoveryUserView.checking} onResolve={onResolveConflict} />
               )}
+              {recoveryUserView.kind === "attention" && recoveryUserView.sections.some((s) => s.category === "unknown" && s.reasons.includes("unreadable-file")) && (
+                <VaultAttentionFileSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled || recoveryUserView.checking} onChanged={onAttentionFileDeleted ?? onRecheckRecovery} />
+              )}
               {recoveryUserView.kind === "attention" && recoveryUserView.canRepair && vaultBackend === "opfs" && (
                 <span className="text-[11px] text-amber-700 dark:text-amber-400">{OPFS_REPAIR_NOTE}</span>
               )}
@@ -1478,6 +1475,12 @@ export default function SettingsPanel({
         <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
           <p className="text-sm text-stone-500 dark:text-stone-400">データ</p>
 
+          {/* バックアップ案内（短い版＋控えから戻す案内。オーナー決定 2026-12-20 案A） */}
+          <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
+            <p>あなたの会話と記憶は、この端末の中にだけ保存されています。運営側には残りません。そのため、端末をなくしたり、ブラウザのデータを消したりすると、記録も一緒に消えてしまいます。設定の「データ」からバックアップを作って、端末の外（クラウドやパソコンなど）に置いておくことをおすすめします。</p>
+            <p>新しい端末では、設定の「データ」から、書き出しておいた控えを選ぶと、記録を戻すことができます。戻るのは控えを作った時点の状態です。それより後に消したものや、使わないでほしいと伝えた内容も、控えの時点の状態に戻ります。</p>
+          </div>
+
           {incompleteDeletions.length > 0 && (
             <div role="alert" className="flex flex-col gap-2 rounded-2xl border border-amber-400/70 p-3 text-xs text-stone-600 dark:text-stone-300">
               <p>削除を完了する必要があります（{incompleteDeletions.length} 件）。削除が途中で止まっています。データは安全に保護されていて、削除した内容が戻ることはありません。</p>
@@ -1498,6 +1501,20 @@ export default function SettingsPanel({
           {vaultStatus === "connected" && vaultHandle && (
             <VaultBackupSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled} />
           )}
+
+          {/* 控えから戻す（空の状態への取り込み）：記録がまだ無い端末にだけ、控えを取り込む。
+              OPFSで管理ファイルが壊れているときも入口を出す：戻す途中で止まって書きかけの
+              ファイルが残ると再起動後は接続できなくなり、入口が消えると同じ控えで
+              やり直せなくなるため（取り込めるかは通常と同じ確認で決まる）。 */}
+          {vaultStatus === "connected" && vaultHandle ? (
+            <VaultRestoreIntoEmptySection root={vaultHandle} disabled={vaultActionsDisabled} />
+          ) : vaultBackend === "opfs" && vaultStatus === "metadata-corrupt" ? (
+            <VaultRestoreIntoEmptyOpfsSection disabled={vaultActionsDisabled} />
+          ) : vaultBackend === "file-system-access" && vaultStatus === "not-connected" ? (
+            <p className="text-[11px] text-stone-400 dark:text-stone-500">
+              控えから戻す場合は、先に新しい空のフォルダを保存先として接続してください。接続すると、ここから控えファイルを選べます。
+            </p>
+          ) : null}
 
           {vaultBackend === "opfs" && (
           <>

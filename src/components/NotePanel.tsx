@@ -84,6 +84,12 @@ export interface NotePanelProps {
   /** Memory化が着地したときの後処理（Vault flush・Connect・Revisit生成）。パネルを閉じた後でも呼ばれる。 */
   onNoteMemoriesCaptured?: (memories: MemoryObject[]) => void;
   /**
+   * Memory化タスクをChatScreenのVault切替drain（pendingMemoryTasksRef）へ登録する。
+   * 登録しないと、同一タブでVaultを切り替えた際に旧Vaultのcaptureが待たれず、
+   * 切替後の新Vaultに対して読み直し・着地が通ってしまう（Codex P1 on PR #129）。
+   */
+  onTrackMemoryTask?: <T>(promise: Promise<T>) => Promise<T>;
+  /**
    * Vault projectionの駆動依頼。ChatScreen側の既存background flush経路
    * （flushPendingToVaultInBackground：vault world lock・切替中断・stale処理込み）へ委ねる。
    * 保存先未接続なら何も起きない（IDBのoutboxに残り、接続後のflushで反映される）。
@@ -112,7 +118,7 @@ function formatNoteDate(iso: string): string {
   return `${year}${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
 }
 
-export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   /** { source: null }＝新規（未保存）、{ source }＝既存メモの編集。常にエディタを表示する。 */
   const [editor, setEditor] = useState<{ source: Source | null }>({ source: null });
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
@@ -568,10 +574,11 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     if (deletedOverlayIdsRef.current.has(source.id)) return;
     if (normalizeNoteContent(source.content).trim() === "") return;
     if (source.content === openedContentRef.current) return;
-    void requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
+    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
       if (mountedRef.current) void reload();
     });
-  }, [provider, onNoteMemoriesCaptured, reload]);
+  }, [provider, onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
 
   /**
    * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
@@ -636,7 +643,8 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
         } else {
           openedContentRef.current = "";
-          void requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured }).then(() => {
+          const capture = requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+          void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
             if (mountedRef.current) void reload();
           });
         }

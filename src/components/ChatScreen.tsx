@@ -124,9 +124,20 @@ import {
   withStartupSharedLock,
   withVaultWorldRead,
 } from "@/lib/vaultWorldLock";
-import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, API_KEY_HEADER_BY_PROVIDER, isSafeApiKeyHeaderValue } from "@/lib/apiKeyHeader";
-import { generateRevisitPrompt, generateTopPrompt, type TopPrompt } from "@/lib/topPrompt";
-import { isSafeRevisitPromptText } from "@/lib/revisitPromptSafety";
+import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
+import { generateRevisitPrompt } from "@/lib/topPrompt";
+import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
+import {
+  addPreferenceRuleFromCandidate,
+  loadHomeQuestionState,
+  loadPreferenceRulesState,
+  markPreferenceRuleDoneOnDevice,
+  saveHomeQuestionState,
+} from "@/lib/preferenceRulesDevice";
+import { updateRuleMemoAfterTurn } from "@/lib/ruleMemoDevice";
+import { retryHomeQuestionId, revalidateHomePersonalQuestion, selectHomePersonalQuestion, type HomePersonalQuestion } from "@/lib/homePersonalQuestion";
+import { computeProfileFacts } from "@/lib/profile";
+import { categoryCurrentEndings } from "@/lib/profileWill";
 import { planVaultRestore, restoreMissingRecordsFromVault, type VaultRestoreCounts } from "@/lib/vaultRestore";
 import { executeOrphanCleanup, planOrphanCleanup, type OrphanCleanupResult, type OrphanPlan } from "@/lib/vaultOrphanCleanup";
 import {
@@ -150,7 +161,7 @@ import { conflictRefsOf, deriveRecoveryUserView } from "@/lib/vaultRecoveryUserV
 import { conflictOutcomeText, resolveConflict, resolveNoteDeletedConflict, type ConflictChoice, type ConflictOutcome, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
-import { APP_BUILD_ID, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
+import { APP_BUILD_ID, hasConfirmedCleanMarker, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
 import { checkVaultConsistency } from "@/lib/vaultConsistencyCheck";
 import { runProductionVaultAutoRepair } from "@/lib/vaultAutoRepairRun";
 import type { AutoRepairOutcome } from "@/lib/vaultAutoRepair";
@@ -193,7 +204,7 @@ import ApiKeySetup from "./ApiKeySetup";
 import SettingsPanel from "./SettingsPanel";
 import { VaultManagementPanel } from "./VaultManagementPanel";
 import ImportPanel from "./ImportPanel";
-import { ProfileWillPanel } from "./ProfileWillPanel";
+import { HomeMenuPanel } from "./HomeMenuPanel";
 // TEMP-TEST：20〜40秒の異常遅延の原因切り分け用診断パネル。`?debugLog=1`以外では何も描画しない。
 import DebugTimingPanel from "./DebugTimingPanel";
 // TEMP-TEST：PC/スマホ間で応答傾向が異なって見える件の原因切り分け用診断パネル。
@@ -207,7 +218,8 @@ import CopyButton from "./CopyButton";
 import { formatConversationForCopy } from "@/lib/conversationCopy";
 import HistoryPanel from "./HistoryPanel";
 import NotePanel from "./NotePanel";
-import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds } from "@/lib/noteMemoryPool";
+import AboutPanel from "./AboutPanel";
+import { invalidatedNoteMaterialNow, isUsableMemoryNow, loadUsableMemoryPool, loadUsableNoteMemoryIds, recentNoteProvenanceValidNow } from "@/lib/noteMemoryPool";
 import { isNoteDerivedMemory, noteIdSetChanged } from "@/lib/noteMemory";
 import {
   computeLeafColorProgress,
@@ -831,6 +843,8 @@ export default function ChatScreen() {
    * 追加せずに済む。
    */
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  /** 履歴の上に重ねた書き留めるを閉じたとき、履歴のメモ行・メモ詳細だけを読み直させるカウンタ。 */
+  const [historyNoteReloadToken, setHistoryNoteReloadToken] = useState(0);
   const bumpHistoryRefreshToken = () => setHistoryRefreshToken((token) => token + 1);
   /**
    * カレンダー（History）から会話が削除された（途中まで進んだ場合も含む）。削除した会話に由来する表示用のstate（今日のCapture結果・
@@ -841,7 +855,6 @@ export default function ChatScreen() {
     if (deletedConversationId) {
       setSessionCapturedMemories((prev) => prev.filter((m) => m.conversationId !== deletedConversationId));
       setMemoryObjects((prev) => prev.filter((m) => m.conversationId !== deletedConversationId));
-      setTopPrompt((prev) => (prev && prev.memory.conversationId === deletedConversationId ? null : prev));       // 「過去からの問いかけ」も、削除した会話の記憶から作られたものは出さない
       setEndedConversationMemories((prev) => (prev ? prev.filter((m) => m.conversationId !== deletedConversationId) : prev));
       setInterruptedConversation((prev) => (prev?.id === deletedConversationId ? null : prev));
       if (latestConversationRef.current.id === deletedConversationId) {
@@ -856,9 +869,11 @@ export default function ChatScreen() {
     bumpHistoryRefreshToken();
   }
   const [greeting] = useState(() => getGreeting());
-  /** Beta「過去からの問いかけ」。候補が無い/生成に失敗した場合はnullのままで、トップ画面は従来通りになる。 */
-  const [topPrompt, setTopPrompt] = useState<TopPrompt | null>(null);
-  const [topPromptInput, setTopPromptInput] = useState("");
+  /** ホームのパーソナル質問（前提に未充足の項目を時々聞く）。出さない日はnullで、ホームは従来通り。 */
+  const [homeQuestion, setHomeQuestion] = useState<HomePersonalQuestion | null>(null);
+  const [homeQuestionInput, setHomeQuestionInput] = useState("");
+  /** ホームの3ボタンの下に並べる希望ルールのボタン（有効・オン、頻度型は今日分が未実施のもの）。 */
+  const [homeRules, setHomeRules] = useState<PreferenceRule[]>([]);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
    * 実際に使うprovider。既定はGemini（既存動作の完全維持のため）。Capture/Connect/
@@ -877,12 +892,14 @@ export default function ChatScreen() {
   const [vaultManagementOpen, setVaultManagementOpen] = useState(false);
   /** 入力欄の＋ボタンで開閉するImportPanelの開閉状態。 */
   const [importOpen, setImportOpen] = useState(false);
-  /** 設定の「前提と記憶の意思」の入口から開くProfileWillPanel（前提・意思の管理画面）の開閉状態。ApiKeySetupと同じく設定の上に重ねて表示し、閉じると設定へ戻る。 */
-  const [profileWillOpen, setProfileWillOpen] = useState(false);
+  /** ホーム右上の丸い透かしボタンから開く管理・確認の場所（前提・希望ルール・これからの予定）の開閉状態。設定にはAPIキー・データ等の裏側だけを残す（2026-12-24 オーナー決定）。 */
+  const [homeMenuOpen, setHomeMenuOpen] = useState(false);
   /** 入力欄の↺ボタンで開閉するHistoryPanel（過去の記憶を見返す）の開閉状態。 */
   const [historyOpen, setHistoryOpen] = useState(false);
   /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
   const [noteOpen, setNoteOpen] = useState(false);
+  /** 「Tsumugiについて」リンク（起動画面の木とロゴの下のみ。ホーム入口の下は希望ルール用）で開閉するAboutPanelの開閉状態。 */
+  const [aboutOpen, setAboutOpen] = useState(false);
   /** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */
   const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);
   /**
@@ -933,7 +950,7 @@ export default function ChatScreen() {
     observer.observe(el);
     return () => observer.disconnect();
   }, [showLaunchTree]);
-  const topPromptTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const homeQuestionTextareaRef = useRef<HTMLTextAreaElement>(null);
   const startupConnectRanRef = useRef(false);
   const startupCaptureRanRef = useRef(false);
   const autoCaptureScheduledRef = useRef(false);
@@ -959,7 +976,13 @@ export default function ChatScreen() {
   /** 新保存基盤 Phase 3-8：Save Foundation Bootstrapを起動のたびに1回だけ呼ぶためのガード。 */
   const [appOutdated, setAppOutdated] = useState(false);
   const startupSaveFoundationBootstrapRanRef = useRef(false);
-  const topPromptRanRef = useRef(false);
+  const homePreferenceRanRef = useRef(false);
+  /** ホームのルールボタンを最後に読み込んだ日付（午前4時区切り）。日付が変わったら読み直す。 */
+  const homePreferenceDateRef = useRef<string | null>(null);
+  /** ルールボタンで発動し、応答がまだ正常保存されていない送信。再試行でも同じルールを渡す。 */
+  const pendingRuleActivationRef = useRef<PendingPreferenceRuleActivation | null>(null);
+  /** 前提質問への回答で、応答がまだ正常保存されていない送信。再試行でも場面行を渡す（初回ターンのみ）。 */
+  const pendingHomeQuestionRef = useRef<{ conversationId: string; questionId: string } | null>(null);
   /** setConversationを呼ぶ箇所では必ず同時に更新する、常に最新のconversationを指すref。 */
   const latestConversationRef = useRef(conversation);
   /** 会話を書き込む途中の処理（送信・会話の区切りの保存）。保存先の変更を取り込む前に終わりを待つ。 */
@@ -1655,8 +1678,10 @@ export default function ChatScreen() {
     setVaultHoldMeasure({ measured: false, count: 0 });
     setVaultStatusCheck({ kind: "idle" });
     setVaultStatusCheckedAt(null);
-    setTopPrompt(null);
-    setTopPromptInput("");
+    setHomeQuestion(null);
+    setHomeQuestionInput("");
+    setHomeRules([]);
+    homePreferenceRanRef.current = false;
     setHistoryInitialMemoryId(undefined);
     setHistoryOpen(false);
     setImportOpen(false);
@@ -2149,38 +2174,95 @@ export default function ChatScreen() {
   }
 
   /**
-   * Beta「過去からの問いかけ」。マウント後に1回だけバックグラウンドで生成する。
-   * トップ画面自体は先に表示済みのため、ここは非ブロッキングで良い
-   * （生成が終わるまで日記/探究/相談・創造の3入口は普通に使える）。
+   * ホーム表示（希望ルールのボタン＋パーソナル質問）。マウント後に1回だけ
+   * バックグラウンドで読み込む。ホーム自体は先に表示済みのため非ブロッキングで良い。
+   * 意思記録が読めない間は、ボタンも質問も出さない（fail-closed）。
    *
    * Critical回帰修正（startup race）：Launch Tree effectと同じ理由で
-   * `vaultStatus === "checking"`の間は実行しない（起動effectがtabVaultEpochを
-   * 確定させる前にgenerateTopPrompt()のwithVaultWorldReadが走ると、誤って
-   * StaleVaultTabErrorとなりcrossTabStale=trueにしてしまうため）。
+   * `vaultStatus === "checking"`の間は実行しない。
+   */
+  const refreshHomePreference = useCallback(async (withQuestion: boolean) => {
+    const generation = vaultGenerationRef.current;
+    // 別タブでVaultが切り替わっていたら、このタブのホームへ新Vaultのルール名を
+    // 出さない（Vault-world保護で stale を拒否し、失敗時は表示を消す）。
+    const snapshot = await withVaultWorldRead(async () =>
+      Promise.all([loadPreferenceRulesState(), loadProfileWillRecordsStrict()])
+    ).catch(() => null);
+    if (!snapshot) {
+      if (generation === vaultGenerationRef.current) {
+        setHomeRules([]);
+        setHomeQuestion(null);
+      }
+      return;
+    }
+    const [rulesState, willRecords] = snapshot;
+    if (generation !== vaultGenerationRef.current) return;
+    homePreferenceDateRef.current = diaryDateOf(new Date());
+    if (!rulesState || willRecords === null) {
+      setHomeRules([]);
+      setHomeQuestion(null);
+      return;
+    }
+    setHomeRules(homeRuleButtons(rulesState, diaryDateOf(new Date())));
+    if (!withQuestion) {
+      // 起動時同期で意思記録が後から入った場合、表示中の質問が遮断カテゴリなら消す
+      // （新しい表示として頻度制御には数えない）。
+      const blocked = willRecords.filter((r) => r.status === "active" && r.category).map((r) => r.category as string);
+      setHomeQuestion((current) => revalidateHomePersonalQuestion(current, blocked));
+      return;
+    }
+    const [questionState, memories] = await Promise.all([
+      loadHomeQuestionState(),
+      withVaultWorldRead(() => getAllMemoryObjects()).catch(() => [] as MemoryObject[]),
+    ]);
+    if (generation !== vaultGenerationRef.current) return;
+    const today = diaryDateOf(new Date());
+    const question = selectHomePersonalQuestion({
+      today,
+      state: questionState,
+      facts: computeProfileFacts(memories, { categoryCurrentEndings: categoryCurrentEndings(willRecords) }),
+      blockedCategories: willRecords.filter((r) => r.status === "active" && r.category).map((r) => r.category as string),
+    });
+    setHomeQuestion(question);
+    if (question) {
+      // 表示した日を記録し、同日・翌日は出さない（時々だけ・無視可能）
+      void saveHomeQuestionState({ ...questionState, lastShownDate: today });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (vaultStatus === "checking" || vaultStatus === "incomplete-switch" || vaultStatus === "unsupported-journal-version" || homePreferenceRanRef.current) return;
+    homePreferenceRanRef.current = true;
+    void trackMemoryTask(
+      refreshHomePreference(true).catch((error) => {
+        if (!handleStaleVaultTabError(error)) {
+          console.error("Failed to load home preference rules/question", error);
+        }
+      })
+    );
+  }, [vaultStatus, refreshHomePreference]);
+
+  /**
+   * 開きっぱなしで午前4時の日付境界を跨いだら、ホームのルールボタンを読み直す
+   * （実施済みの頻度型が翌日分として戻る）。日付が変わったときだけ読み込むため、
+   * 1分ごとの確認と画面へ戻ったときの確認で足りる。初回読み込み前は何もしない。
    */
   useEffect(() => {
-    if (vaultStatus === "checking" || vaultStatus === "incomplete-switch" || vaultStatus === "unsupported-journal-version" || topPromptRanRef.current) return;
-    topPromptRanRef.current = true;
-    let cancelled = false;
-    // Vault境界の安全性：問いかけ生成もMemory Worldへ影響する非同期処理として追跡する
-    // （Vault切替時、この完了を待ってからIndexedDBをclearする。H2/H3対応）。
-    const generation = vaultGenerationRef.current;
-    void trackMemoryTask(
-      generateTopPrompt()
-        .then((result) => {
-          if (cancelled || !result || generation !== vaultGenerationRef.current) return;
-          setTopPrompt(result);
-        })
-        .catch((error) => {
-          if (!handleStaleVaultTabError(error)) {
-            console.error("Failed to generate top prompt", error);
-          }
-        })
-    );
-    return () => {
-      cancelled = true;
+    const check = () => {
+      if (!homePreferenceRanRef.current) return;
+      if (!homeRulesDateChanged(homePreferenceDateRef.current, diaryDateOf(new Date()))) return;
+      void refreshHomePreference(false).catch(() => undefined);
     };
-  }, [vaultStatus]);
+    const timer = window.setInterval(check, 60_000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refreshHomePreference]);
 
   /**
    * Android Vault問題（in-flight scanの協調的キャンセル）：新しいVault切替操作
@@ -2615,6 +2697,16 @@ export default function ChatScreen() {
   useEffect(() => {
     if (vaultStatus !== "connected" || !vaultHandle || startupSaveFoundationBootstrapRanRef.current) return;
     startupSaveFoundationBootstrapRanRef.current = true;
+    // 読み込み時間対応：同じビルド・同じVaultで「正常」と確定済みなら、bootstrap
+    // （全ファイル読み）の完了を待たずにその確定を先に表示へ反映する。bootstrap後の
+    // 通常確認は下のchainで従来どおり必ず走り、保留が生じていれば走査して覆す。
+    const earlyGeneration = vaultGenerationRef.current;
+    void hasConfirmedCleanMarker(productionRecoveryBackgroundDeps(() => checkVaultConsistency(vaultHandle, () => earlyGeneration !== vaultGenerationRef.current)))
+      .then((confirmed) => {
+        if (!confirmed || earlyGeneration !== vaultGenerationRef.current) return;
+        setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "clean" } : current));
+      })
+      .catch(() => undefined);
     void trackMemoryTask(
       withVaultWorldRead(() => runProductionBootstrapOnce(vaultHandle))
         .catch((error) => {
@@ -2622,10 +2714,12 @@ export default function ChatScreen() {
             console.error("[Tsumugi] Save Foundation Bootstrap failed to start (app continues; next startup will retry)", error);
           }
         })
+        // 起動時同期でVaultから取り込んだ希望ルールをホーム表示へ反映する。
+        .then(() => refreshHomePreference(false).catch(() => undefined))
         // 通常のstartup（Outbox reconciliation等）が落ち着いた後に、Recoveryの背景検査を（未検査の場合だけ）1回行う。
         .then(() => startRecoveryBackgroundCheck(vaultHandle))
     );
-  }, [vaultStatus, vaultHandle]);
+  }, [vaultStatus, vaultHandle, refreshHomePreference]);
 
   /**
    * ROADMAP.md Phase 2「Connect」。セッション終了ボタンを押さずにブラウザを閉じた場合の
@@ -2779,7 +2873,8 @@ export default function ChatScreen() {
       (async () => {
         try {
           const state = await readRecoveryState({ store: dbRecoveryJournalStore, readWorld: () => createRecoveryApplyEnv(vaultHandle).readWorld() });
-          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "interrupted" } : current));
+          // 早期反映した確定済み正常（clean）よりも中断journalの検出を優先する。
+          if (state.kind === "interrupted") setRecoveryStatus((current) => (current.kind === "idle" || current.kind === "clean" ? { kind: "interrupted" } : current));
         } catch (error) {
           if (handleStaleVaultTabError(error)) return;
           console.error("[Tsumugi] recovery state check failed", error);
@@ -2950,11 +3045,11 @@ export default function ChatScreen() {
   */
 
   useEffect(() => {
-    const el = topPromptTextareaRef.current;
+    const el = homeQuestionTextareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${el.scrollHeight}px`;
-  }, [topPromptInput]);
+  }, [homeQuestionInput]);
 
   /**
    * スマホでのソフトウェアキーボード表示検知。window.innerHeight（レイアウトビューポート）
@@ -4210,6 +4305,16 @@ export default function ChatScreen() {
     void startRecoveryBackgroundCheck(vaultHandle, true);
   }
 
+  // 読めないファイルを本人が削除した後：整合性を再確認し、起動時に測った「外部で変更」の表示も測り直す
+  // （アプリ自身の削除を、外部の変更として言い続けないため。競合解決の後と同じ作法）。
+  function handleAttentionFileDeleted() {
+    if (!vaultHandle) return;
+    vaultLightCheckDiscoveryRef.current = null;
+    setVaultLightCheckStatus({ kind: "idle" });
+    void handleCheckVaultStatus();
+    handleRecheckRecovery();
+  }
+
   /**
    * 競合解決の実行と、その結果テキストの保持（Issue #70でSettingsPanelから引き上げ）。
    * 結果はここで保持し、通常の設定画面（再チェック完了までの一時表示）と
@@ -5083,7 +5188,6 @@ export default function ChatScreen() {
         // ボタンが消えるタイミング（conversation state反映）はCapture完了後まで
         // 据え置く（処理中に空白区間を作らない既存のUI改善を維持）。
         setConversation(latestConversationRef.current);
-        endedConversationIdRef.current = endedConversation.id;
         setEndedCaptureOutcome(outcome);
         setEndedConversationMemories(memories);
         // HistoryPanel「今日」即時マージ用（Vault反映を待たずに表示できるように）。
@@ -5262,7 +5366,6 @@ export default function ChatScreen() {
       }
       const memories = await endMemoriesOf(stored.id, capturedMemories);
       if (onScreen()) {
-        endedConversationIdRef.current = stored.id;
         setEndedCaptureOutcome(outcome);
         setEndedConversationMemories(memories);
         setSessionCapturedMemories(memories);
@@ -5340,6 +5443,8 @@ export default function ChatScreen() {
     setSendStatus("idle");
     setEntryConfirmed(false);
     setDiaryFinish({ kind: "idle" });
+    // ホームへ戻るたびに日付依存のルールボタンを読み直す（日付境界を跨いだ場合の翌日分表示）
+    void refreshHomePreference(false).catch(() => undefined);
   }
 
   /**
@@ -5357,7 +5462,9 @@ export default function ChatScreen() {
     setNoteOpen(false);
     setNoteInitialId(undefined);
     setApiKeySetupProvider(null);
-    setProfileWillOpen(false);
+    setHomeMenuOpen(false);
+    void refreshHomePreference(false).catch(() => undefined);
+    setAboutOpen(false);
     if (!showEntryScreen) handleGoToTop();
   }
 
@@ -5370,7 +5477,7 @@ export default function ChatScreen() {
    * 読む必要はない（`input`自体がもうChatScreenには存在しない。ChatInputが送信成功後に
    * 自分のローカルstateをクリアする）。
    */
-  async function handleSend(overrideText?: string, overridePersona?: Persona, overrideEntryType?: ConversationEntryKind, retryTurns?: ConversationTurn[]) {
+  async function handleSend(overrideText?: string, overridePersona?: Persona, overrideEntryType?: ConversationEntryKind, retryTurns?: ConversationTurn[], activatedPreferenceRuleId?: string, homeQuestionId?: string) {
     const text = (overrideText ?? "").trim();
     // Vault境界の安全性：切替処理中・stale判定中は新規の送信を開始させない。
     if (!text || busy || sendInFlightRef.current || isVaultSwitchingRef.current || crossTabStale) return;
@@ -5399,7 +5506,7 @@ export default function ChatScreen() {
     // ページ再読み込みを挟まず、ここで新しいConversationを開始する
     // （Conversationは会話の文脈の単位であり、話題ごとのMemory分割とは別の話）。
     // conversation（closure変数）ではなくlatestConversationRefを読む。
-    // 「過去からの問いかけ」ではhandleTopPromptSend()がsetConversationした直後、
+    // ホームの質問回答・ルールボタンでは、setConversationした直後、
     // 再レンダーを挟まずこの関数を呼ぶため、closure変数のconversationはまだ古い値のまま
     // （問いかけ自体のturnが乗っていない）参照してしまう。
     let baseConversation = latestConversationRef.current;
@@ -5434,6 +5541,22 @@ export default function ChatScreen() {
       setReflectionStatus("idle");
       setReflectionText("");
       setSessionCapturedMemories([]);
+    }
+
+    // 希望ルール：ボタン発動の送信は、応答が正常保存されるまで発動ルールを保持し、
+    // 失敗・中断後の再試行でも同じルールを渡す。同じ会話で別の発言を送ったら保持を解く
+    // （その発言の再試行にルールが付いて回らないようにする）。
+    if (activatedPreferenceRuleId) {
+      pendingRuleActivationRef.current = { conversationId: baseConversation.id, ruleId: activatedPreferenceRuleId };
+    } else if (!retryTurns && pendingRuleActivationRef.current?.conversationId === baseConversation.id) {
+      pendingRuleActivationRef.current = null;
+    }
+    // ホーム前提質問：回答の初回ターンだけ場面行を配信する。失敗・中断後の再試行でも
+    // 同じ質問を渡し、同じ会話で別の発言を送ったら保持を解く（2ターン目以降は通常会話）。
+    if (homeQuestionId) {
+      pendingHomeQuestionRef.current = { conversationId: baseConversation.id, questionId: homeQuestionId };
+    } else if (!retryTurns && pendingHomeQuestionRef.current?.conversationId === baseConversation.id) {
+      pendingHomeQuestionRef.current = null;
     }
 
     const userTurn: ConversationTurn = {
@@ -5482,9 +5605,10 @@ export default function ChatScreen() {
       // 有効なメモ由来Memory ID集合を保持する。fetch直前（組み立て直後）に集合が
       // 変わっていたら1回だけ再組み立てし、保存前・保存tx内では保持集合の
       // 無効化を検査して、無効化材料に依存する応答を保存せず破棄する。
+      const sendVaultGeneration = vaultGenerationRef.current;
       let noteMaterialIds = await loadUsableNoteMemoryIds();
       const assembleOnce = () => assembleChatContext(
-        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5498,6 +5622,10 @@ export default function ChatScreen() {
         }
         // 組み立て中に有効化されて材料に入り得た分も保存前検査の対象に含める
         noteMaterialIds = new Set([...noteMaterialIds, ...currentNoteIds]);
+        // 直近ノート抜粋の由来が組み立て中に無効化されていたら1回だけ再組み立てする
+        if (!(await recentNoteProvenanceValidNow(assembled.recentNotesContext?.provenance))) {
+          assembled = await assembleOnce();
+        }
       }
       const {
         recentUserTurnsTexts,
@@ -5595,6 +5723,9 @@ export default function ChatScreen() {
           [AI_PROVIDER_HEADER]: chatProvider,
           ...(storedApiKey ? { [API_KEY_HEADER_BY_PROVIDER[chatProvider]]: storedApiKey } : {}),
           ...(storedModel && isSafeApiKeyHeaderValue(storedModel) ? { [AI_MODEL_HEADER]: storedModel } : {}),
+          // 提供キー無料体験の上限管理用（端末匿名ID。個人特定情報は含まない）
+          ...(anonDeviceId() ? { [ANON_DEVICE_HEADER]: anonDeviceId() as string } : {}),
+          ...(storedInviteCode() ? { [INVITE_CODE_HEADER]: storedInviteCode() as string } : {}),
         },
         body: JSON.stringify({
           persona: activePersona,
@@ -5736,7 +5867,10 @@ export default function ChatScreen() {
         setSendStatus("noteInvalidated");
         saveConversationFile(updated);
       };
-      if ((await invalidatedNoteMaterialNow(noteMaterialIds)).length > 0) {
+      if (
+        (await invalidatedNoteMaterialNow(noteMaterialIds)).length > 0 ||
+        !(await recentNoteProvenanceValidNow(assembled.recentNotesContext?.provenance))
+      ) {
         discardForInvalidatedNoteMaterial();
         return;
       }
@@ -5798,6 +5932,36 @@ export default function ChatScreen() {
       setBusy(false);
       saveConversationFile(updated);
       if (interrupted) setSendStatus("interrupted");
+      // 希望ルール：応答が正常に保存されたら発動の保持を解く（中断時は再試行のため残す）
+      if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
+        pendingRuleActivationRef.current = null;
+      }
+      if (!interrupted && pendingHomeQuestionRef.current?.conversationId === updated.id) {
+        pendingHomeQuestionRef.current = null;
+      }
+      // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
+      // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
+      if (!interrupted && (assembled.preferenceRuleCandidate || assembled.preferenceRuleActivatedDailyId || assembled.preferenceRuleFiredId)) {
+        // 送信時点のVaultに束縛する。応答待ちの間に別タブでVaultが切り替わったら
+        // 旧会話の希望を新Vaultへ書かない（世代確認＋Vault-world保護＋切替待ち追跡）。
+        void trackMemoryTask(
+          withVaultWorldRead(async () => {
+            if (sendVaultGeneration !== vaultGenerationRef.current) return;
+            if (assembled.preferenceRuleCandidate) {
+              await addPreferenceRuleFromCandidate(assembled.preferenceRuleCandidate, updated.id).catch(() => undefined);
+            }
+            if (assembled.preferenceRuleActivatedDailyId) {
+              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
+            }
+            // 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）
+            if (assembled.preferenceRuleFiredId) {
+              await updateRuleMemoAfterTurn(assembled.preferenceRuleFiredId, updated.id).catch(() => undefined);
+            }
+          })
+            .then(() => refreshHomePreference(false))
+            .catch(() => undefined)
+        );
+      }
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
       console.error("Failed to send message", error);
@@ -5820,7 +5984,7 @@ export default function ChatScreen() {
     const current = latestConversationRef.current;
     const turns = current.endedAt ? null : retryableTurns(current.turns);
     if (!turns) return;
-    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns);
+    void handleSend(turns[turns.length - 1].content, current.persona, undefined, turns, retryActivatedPreferenceRuleId(pendingRuleActivationRef.current, current.id), retryHomeQuestionId(pendingHomeQuestionRef.current, current));
   }
 
   /** ホーム画面から、途中で止まった応答で終わった会話を開き直す。最新の記録を読み直してから開く。 */
@@ -6055,67 +6219,52 @@ export default function ChatScreen() {
   }
 
   /**
-   * 「過去からの問いかけ」への回答。既存のhandleSend()をそのまま再利用する
-   * （新しい送信ロジックは作らない）。Personaは元Memoryが属していたConversationの
-   * ものを引き継ぐ（topPrompt.persona、取得できない場合はcompanionにfallback。
-   * topPrompt.ts側で解決済み）。
-   *
-   * 画面に表示した問いかけ文を、送信前にconversation.turnsへassistant発言として
-   * 追加しておく。これをしないと、Gemini側には「ユーザーの回答」だけが渡り、
-   * 自分が直前に何を尋ねたのか分からないまま返答することになる
-   * （実際に「あまり進んでいない」→「何が進んでいないのでしょうか」という
-   * 文脈を無視した返答が発生していた）。
+   * ホームのパーソナル質問への回答。既存のhandleSend()をそのまま再利用する
+   * （新しい送信ロジックは作らない）。質問文をAI発言として先に置き、「話す」会話として
+   * 送る。質問IDは初回ターンの場面行（短く受けて締める）と、会話の印
+   * （homeQuestion。Captureで前提候補を積極検討させる）の両方に渡す。
+   * 回答済みの質問は再出題しない。
    */
-  async function handleTopPromptSend() {
-    const text = topPromptInput.trim();
-    // Vault境界の安全性：切替処理中は新規の送信を開始させない
-    // （handleSend側でも同じガードを持つが、ここで早期returnして無駄なstate更新もしない）。
-    if (!text || busy || !topPrompt || isVaultSwitchingRef.current || crossTabStale) return;
-    // 着地前確認（単位4-5）：送信直前に再確認し、表示中にメモが編集・削除されて
-    // いたら問いかけを取り下げ、会話ターンとして保存・送信しない。
-    if (isNoteDerivedMemory(topPrompt.memory) && !(await isUsableMemoryNow(topPrompt.memory))) {
-      setTopPrompt(null);
-      return;
-    }
-
-    // Time Safety：画面に表示している`topPrompt.question`と、Conversationへrole:"ai"として
-    // 追加する文章は必ず同じ文字列（single source of truth）を使う。送信直前にも
-    // 相対時間表現を含まないことを確認し、unsafeならConversationを一切変更せず、
-    // chat APIにも送らずに止める（表示中の問いかけも取り下げる）。
-    const question = topPrompt.question;
-    if (!isSafeRevisitPromptText(question)) {
-      console.warn("[Tsumugi] top prompt blocked before send: relative time expression detected.");
-      setTopPrompt(null);
-      return;
-    }
-
+  async function handleHomeQuestionSend() {
+    const text = homeQuestionInput.trim();
+    if (!text || busy || !homeQuestion || isVaultSwitchingRef.current || crossTabStale) return;
+    const question = homeQuestion;
     const questionTurn: ConversationTurn = {
       role: "ai",
-      content: question,
+      content: question.question,
       timestamp: new Date().toISOString(),
     };
-    // promptedMemoryIdは「この会話がどのMemoryをきっかけに始まったか」の追跡用
-    // （Vault Markdownへは書き出さない実行時・IndexedDBの補助情報）。
-    // persona・entryTypeもここで明示的に上書きする。captureConversation()は
-    // conversation.persona/entryTypeを参照するため（トップレベルのpersona/entryType
-    // stateとは別）、両方を揃えておく必要がある。Entry Type / Persona分離
-    // （2026-10-01）：entryTypeはtopPrompt.entryType（topPrompt.ts側で
-    // conversationEntryTypeOfにより解決済み。personaから逆算しない）をそのまま使う。
-    const updated: Conversation = {
-      ...appendTurn(conversation, questionTurn),
-      persona: topPrompt.persona,
-      entryType: topPrompt.entryType,
-      promptedMemoryId: topPrompt.memory.id,
-    };
+    const fresh: Conversation = { ...createConversation("analyst", "conversation"), homeQuestion: { id: question.id, category: question.category } };
+    const updated: Conversation = appendTurn(fresh, questionTurn);
     setConversation(updated);
     latestConversationRef.current = updated;
-
     setEntryConfirmed(true);
-    setPersona(topPrompt.persona);
-    setEntryType(topPrompt.entryType);
-    setTopPrompt(null);
-    setTopPromptInput("");
-    void handleSend(text, topPrompt.persona, topPrompt.entryType);
+    setPersona("analyst");
+    setEntryType("conversation");
+    setHomeQuestion(null);
+    setHomeQuestionInput("");
+    void loadHomeQuestionState().then((state) =>
+      saveHomeQuestionState({
+        ...state,
+        answeredIds: state.answeredIds.includes(question.id) ? state.answeredIds : [...state.answeredIds, question.id],
+      })
+    );
+    void handleSend(text, "analyst", "conversation", undefined, undefined, question.id);
+  }
+
+  /**
+   * ホームの希望ルールボタン。新しい「話す」会話を開始し、発動用の一言を本人の発言として
+   * 送る（既存の会話開始・送信経路のまま）。ルール文脈は組み立て側が配信する。
+   */
+  function handlePreferenceRuleButton(rule: PreferenceRule) {
+    if (busy || isVaultSwitchingRef.current || crossTabStale) return;
+    const fresh = createConversation("analyst", "conversation");
+    setConversation(fresh);
+    latestConversationRef.current = fresh;
+    setEntryConfirmed(true);
+    setPersona("analyst");
+    setEntryType("conversation");
+    void handleSend(preferenceRuleActivationText(rule), "analyst", "conversation", undefined, rule.id);
   }
 
   const showPersonaSelector = conversation.turns.length === 0;
@@ -6185,14 +6334,52 @@ export default function ChatScreen() {
     一切触れないため、起動時以外にこの画面が再び現れることはない。
   */
   if (showLaunchTree) {
-    return <LaunchTreeScreen signals={launchTreeSignals} onProceed={() => setShowLaunchTree(false)} />;
+    return (
+      <>
+        <LaunchTreeScreen
+          signals={launchTreeSignals}
+          onProceed={() => setShowLaunchTree(false)}
+          onAbout={() => setAboutOpen(true)}
+        />
+      {aboutOpen && (
+          <div className="fixed inset-0 z-50">
+            <AboutPanel
+              onClose={() => setAboutOpen(false)}
+              onHome={() => {
+                setAboutOpen(false);
+                setShowLaunchTree(false);
+              }}
+            />
+          </div>
+        )}
+      </>
+    );
   }
 
   // アンカー方式：最新のuserターンの位置（描画時にrefを付けるためだけに使う）。
   const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
 
   return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+    <div className="relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      {/* ホーム右上の静かな入口（2026-12-24 オーナー決定）：丸い透かしの中に三本線。
+          開くと前提・希望ルール・これからの予定の管理と確認の場所。目立たせない。 */}
+      {showEntryScreen && (
+        <button
+          type="button"
+          onClick={() => setHomeMenuOpen(true)}
+          aria-label="前提・ルール・これからの予定を見る"
+          data-testid="home-menu-button"
+          className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
+        >
+          <span aria-hidden="true" className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/35 bg-stone-100/20 dark:border-stone-500/35 dark:bg-stone-800/20">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+              <path d="M4 7h16" />
+              <path d="M4 12h16" />
+              <path d="M4 17h16" />
+            </svg>
+          </span>
+        </button>
+      )}
       {/*
         Vault境界の安全性（H4対応）：別タブでのVault切替をBroadcastChannel経由で検知した
         場合のバナー。UX通知専用（安全性の根拠にはしない。実際の保護は各Memory World操作
@@ -6205,7 +6392,7 @@ export default function ChatScreen() {
       )}
       {willContextStopped && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。設定の「前提と記憶の意思」で状態を確認できます。
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「前提と記憶の意思」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -6466,10 +6653,10 @@ export default function ChatScreen() {
                 </div>
               );
             })()}
-            {topPrompt && (
+            {homeQuestion && (
               <div className="flex w-full flex-col items-center gap-3 border-b border-black/5 pb-8 dark:border-white/10">
                 <p className="whitespace-pre-wrap text-base text-stone-600 dark:text-stone-300">
-                  {topPrompt.question}
+                  {homeQuestion.question}
                 </p>
                 <div className="flex w-full max-w-md items-end gap-2 rounded-2xl border border-stone-300/70 bg-white/70 p-2 shadow-sm dark:border-stone-700/70 dark:bg-stone-900/60">
                   {/*
@@ -6480,16 +6667,16 @@ export default function ChatScreen() {
                     処理はどちらの入力欄にも無い）。
                   */}
                   <textarea
-                    ref={topPromptTextareaRef}
+                    ref={homeQuestionTextareaRef}
                     rows={1}
-                    value={topPromptInput}
-                    onChange={(event) => setTopPromptInput(event.target.value)}
+                    value={homeQuestionInput}
+                    onChange={(event) => setHomeQuestionInput(event.target.value)}
                     placeholder="ここに入力してください"
                     className="max-h-64 min-h-24 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-sm outline-none placeholder:text-stone-400"
                   />
                   <button
-                    onClick={handleTopPromptSend}
-                    disabled={!topPromptInput.trim() || isVaultSwitching || crossTabStale}
+                    onClick={() => void handleHomeQuestionSend()}
+                    disabled={!homeQuestionInput.trim() || isVaultSwitching || crossTabStale}
                     className="shrink-0 rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900"
                   >
                     送る
@@ -6537,6 +6724,22 @@ export default function ChatScreen() {
                 書き留める
               </button>
             </div>
+            {homeRules.length > 0 && (
+              <div className="flex flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
+                {homeRules.map((rule) => (
+                  <button
+                    key={rule.id}
+                    onClick={() => handlePreferenceRuleButton(rule)}
+                    disabled={busy || isVaultSwitching || crossTabStale}
+                    className="rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                  >
+                    {rule.title}
+                  </button>
+                ))}
+              </div>
+            )}
+            {/* ホーム入口の下は希望ルールのボタンが入る場所（オーナー指摘 2026-12-19）。
+                「Tsumugiについて」は起動画面の木とロゴの下のみに置く。 */}
           </div>
         ) : (
           <>
@@ -7124,7 +7327,6 @@ export default function ChatScreen() {
             onHome={goHomeFromPanels}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
-            onOpenProfileWill={() => setProfileWillOpen(true)}
             onSelectChatProvider={handleSelectChatProvider}
             onConnectVault={() => void handleConnectVault()}
             onReauthorizeVault={() => void handleReauthorizeVault()}
@@ -7177,6 +7379,7 @@ export default function ChatScreen() {
             autoRepairOutcomeAt={autoRepairOutcomeAt}
             vaultStatusCheckedAt={vaultStatusCheckedAt}
             onRecheckRecovery={handleRecheckRecovery}
+            onAttentionFileDeleted={handleAttentionFileDeleted}
             legacyHeldCleanupStatus={legacyHeldCleanupStatus}
             onRunLegacyHeldCleanup={() => void handleRunLegacyHeldCleanup()}
             vaultHoldReasons={vaultHoldReasons}
@@ -7230,16 +7433,19 @@ export default function ChatScreen() {
             vaultHandle={vaultHandle}
             initialMemoryId={historyInitialMemoryId}
             refreshToken={historyRefreshToken}
+            noteReloadToken={historyNoteReloadToken}
             sessionCapturedMemories={sessionCapturedMemories}
             onRetryReflection={(conversationId) => handleRetryReflection(conversationId)}
             onConversationDeleted={handleHistoryConversationDeleted}
             onOpenNote={(noteId) => {
-              setHistoryOpen(false);
-              setHistoryInitialMemoryId(undefined);
+              // 履歴を閉じずに書き留めるを上に重ねる（オーナー観測2026-12-20：
+              // 編集のたびに履歴が初期状態へ戻ると、その次、その次と見ていけない）。
+              // 閉じれば月・選択日・検索・スクロール位置・開いていたメモ詳細が残る。
               setNoteInitialId(noteId);
               setNoteOpen(true);
             }}
             provider={chatProvider}
+            onTrackMemoryTask={trackMemoryTask}
             onNoteMemoriesCaptured={(memories) => {
               if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
                 flushPendingToVaultInBackground(vaultHandle);
@@ -7264,12 +7470,14 @@ export default function ChatScreen() {
       )}
 
       {noteOpen && (
-        <div className="fixed inset-0 z-40">
+        <div className={`fixed inset-0 ${historyOpen ? "z-50" : "z-40"}`}>
           <NotePanel
             initialNoteId={noteInitialId}
             onClose={() => {
               setNoteOpen(false);
               setNoteInitialId(undefined);
+              // 履歴の上から戻る場合は、編集結果でメモ詳細・一覧を読み直す
+              if (historyOpen) setHistoryNoteReloadToken((token) => token + 1);
             }}
             onHome={goHomeFromPanels}
             saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
@@ -7285,6 +7493,7 @@ export default function ChatScreen() {
               enqueueRevisitPromptGeneration(memories, { provider: chatProvider });
               connectConversationBoundary(Promise.resolve(memories), "interactive", { provider: chatProvider });
             }}
+            onTrackMemoryTask={trackMemoryTask}
             onRequestVaultFlush={() => {
               if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
                 flushPendingToVaultInBackground(vaultHandle);
@@ -7309,9 +7518,21 @@ export default function ChatScreen() {
         </div>
       )}
 
-      {profileWillOpen && (
+      {homeMenuOpen && (
         <div className="fixed inset-0 z-50">
-          <ProfileWillPanel onClose={() => setProfileWillOpen(false)} onHome={goHomeFromPanels} />
+          <HomeMenuPanel
+            onClose={() => {
+              setHomeMenuOpen(false);
+              void refreshHomePreference(false).catch(() => undefined);
+            }}
+            onHome={goHomeFromPanels}
+          />
+        </div>
+      )}
+
+      {aboutOpen && (
+        <div className="fixed inset-0 z-50">
+          <AboutPanel onClose={() => setAboutOpen(false)} onHome={goHomeFromPanels} />
         </div>
       )}
       <DebugTimingPanel />
@@ -7334,8 +7555,9 @@ export default function ChatScreen() {
  * 起動導線専用の最小コンポーネント。TreePanel自体は変更していない
  * （見出し・閉じるボタン・静かな一文を持つ、独立した画面として維持）。
  *
- * 進める操作は、既存のロゴタップ（ChatScreen側のhandleGoToTop等）と同じ「ロゴをタップする」
- * という既存の操作感をそのまま踏襲する（新しいジェスチャー・全画面タップ等は導入しない）。
+ * 進める操作は当初ロゴタップのみだったが、初回に押す場所が分からないため
+ * 画面全体のタップで進める形へ変更した（オーナー決定 2026-12-20）。
+ * 「Tsumugiについて」リンクだけは伝播を止め、リンクとして機能し続ける。
  *
  * 画像アセット（public/tree/配下、public/tree/leaves/配下）はこの実装時点ではまだ
  * リポジトリに存在しないため、読み込みに失敗した場合（onError）はそれぞれ静かに
@@ -7351,7 +7573,15 @@ export default function ChatScreen() {
  * この画面自体が起動のたびに一度だけ現れる「今日の木を見る」場であるため、
  * 表示対象全体が揃って静かに現れる形にとどめている）。
  */
-function LaunchTreeScreen({ signals, onProceed }: { signals: TreeSignals | null; onProceed: () => void }) {
+function LaunchTreeScreen({
+  signals,
+  onProceed,
+  onAbout,
+}: {
+  signals: TreeSignals | null;
+  onProceed: () => void;
+  onAbout: () => void;
+}) {
   const [imageFailed, setImageFailed] = useState(false);
   const [failedLeafSprites, setFailedLeafSprites] = useState<Set<string>>(new Set());
   const [leavesVisible, setLeavesVisible] = useState(false);
@@ -7385,7 +7615,13 @@ function LaunchTreeScreen({ signals, onProceed }: { signals: TreeSignals | null;
   }, [leafCount]);
 
   return (
-    <div className="flex h-dvh w-full flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]">
+    // 初回体験の最小改善（オーナー決定 2026-12-20）：ロゴを押すことが分からないため、
+    // 画面全体のタップで進める。「Tsumugiについて」リンクは伝播を止めてリンクとして
+    // 機能し続ける。キーボード操作は従来どおりロゴボタン（フォーカスしてEnter）で進める。
+    <div
+      onClick={onProceed}
+      className="flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
+    >
       {imagePath && !imageFailed && (
         /*
           6段階の画像は「同じ一本の木」に見える必要があるため、実際の画像ファイルの
@@ -7446,9 +7682,26 @@ function LaunchTreeScreen({ signals, onProceed }: { signals: TreeSignals | null;
           })}
         </div>
       )}
-      <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="w-[min(220px,60%)] rounded-lg">
-        <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
-      </button>
+      <div className="flex flex-col items-center gap-3">
+        <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="w-[min(220px,60%)] rounded-lg">
+          <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
+        </button>
+        {/* できること要約への入口（オーナー提案 2026-12-18）：木とロゴの下に静かなリンク。
+            ハンバーガーは項目が説明1つだけでは過剰なため採らない。
+            スマホではロゴ直下だと近すぎるため、少し下へ離す（オーナー指摘 2026-12-19）。
+            下部ナビとは競合しない範囲の余白にとどめる。 */}
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onAbout();
+          }}
+          data-testid="about-open-launch"
+          className="mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
+        >
+          Tsumugiについて
+        </button>
+      </div>
     </div>
   );
 }
@@ -7577,7 +7830,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   if (turn.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[80%] rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
+        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
           {turn.content}
         </div>
       </div>
