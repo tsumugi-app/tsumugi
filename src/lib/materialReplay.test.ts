@@ -41,6 +41,7 @@ const r = require(path.join(ROOT, "lib/retrieval.js")) as typeof import("./retri
 
 const NOW = Date.parse("2026-12-24T03:00:00.000Z");
 interface Row { id: string; day: string; summary: string; quote?: string; keywords: string[]; topicId?: string;
+  corrections?: { targetMemoryId: string; quote: string }[];
   profile?: { category: string; slot: string; value: string; statement: string; tense?: string; change?: string } }
 function mem(row: Row): MemoryObject {
   const at = `${row.day}T03:00:00.000Z`;
@@ -52,6 +53,10 @@ function mem(row: Row): MemoryObject {
     metadata: { id: `meta-${row.id}`, source: "ai-capture", schemaVersion: "0.1", createdAt: at, updatedAt: at },
   };
   if (row.quote) m.evidenceQuotes = [row.quote];
+  if (row.corrections) m.corrections = row.corrections.map((c, i) => ({
+    id: `corr-${row.id}-${i}`, targetMemoryId: c.targetMemoryId, quote: c.quote,
+    statedAt: at, sourceConversationId: `c-${row.id}`, recordedAt: at, origin: "ai-extracted", schemaVersion: 1,
+  }));
   if (row.topicId && row.quote) {
     m.topicId = row.topicId;
     m.topicEvents = [{ id: `te-${row.id}`, topicId: row.topicId, quote: row.quote, statedAt: at, sourceConversationId: `c-${row.id}`, recordedAt: at, origin: "ai-extracted", schemaVersion: 1 }];
@@ -90,7 +95,8 @@ const WORLDS: Record<string, Row[]> = {
 };
 
 type ShadowDiagnostic = import("./materialSelection").MaterialSelectionDiagnostic;
-interface TurnObservation { text: string; retrievedIds: string[]; deliveredText: string; shadow: ShadowDiagnostic | null;
+interface TurnObservation { text: string; retrievedIds: string[]; retrieved: { id: string; correctionNote?: { quote: string } }[];
+  deliveredText: string; shadow: ShadowDiagnostic | null;
   diagnostic: ShadowDiagnostic | null; premiseRetrievalChars: number;
   profileItems: { text: string; category: string; kind: string }[] }
 async function replay(world: Row[], userTexts: string[], opts?: { will?: unknown; delivery?: boolean; budgetChars?: number; shadowThrows?: boolean }): Promise<TurnObservation[]> {
@@ -125,7 +131,7 @@ async function replay(world: Row[], userTexts: string[], opts?: { will?: unknown
     const premiseRetrievalChars =
       [...(ctx.profileContext?.core ?? []), ...(ctx.profileContext?.relevant ?? [])].reduce((sum, i) => sum + i.text.length + 10, 0) +
       ctx.retrievedMemories.reduce((sum, m) => sum + m.summary.length + (m.quote?.length ?? 0) + m.keywords.join(", ").length + 48, 0);
-    out.push({ text, retrievedIds: ctx.retrievedMemories.map((m) => m.id), deliveredText, shadow,
+    out.push({ text, retrievedIds: ctx.retrievedMemories.map((m) => m.id), retrieved: ctx.retrievedMemories, deliveredText, shadow,
       profileItems: [...(ctx.profileContext?.core ?? []), ...(ctx.profileContext?.relevant ?? [])],
       diagnostic: ctx.materialSelectionDiagnostic ?? null, premiseRetrievalChars });
     workingSetIds = ctx.materialSelectionWorkingSetIds ?? (shadow as ShadowDiagnostic | null)?.workingSetIds ?? [];
@@ -493,4 +499,39 @@ test("delivery: 古い予定・変更発言と矛盾する前提を復活させ�
   const obs2 = await replay(moved, ["大阪から東京へ引っ越したよ"]);
   assert.ok(!obs2[0].profileItems.some((i) => i.text.includes("大阪に住んでいる")),
     `変更を述べたターンでは旧前提を注入しない: ${JSON.stringify(obs2[0].profileItems)}`);
+});
+
+test("delivery: 選定器が追加した訂正済み記録にも訂正注記が付く（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = [
+    { id: "job-cand2", day: "2026-08-01", summary: "転職先の本命はA社で、B社も候補だと話した。", quote: "本命はA社、B社も候補",
+      keywords: ["転職", "A社", "候補"], topicId: "topic-job2" },
+    { id: "job-old-reason", day: "2026-08-10", summary: "給料が下がるのが理由で転職を断念したと話した。", quote: "給料が下がるのが理由で断念した",
+      keywords: ["転職", "給料", "理由"], topicId: "topic-job2" },
+    { id: "job-fix", day: "2026-08-20", summary: "転職を断念した理由を言い直し、本当は家族との時間を守りたかったからだと話した。",
+      quote: "本当は家族との時間を守りたかった", keywords: ["転職", "家族"], topicId: "topic-job2",
+      corrections: [{ targetMemoryId: "job-old-reason", quote: "本当は家族との時間を守りたかった" }] },
+  ];
+  const obs = await replay(world, ["転職の候補を相談したい"]);
+  const old = obs[0].retrieved.find((m) => m.id === "job-old-reason");
+  assert.ok(old, `選定器が古い理由を追加する前提の再生: ${obs[0].retrievedIds}`);
+  if (old) {
+    assert.ok(old.correctionNote?.quote.includes("家族との時間"),
+      `訂正済みの古い理由は注記なしで単独配送されない: ${JSON.stringify(obs[0].retrieved)}`);
+  }
+  assert.ok(delivered(obs[0], "A社"), `候補は届く: ${obs[0].retrievedIds}`);
+});
+
+test("delivery: 選定器が補う予定前提にも絶対期限注記が付く（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = ["A", "B", "C", "D", "E"].map((x) => ({
+    id: `goal-${x}`, day: "2026-11-20",
+    summary: `来年の春までに資格${x}を取得すると話した。`, quote: `来年の春までに資格${x}を取得する`,
+    keywords: ["資格", "勉強"],
+    profile: { category: "goal", slot: `goal:資格${x}`, value: `資格${x}`,
+      statement: `来年の春までに資格${x}を取得する`, tense: "planned" },
+  }));
+  const obs = await replay(world, ["資格の勉強、進んでいる？"]);
+  const planned = obs[0].profileItems.filter((i) => i.kind === "planned" && i.text.includes("資格"));
+  assert.ok(planned.length >= 5, `既存上限を超えた予定も選定器が補う: ${JSON.stringify(planned)}`);
+  assert.ok(planned.every((i) => i.text.includes("（期限の目安：2027年5月）")),
+    `全ての予定に絶対期限注記が付く: ${JSON.stringify(planned)}`);
 });

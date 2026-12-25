@@ -14,7 +14,7 @@
  * ここでは遮断済みプールだけを受け取る。fail-closed 時は呼び出し側が実行しない。
  */
 import type { MemoryObject } from "./types";
-import { computeProfileFacts, profileFactIneligibility, type CategoryCurrentEnding, type ProfileStatus } from "./profile";
+import { computeProfileFacts, profileContextItemOf, profileFactIneligibility, type CategoryCurrentEnding, type ProfileStatus } from "./profile";
 
 export type MaterialKind =
   | "stable-premise"        // 安定した前提
@@ -47,6 +47,8 @@ export interface MaterialCandidate {
   meanings: string[];
   referents: string[]; // topicId・キーワード・人物キー
   text: string;        // 端末内のみ。診断には含めない
+  /** 配送時の表示文（前提は既存経路と共有し、予定の絶対期限注記を失わない） */
+  deliveryText?: string;
   cost: number;
   statedAt?: string;
   /** 前提claim由来の時制・状態（予定／現在／過去／置換済み）。配送で失わない */
@@ -161,7 +163,7 @@ export function generateMaterialCandidates(
       for (const m of c.meanings) if (!existing.meanings.includes(m)) existing.meanings.push(m);
       return;
     }
-    byKey.set(key, { ...c, cost: c.text.length, routes: [] });
+    byKey.set(key, { ...c, cost: Math.max(c.text.length, c.deliveryText?.length ?? 0), routes: [] });
   };
   // 前提候補は未解決claimではなく、既存の事実解決（現在／予定／過去／置換済み）を
   // 通した ProfileFact から作る。予定を現在として、過去・置換済みを現在として
@@ -206,6 +208,7 @@ export function generateMaterialCandidates(
       temporalStatus: fact.status,
       ...(fact.validFrom ? { validFrom: fact.validFrom } : {}),
       meanings: [`premise:${fact.category}:${fact.slot}`], text: fact.statement,
+      deliveryText: profileContextItemOf(fact).text,
     });
   }
   for (const memory of pool) {

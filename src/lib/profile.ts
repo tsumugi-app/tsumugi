@@ -1390,6 +1390,9 @@ function itemOf(fact: ProfileFact): ProfileContextItem {
   return { text: `予定：${fact.statement}${anchor}`, category: fact.category, kind: "planned" };
 }
 
+/** 前提事実の配送表示（予定の期限注記含む）。統一材料選定器も同じ表示を共有する。 */
+export const profileContextItemOf = itemOf;
+
 /** core昇格の対象になる、名前のある関係のhousehold事実（存在の明示だけでも常時前提にする）。事実ごとに slot が分かれるため relation 部分で判定する。 */
 function isNamedHouseholdSlot(slot: string): boolean {
   const m = slot.match(/^household:(partner|child|parent|sibling|pet)(?::|$)/);

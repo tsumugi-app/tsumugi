@@ -9,7 +9,8 @@
  *   この関数の外のモジュールが自分で読む時刻は、ここでは固定しない（テストは Date を固定して揃える）。
  * - AI は呼ばない。保存もしない（合成の仮説を見せた記録だけは、切り出す前と同じ位置で sources.recordSynthesisShown を呼ぶ）。
  */
-import { isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { finalizeCorrectionInvariants, isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { isRecordRequestTurn } from "./correction";
 import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
 import { buildTopicContinuityPayload, type TopicContinuityCandidate } from "./topicContinuity";
@@ -525,7 +526,9 @@ function applyMaterialSelectionDelivery(
     if (candidate.form !== "derived") continue;
     if (candidate.temporalStatus === "former" || candidate.temporalStatus === "superseded") continue;
     const planned = candidate.temporalStatus === "planned";
-    const text = planned && !candidate.text.startsWith("予定：") ? `予定：${candidate.text}` : candidate.text;
+    // 配送表示は既存Profile経路と共有する（予定の絶対期限注記を落とさない）。
+    const text = candidate.deliveryText ??
+      (planned && !candidate.text.startsWith("予定：") ? `予定：${candidate.text}` : candidate.text);
     // 既存経路が同じ事実を配送済み（予定は期限注記付きの形もありうる）なら重複させない。
     const alreadyDelivered = [...profileTexts].some(
       (t) => t === text || t === candidate.text || t.startsWith(`${text}（`)
@@ -592,6 +595,25 @@ function applyMaterialSelectionDelivery(
     } else if (droppableRecord) {
       retrieved = retrieved.filter((m) => m !== droppableRecord);
       addedRecordScores.delete(droppableRecord.id);
+    }
+  }
+  // 最終検査群は、追加・低関連除外・予算調整が終わった最終結果へまとめて適用する。
+  // 選定器が足した記録にも訂正の注記・ペアリング（finalizeCorrectionInvariants）を
+  // 効かせ、打ち消された古い理由が単独で配送されないようにする。訂正記録の追加で
+  // 予算を超える場合は、安全性を優先して一体で配送する（超過は診断の総量に残る）。
+  // 明示検索で既に配送される訂正記録は重複追加しない（対は明示検索側で届いている）。
+  {
+    const preFinalIds = new Set(retrieved.map((m) => m.id));
+    const recentUserTexts = input.turns.filter((turn) => turn.role === "user").map((turn) => turn.content);
+    retrieved = finalizeCorrectionInvariants(retrieved, pool, {
+      recordRequest: isRecordRequestTurn(input.text),
+      context: [input.text, ...recentUserTexts.slice(-3)],
+    }).filter((m) => preFinalIds.has(m.id) || !explicitIds.has(m.id));
+    if (plan) retrieved = finalCheckRetrievedMemories(retrieved, plan);
+    if (plan) {
+      profile.relevant = profile.relevant.filter(
+        (item) => !addedPremiseTexts.has(item.text) || !textContainsBlockedClaim(item.text, plan)
+      );
     }
   }
   const next: AssembledChatContext = {
