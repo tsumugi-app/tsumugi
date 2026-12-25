@@ -178,6 +178,8 @@ class MemVault {
   files = new Map<string, Uint8Array>();
   dirs = new Set<string>([""]);
   failText = new Set<string>();
+  /** ここに含まれるpathのディレクトリはentries()列挙が失敗する（列挙失敗の注入）。 */
+  failEntries = new Set<string>();
   /** ここに含まれるpathへのgetFileは失敗する（読み取り失敗の注入。A-05）。 */
   failReads = new Set<string>();
   /** ここに含まれるpathへのcreateWritableは例外で失敗する（書き込み失敗の注入。A-05深掘り）。 */
@@ -264,6 +266,7 @@ class MemVault {
         return fileHandle(p);
       },
       async *entries() {
+        if (self.failEntries.has(prefix)) throw Object.assign(new Error("injected entries failure"), { name: "UnknownError" });
         const children = new Map<string, "file" | "directory">();
         for (const d of self.dirs) {
           if (d !== prefix && d.startsWith(prefix ? prefix + "/" : "") && !d.slice(prefix ? prefix.length + 1 : 0).includes("/")) children.set(d.split("/").pop()!, "directory");
@@ -2000,10 +2003,14 @@ const u4NoteMem = (id: string, sourceId: string): MemoryObject => ({
   ...memory(id), conversationId: undefined, sourceId,
   metadata: { ...meta, sourceType: "note", sourceDetail: { sourceId } },
 } as unknown as MemoryObject);
-async function u4Tombstone(id: string): Promise<void> {
+async function u4Tombstone(id: string, confirmed?: Source): Promise<void> {
   const cur = (await db.readMemoryRepairSettings([db.TOMBSTONES_KEY]))[db.TOMBSTONES_KEY] ?? null;
   const map = cur ? JSON.parse(cur) : {};
-  map[`source:${id}`] = { v: 1, kind: "source", id, deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note" };
+  map[`source:${id}`] = {
+    v: 1, kind: "source", id, deletedAt: T2, vault: "unverified", cascade: true, sourceType: "note",
+    // deleteNoteByUser が書く確認版ガード（単位4-2）。マーカー投影が本文を置き換える場合は必須
+    ...(confirmed ? { deletedSourceUpdatedAt: confirmed.updatedAt, deletedSourceHash: noteSrc.noteContentHash(confirmed.content) } : {}),
+  };
   await db.commitMaintenanceRestore({ memories: [], conversations: [], outbox: [], syncLedger: [], settings: [{ key: db.TOMBSTONES_KEY, expectCurrent: cur, target: JSON.stringify(map) }] });
 }
 
@@ -2043,7 +2050,7 @@ test("unit4-1 legacy writer: marker canonical writes under tombstone; body snaps
   const body = u4Note("u4-lg-1", "消える本文");
   await db.putSourceWithOutbox(body);
   await vault.writeSourceMarkdown(v.dir(), body);
-  await u4Tombstone("u4-lg-1");
+  await u4Tombstone("u4-lg-1", body);
   const marker = noteSrc.makeNoteDeletionMarker(body, T2);
   await db.putSourceWithOutbox(marker);
   await vault.writeSourceMarkdown(v.dir(), marker);
@@ -2083,7 +2090,7 @@ test("unit4-1 flush: suspended/unconfirmed note Memories and deleted-overlay Sou
   await db.recordNoteOverlay("u4-fl-overlay", { kind: "deleted", deletedAt: T, vaultUpdatedAt: T }, T);
   const markerBody = u4Note("u4-fl-marker", "消える本文");
   await db.putSourceWithOutbox(markerBody);
-  await u4Tombstone("u4-fl-marker");
+  await u4Tombstone("u4-fl-marker", markerBody);
   await db.putSourceWithOutbox(noteSrc.makeNoteDeletionMarker(markerBody, T2));
 
   const result = await vault.flushPendingToVault(v.dir());
@@ -2153,6 +2160,28 @@ test("unit4 light-check zero candidates: session confirmation completes without 
   const snapshot = await db.readNoteInvalidationSnapshot();
   assert.ok(snapshot.confirmed?.sourceIds.includes(note.id));
   assert.equal(snapshot.confirmed?.sourceIds.includes(marker.id), false, "マーカーは確認済み集合へ入らない");
+});
+
+test("light-check Level 2: a subtree enumeration failure keeps collected paths from readable subtrees and marks incomplete", async () => {
+  await prepareResyncWorld();
+  // A: 読めるサブツリー（外部追加のunknown＋既知ファイル）。B: 列挙が失敗するサブツリー。
+  // 並行化の退行（Promise.allのrejectで収集済みまで捨てる）ではA/added.mdが消える。
+  const knownText = "既知ファイル";
+  const v = new MemVault({
+    "A/added.md": "外部で追加されたファイル",
+    "A/known.md": knownText,
+    "B/hidden.md": "列挙失敗で見えないファイル",
+  });
+  seedRegistryEntry(v, "lc-known-key", "A/known.md", {
+    recordType: "source", mtime: 0, size: bytes(knownText).length,
+    contentHash: vault.hashVaultText(knownText), memberIds: ["lc-known-key"],
+  });
+  v.failEntries.add("B");
+  const discovery = await vault.performVaultLightCheckDiscovery(v.dir());
+  assert.equal(discovery.level2Completed, false, "列挙失敗があるのでincomplete");
+  assert.ok(discovery.unknownPathCandidates.includes("A/added.md"), "読めたサブツリーの収集済みunknownは保持される");
+  assert.ok(discovery.level2SeenKnownKeys.has("lc-known-key"), "読めたサブツリーの既知キー確認も保持される");
+  assert.equal(discovery.unknownPathCandidates.includes("B/hidden.md"), false, "失敗サブツリーの中身は候補化しない");
 });
 
 test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a candidate invalidates confirmation mid-session", async () => {

@@ -182,6 +182,13 @@ export interface Conversation extends Identifiable, Timestamped {
    */
   promptedMemoryId?: ID;
   /**
+   * ホームの前提質問への回答として始まった会話の印（質問ID＋前提カテゴリ）。
+   * Captureで「前提質問への回答」として前提候補を積極検討させるために持つ。
+   * additiveな補助情報で、Vault Markdownへは書き出さない（promptedMemoryIdと同じ扱い）。
+   * 通常のConversationでは常にundefined。
+   */
+  homeQuestion?: { id: string; category: string };
+  /**
    * リアルタイム日記（一日につき一つの会話を、一時保存・再開しながら続ける）。未設定＝通常の日記・会話。
    * 終了日時（endedAt）が無い間は「書きかけ」で、会話の区切り・起動時の自動処理でMemoryを作らない（realtimeDiary.ts）。
    */
@@ -347,7 +354,7 @@ export interface ProfileClaim {
   /** ULID。Tsumugiが採番する（LLMは採番しない）。 */
   id: ID;
   category: ProfileCategory;
-  /** Tsumugiが決定的に作る、同一対象の識別キー（例："residence:primary"、"household:child"、"project:レンタカー事業"）。 */
+  /** Tsumugiが決定的に作る、同一対象の識別キー（例："residence:千葉"、"household:child:長男"、"project:レンタカー事業"。旧形式の固定枠 residence:primary 等は読み取り時に事実ごとへ読み替える）。 */
   slot: string;
   /** 比較用の短い値（residence:"千葉"、occupation:"A社 営業"）。 */
   value?: string;
@@ -435,6 +442,54 @@ export interface PersonMention {
   sourceConversationId: ID;
   /** Tsumugiがこのmentionを保存した時刻。 */
   recordedAt: ISODateString;
+  origin: "ai-extracted";
+  schemaVersion: 1;
+}
+
+/**
+ * 人物基本事実シート v1（Personal Modelの第三者層の属性欄）。第三者について、Userが明示した
+ * 基本事実（年齢・生年月・学年・所属）だけを、逐語の根拠つきで保存する。性格・感情・人物像・
+ * 健康などの推測や機微情報は保存しない。保存は `MemoryObject.personFactClaims`（追加のみの
+ * optionalフィールド。IndexedDBバージョンアップ・Vault migration不要）で、シート（現在有効な
+ * 基本事実の1〜2行と、読めるMarkdown）は全Memoryのclaimから決定的に計算する派生ビューであり
+ * 保存しない（src/lib/personBasicFacts.ts）。年齢は「言われた時点の年齢」であり、現在値へ
+ * 換算しない（時点つきで渡す。生年月が分かればそちらを優先する）。
+ */
+export const PERSON_FACT_KINDS = ["age", "birth", "grade", "affiliation"] as const;
+export type PersonFactKind = (typeof PERSON_FACT_KINDS)[number];
+
+export interface PersonFactClaim {
+  /** ULID。Tsumugiが採番する（LLMは採番しない）。 */
+  id: ID;
+  /** PersonMentionと同じ束ね単位（`normalizeKey(displayName)`）。恒久的なPerson IDではない。 */
+  groupingKey: string;
+  /** Userが実際に使った呼び方（「次男」「さきさん」等）。 */
+  displayName: string;
+  kind: PersonFactKind;
+  /** kind==="age"：言われた時点の満年齢（0〜120）。 */
+  ageYears?: number;
+  /** kind==="age"：月齢部分（0〜11。quoteに明示された場合のみ）。 */
+  ageMonths?: number;
+  /** kind==="birth"：生年月（"YYYY-MM"）または生年（"YYYY"）。日は保持しない。 */
+  birthYearMonth?: string;
+  /** kind==="grade"：学年（「小学3年」「年長」等、決定的な語彙のみ）。 */
+  grade?: string;
+  /** kind==="affiliation"：所属の短い名前（保育園・学校・勤務先等。quoteに逐語で現れるもののみ）。 */
+  affiliation?: string;
+  /** Userが明示した場合のみ（PersonMentionと同じカテゴリ・同じgrounding）。 */
+  relation?: PersonRelation;
+  /** v1は常に"explicit"（ユーザーが明示した内容）のみ。 */
+  stated: "explicit";
+  /** USER'S ACTUAL STATEMENTSからの逐語の抜粋（根拠）。 */
+  quote: string;
+  /** quoteを含むユーザーturnのtimestamp。年齢・学年の「時点」はこの時刻（JSTの年月）で示す。 */
+  statedAt: ISODateString;
+  /** 由来の会話。 */
+  sourceConversationId: ID;
+  /** Tsumugiがこのclaimを保存した時刻。 */
+  recordedAt: ISODateString;
+  /** 根拠turnに本人の明示的な訂正の標識があった（Tsumugiが決定的に付与する。LLMは付けない）。 */
+  correctionSignal?: boolean;
   origin: "ai-extracted";
   schemaVersion: 1;
 }
@@ -535,6 +590,13 @@ export interface MemoryObject extends Identifiable, Timestamped {
    * （IndexedDBバージョンアップ・Vault migration不要）。
    */
   personMentions?: PersonMention[];
+  /**
+   * 人物基本事実シート v1。この記憶の元になった会話で、ユーザー自身が明示した第三者の
+   * 基本事実（年齢・生年月・学年・所属）の候補（追加のみ。Capture UPDATEでも既存のclaimは
+   * 削除しない）。候補が無い会話では未設定（キー自体を持たない）。`personMentions`と同じ、
+   * 追加のみのoptionalフィールド（IndexedDBバージョンアップ・Vault migration不要）。
+   */
+  personFactClaims?: PersonFactClaim[];
   /**
    * Topic / Current State v1。この記憶の元になった会話で、ユーザー自身が明示した
    * topicId軸上の出来事・状態のgrounded evidence候補（追加のみ。Capture UPDATEでも
