@@ -137,6 +137,18 @@ export function isNearDuplicateText(a: string, b: string): boolean {
 }
 
 /**
+ * 記憶の要約・本文の表示（2026-12-26、PR #175 Codex P2）。
+ * 近重複なら一方だけ出すが、短い方を残すと長い方にだけある追加の事実
+ * （例：要約の繰り返し＋「明日は病院に行く。」）が見えなくなるため、
+ * 正規化後の長さで長い方を残す。実質的に違う場合は要約→本文の順で両方出す。
+ */
+export function memoryDisplayTexts(summary: string, content: string): string[] {
+  if (!isNearDuplicateText(summary, content)) return [summary, content];
+  const length = (text: string) => text.replace(/[\s、。・「」『』（）()【】!！?？:：;；,，.．…‥"'’“”]/g, "").length;
+  return [length(content) >= length(summary) ? content : summary];
+}
+
+/**
  * 既に表示したキーワード（振り返りや先の記憶のもの）と重なるものを除く。
  * 同じ画面で「体重 トレーニング ルール」が何度も並ばないようにするための表示整理。
  * 前後の空白は落とし、空文字は出さない。順序は元のまま。

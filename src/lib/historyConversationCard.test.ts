@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { ulid } from "ulid";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, filterUnseenKeywords, historyDayBucketMonths, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, isNearDuplicateText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, filterUnseenKeywords, historyDayBucketMonths, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, isNearDuplicateText, memoryDisplayTexts, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
 import type { Conversation, MemoryObject } from "./types";
 
 const T0 = "2026-09-25T10:00:00.000Z";
@@ -299,6 +299,18 @@ test("isNearDuplicateText: 本文が要約より実質的に詳しい場合は�
   assert.equal(isNearDuplicateText("要約", ""), false);
 });
 
+test("memoryDisplayTexts: 近重複でも追加の事実を含む長い方を残す", () => {
+  assert.deepEqual(
+    memoryDisplayTexts("今日は妻と買い物に行き、夕食の材料を買った", "今日は妻と買い物に行き、夕食の材料を買った。明日は病院に行く。"),
+    ["今日は妻と買い物に行き、夕食の材料を買った。明日は病院に行く。"]
+  );
+  assert.deepEqual(
+    memoryDisplayTexts("体重73.5キロ、トレーニングなし。ケンタッキーとケーキを食べた", "体重は73.5キロ。トレーニングはしていない。ケンタッキーとケーキを食べた。"),
+    ["体重は73.5キロ。トレーニングはしていない。ケンタッキーとケーキを食べた。"]
+  );
+  assert.deepEqual(memoryDisplayTexts("要約", "実質的に詳しい本文がここにある"), ["要約", "実質的に詳しい本文がここにある"]);
+});
+
 test("filterUnseenKeywords: 既に出したキーワードと重なるもの・空文字は出さない", () => {
   assert.deepEqual(filterUnseenKeywords(["体重", "トレーニング", "ルール", "73.5キロ"], new Set(["体重", "トレーニング", "ルール"])), ["73.5キロ"]);
   assert.deepEqual(filterUnseenKeywords(["体重", "体重", " ケーキ ", ""], new Set()), ["体重", "ケーキ"]);
@@ -313,7 +325,7 @@ test("detail: 振り返りがある会話では記憶を畳んで出し、開く
     panel.includes("const memoriesExpanded = !selectedConversationReflection || expandedMemoriesFor === selectedConversation?.id;"),
     "振り返りが無い会話では従来どおり記憶をそのまま出す"
   );
-  assert.ok(panel.includes("isNearDuplicateText(memory.summary, memory.content)"), "要約とほぼ同じ本文は二重に出さない");
+  assert.ok(panel.includes("memoryDisplayTexts(memory.summary, memory.content)"), "要約と本文は近重複なら長い方だけ出す");
   assert.ok(panel.includes("filterUnseenKeywords(memory.keywords"), "振り返り・先の記憶と重なるキーワードは繰り返さない");
 });
 test("list: Conversation and note cards only (no independent Memory / Reflection section or card)", () => {

@@ -28,7 +28,7 @@ import {
   CONVERSATION_ENTRY_KIND_LABEL,
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, filterUnseenKeywords, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isNearDuplicateText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, filterUnseenKeywords, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isNearDuplicateText, memoryDisplayTexts, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { getConversation, getMemoryObject } from "@/lib/db";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
 import { getAllConversations, getAllMemoryObjects, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
@@ -1941,10 +1941,18 @@ export default function HistoryPanel({
                         {memoriesExpanded &&
                           selectedConversationMemoryRows?.map(({ memory, keywords }) => (
                             <div key={memory.id} className="flex flex-col gap-1.5">
-                              <p className="whitespace-pre-wrap text-sm text-stone-800 dark:text-stone-100">{memory.summary}</p>
-                              {!isNearDuplicateText(memory.summary, memory.content) && (
-                                <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{memory.content}</p>
-                              )}
+                              {memoryDisplayTexts(memory.summary, memory.content).map((text, index) => (
+                                <p
+                                  key={index}
+                                  className={
+                                    index === 0
+                                      ? "whitespace-pre-wrap text-sm text-stone-800 dark:text-stone-100"
+                                      : "whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
+                                  }
+                                >
+                                  {text}
+                                </p>
+                              ))}
                               {keywords.length > 0 && (
                                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500 dark:text-stone-400">
                                   {keywords.map((keyword) => (
@@ -1987,13 +1995,19 @@ export default function HistoryPanel({
                       </span>
                     ))}
                   </div>
-                  {/* 要約と本文がほぼ同じなら、本文だけを出す（同じ文章を二重に並べない）。 */}
-                  {!isNearDuplicateText(selectedMemory.summary, selectedMemory.content) && (
-                    <p className="text-base text-stone-800 dark:text-stone-100">{selectedMemory.summary}</p>
-                  )}
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
-                    {selectedMemory.content}
-                  </p>
+                  {/* 要約と本文がほぼ同じなら長い方だけを出す（追加の事実を失わない）。 */}
+                  {memoryDisplayTexts(selectedMemory.summary, selectedMemory.content).map((text, index) => (
+                    <p
+                      key={index}
+                      className={
+                        index === 0 && memoryDisplayTexts(selectedMemory.summary, selectedMemory.content).length > 1
+                          ? "text-base text-stone-800 dark:text-stone-100"
+                          : "whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
+                      }
+                    >
+                      {text}
+                    </p>
+                  ))}
                   {filterUnseenKeywords(selectedMemory.keywords, new Set()).length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-2">
                       {filterUnseenKeywords(selectedMemory.keywords, new Set()).map((keyword) => (
