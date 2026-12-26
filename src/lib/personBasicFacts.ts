@@ -161,16 +161,21 @@ function occurrenceAttributable(nq: string, name: string, occ: RelationOccurrenc
     from = at + 1;
   }
   for (const match of before.matchAll(HONORIFIC_SUBJECT)) {
-    if (match[1] === name || name.startsWith(match[1]) || match[1].startsWith(name)) continue;
+    // 「昨日ユイさん」のように直前の語を取り込んだ一致や「田中ユイさん」のような
+    // 対象人物で終わる一致は、別人物の主語として重複登録しない。
+    if (match[1] === name || name.startsWith(match[1]) || match[1].startsWith(name) || match[1].endsWith(name)) continue;
     subjects.push({ start: match.index, end: match.index + match[1].length, isTarget: false });
   }
   subjects.sort((a, b) => a.end - b.end);
   const nearest = subjects[subjects.length - 1];
   if (nearest) {
     if (nearest.isTarget) return true;
-    // 「ユイさんとタクさんは同僚」のように、対象人物が「と」で連なって主語に含まれる形。
+    // 「ユイさんとタクさんとケンさんは同僚」のように、対象人物が「と／や／、」で
+    // 連なる並列主語全体に含まれる形（3人以上でも連鎖全体をたどる）。
     const beforeNearest = before.slice(0, nearest.start);
-    if (beforeNearest.endsWith(`${name}と`) || beforeNearest.endsWith(`${name}や`) || beforeNearest.endsWith(`${name}、`)) return true;
+    const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const chain = new RegExp(`${escapedName}(?:と|や|、)(?:[一-龥々ァ-ヶー]{1,10}(?:さん|くん|ちゃん|様|氏)(?:と|や|、))*$`);
+    if (chain.test(beforeNearest)) return true;
     return false;
   }
   // 主語が明示されず、対象人物だけが同じ文の関係語より前に出ている形

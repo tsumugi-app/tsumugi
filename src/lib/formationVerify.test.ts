@@ -332,3 +332,22 @@ test("人物基本事実：relationも共通の節判定で帰属させ、事実
   );
   assert.equal(ownOut.drafts[0]?.relation, "colleague");
 });
+
+test("Codex指摘の回帰：きょうだい・昨日ユイさん・3人の並列主語", () => {
+  // 「きょうだい」内の「きょう」を競合するtodayとして数えない
+  const siblings = finalizeEventTimeForMemory(
+    memoryWith("tomorrow", "明日、きょうだいと会う", "明日、きょうだいと会う"), [turn("明日、きょうだいと会う")]);
+  assert.equal(siblings.eventTime, "2026-12-26");
+  // 「きょうだい」自体は今日の根拠にならない
+  const notToday = finalizeEventTimeForMemory(
+    memoryWith("today", "きょうだいと会う", "きょうだいと会う"), [turn("きょうだいと会う")]);
+  assert.equal(notToday.eventTime, undefined);
+  // 直前の語を取り込んだ敬称主語を別人物として重複登録しない
+  const became = "昨日ユイさんが私の同僚になった";
+  assert.equal(mention(became, { displayName: "ユイさん", relation: "colleague", quote: became }).drafts[0]?.relation, "colleague");
+  // 3人の並列主語でも先頭の対象人物に帰属する
+  const trio = "ユイさんとタクさんとケンさんは同僚だ";
+  assert.equal(mention(trio, { displayName: "ユイさん", relation: "colleague", quote: trio }).drafts[0]?.relation, "colleague");
+  assert.equal(mention(trio, { displayName: "タクさん", relation: "colleague", quote: trio }).drafts[0]?.relation, "colleague");
+  assert.equal(mention(trio, { displayName: "ケンさん", relation: "colleague", quote: trio }).drafts[0]?.relation, "colleague");
+});

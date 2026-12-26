@@ -283,6 +283,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const scheduleLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedScheduleLines.json"), "utf8")).lines);
   const schedule = (l: string) => scheduleLines.has(l[0] + l.slice(1).trim());
   const scheduleRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => schedule(l));
+  // Reviewed (formation verification strengthening, owner direction 2026-12-25/26): structured
+  // candidates (profile/person/topic/person-fact) are grounded only in the Memory's evidence
+  // turns plus one neighbouring user turn each side, on both the capture route and capture.ts;
+  // an unavailable evidence scope drops only the structured candidate (evidence-scope), never
+  // the Memory body or evidence utterances. Exact added / removed lines only (never a pattern)
+  const formationVerifyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedFormationVerifyLines.json"), "utf8")).lines);
+  const formationVerify = (l: string) => formationVerifyLines.has(l[0] + l.slice(1).trim());
+  const formationVerifyRoute = (f: string) => f === "src/app/api/capture/route.ts" && diffLines(f).every((l) => formationVerify(l));
   for (const f of ["src/lib/productionBootstrap.ts", "src/lib/saveFoundationBootstrap.ts"]) {
     const bootDiff = git("diff", "-U0", ...range, "--", f).split("\n").filter((x) => /^[+-]/.test(x) && !/^(\+\+\+|---)/.test(x));
     for (let i = bootDiff.length - 1; i >= 0; i--) if (profilePremise(bootDiff[i])) bootDiff.splice(i, 1); // profilePremise-reviewed lines are pre-approved; the assertion below stays identical to main's version (clean merge)
@@ -294,7 +302,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (realtime diary PR-B, owner approval 2026-11-07): the new, stateless route /api/diary writes the diary text with the AI the user chose (it reads and writes no record)
   const synthesisApi = new Set(["src/app/api/rule-memo/route.ts", "src/app/api/chat/route.ts", "src/app/api/synthesize/route.ts", "src/app/api/build/route.ts", "src/app/api/diary/route.ts"]);
   const aiSelectionRoute = (f: string) => diffLines(f).every((l) => aiSelection(l) || errorDisplay(l) || modelSelection(l));
-  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f) && !premiseShapeRoute(f) && !scheduleRoute(f) && !candidateRecallRoute(f)), "API routes must not be modified");
+  assert.ok(!changed.some((f) => f.startsWith("src/app/api/") && !synthesisApi.has(f) && !aiSelectionRoute(f) && !profilePremiseRoute(f) && !profileObservabilityRoute(f) && !evidenceSelectionRoute(f) && !evidenceExcerptRoute(f) && !recordStage1Route(f) && !entryUnit3Route(f) && !personBasicFactsRoute(f) && !homeQuestionRoute(f) && !providedKeyQuotaRoute(f) && !premiseShapeRoute(f) && !scheduleRoute(f) && !candidateRecallRoute(f) && !formationVerifyRoute(f)), "API routes must not be modified");
   // Reviewed (conversation quality step 1, owner decision 2026-11-08): the selected Memories carry the people of the record and one quote of the user's own words; the route checks
   // and shows them, and the time filter keeps the user's own past views. Exact added / removed lines of ChatScreen.tsx and the chat route only (never a pattern)
   const memoryContextLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryContextLines.json"), "utf8")).lines);
@@ -409,6 +417,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   for (let i = captureDiff.length - 1; i >= 0; i--) if (homeQuestion(captureDiff[i])) captureDiff.splice(i, 1); // homeQuestion-reviewed lines are pre-approved (premise-question id passed to extraction)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (willStage1(captureDiff[i])) captureDiff.splice(i, 1); // willStage1-reviewed lines are pre-approved (related-memory will view in Capture) // evidenceExcerpt-reviewed lines are pre-approved (Step 2 A+C meaning-core excerpts in Capture)
   for (let i = captureDiff.length - 1; i >= 0; i--) if (premiseShape(captureDiff[i])) captureDiff.splice(i, 1); // premiseShape-reviewed lines are pre-approved (formProfile / formPersonTopic split, note-origin premise formation)
+  for (let i = captureDiff.length - 1; i >= 0; i--) if (formationVerify(captureDiff[i])) captureDiff.splice(i, 1); // formationVerify-reviewed lines are pre-approved (evidence-scope grounding in Capture)
   // Reviewed (startup Memory creation): the Capture result is saved in one transaction and the AI call runs outside the Vault world lock; ChatScreen runs it and marks the open conversation. Exact lines only (never a pattern)
   const startupCaptureLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStartupCaptureLines.json"), "utf8")).lines);
   const startupCapture = (l: string) => startupCaptureLines.has(l[0] + l.slice(1).trim());
