@@ -15,6 +15,11 @@ import { validStatedAt } from "./markdown";
 
 interface TurnLike { role?: string; content?: unknown; timestamp?: unknown }
 
+/** normalizeTextは改行を空白化するため、文境界として改行を保持した正規化を使う。 */
+function normalizePreservingLines(text: string): string {
+  return text.split(/\r\n|\r|\n/).map((line) => normalizeText(line)).join("\n");
+}
+
 /**
  * `evidenceTurns`は検証済みevidenceに対応するuser turnだけ。基準のJST暦日を返す（決められなければnull）。
  * 同じquoteが同じJST日の複数turnに一致する場合は、基準暦日が同じなので解決できる。異なるJST日なら決めない（latest/earliestを選ばない）。
@@ -106,7 +111,7 @@ function resolveDayOnlyEventTime(
   let found = false;
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
-    const content = normalizeText(turn.content);
+    const content = normalizePreservingLines(turn.content);
     for (const match of content.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)) {
       if (Number(match[1]) !== day) continue;
       const before = content.slice(0, match.index);
@@ -206,7 +211,7 @@ function resolveYearlessEventTime(
   const basisDates = new Set<string>();
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
-    const content = normalizeText(turn.content);
+    const content = normalizePreservingLines(turn.content);
     let matched = false;
     for (const match of content.matchAll(pattern)) {
       const before = content.slice(0, match.index);

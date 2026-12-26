@@ -57,6 +57,12 @@ test("day-only: 期間表現（3日間）は競合日付として扱わない", 
   assert.equal(result.eventTime, "2026-12-28");
 });
 
+test("day-only: 改行で分かれた予定同士は競合しない", () => {
+  const content = "28日に仕事納め\n30日に帰省する";
+  assert.equal(finalize(content, "2026-12-26", "2026-12-28").eventTime, "2026-12-28");
+  assert.equal(finalize(content, "2026-12-26", "2026-12-30").eventTime, "2026-12-30");
+});
+
 test("day-only: 発言に無い日は付けない", () => {
   const result = finalize("仕事納めが近い", "2026-12-26", "2026-12-28");
   assert.equal(result.eventTime, undefined);
