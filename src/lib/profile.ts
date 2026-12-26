@@ -190,6 +190,7 @@ export type ProfileDropReason =
   | "length"
   | "quote"
   | "not-user"
+  | "evidence-scope"
   | "sensitive"
   | "address"
   | "third-party"
@@ -335,6 +336,8 @@ export interface ProfileValidationContext {
   maxItems?: number;
   /** quoteを含むturnにtimestampが無い場合の代替 */
   fallbackStatedAt?: string;
+  /** そのMemoryのevidence発言＋前後のuser発言。指定時（空配列＝範囲取得不能を含む）はquoteの根拠をこの範囲に限定する（person.ts参照）。 */
+  evidenceUserTurns?: ConversationTurn[];
 }
 
 export interface ProfileValidationResult {
@@ -506,7 +509,10 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
   const result: ProfileClaimDraft[] = [];
   const seen = new Set<string>();
   const maxItems = ctx.maxItems ?? PROFILE_LIMITS.perMemoryItem;
-  const userTurns = ctx.turns.filter((turn) => turn.role === "user");
+  const scopeUnavailable = ctx.evidenceUserTurns !== undefined && !ctx.evidenceUserTurns.some((turn) => turn.role === "user");
+  const userTurns = ctx.evidenceUserTurns !== undefined
+    ? ctx.evidenceUserTurns.filter((turn) => turn.role === "user")
+    : ctx.turns.filter((turn) => turn.role === "user");
   const aiTurns = ctx.turns.filter((turn) => turn.role !== "user");
 
   for (const item of list) {
@@ -556,7 +562,7 @@ export function validateProfileCandidates(raw: unknown, ctx: ProfileValidationCo
     const matchedUserTurns = userTurns.filter((turn) => normalizeText(turn.content).includes(nq));
     const sourceTurn = matchedUserTurns[0];
     if (!sourceTurn) {
-      drop(aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
+      drop(scopeUnavailable ? "evidence-scope" : aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
       continue;
     }
 

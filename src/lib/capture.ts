@@ -769,6 +769,7 @@ async function captureConversationImpl(
     if (profileWillRecords === null) return [];
     if (item.profileClaims === undefined) return [];
     const validated = validateProfileCandidates(item.profileClaims, {
+      evidenceUserTurns: evidenceScopeTurnsFor(item),
       turns: conversation.turns,
       maxItems: Math.min(PROFILE_LIMITS.perMemoryItem, Math.max(0, profileBudget)),
       fallbackStatedAt,
@@ -801,6 +802,7 @@ async function captureConversationImpl(
     if (!core.formPersonTopic) return []; // メモ由来では人物形成はしない（後続開発）
     if (item.personMentions === undefined) return [];
     const validated = validatePersonMentionCandidates(item.personMentions, {
+      evidenceUserTurns: evidenceScopeTurnsFor(item),
       turns: conversation.turns,
       maxItems: Math.min(PERSON_MEMORY_LIMITS.perMemoryItem, Math.max(0, personBudget)),
       fallbackStatedAt,
@@ -824,6 +826,7 @@ async function captureConversationImpl(
     if (profileWillRecords === null) return [];
     if (item.personFactClaims === undefined) return [];
     const validated = validatePersonFactCandidates(item.personFactClaims, {
+      evidenceUserTurns: evidenceScopeTurnsFor(item),
       turns: conversation.turns,
       maxItems: Math.min(PERSON_FACT_LIMITS.perMemoryItem, Math.max(0, personFactBudget)),
       fallbackStatedAt,
@@ -861,6 +864,7 @@ async function captureConversationImpl(
     if (item.topicEvents === undefined) return [];
     if (resolvedTopicId === undefined) return [];
     const validated = validateTopicEventQuotes(item.topicEvents, {
+      evidenceUserTurns: evidenceScopeTurnsFor(item),
       turns: conversation.turns,
       maxItems: Math.min(TOPIC_EVENT_LIMITS.perMemoryItem, Math.max(0, topicBudget)),
       fallbackStatedAt,
@@ -881,6 +885,27 @@ async function captureConversationImpl(
   // 場合は undefined（選択レコードを付けない＝従来どおり）。quote の保存には影響しない。
   function validatedIndexesFor(item: ExtractedMemory): number[] | undefined {
     return validateServerEvidenceIndexes(item.evidenceIndexes, userTurnsEvidence.length);
+  }
+
+  // 構造化候補のquote根拠範囲：そのMemoryのevidence発言＋前後1件のuser発言
+  // （質問回答・訂正前後の文脈を失わないため。前後1件は暫定：0件だと隣の発言に
+  // あるquoteが落ち、広げると別話題の発言まで根拠になる）。evidence indexが
+  // 得られない場合は空配列を返し、検証器は根拠を確認できない構造化候補を
+  // 確定事実として採用しない（drop理由 "evidence-scope"）。Memory本文と
+  // evidence発言そのものはこの経路では失われない。
+  function evidenceScopeTurnsFor(item: ExtractedMemory): ConversationTurn[] {
+    const indexes = validatedIndexesFor(item);
+    if (!indexes || indexes.length === 0) return [];
+    const scope = new Set<number>();
+    for (const index of indexes) {
+      scope.add(index - 1);
+      scope.add(index);
+      scope.add(index + 1);
+    }
+    const turns = [...scope].sort((a, b) => a - b)
+      .map((index) => userTurnsEvidence[index])
+      .filter((turn): turn is ConversationTurn => turn !== undefined);
+    return turns;
   }
 
   function buildEvidenceQuotesFor(item: ExtractedMemory, validatedIndexes: number[] | undefined, excerpts: Map<number, EvidenceExcerpt>): { quotes: string[]; quoteIndexes: (number | undefined)[]; quoteSpans: ({ start: number; end: number } | undefined)[] } {

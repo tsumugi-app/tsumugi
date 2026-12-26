@@ -779,12 +779,14 @@ function buildMemoriesSchema(includeProfile: boolean, includePersonMemory: boole
 function finalizeProfileClaimsForMemory(
   memory: Record<string, unknown>,
   turns: ConversationTurn[],
+  evidenceUserTurns: ConversationTurn[],
   budget: { remaining: number },
   stats: { proposed: number; accepted: number; dropped: Partial<Record<ProfileDropReason, number>> }
 ): Record<string, unknown> {
   const { profileClaims, ...rest } = memory;
   if (profileClaims === undefined) return rest;
   const result = validateProfileCandidates(profileClaims, {
+    evidenceUserTurns,
     turns,
     maxItems: Math.min(PROFILE_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
     fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
@@ -808,12 +810,14 @@ function finalizeProfileClaimsForMemory(
 function finalizePersonMentionsForMemory(
   memory: Record<string, unknown>,
   turns: ConversationTurn[],
+  evidenceUserTurns: ConversationTurn[],
   budget: { remaining: number },
   stats: { proposed: number; accepted: number; dropped: Partial<Record<PersonMentionDropReason, number>>; relationStripped: number }
 ): Record<string, unknown> {
   const { personMentions, ...rest } = memory;
   if (personMentions === undefined) return rest;
   const result = validatePersonMentionCandidates(personMentions, {
+    evidenceUserTurns,
     turns,
     maxItems: Math.min(PERSON_MEMORY_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
     fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
@@ -839,12 +843,14 @@ function finalizePersonMentionsForMemory(
 function finalizeTopicEventsForMemory(
   memory: Record<string, unknown>,
   turns: ConversationTurn[],
+  evidenceUserTurns: ConversationTurn[],
   budget: { remaining: number },
   stats: { proposed: number; accepted: number; dropped: Partial<Record<TopicEventDropReason, number>> }
 ): Record<string, unknown> {
   const { topicEvents, ...rest } = memory;
   if (topicEvents === undefined) return rest;
   const result = validateTopicEventQuotes(topicEvents, {
+    evidenceUserTurns,
     turns,
     maxItems: Math.min(TOPIC_EVENT_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
     fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
@@ -866,12 +872,14 @@ function finalizeTopicEventsForMemory(
 function finalizePersonFactClaimsForMemory(
   memory: Record<string, unknown>,
   turns: ConversationTurn[],
+  evidenceUserTurns: ConversationTurn[],
   budget: { remaining: number },
   stats: { proposed: number; accepted: number; dropped: Partial<Record<PersonFactDropReason, number>>; stripped: number }
 ): Record<string, unknown> {
   const { personFactClaims, ...rest } = memory;
   if (personFactClaims === undefined) return rest;
   const result = validatePersonFactCandidates(personFactClaims, {
+    evidenceUserTurns,
     turns,
     maxItems: Math.min(PERSON_FACT_LIMITS.perMemoryItem, Math.max(0, budget.remaining)),
     fallbackStatedAt: turns.find((turn) => turn.role === "user" && !Number.isNaN(Date.parse(turn.timestamp)))?.timestamp,
@@ -1127,11 +1135,23 @@ ${JSON.stringify(invalidCandidates)}
       const groundedMemory = memory;
       // eventTimeQuoteの照合は、検証済みevidenceのuser turnだけに限定する（Memory.statedAtは基準に使わない）。
       const evidenceTurns = (evidenceIndexesByMemory.get(groundedMemory) ?? []).map((index) => userTurns[index]).filter((turn) => turn !== undefined);
+      // 構造化候補のquote根拠は、そのMemoryのevidence発言に限定する。質問回答・
+      // 訂正前後の文脈を失わないよう、前後1件のuser発言まで範囲に含める
+      // （前後1件は暫定：0件だと隣の発言にあるquoteが落ち、広げると別話題の
+      // 発言まで根拠になる。範囲が空の場合は検証器が "evidence-scope" で落とす）。
+      const evidenceScopeIndexes = new Set<number>();
+      for (const index of evidenceIndexesByMemory.get(groundedMemory) ?? []) {
+        evidenceScopeIndexes.add(index - 1);
+        evidenceScopeIndexes.add(index);
+        evidenceScopeIndexes.add(index + 1);
+      }
+      const evidenceScopeTurns = [...evidenceScopeIndexes].sort((a, b) => a - b)
+        .map((index) => userTurns[index]).filter((turn) => turn !== undefined);
       const withEventTime = finalizeEventTimeForMemory(groundedMemory, evidenceTurns);
 
       let withTopic: Record<string, unknown>;
       if (topicEnabled) {
-        withTopic = finalizeTopicEventsForMemory(withEventTime, turns, topicBudget, topicStats);
+        withTopic = finalizeTopicEventsForMemory(withEventTime, turns, evidenceScopeTurns, topicBudget, topicStats);
       } else {
         // 無効時は、topicEventsを一切返さない（従来と同一の出力）
         const { topicEvents: _ignoredTopic, ...rest } = withEventTime;
@@ -1141,7 +1161,7 @@ ${JSON.stringify(invalidCandidates)}
 
       let withPerson: Record<string, unknown>;
       if (personEnabled) {
-        withPerson = finalizePersonMentionsForMemory(withTopic, turns, personBudget, personStats);
+        withPerson = finalizePersonMentionsForMemory(withTopic, turns, evidenceScopeTurns, personBudget, personStats);
       } else {
         // 無効時は、personMentionsを一切返さない（従来と同一の出力）
         const { personMentions: _ignoredPerson, ...rest } = withTopic;
@@ -1150,7 +1170,7 @@ ${JSON.stringify(invalidCandidates)}
       }
 
       if (personFactsOn) {
-        withPerson = finalizePersonFactClaimsForMemory(withPerson, turns, personFactBudget, personFactStats);
+        withPerson = finalizePersonFactClaimsForMemory(withPerson, turns, evidenceScopeTurns, personFactBudget, personFactStats);
       } else {
         // 無効時は、personFactClaimsを一切返さない（従来と同一の出力）
         const { personFactClaims: _ignoredFacts, ...rest } = withPerson;
@@ -1164,7 +1184,7 @@ ${JSON.stringify(invalidCandidates)}
         void _ignored;
         return rest;
       }
-      return finalizeProfileClaimsForMemory(withPerson, turns, profileBudget, profileStats);
+      return finalizeProfileClaimsForMemory(withPerson, turns, evidenceScopeTurns, profileBudget, profileStats);
     });
     const headers: Record<string, string> = { "Server-Timing": buildServerTimingHeader(requestStart, geminiCallStart, geminiCallEnd) };
     // 品質の観測用（件数・理由の列挙値のみ。会話・Memory本文・quoteの内容は含めない）。

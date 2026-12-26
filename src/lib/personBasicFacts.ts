@@ -79,6 +79,118 @@ acquaintance: /知り合い|知人/,
 other: /祖父|祖母|叔父|叔母|甥|姪|先輩|後輩/,
 };
 
+// ---------------------------------------------------------------------------
+// relationの帰属判定（2026-12-25 形成検証強化）
+//
+// quote内に名前と関係語が両方あるだけでは帰属させない。「ユイさんは同僚で
+// タクさんは先輩」という1つのquoteから、別人物の節の関係語（先輩）を
+// ユイさんに帰属させない。対象人物名と関係語が同じ節にあり、関係語に最も近い
+// 主語が対象人物である場合だけ帰属させる。否定された関係語（「同僚じゃない」）
+// は通常のrelationとして採用せず、引用（「」『』）の中の関係語も採用しない。
+// 決められない場合はrelationだけ外し、PersonMentionとquoteは残す（fail-soft）。
+// 語彙・節判定の限界：敬称の無い他者名の主語、主語省略の連鎖、比喩・仮定は
+// 決定的に見分けられないため、帰属させない側（relationなし）に倒れることがある。
+// ---------------------------------------------------------------------------
+
+const RELATION_WORD_NEGATION = /^(?:は|が)?(?:じゃ|では)(?:ない|なく|なかった|ありません)/;
+/** 敬称つきの他者主語（「タクさんは」「田中氏が」）。敬称の無い名前は他者主語として数えない。 */
+const HONORIFIC_SUBJECT = /([一-龥々ァ-ヶー]{1,10}(?:さん|くん|ちゃん|様|氏))(は|が)/g;
+
+function isInsideQuotation(text: string, pos: number): boolean {
+  let depth = 0;
+  for (let i = 0; i < pos && i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "「" || ch === "『") depth += 1;
+    else if ((ch === "」" || ch === "』") && depth > 0) depth -= 1;
+  }
+  return depth > 0;
+}
+
+interface RelationOccurrence {
+  index: number;
+  end: number;
+  negated: boolean;
+}
+
+function relationOccurrences(nq: string, relation: PersonRelation): RelationOccurrence[] {
+  const pattern = new RegExp(PERSON_RELATION_WORDS[relation].source, "g");
+  const out: RelationOccurrence[] = [];
+  for (const match of nq.matchAll(pattern)) {
+    const end = match.index + match[0].length;
+    out.push({ index: match.index, end, negated: RELATION_WORD_NEGATION.test(nq.slice(end)) });
+  }
+  return out;
+}
+
+/** 関係語の1つの出現が、対象人物に帰属するか。 */
+function occurrenceAttributable(nq: string, name: string, occ: RelationOccurrence): boolean {
+  if (isInsideQuotation(nq, occ.index)) return false;
+  // 「元同僚」「元妻」は現在の関係ではない（「元々同僚」は除く：直前が「々」）。
+  if (occ.index > 0 && nq[occ.index - 1] === "元") return false;
+  // 呼び方自体が関係を表す場合（「妻」「次男」等）：関係語の出現が名前そのもの。
+  if (nq.startsWith(name, occ.index) && name.includes(nq.slice(occ.index, occ.end))) return true;
+  const after = nq.slice(occ.end);
+  // 「同僚のユイさん」「同僚はユイさん」のように関係語の直後に対象人物が来る形。
+  const afterParticle = /^(?:の|は|が)/.exec(after)?.[0] ?? "";
+  if (after.slice(afterParticle.length).startsWith(name)) return true;
+  // 「同僚のタクさん」のように直後に別人物が来る形は、その出現は対象人物のものではない。
+  if (afterParticle && /^[一-龥々ァ-ヶー]{1,10}(?:さん|くん|ちゃん|様|氏)/.test(after.slice(afterParticle.length))) return false;
+  // 「ユイさんの妹」「タクさんの同僚」のように、関係語が人物の所有格に続く形は、
+  // その関係語が指すのは続く（無名の）人物であり、所有格の人物ではない。
+  // 「私の同僚」は除く（主語判定に委ねる）。
+  if (occ.index > 0 && nq[occ.index - 1] === "の") {
+    const possessor = nq.slice(0, occ.index - 1);
+    if (possessor.endsWith(name) || /[一-龥々ァ-ヶー]{1,10}(?:さん|くん|ちゃん|様|氏)$/.test(possessor)) return false;
+  }
+
+  // 同じ文の中で、関係語より前にある主語のうち最も近いものを見る。
+  const sentenceStart = Math.max(
+    nq.lastIndexOf("。", occ.index - 1),
+    nq.lastIndexOf("！", occ.index - 1),
+    nq.lastIndexOf("？", occ.index - 1),
+    nq.lastIndexOf("\n", occ.index - 1)
+  ) + 1;
+  const before = nq.slice(sentenceStart, occ.index);
+  interface Subject { start: number; end: number; isTarget: boolean }
+  const subjects: Subject[] = [];
+  for (let from = 0; ; ) {
+    const at = before.indexOf(name, from);
+    if (at < 0) break;
+    const rest = before.slice(at + name.length);
+    if (/^(?:は|が)/.test(rest)) subjects.push({ start: at, end: at + name.length, isTarget: true });
+    from = at + 1;
+  }
+  for (const match of before.matchAll(HONORIFIC_SUBJECT)) {
+    if (match[1] === name || name.startsWith(match[1]) || match[1].startsWith(name)) continue;
+    subjects.push({ start: match.index, end: match.index + match[1].length, isTarget: false });
+  }
+  subjects.sort((a, b) => a.end - b.end);
+  const nearest = subjects[subjects.length - 1];
+  if (nearest) {
+    if (nearest.isTarget) return true;
+    // 「ユイさんとタクさんは同僚」のように、対象人物が「と」で連なって主語に含まれる形。
+    const beforeNearest = before.slice(0, nearest.start);
+    if (beforeNearest.endsWith(`${name}と`) || beforeNearest.endsWith(`${name}や`) || beforeNearest.endsWith(`${name}、`)) return true;
+    return false;
+  }
+  // 主語が明示されず、対象人物だけが同じ文の関係語より前に出ている形
+  // （「ユイさん、同僚で…」）。対象人物が関係語より後だけにある形は決められない。
+  return before.includes(name);
+}
+
+/**
+ * relationが対象人物に帰属する出現を持つか。
+ * `negated: false`は通常のrelation（否定されていない出現）、
+ * `negated: true`はCorrectionの否定対象（否定されている出現）を探す。
+ */
+export function relationAttributableToPerson(nq: string, displayName: string, relation: PersonRelation, negated: boolean): boolean {
+  const name = normalizeText(displayName);
+  return relationOccurrences(nq, relation).some(
+    (occ) => occ.negated === negated && occurrenceAttributable(nq, name, occ)
+  );
+}
+
+
 /**
 * 呼び方自体が関係を表す場合（「次男」「妻」「父」等）の関係。候補のrelationが
 * 省略されていても、関係遮断（household:child等）をすり抜けさせないために使う。
@@ -367,6 +479,7 @@ export type PersonFactDropReason =
 | "displayName"
 | "quote"
 | "not-user"
+| "evidence-scope"
 | "kind"
 | "value"
 | "hedge"
@@ -378,6 +491,8 @@ turns: ConversationTurn[];
 maxItems?: number;
 /** quoteを含むturnにtimestampが無い場合の代替 */
 fallbackStatedAt?: string;
+/** そのMemoryのevidence発言＋前後のuser発言。指定時（空配列＝範囲取得不能を含む）はquoteの根拠をこの範囲に限定する（person.ts参照）。 */
+evidenceUserTurns?: ConversationTurn[];
 }
 
 export interface PersonFactValidationResult {
@@ -478,7 +593,10 @@ const list = Array.isArray(raw)? raw: [];
 const result: PersonFactDraft[] = [];
 let stripped = 0;
 const maxItems = ctx.maxItems?? PERSON_FACT_LIMITS.perMemoryItem;
-const userTurns = ctx.turns.filter((turn) => turn.role === "user");
+const scopeUnavailable = ctx.evidenceUserTurns !== undefined && !ctx.evidenceUserTurns.some((turn) => turn.role === "user");
+const userTurns = ctx.evidenceUserTurns !== undefined
+? ctx.evidenceUserTurns.filter((turn) => turn.role === "user")
+: ctx.turns.filter((turn) => turn.role === "user");
 const aiTurns = ctx.turns.filter((turn) => turn.role!== "user");
 
 for (const item of list) {
@@ -529,7 +647,7 @@ from = at + 1;
 if (sourceTurn) break;
 }
 if (!sourceTurn) {
-drop(quoteFound? "value": aiTurns.some((turn) => normalizeText(turn.content).includes(nq))? "not-user": "quote");
+drop(scopeUnavailable? "evidence-scope": quoteFound? "value": aiTurns.some((turn) => normalizeText(turn.content).includes(nq))? "not-user": "quote");
 continue;
 }
 // 2. 対象人物（displayName）自体がquote内に確認できること
@@ -560,12 +678,12 @@ continue;
 }
 if (validated.monthsStripped) stripped += 1;
 
-// relationはquote本文に明示された場合だけ採用する（PersonMentionと同じfail-soft）。
+// relationはquote本文で対象人物に帰属する場合だけ採用する（PersonMentionと共通の節判定、fail-soft）。
 // 候補がrelationを省略しても、呼び方自体が関係を表す場合（「次男」等）は
 // その関係を付ける（関係遮断を省略ですり抜けさせない）。
 let relation: PersonRelation | undefined;
 if (c.relation!== undefined) {
-if (isValidRelation(c.relation) && PERSON_RELATION_WORDS[c.relation].test(nq)) {
+if (isValidRelation(c.relation) && relationAttributableToPerson(nq, displayName, c.relation, false)) {
 relation = c.relation;
 } else {
 stripped += 1;
