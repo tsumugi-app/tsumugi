@@ -75,15 +75,16 @@ test("history: list shows title + reflection summary; detail folds the memories 
   // キーワードは一度だけ
   await expect(page.getByText("体重", { exact: true })).toHaveCount(1);
 
-  // 開くと記憶が見える。要約とほぼ同じ本文・重なるキーワードは繰り返さない
+  // 開くと記憶が見える。近重複の要約・本文は長い方（本文）だけ残し、
+  // 重なるキーワードは繰り返さない
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  await expect(page.getByText(SUMMARY, { exact: true })).toBeVisible();
-  await expect(page.getByText(CONTENT, { exact: true })).toHaveCount(0);
+  await expect(page.getByText(CONTENT, { exact: true })).toBeVisible();
+  await expect(page.getByText(SUMMARY, { exact: true })).toHaveCount(0);
   await expect(page.getByText("体重", { exact: true })).toHaveCount(1);
 
   // 閉じればまた畳まれる（記憶そのものは消えていない）
   await toggle.click();
-  await expect(page.getByText(SUMMARY, { exact: true })).toHaveCount(0);
+  await expect(page.getByText(CONTENT, { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "会話全文を見る" })).toBeVisible();
 });
