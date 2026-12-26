@@ -29,6 +29,13 @@ import {
   readNoteCaptureState,
 } from "./noteSource";
 import type { ScheduleItem } from "./schedule";
+export {
+  SCHEDULE_DISMISSED_STORAGE_KEY,
+  filterDismissedScheduleItems,
+  parseScheduleDismissals,
+  scheduleDismissalForItem,
+  type ScheduleDismissal,
+} from "./schedule";
 import type { MemoryObject, Source } from "./types";
 
 export interface NoteScheduleItem extends ScheduleItem {
@@ -242,6 +249,20 @@ export function noteLineSummary(line: string, expression: string): string {
 }
 
 /**
+ * 即時反映は、未来の出来事として明確に読み取れる行だけに限る。
+ * 否定・質問・過去・未定／希望などの曖昧表現は確定予定にせず、AI形成へ委ねる。
+ * 個別トリガーの無制限な追加は避け、意味が割れる形をまとめてfail-closedにする。
+ */
+export function isClearFutureScheduleLine(rawLine: string, summary: string): boolean {
+  const line = rawLine.normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!summary || summary === line) return false;
+  if (/[?？]|(?:かな|だろうか|でしょうか|ですか|ますか|行くか|するかい)(?:[、。・\s]|$)/.test(line)) return false;
+  if (/(?:ない|ません|じゃない|ではない|中止|キャンセル|取り消し|無し|なし|未定|検討中|たぶん|多分|かもしれない|かも(?:しれない)?|できれば|希望|したい|予定はない)/.test(line)) return false;
+  if (/(?:だった|でした|した|行った|会った|終わった|済んだ|済み|完了|だったら|していた)/.test(line)) return false;
+  return true;
+}
+
+/**
  * 保存済みメモから決定的に導出する予定項目。「記憶する」オフ・削除マーカー・
  * メモでない Source からは作らない（will／削除 overlay の遮断は呼び出し側）。
  * 過去日付の除外は表示側（extractUpcomingSchedule と同じ規則）で行うため、
@@ -258,11 +279,14 @@ export function deriveNoteScheduleItems(source: Source, todayJst: string): NoteS
     if (!parsed) continue;
     if (parsed.precision === "day" ? parsed.date < todayJst : parsed.date < todayJst.slice(0, 7)) continue;
     const summary = noteLineSummary(rawLine, parsed.expression);
-    const key = `${parsed.date}:${summary}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (!isClearFutureScheduleLine(rawLine, summary)) continue;
+    const normalizedLine = rawLine.normalize("NFKC").replace(/\s+/g, " ").trim();
+    const identity = `note:${source.id}:${encodeURIComponent(normalizedLine)}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
     items.push({
-      memoryId: `note:${source.id}:${parsed.date}:${summary}`,
+      memoryId: identity,
+      identity,
       originId: source.id,
       noteId: source.id,
       date: parsed.date,
@@ -305,9 +329,10 @@ function normalizeForDedupe(text: string): string {
 }
 
 /**
- * Memory 由来項目とメモ由来項目の統合。同じ日付で要約が包含関係にある
- * メモ由来項目は、LLM 形成が着地したものとして落とす（二重表示防止）。
- * 日付なしで着地したメモは Memory 項目が無いため、メモ由来が残る。
+ * Memory 由来項目とメモ由来項目の統合。同一性は由来（Source ID）を基本とし、
+ * 文章の部分一致では別由来の予定を消さない。対応付けできるのは、同じ由来で
+ * 双方1件だけの場合（形成置換・日付訂正）か、同じ由来で要約が完全一致し
+ * 対応が一意な場合だけ。特定できない場合は重複表示を許して既存予定を残す。
  */
 export function mergeScheduleItems(
   memoryItems: readonly ScheduleItem[],
@@ -315,82 +340,19 @@ export function mergeScheduleItems(
   limit: number
 ): ScheduleItem[] {
   const keptNotes = noteItems.filter((note) => {
+    if (!note.originId) return true;
+    const sameOriginNotes = noteItems.filter((n) => n.originId === note.originId);
+    const sameOriginMemories = memoryItems.filter((m) => m.originId === note.originId);
+    if (sameOriginNotes.length === 1 && sameOriginMemories.length === 1) return false;
     const noteSummary = normalizeForDedupe(note.summary);
-    return !memoryItems.some((memory) => {
-      if (memory.precision !== note.precision) return false;
-      const memorySummary = normalizeForDedupe(memory.summary);
-      // 要約が一致する Memory 項目は extractUpcomingSchedule の最新言明選択を
-      // 通ったもの。日付が違う場合は訂正後の日付なので、旧日付の導出項目は落とす。
-      if (
-        memorySummary === noteSummary ||
-        (noteSummary.length >= 2 && memorySummary.includes(noteSummary)) ||
-        (memorySummary.length >= 2 && noteSummary.includes(memorySummary))
-      ) return true;
-      if (memory.date !== note.date) return false;
-      // 言い換え形成でも二重表示しない：同じ由来・同じ日付の項目が双方1件だけなら同一予定とみなす。
-      // 複数ある場合は取り違えを避け、要約が合うものだけを落とす。
-      if (!note.originId || memory.originId !== note.originId) return false;
-      const sameOriginNotes = noteItems.filter((n) => n.originId === note.originId && n.date === note.date && n.precision === note.precision);
-      const sameOriginMemories = memoryItems.filter((m) => m.originId === note.originId && m.date === note.date && m.precision === note.precision);
-      return sameOriginNotes.length === 1 && sameOriginMemories.length === 1;
-    });
+    const exactMemories = sameOriginMemories.filter((m) => normalizeForDedupe(m.summary) === noteSummary);
+    const exactNotes = sameOriginNotes.filter((n) => normalizeForDedupe(n.summary) === noteSummary);
+    return !(exactMemories.length === 1 && exactNotes.length === 1);
   });
   const sortKey = (item: ScheduleItem) => (item.precision === "day" ? item.date : `${item.date}-32`);
   return [...memoryItems, ...keptNotes]
     .sort((a, b) => sortKey(a).localeCompare(sortKey(b)) || a.summary.localeCompare(b.summary))
     .slice(0, limit);
-}
-
-/**
- * 予定項目を「予定から外す」ための端末ローカルな非表示キー。
- * メモ・Memory 本体は消さず、予定一覧の派生表示だけから外す。
- * キーは日付＋要約で、メモ由来項目が形成後に Memory 由来項目へ
- * 置き換わっても再表示しないよう、包含関係でも照合する。
- */
-export const SCHEDULE_DISMISSED_STORAGE_KEY = "tsumugi:scheduleDismissed:v1";
-
-export function scheduleDismissalKey(item: Pick<ScheduleItem, "date" | "precision" | "summary" | "originId">): string {
-  return `${item.precision}:${item.date}:${item.originId ?? ""}:${normalizeForDedupe(item.summary)}`;
-}
-
-export function parseScheduleDismissedKeys(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return [...new Set(parsed.filter((v): v is string => typeof v === "string" && /^(day|month):/.test(v)))].slice(-200);
-  } catch {
-    return [];
-  }
-}
-
-export function filterDismissedScheduleItems<T extends ScheduleItem>(items: readonly T[], dismissedKeys: readonly string[]): T[] {
-  if (dismissedKeys.length === 0) return [...items];
-  const dismissed = dismissedKeys.map((key) => {
-    const [precision, date, ...rest] = key.split(":");
-    // 新形式 precision:date:originId:summary / 旧形式 precision:date:summary
-    return rest.length >= 2
-      ? { precision, date, originId: rest[0], summary: rest.slice(1).join(":") }
-      : { precision, date, originId: "", summary: rest.join(":") };
-  });
-  return items.filter((item) => {
-    const summary = normalizeForDedupe(item.summary);
-    return !dismissed.some((d) => {
-      if (d.precision !== item.precision || d.date !== item.date) return false;
-      if (
-        d.summary === summary ||
-        (d.summary.length >= 2 && summary.includes(d.summary)) ||
-        (summary.length >= 2 && d.summary.includes(summary))
-      ) return true;
-      // 由来ID照合（言い換え形成後も再表示しない）は、同じ由来・日付の項目が
-      // 1件だけ、または全件が外されている場合に限る。複数予定のうち1件だけ
-      // 外したときに他まで消さないため。
-      if (d.originId === "" || d.originId !== item.originId) return false;
-      const sameOriginItems = items.filter((i) => i.originId === item.originId && i.date === item.date && i.precision === item.precision);
-      const sameOriginDismissed = dismissed.filter((x) => x.originId === item.originId && x.date === item.date && x.precision === item.precision);
-      return sameOriginItems.length === 1 || sameOriginDismissed.length >= sameOriginItems.length;
-    });
-  });
 }
 
 /**
@@ -409,7 +371,9 @@ export function deterministicEventTimeComplement(
   const parsedLines: Array<{ parsed: ParsedLineDate; summary: string }> = [];
   for (const rawLine of normalizeNoteContent(source.content).split("\n")) {
     const parsed = parseUnambiguousNoteLineDate(rawLine, basis);
-    if (parsed) parsedLines.push({ parsed, summary: noteLineSummary(rawLine, parsed.expression) });
+    if (!parsed) continue;
+    const summary = noteLineSummary(rawLine, parsed.expression);
+    if (isClearFutureScheduleLine(rawLine, summary)) parsedLines.push({ parsed, summary });
   }
   const distinct = new Set(parsedLines.map((p) => `${p.parsed.precision}:${p.parsed.date}`));
   if (distinct.size !== 1) return null;
@@ -421,14 +385,7 @@ export function deterministicEventTimeComplement(
     target = memories[0];
   } else {
     const noteSummary = normalizeForDedupe(summary);
-    const overlapping = memories.filter((m) => {
-      const memorySummary = normalizeForDedupe(m.summary ?? "");
-      return (
-        memorySummary.length >= 2 &&
-        noteSummary.length >= 2 &&
-        (memorySummary.includes(noteSummary) || noteSummary.includes(memorySummary))
-      );
-    });
+    const overlapping = memories.filter((m) => normalizeForDedupe(m.summary ?? "") === noteSummary);
     if (overlapping.length !== 1) return null;
     target = overlapping[0];
   }

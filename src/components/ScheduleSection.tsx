@@ -21,7 +21,7 @@ import { getAllSources, readNoteInvalidationSnapshot } from "@/lib/db";
 import { getJstTodayDateString } from "@/lib/jstDate";
 import { applicableOverlayEntry } from "@/lib/noteInvalidation";
 import { noteContentHash } from "@/lib/noteSource";
-import { deriveNoteScheduleItems, filterDismissedScheduleItems, filterWillBlockedNoteScheduleItems, mergeScheduleItems, parseScheduleDismissedKeys, scheduleDismissalKey, SCHEDULE_DISMISSED_STORAGE_KEY } from "@/lib/noteReflection";
+import { deriveNoteScheduleItems, filterDismissedScheduleItems, filterWillBlockedNoteScheduleItems, mergeScheduleItems, parseScheduleDismissals, scheduleDismissalForItem, SCHEDULE_DISMISSED_STORAGE_KEY } from "@/lib/noteReflection";
 import { noteCaptureActivityVersion, subscribeNoteCaptureActivity } from "@/lib/noteCapture";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { loadProfileWillState } from "@/lib/profileWillDevice";
@@ -32,7 +32,7 @@ import { explicitSearchMemoryBlocked, memoryPoolDeliveryView, prepareDeliveryWil
 
 type ScheduleLoadState =
   | { kind: "loading" }
-  | { kind: "ready"; items: ScheduleItem[] }
+  | { kind: "ready"; items: ScheduleItem[]; allItems: ScheduleItem[]; vaultId: string | null }
   | { kind: "will-unreadable" }
   | { kind: "load-failed" };
 
@@ -99,10 +99,16 @@ export function ScheduleSection() {
                     plan
                   )
               );
-      const dismissed = parseScheduleDismissedKeys(
+      const dismissed = parseScheduleDismissals(
         typeof localStorage === "undefined" ? null : localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY)
       );
-      return { kind: "ready", items: filterDismissedScheduleItems(mergeScheduleItems(memoryItems, noteItems, 200), dismissed).slice(0, SCHEDULE_LIST_MAX) };
+      const allItems = mergeScheduleItems(memoryItems, noteItems, 200);
+      return {
+        kind: "ready",
+        allItems,
+        vaultId: gate.vaultId,
+        items: filterDismissedScheduleItems(allItems, dismissed, gate.vaultId).slice(0, SCHEDULE_LIST_MAX),
+      };
     })
       .then((loaded) => {
         if (!cancelled) setState(loaded);
@@ -146,8 +152,9 @@ export function ScheduleSection() {
               className="shrink-0 rounded-full px-2 text-stone-400 hover:text-stone-700 dark:text-stone-500 dark:hover:text-stone-200"
               onClick={() => {
                 if (!window.confirm(`「${item.summary}」を予定から外しますか？\nメモや記録は消えません。`)) return;
-                const keys = parseScheduleDismissedKeys(localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY));
-                const next = [...new Set([...keys, scheduleDismissalKey(item)])].slice(-200);
+                const dismissals = parseScheduleDismissals(localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY));
+                const dismissal = scheduleDismissalForItem(item, state.allItems, state.vaultId);
+                const next = [...dismissals.filter((d) => !(d.vaultId === dismissal.vaultId && d.identity === dismissal.identity)), dismissal].slice(-200);
                 localStorage.setItem(SCHEDULE_DISMISSED_STORAGE_KEY, JSON.stringify(next));
                 setDismissedVersion((v) => v + 1);
               }}

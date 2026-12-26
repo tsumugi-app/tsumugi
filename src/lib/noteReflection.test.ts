@@ -10,11 +10,11 @@ import {
   NOTE_RESUME_MAX_PER_SWEEP,
   filterDismissedScheduleItems,
   filterWillBlockedNoteScheduleItems,
-  parseScheduleDismissedKeys,
-  scheduleDismissalKey,
+  parseScheduleDismissals,
+  scheduleDismissalForItem,
 } from "./noteReflection";
 import { createNoteSource, noteContentHash, updateNoteSource, withNoteCaptureState, withNoteMemorize } from "./noteSource";
-import { extractUpcomingSchedule } from "./schedule";
+import { buildScheduleContext, extractUpcomingSchedule } from "./schedule";
 import type { MemoryObject, Source } from "./types";
 
 // 受け入れ条件（2026-12-26 オーナー）：「保存って打ったら反映されないと」。
@@ -247,15 +247,15 @@ test("diagnostic distinguishes reflecting / failed reason / saved-without-date /
 
 test("schedule item can be removed from schedule without deleting note or Memory, and does not reappear after formation", () => {
   const noteItems = deriveNoteScheduleItems(note("12月28日は仕事納め"), TODAY);
-  const dismissed = [scheduleDismissalKey(noteItems[0])];
-  assert.equal(filterDismissedScheduleItems(noteItems, dismissed).length, 0);
+  const dismissed = [scheduleDismissalForItem(noteItems[0], noteItems, "vault-a")];
+  assert.equal(filterDismissedScheduleItems(noteItems, dismissed, "vault-a").length, 0);
   const formed = extractUpcomingSchedule([
-    memory({ id: "m1", summary: "仕事納めの日", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+    memory({ id: "m1", sourceId: "note-1", summary: "仕事納めの日", eventTime: "2026-12-28", eventTimePrecision: "day" }),
   ], TODAY);
   assert.equal(formed.length, 1);
-  assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
-  assert.deepEqual(parseScheduleDismissedKeys(JSON.stringify(dismissed)), dismissed);
-  assert.deepEqual(parseScheduleDismissedKeys("not json"), []);
+  assert.equal(filterDismissedScheduleItems(formed, dismissed, "vault-a").length, 0);
+  assert.deepEqual(parseScheduleDismissals(JSON.stringify(dismissed)), dismissed);
+  assert.deepEqual(parseScheduleDismissals("not json"), []);
 });
 
 test("relative date basis is content edit time, not capture completion; year-qualified months parse correctly", () => {
@@ -270,17 +270,17 @@ test("relative date basis is content edit time, not capture completion; year-qua
 
 test("dismissal by origin hides paraphrased formed summary", () => {
   const noteItems = deriveNoteScheduleItems(note("明日、歯医者"), TODAY);
-  const dismissed = [scheduleDismissalKey(noteItems[0])];
+  const dismissed = [scheduleDismissalForItem(noteItems[0], noteItems, "vault-a")];
   const formed = extractUpcomingSchedule([
     memory({ id: "m2", sourceId: "note-1", summary: "歯科を受診する", eventTime: "2026-12-27", eventTimePrecision: "day" }),
   ], TODAY);
-  assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
+  assert.equal(filterDismissedScheduleItems(formed, dismissed, "vault-a").length, 0);
 });
 
 test("dismissing one of multiple same-date appointments in a note hides only that one; paraphrase dedupe by origin", () => {
   const items = deriveNoteScheduleItems(note("12月28日は歯医者\n12月28日は忘年会"), TODAY);
   assert.equal(items.length, 2);
-  const kept = filterDismissedScheduleItems(items, [scheduleDismissalKey(items[0])]);
+  const kept = filterDismissedScheduleItems(items, [scheduleDismissalForItem(items[0], items, "vault-a")], "vault-a");
   assert.deepEqual(kept.map((i) => i.summary), ["忘年会"]);
   const formed = extractUpcomingSchedule([
     memory({ id: "m3", sourceId: "note-1", summary: "歯科を受診する", eventTime: "2026-12-27", eventTimePrecision: "day" }),
@@ -320,9 +320,79 @@ test("日付訂正後は旧日付のメモ由来項目を残さない", () => {
   const derived = deriveNoteScheduleItems(note("12月28日は歯医者"), TODAY);
   assert.equal(derived.length, 1);
   const corrected = extractUpcomingSchedule(
-    [memory({ id: "m-corrected", summary: "歯医者", eventTime: "2026-12-29", eventTimePrecision: "day" })],
+    [memory({ id: "m-corrected", sourceId: "note-1", summary: "歯医者", eventTime: "2026-12-29", eventTimePrecision: "day" })],
     TODAY
   );
   const merged = mergeScheduleItems(corrected, derived, 20);
   assert.deepEqual(merged.map((i) => i.date), ["2026-12-29"]);
+});
+
+
+test("identity is provenance-based: partial or exact text from another source never deletes a schedule", () => {
+  const derived = deriveNoteScheduleItems(note("12月28日は会議", "note-a"), TODAY);
+  const otherPartial = extractUpcomingSchedule([
+    memory({ id: "other-1", sourceId: "note-b", summary: "営業会議", eventTime: "2026-12-29", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.deepEqual(new Set(mergeScheduleItems(otherPartial, derived, 20).map((i) => i.summary)), new Set(["営業会議", "会議"]));
+  const otherExact = extractUpcomingSchedule([
+    memory({ id: "other-2", sourceId: "note-b", summary: "会議", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.equal(mergeScheduleItems(otherExact, derived, 20).length, 2);
+  const sameDayName = extractUpcomingSchedule([
+    memory({ id: "a", sourceId: "note-a", summary: "会議", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+    memory({ id: "b", sourceId: "note-b", summary: "会議", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.equal(sameDayName.length, 2);
+});
+
+test("multiple schedules in one memo are maintained; exact provenance pairs replace only their target", () => {
+  const saved = note("12月28日は歯医者\n12月29日は忘年会");
+  const derived = deriveNoteScheduleItems(saved, TODAY);
+  assert.equal(derived.length, 2);
+  const formedOne = extractUpcomingSchedule([
+    memory({ id: "m-dentist", sourceId: saved.id, summary: "歯医者", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.deepEqual(mergeScheduleItems(formedOne, derived, 20).map((i) => i.summary).sort(), ["忘年会", "歯医者"]);
+  const correctedOne = extractUpcomingSchedule([
+    memory({ id: "m-dentist-2", sourceId: saved.id, summary: "歯医者", eventTime: "2026-12-30", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.deepEqual(
+    mergeScheduleItems(correctedOne, derived, 20).map((i) => `${i.date}:${i.summary}`).sort(),
+    ["2026-12-29:忘年会", "2026-12-30:歯医者"]
+  );
+});
+
+test("dismissal is limited to target Vault and identity, survives formation/retry, and blocks auto-delivery", () => {
+  const saved = note("12月28日は仕事納め", "note-a");
+  const derived = deriveNoteScheduleItems(saved, TODAY);
+  const dismissal = scheduleDismissalForItem(derived[0], derived, "vault-a");
+  const formedMemory = memory({ id: "m-formed", sourceId: "note-a", summary: "仕事納めの日", eventTime: "2026-12-28", eventTimePrecision: "day" });
+  const formed = extractUpcomingSchedule([formedMemory], TODAY);
+  assert.equal(filterDismissedScheduleItems(formed, [dismissal], "vault-a").length, 0);
+  assert.equal(filterDismissedScheduleItems(formed, [dismissal], "vault-a").length, 0); // retry/re-formation
+  assert.equal(filterDismissedScheduleItems(formed, [dismissal], "vault-b").length, 1); // Vault switch
+  const otherSame = extractUpcomingSchedule([
+    memory({ id: "m-other", sourceId: "note-b", summary: "仕事納め", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.equal(filterDismissedScheduleItems(otherSame, [dismissal], "vault-a").length, 1);
+  assert.equal(buildScheduleContext([formedMemory], TODAY, { dismissals: [dismissal], vaultId: "vault-a" }), null);
+  assert.equal(buildScheduleContext([formedMemory], TODAY, { dismissals: [dismissal], vaultId: "vault-b" })?.items.length, 1);
+  // persisted dismissal survives leave/restart (serialize -> parse)
+  const restored = parseScheduleDismissals(JSON.stringify([dismissal]));
+  assert.equal(filterDismissedScheduleItems(formed, restored, "vault-a").length, 0);
+});
+
+test("immediate reflection only for clear future events: negation, question, past, ambiguous are delegated to AI formation", () => {
+  for (const content of [
+    "12月28日は仕事納めじゃない",
+    "12月28日は仕事納め？",
+    "12月28日に仕事納めだった",
+    "12月28日はたぶん仕事納め",
+    "12月28日は仕事納めかもしれない",
+    "12月28日は仕事納めしたい",
+    "12月28日",
+  ]) {
+    assert.deepEqual(deriveNoteScheduleItems(note(content), TODAY), [], content);
+  }
+  assert.equal(deriveNoteScheduleItems(note("12月28日は仕事納め"), TODAY).length, 1);
 });
