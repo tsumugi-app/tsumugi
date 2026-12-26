@@ -54,7 +54,7 @@ test("createNoteSource: CRLFのみ正規化し、title生成・Capture状態初�
   assert.equal(s.title, "一行目");
   assert.equal(s.createdAt, T);
   assert.equal(s.updatedAt, T);
-  assert.deepEqual(Object.keys(s.sourceDetail!), ["format", "currentMemoryIds"]);
+  assert.deepEqual(Object.keys(s.sourceDetail!), ["format", "currentMemoryIds", "contentEditedAt"]);
   assert.deepEqual(note.readNoteCaptureState(s), { currentMemoryIds: [] });
   assert.equal(note.isNoteCaptured(s), false);
 });

@@ -20,6 +20,10 @@ import { isValidEventTimeValue } from "./eventTimeResolver";
 
 export interface ScheduleItem {
   memoryId: string;
+  /** 安定した由来ベースの同一性（Memory ID／メモSource ID＋行）。文章類似では作らない。 */
+  identity?: string;
+  /** 由来（メモID等）。予定から外した項目が形成後に再表示しないための照合に使う。 */
+  originId?: string;
   /** day: "YYYY-MM-DD" / month: "YYYY-MM" */
   date: string;
   precision: "day" | "month";
@@ -61,7 +65,7 @@ export function extractUpcomingSchedule(
   options?: { limit?: number; excludeMemory?: (memory: MemoryObject) => boolean }
 ): ScheduleItem[] {
   const todayMonth = todayJst.slice(0, 7);
-  const bySummary = new Map<string, { item: ScheduleItem; stated: string }>();
+  const byOriginSummary = new Map<string, { item: ScheduleItem; stated: string }>();
   for (const memory of memories) {
     if (memory.metadata?.source === "system-generated") continue;
     const { eventTime, eventTimePrecision } = memory;
@@ -70,20 +74,25 @@ export function extractUpcomingSchedule(
     const summary = normalizeSummary(memory.summary ?? "");
     if (!summary) continue;
     if (options?.excludeMemory?.(memory)) continue;
+    const originId = memory.sourceId ?? memory.metadata?.sourceDetail?.sourceId ?? memory.conversationId ?? memory.id;
     const item: ScheduleItem = {
       memoryId: memory.id,
+      identity: `memory:${memory.id}`,
+      originId,
       date: eventTime,
       precision: eventTimePrecision,
       summary: summary.length > SUMMARY_MAX ? `${summary.slice(0, SUMMARY_MAX)}…` : summary,
     };
-    const key = summary;
+    // 同一性は由来を基本とする。別Source／別会話の同名・同日予定は別予定として残し、
+    // 同じ由来で要約が完全一致する場合だけ、最新言明を訂正として選ぶ。
+    const key = `${originId}\u0000${summary}`;
     const stated = statedKey(memory);
-    const existing = bySummary.get(key);
-    if (!existing || stated >= existing.stated) bySummary.set(key, { item, stated });
+    const existing = byOriginSummary.get(key);
+    if (!existing || stated >= existing.stated) byOriginSummary.set(key, { item, stated });
   }
   // 訂正（同じ要約の最新言明）を先に選び、その後で過去日付を外す。
   // 未来→過去へ訂正された予定の古い未来日付を残さないため。
-  const items = [...bySummary.values()]
+  const items = [...byOriginSummary.values()]
     .map((entry) => entry.item)
     .filter((item) => (item.precision === "day" ? item.date >= todayJst : item.date >= todayMonth));
   items.sort((a, b) => sortKey(a).localeCompare(sortKey(b)) || a.summary.localeCompare(b.summary));
@@ -101,20 +110,118 @@ function addDays(dateString: string, days: number): string {
 }
 
 /**
+ * 「予定から外す」意思。対象Vaultと由来ベースの予定同一性にだけ限定し、
+ * origin全体・同日同名・別Vaultへ広げない。Source／Memory自体は削除しない。
+ * soleOriginは、外した時点でその由来の予定が1件だけだった場合の形成置換用。
+ */
+export interface ScheduleDismissal {
+  vaultId: string | null;
+  identity: string;
+  originId: string;
+  memoryId: string;
+  date: string;
+  precision: "day" | "month";
+  summary: string;
+  soleOrigin: boolean;
+}
+
+export const SCHEDULE_DISMISSED_STORAGE_KEY = "tsumugi:scheduleDismissed:v2";
+
+function normalizeIdentityText(text: string): string {
+  return text.normalize("NFKC").replace(/[\s、。・:：\-—]/g, "").trim();
+}
+
+export function scheduleDismissalForItem(
+  item: ScheduleItem,
+  items: readonly ScheduleItem[],
+  vaultId: string | null
+): ScheduleDismissal {
+  const originId = item.originId ?? item.memoryId;
+  return {
+    vaultId,
+    identity: item.identity ?? `memory:${item.memoryId}`,
+    originId,
+    memoryId: item.memoryId,
+    date: item.date,
+    precision: item.precision,
+    summary: normalizeIdentityText(item.summary),
+    soleOrigin: items.filter((candidate) => (candidate.originId ?? candidate.memoryId) === originId).length === 1,
+  };
+}
+
+export function parseScheduleDismissals(raw: string | null): ScheduleDismissal[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((value): value is ScheduleDismissal => {
+        if (!value || typeof value !== "object") return false;
+        const d = value as Partial<ScheduleDismissal>;
+        return (
+          (d.vaultId === null || typeof d.vaultId === "string") &&
+          typeof d.identity === "string" && d.identity !== "" &&
+          typeof d.originId === "string" && d.originId !== "" &&
+          typeof d.memoryId === "string" && d.memoryId !== "" &&
+          typeof d.date === "string" &&
+          (d.precision === "day" || d.precision === "month") &&
+          typeof d.summary === "string" &&
+          typeof d.soleOrigin === "boolean"
+        );
+      })
+      .slice(-200);
+  } catch {
+    return [];
+  }
+}
+
+export function filterDismissedScheduleItems<T extends ScheduleItem>(
+  items: readonly T[],
+  dismissals: readonly ScheduleDismissal[],
+  vaultId: string | null
+): T[] {
+  if (dismissals.length === 0) return [...items];
+  return items.filter((item) => {
+    const originId = item.originId ?? item.memoryId;
+    const identity = item.identity ?? `memory:${item.memoryId}`;
+    const summary = normalizeIdentityText(item.summary);
+    const soleOrigin = items.filter((candidate) => (candidate.originId ?? candidate.memoryId) === originId).length === 1;
+    return !dismissals.some((dismissal) => {
+      if (dismissal.vaultId !== vaultId) return false;
+      if (dismissal.identity === identity || dismissal.memoryId === item.memoryId) return true;
+      if (dismissal.originId !== originId) return false;
+      // 同じ由来の形成置換は、同日で要約完全一致か、単独由来で同日
+      // （言い換え形成）か、単独由来で要約完全一致（日付訂正）の場合だけ
+      // 同一予定とみなす。別日・同名の別occurrenceや部分一致では消さない。
+      const sameDate = dismissal.precision === item.precision && dismissal.date === item.date;
+      if (sameDate && dismissal.summary !== "" && dismissal.summary === summary) return true;
+      if (dismissal.soleOrigin && soleOrigin && sameDate) return true;
+      return dismissal.soleOrigin && soleOrigin && dismissal.summary !== "" && dismissal.summary === summary;
+    });
+  });
+}
+
+/**
  * 会話配送用：近い予定（今日から14日先まで、month精度はその範囲に重なる月まで）
  * を最大5件。無ければ null（通常ターンのプロンプトは従来と同一）。
  */
 export function buildScheduleContext(
   memories: readonly MemoryObject[],
   todayJst: string,
-  options?: { excludeMemory?: (memory: MemoryObject) => boolean }
+  options?: {
+    excludeMemory?: (memory: MemoryObject) => boolean;
+    dismissals?: readonly ScheduleDismissal[];
+    vaultId?: string | null;
+  }
 ): ScheduleContext | null {
   const horizon = addDays(todayJst, SCHEDULE_CONTEXT_HORIZON_DAYS);
   const horizonMonth = horizon.slice(0, 7);
-  const items = extractUpcomingSchedule(memories, todayJst, {
-    limit: SCHEDULE_LIST_MAX,
+  const extracted = extractUpcomingSchedule(memories, todayJst, {
+    limit: 200,
     excludeMemory: options?.excludeMemory,
-  })
+  });
+  const items = filterDismissedScheduleItems(extracted, options?.dismissals ?? [], options?.vaultId ?? null)
+    .slice(0, SCHEDULE_LIST_MAX)
     .filter((item) => (item.precision === "day" ? item.date <= horizon : item.date <= horizonMonth))
     .slice(0, SCHEDULE_CONTEXT_MAX)
     .map(({ date, precision, summary }) => ({ date, precision, summary }));

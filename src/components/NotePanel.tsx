@@ -43,6 +43,7 @@ import {
   withNoteMemorize,
 } from "@/lib/noteSource";
 import {
+  isNoteReflecting,
   noteCaptureActivityVersion,
   requestNoteCapture,
   subscribeNoteCaptureActivity,
@@ -118,7 +119,7 @@ function formatNoteDate(iso: string): string {
   return `${year}${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
 }
 
-export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, provider, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   /** { source: null }＝新規（未保存）、{ source }＝既存メモの編集。常にエディタを表示する。 */
   const [editor, setEditor] = useState<{ source: Source | null }>({ source: null });
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
@@ -131,6 +132,9 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
    */
   const [initialLoading, setInitialLoading] = useState(!!initialNoteId);
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  /** 直近にMemory形成を開始したメモ。「保存」後の空白メモでも反映中を表示するため保持する。 */
+  const [lastCaptureNoteId, setLastCaptureNoteId] = useState<string | null>(null);
+  const capturePendingRef = useRef<(trigger: "explicit" | "auto") => void>(() => {});
   /** 「保存」確定後、空白へ切り替わるまでの「保存しました。」表示中か。 */
   const [savedConfirmation, setSavedConfirmation] = useState(false);
   /** 閉じようとして保存できなかったときの案内（保存せずに閉じる導線とセットで出す）。 */
@@ -468,11 +472,16 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     }
   }, [saveBlocked, flushSave]);
 
-  // 画面離脱（タブを隠す・閉じる）で未保存分をflushし、Vault projectionも最新1件だけ依頼する。
+  // 画面離脱（タブを隠す・閉じる）で未保存分をflushし、未捕捉ならMemory形成も
+  // 開始する（auto：失敗クールダウン付き）。途中で殺されても保存済み本文から
+  // 次回起動で拾い直される。Vault projectionも最新1件だけ依頼する。
   useEffect(() => {
     const flushOnLeave = () => {
       void flushSave().then((ok) => {
-        if (ok) requestVaultFlush();
+        if (ok) {
+          capturePendingRef.current("auto");
+          requestVaultFlush();
+        }
       });
     };
     const onVisibilityChange = () => {
@@ -493,7 +502,10 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
       if (vaultIdleTimerRef.current) clearTimeout(vaultIdleTimerRef.current);
       if (saveConfirmationTimerRef.current) clearTimeout(saveConfirmationTimerRef.current);
       void flushSave().then((ok) => {
-        if (ok) requestVaultFlush();
+        if (ok) {
+          capturePendingRef.current("auto");
+          requestVaultFlush();
+        }
       });
     },
     [flushSave, requestVaultFlush]
@@ -559,11 +571,13 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
   };
 
   /**
-   * 保存確定に伴うMemory化。新規作成・編集で本文が変わったメモだけを対象にし、
-   * 保存確定した本文で裏側に実行する（操作自体は待たせない）。
-   * 変更のない開閉・空メモ・保存先切替中/stale・「記憶する」オフでは呼ばない。
+   * 保存確定に伴うMemory化（「保存って打ったら反映されないと」2026-12-26）。
+   * 本文が開いた時点から変わっていなくても、未捕捉・日付ありeventTime無しなら
+   * 実行する（判定は noteCapture 側。捕捉済みならAIを呼ばずに終わる）。
+   * 送り先AIは画面stateで固定せず、送信直前のDB選択を正とする。
+   * 空メモ・保存先切替中/stale・「記憶する」オフでは呼ばない。
    */
-  const captureIfChanged = useCallback(() => {
+  const capturePending = useCallback((trigger: "explicit" | "auto") => {
     const source = editorSourceRef.current;
     if (!source || saveBlockedRef.current) return;
     if (!memorizeRef.current) return;
@@ -573,12 +587,13 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     // 別端末で削除されたメモは、判断が決まるまでMemory化しない（単位4-4）。
     if (deletedOverlayIdsRef.current.has(source.id)) return;
     if (normalizeNoteContent(source.content).trim() === "") return;
-    if (source.content === openedContentRef.current) return;
-    const capture = requestNoteCapture(source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    if (mountedRef.current) setLastCaptureNoteId(source.id);
+    const capture = requestNoteCapture(source.id, { trigger, onCaptured: onNoteMemoriesCaptured });
     void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
       if (mountedRef.current) void reload();
     });
-  }, [provider, onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
+  }, [onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
+  capturePendingRef.current = capturePending;
 
   /**
    * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
@@ -643,7 +658,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
         } else {
           openedContentRef.current = "";
-          const capture = requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+          const capture = requestNoteCapture(result.source.id, { trigger: "explicit", onCaptured: onNoteMemoriesCaptured });
           void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
             if (mountedRef.current) void reload();
           });
@@ -693,7 +708,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
         clearTimeout(autosaveTimerRef.current);
         autosaveTimerRef.current = null;
       }
-      captureIfChanged();
+      capturePending("explicit");
       // 表示中に閉じても同じ本文でMemory形成を再要求しないよう、対象済みにする
       if (editorSourceRef.current) openedContentRef.current = editorSourceRef.current.content;
       requestVaultFlush();
@@ -737,7 +752,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
       clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
-    captureIfChanged();
+    capturePending("explicit");
     requestVaultFlush();
     if (saveConfirmationTimerRef.current) {
       clearTimeout(saveConfirmationTimerRef.current);
@@ -799,7 +814,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     savedContentRef.current = "";
     // 新しいメモとして扱うため、開いた時点の本文基準も捨てる。残すと、本文を
     // 変えずに競合した（「記憶する」切替等）場合に新しいメモの本文が基準と
-    // 一致し、captureIfChangedがMemory化をスキップしてしまう（PR #128 Codex P2）。
+    // 一致し、capturePendingがMemory化をスキップしてしまう（PR #128 Codex P2）。
     openedContentRef.current = "";
     firstDirtyAtRef.current = null;
     pendingMemorizeRef.current = memorizeRef.current;
@@ -907,6 +922,11 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           <p data-testid="note-save-status" className="text-xs text-stone-400 dark:text-stone-500" aria-live="polite">
             {saveStatusText}
           </p>
+          {lastCaptureNoteId !== null && isNoteReflecting(lastCaptureNoteId) && (
+            <p data-testid="note-reflecting" className="text-xs text-stone-400 dark:text-stone-500" aria-live="polite">
+              記憶へ反映中…
+            </p>
+          )}
           {stale && (
             <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
               保存先が別の画面で切り替わったため、この画面では編集できません。再読み込みしてください。

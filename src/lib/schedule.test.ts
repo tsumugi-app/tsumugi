@@ -46,11 +46,11 @@ test("schedule: future day/month promises are listed in date order; past and yea
   );
 });
 
-test("schedule: a corrected promise (same summary, newer statement) replaces the old date", () => {
+test("schedule: a corrected promise (same source and summary, newer statement) replaces the old date", () => {
   const items = extractUpcomingSchedule(
     [
-      mem({ id: "old", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
-      mem({ id: "new", summary: "衣装合わせ", eventTime: "2026-12-30", eventTimePrecision: "day", statedAt: "2026-12-22T03:00:00.000Z" }),
+      mem({ id: "old", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
+      mem({ id: "new", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-30", eventTimePrecision: "day", statedAt: "2026-12-22T03:00:00.000Z" }),
     ],
     TODAY
   );
@@ -61,8 +61,8 @@ test("schedule: a corrected promise (same summary, newer statement) replaces the
 test("schedule: a correction into the past removes the older future promise", () => {
   const items = extractUpcomingSchedule(
     [
-      mem({ id: "old", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
-      mem({ id: "new", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
+      mem({ id: "old", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
+      mem({ id: "new", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
     ],
     TODAY
   );
@@ -70,8 +70,8 @@ test("schedule: a correction into the past removes the older future promise", ()
   assert.equal(
     buildScheduleContext(
       [
-        mem({ id: "old", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
-        mem({ id: "new", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
+        mem({ id: "old", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-28", eventTimePrecision: "day", statedAt: "2026-12-20T03:00:00.000Z" }),
+        mem({ id: "new", sourceId: "note-1", summary: "衣装合わせ", eventTime: "2026-12-22", eventTimePrecision: "day", statedAt: "2026-12-23T03:00:00.000Z" }),
       ],
       TODAY
     ),
@@ -128,4 +128,17 @@ test("schedule label: same year omits the year, month precision has no day", () 
   assert.equal(scheduleDateLabel({ date: "2027-01-05", precision: "day" }, TODAY), "2027年1月5日（火）");
   assert.equal(scheduleDateLabel({ date: "2027-01", precision: "month" }, TODAY), "2027年1月");
   assert.equal(scheduleDateLabel({ date: "2026-12", precision: "month" }, TODAY), "12月");
+});
+
+
+test("schedule: same day and same name from separate sources are separate schedules", () => {
+  const items = extractUpcomingSchedule(
+    [
+      mem({ id: "a", sourceId: "note-a", summary: "会議", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+      mem({ id: "b", sourceId: "note-b", summary: "会議", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+      mem({ id: "c", sourceId: "note-c", summary: "営業会議", eventTime: "2026-12-29", eventTimePrecision: "day" }),
+    ],
+    TODAY
+  );
+  assert.equal(items.length, 3);
 });

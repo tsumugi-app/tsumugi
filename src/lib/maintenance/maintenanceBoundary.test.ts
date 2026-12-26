@@ -540,6 +540,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const materialSelectionLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMaterialSelectionLines.json"), "utf8")).lines);
   const materialSelection = (l: string) => materialSelectionLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (materialSelection(chatDiff[i])) chatDiff.splice(i, 1); // materialSelection-reviewed lines are pre-approved (opt-in selector wiring)
+  // Reviewed (schedule reliability, owner acceptance 2026-12-26): ChatScreen only resumes
+  // pending note captures on startup / return to foreground. Exact added lines only (never a pattern)
+  const scheduleReliabilityLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedScheduleReliabilityLines.json"), "utf8")).lines);
+  const scheduleReliability = (l: string) => scheduleReliabilityLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (scheduleReliability(chatDiff[i])) chatDiff.splice(i, 1); // scheduleReliability-reviewed lines are pre-approved (pending note capture resume wiring)
   for (const l of chatDiff) assert.ok(premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));

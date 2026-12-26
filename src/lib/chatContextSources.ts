@@ -6,6 +6,7 @@ import { getAllConversations, getAllSources, readNoteInvalidationSnapshot } from
 import { isNoteSource } from "./noteSource";
 import { RECENT_NOTE_EXPLICIT_WINDOW_MS } from "./recentNotes";
 import { waitForPendingNoteCaptures } from "./noteCapture";
+import { parseScheduleDismissals, SCHEDULE_DISMISSED_STORAGE_KEY } from "./schedule";
 import { loadUsableMemoryPool } from "./noteMemoryPool";
 import { loadProfileWillState } from "./profileWillDevice";
 import { loadPreferenceRulesState } from "./preferenceRulesDevice";
@@ -43,6 +44,16 @@ export const deviceChatContextSources: ChatContextSources = {
       };
     }),
   waitForPendingNoteCapture: (timeoutMs) => waitForPendingNoteCaptures(timeoutMs),
+  loadScheduleDismissals: () =>
+    withVaultWorldRead(async () => {
+      const gate = await readNoteInvalidationSnapshot();
+      return {
+        vaultId: gate.vaultId,
+        dismissals: parseScheduleDismissals(
+          typeof localStorage === "undefined" ? null : localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY)
+        ),
+      };
+    }),
 };
 
 export const deviceChatContextFlags: ChatContextFlags = {

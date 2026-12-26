@@ -89,7 +89,8 @@
     "test:settings-loading": "tsc -p tsconfig.settings-loading.json && node --test .test-out/lib/settingsLoading.test.js",
     "test:schedule": "tsc -p tsconfig.schedule.json && node --test .test-out/lib/schedule.test.js",
     "test:capture-event-time": "tsc -p tsconfig.capture-event-time.json && node --test .test-out/lib/captureEventTime.test.js",
-    "test:material-replay": "tsc -p tsconfig.material-replay.json && node --test .test-out/lib/materialReplay.test.js"
+    "test:material-replay": "tsc -p tsconfig.material-replay.json && node --test .test-out/lib/materialReplay.test.js",
+    "test:note-reflection": "tsc -p tsconfig.note-reflection.json && node --test .test-out/lib/noteReflection.test.js"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",

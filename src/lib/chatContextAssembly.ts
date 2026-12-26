@@ -45,7 +45,7 @@ import { buildExplicitSearchContext, type ExplicitSearchContext } from "./memory
 import { buildMemoryAnalyticsContext, type MemoryAnalyticsContext } from "./memoryAnalytics";
 import { buildBroadRecallContext, type BroadRecallContext } from "./broadRecall";
 import { buildRecentNotesContext, detectExplicitNoteMention, type RecentNotesContext } from "./recentNotes";
-import { buildScheduleContext, type ScheduleContext } from "./schedule";
+import { buildScheduleContext, type ScheduleContext, type ScheduleDismissal } from "./schedule";
 import { getJstTodayDateString } from "./jstDate";
 import { jstDateOf } from "./dateModel";
 import { resolveHomePersonalQuestion } from "./homePersonalQuestion";
@@ -101,6 +101,8 @@ export interface ChatContextSources {
   loadRecentNotes?: () => Promise<{ sources: Source[]; overlay: NoteOverlayState | null } | null>;
   /** 実行中のメモ形成を上限付きで待つ。明示言及ターンだけ組み立て前に呼ぶ。 */
   waitForPendingNoteCapture?: (timeoutMs: number) => Promise<void>;
+  /** 「予定から外す」意思と対象Vault。任意：無い場合は非表示適用なし（評価フィクスチャ）。 */
+  loadScheduleDismissals?: () => Promise<{ vaultId: string | null; dismissals: ScheduleDismissal[] } | null>;
 }
 
 /**
@@ -289,6 +291,16 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     !failClosed && input.materialSelectionDelivery && flags.memoryGraph()
       ? await sources.loadConfirmedAliasLists()
       : undefined;
+  let scheduleDismissals: { vaultId: string | null; dismissals: ScheduleDismissal[] } | null = null;
+  let scheduleDismissalsUnavailable = false;
+  if (!failClosed && sources.loadScheduleDismissals) {
+    try {
+      scheduleDismissals = await sources.loadScheduleDismissals();
+      scheduleDismissalsUnavailable = scheduleDismissals === null;
+    } catch {
+      scheduleDismissalsUnavailable = true;
+    }
+  }
   let assembled =
     !failClosed && !hasActiveWill
       ? await assembleChatContextLegacy(
@@ -296,9 +308,11 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
           sources,
           flags,
           state === null ? undefined : { records: state.status === "absent" ? [] : persisted },
-          materialPersonAliases
+          materialPersonAliases,
+          scheduleDismissals
         )
-      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed, materialPersonAliases);
+      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed, materialPersonAliases, scheduleDismissals);
+  if (scheduleDismissalsUnavailable) assembled = { ...assembled, scheduleContext: null };
   // 統一材料選定器の影運転：診断コールバックがあるときだけ、意思遮断済みプールで
   // 選定を計算して比較する。配送は従来どおり。失敗しても会話送信を止めない。
   if (!failClosed && (input.onMaterialSelectionShadow || input.materialSelectionDelivery)) {
@@ -712,7 +726,8 @@ async function assembleChatContextWithWill(
   state: WillReadState | null,
   failClosed: boolean,
   /** 選定器配送時に組み立て入口で読んだ確定済み別名（既存配送と最終検査で共有） */
-  preloadedPersonAliases?: string[][]
+  preloadedPersonAliases?: string[][],
+  scheduleDismissals?: { vaultId: string | null; dismissals: ScheduleDismissal[] } | null
 ): Promise<AssembledChatContext> {
   const { text } = input;
   const recentUserTurnsTexts = input.turns
@@ -922,6 +937,8 @@ async function assembleChatContextWithWill(
   try {
     scheduleContext = buildScheduleContext(pool, scheduleTodayJst(input), {
       excludeMemory: (memory) => explicitSearchMemoryBlocked(memory, plan),
+      dismissals: scheduleDismissals?.dismissals ?? [],
+      vaultId: scheduleDismissals?.vaultId ?? null,
     });
   } catch (scheduleError) {
     console.error("Failed to build schedule context", scheduleError);
@@ -966,7 +983,8 @@ async function assembleChatContextLegacy(
   flags: ChatContextFlags,
   preReadWill?: { records: ProfileWillRecord[] },
   /** 選定器配送時に組み立て入口で読んだ確定済み別名（既存配送と最終検査で共有） */
-  preloadedPersonAliases?: string[][]
+  preloadedPersonAliases?: string[][],
+  scheduleDismissals?: { vaultId: string | null; dismissals: ScheduleDismissal[] } | null
 ): Promise<AssembledChatContext> {
   const { text } = input;
   // Retrieval Engine（ローカルのみ・AIを呼ばない）。毎ターン実行し、
@@ -1087,7 +1105,10 @@ async function assembleChatContextLegacy(
     }
     topicContext = buildTopicContinuityPayload(allMemoriesForTopicContinuity, text);
     try {
-      scheduleContext = buildScheduleContext(allMemoriesForTopicContinuity, scheduleTodayJst(input));
+      scheduleContext = buildScheduleContext(allMemoriesForTopicContinuity, scheduleTodayJst(input), {
+        dismissals: scheduleDismissals?.dismissals ?? [],
+        vaultId: scheduleDismissals?.vaultId ?? null,
+      });
     } catch (scheduleError) {
       console.error("Failed to build schedule context", scheduleError);
     }
