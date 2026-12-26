@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { ulid } from "ulid";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, historyDayBucketMonths, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, fallbackConversationTitle, filterUnseenKeywords, historyDayBucketMonths, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, isNearDuplicateText, memoryDisplayTexts, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection, type ReflectionPrimaryReaders } from "./historyConversationCard";
 import type { Conversation, MemoryObject } from "./types";
 
 const T0 = "2026-09-25T10:00:00.000Z";
@@ -195,16 +195,19 @@ test("F/G: a plain conversation shows title only; a diary with a Reflection show
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
   const detailStart = panel.indexOf("selectedConversationReflection && (");
   const detail = panel.slice(detailStart, panel.indexOf("会話全文を見る", detailStart));
-  assert.ok(detail.includes("selectedConversationReflection.content") && detail.includes("selectedConversationReflection.keywords.length > 0") && detail.includes("キーワード"), "body then keywords, both only inside the Reflection block");
-  assert.ok(detail.indexOf(".content") < detail.indexOf(".keywords"), "order: body, keywords");
+  assert.ok(detail.includes("selectedConversationReflection.content") && detail.includes("selectedReflectionKeywords.length > 0") && detail.includes("キーワード"), "body then keywords, both only inside the Reflection block");
+  assert.ok(detail.indexOf(".content") < detail.indexOf("selectedReflectionKeywords"), "order: body, keywords");
   const header = panel.slice(panel.lastIndexOf("selectedConversationTitle}", detailStart) - 200, detailStart);
   assert.ok(header.includes("selectedConversationTitle"), "title comes before the Reflection");
 });
-test("H/J: the list has no Reflection preview and Reflection is not a separate History item", () => {
+test("H/J: the list card is title + Reflection summary only; Reflection/Memory are not separate History items", () => {
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
-  const card = panel.slice(panel.indexOf("function ConversationCard("), panel.indexOf("function ConversationCard(") + 2500);
-  assert.ok(!/reflection/i.test(card.replace(/\/\*[\s\S]*?\*\//g, "")), "ConversationCard has no Reflection prop, preview or markup");
-  assert.ok(!panel.includes("reflection={reflectionByConversationId.get(row.id)}"));
+  const card = panel.slice(panel.indexOf("function ConversationCard("), panel.indexOf("function NoteCard("));
+  // 2026-12-26オーナー承認：日付一覧は会話の題と振り返りの要約くらいまで。
+  // 個別の記憶は一覧に出さず、詳細の中で必要なときだけ開ける。
+  assert.ok(card.includes("reflection.content") && card.includes("isNearDuplicateText(displayTitle, reflection.content)"), "題とほぼ同じ振り返りは繰り返さない");
+  assert.ok(!card.includes("memory.summary") && !card.includes("keywords"), "個別の記憶・キーワードは一覧カードに出さない");
+  assert.ok(panel.includes("reflection={reflectionByConversationId.get(row.id)}"), "読み込み済みの振り返りだけを渡す（追加readなし）");
   assert.ok(!panel.includes("displayedMemoryRows") && !panel.includes("normalMemoryRows"), "no independent memory list is built any more");
 });
 test("I: 会話全文を見る keeps working (the raw conversation view is untouched)", () => {
@@ -261,6 +264,70 @@ test("summary and content that are effectively the same are not shown twice", ()
   assert.equal(isEffectivelySameText("今日は  洗車をした", "今日は洗車をした"), true);
   assert.equal(isEffectivelySameText("要約", "もっと長い内容"), false);
 });
+
+// ---------------------------------------------------------------------------
+// 記憶と振り返りの重複表示の整理（2026-12-26オーナー指摘）
+// 短い会話では、振り返り・記憶の要約・記憶の本文・キーワードがほぼ同じ内容で
+// 何度も並ぶ。表示だけを整理し、記憶そのもの・検索・配送・形成には触らない。
+// ---------------------------------------------------------------------------
+test("isNearDuplicateText: 要約と本文が言い換え程度の違いなら重複とみなす（実例）", () => {
+  assert.equal(
+    isNearDuplicateText("「体重・トレーニング」のルールでの対応を希望", "「体重・トレーニング」のルールでの対応を希望している。"),
+    true
+  );
+  assert.equal(
+    isNearDuplicateText(
+      "体重73.5キロ、トレーニングなし。ケンタッキーとケーキを食べた",
+      "体重は73.5キロ。トレーニングはしていない。ケンタッキーとケーキを食べた。"
+    ),
+    true
+  );
+  assert.equal(isNearDuplicateText("今日は  洗車をした", "今日は洗車をした"), true);
+});
+
+test("isNearDuplicateText: 本文が要約より実質的に詳しい場合は重複とみなさない", () => {
+  assert.equal(
+    isNearDuplicateText("今日は洗車をした", "今日は洗車をした。車がきれいになって気持ちがよかった。明日は雨らしい。"),
+    false
+  );
+  assert.equal(
+    isNearDuplicateText("妻と買い物に行った", "妻と買い物に行き、夕食の材料と子どもの靴を買った。帰りに公園にも寄った。"),
+    false
+  );
+  assert.equal(isNearDuplicateText("要約", "もっと長い内容"), false);
+  assert.equal(isNearDuplicateText("", "本文"), false);
+  assert.equal(isNearDuplicateText("要約", ""), false);
+});
+
+test("memoryDisplayTexts: 近重複でも追加の事実を含む長い方を残す", () => {
+  assert.deepEqual(
+    memoryDisplayTexts("今日は妻と買い物に行き、夕食の材料を買った", "今日は妻と買い物に行き、夕食の材料を買った。明日は病院に行く。"),
+    ["今日は妻と買い物に行き、夕食の材料を買った。明日は病院に行く。"]
+  );
+  assert.deepEqual(
+    memoryDisplayTexts("体重73.5キロ、トレーニングなし。ケンタッキーとケーキを食べた", "体重は73.5キロ。トレーニングはしていない。ケンタッキーとケーキを食べた。"),
+    ["体重は73.5キロ。トレーニングはしていない。ケンタッキーとケーキを食べた。"]
+  );
+  assert.deepEqual(memoryDisplayTexts("要約", "実質的に詳しい本文がここにある"), ["要約", "実質的に詳しい本文がここにある"]);
+});
+
+test("filterUnseenKeywords: 既に出したキーワードと重なるもの・空文字は出さない", () => {
+  assert.deepEqual(filterUnseenKeywords(["体重", "トレーニング", "ルール", "73.5キロ"], new Set(["体重", "トレーニング", "ルール"])), ["73.5キロ"]);
+  assert.deepEqual(filterUnseenKeywords(["体重", "体重", " ケーキ ", ""], new Set()), ["体重", "ケーキ"]);
+  assert.deepEqual(filterUnseenKeywords([], new Set(["体重"])), []);
+});
+
+test("detail: 振り返りがある会話では記憶を畳んで出し、開くまで本文を並べない", () => {
+  const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
+  assert.ok(panel.includes("history-memories-toggle"), "記憶の開閉ボタンがある");
+  assert.ok(panel.includes("aria-expanded={memoriesExpanded}"), "開閉状態が分かる");
+  assert.ok(
+    panel.includes("const memoriesExpanded = !selectedConversationReflection || expandedMemoriesFor === selectedConversation?.id;"),
+    "振り返りが無い会話では従来どおり記憶をそのまま出す"
+  );
+  assert.ok(panel.includes("memoryDisplayTexts(memory.summary, memory.content)"), "要約と本文は近重複なら長い方だけ出す");
+  assert.ok(panel.includes("filterUnseenKeywords(memory.keywords"), "振り返り・先の記憶と重なるキーワードは繰り返さない");
+});
 test("list: Conversation and note cards only (no independent Memory / Reflection section or card)", () => {
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
   const list = panel.slice(panel.indexOf("conversationRows.length === 0 && selectedDayNoteRows.length === 0 ? ("), panel.indexOf("function ConversationCard("));
@@ -274,7 +341,7 @@ test("detail: 振り返り (Reflection + keywords) whenever one exists, 会話/�
   const start = panel.indexOf("selectedConversationTitle}</p>"), end = panel.indexOf("会話全文を見る", start);
   const detail = panel.slice(start, end);
   assert.ok(detail.indexOf("selectedConversationReflection") < detail.indexOf("selectedConversationMemories"), "Reflection block, then Memory block, then the raw-view button");
-  assert.ok(detail.includes(">振り返り<") && detail.includes("selectedConversationReflection.keywords") && detail.includes(">記憶<"), "O/P: 振り返り + keywords; I: 記憶");
+  assert.ok(detail.includes(">振り返り<") && detail.includes("selectedReflectionKeywords") && detail.includes(">記憶<"), "O/P: 振り返り + keywords; I: 記憶");
   assert.ok(!panel.includes('selectedConversationEntryKind === "diary"') && panel.includes('selectedConversationEntryKind === "conversation"'), "入り口再編・単位1: Reflection is shown whenever one exists (話す included); normal Memories only for 会話/話す");
   assert.ok(panel.includes("selectedConversationMemories && selectedConversationMemories.length > 0") && panel.includes("selectedConversationReflection && ("), "L/R: empty sections are not rendered");
   assert.equal(panel.indexOf("会話全文を見る", end + 10), -1, "S: the raw-view button is the last element");
@@ -341,7 +408,7 @@ test("L/M/N/P/Q: 日記 detail = 振り返り + keywords + 会話全文を見る
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
   const start = panel.indexOf("selectedConversationEntryKind !== \"diary\" &&"), end = panel.indexOf("会話全文を見る", start);
   const detail = panel.slice(start, end);
-  assert.ok(detail.includes(">振り返り<") && detail.includes("selectedConversationReflection.keywords") && detail.includes(">記憶<") && detail.includes("memory.keywords"));
+  assert.ok(detail.includes(">振り返り<") && detail.includes("selectedReflectionKeywords") && detail.includes(">記憶<") && detail.includes("keywords.map"));
   assert.ok(detail.indexOf("selectedConversationReflection &&") < detail.indexOf("selectedConversationMemories &&"));
   assert.equal(panel.indexOf("会話全文を見る", end + 10), -1, "the raw-view button is last");
 });
