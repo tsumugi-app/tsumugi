@@ -315,3 +315,14 @@ test("record-level will blocking is not bypassed by deterministic note derivatio
   assert.equal(filterWillBlockedNoteScheduleItems(items, [], new Set(), new Set(["note-1"])).length, 0);
   assert.equal(filterWillBlockedNoteScheduleItems(items, [blockedMemory], new Set()).length, 2);
 });
+
+test("日付訂正後は旧日付のメモ由来項目を残さない", () => {
+  const derived = deriveNoteScheduleItems(note("12月28日は歯医者"), TODAY);
+  assert.equal(derived.length, 1);
+  const corrected = extractUpcomingSchedule(
+    [memory({ id: "m-corrected", summary: "歯医者", eventTime: "2026-12-29", eventTimePrecision: "day" })],
+    TODAY
+  );
+  const merged = mergeScheduleItems(corrected, derived, 20);
+  assert.deepEqual(merged.map((i) => i.date), ["2026-12-29"]);
+});

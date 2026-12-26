@@ -20,6 +20,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { getAllSources, readNoteInvalidationSnapshot } from "@/lib/db";
 import { getJstTodayDateString } from "@/lib/jstDate";
 import { applicableOverlayEntry } from "@/lib/noteInvalidation";
+import { noteContentHash } from "@/lib/noteSource";
 import { deriveNoteScheduleItems, filterDismissedScheduleItems, filterWillBlockedNoteScheduleItems, mergeScheduleItems, parseScheduleDismissedKeys, scheduleDismissalKey, SCHEDULE_DISMISSED_STORAGE_KEY } from "@/lib/noteReflection";
 import { noteCaptureActivityVersion, subscribeNoteCaptureActivity } from "@/lib/noteCapture";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
@@ -75,7 +76,14 @@ export function ScheduleSection() {
         gate.overlay === null
           ? []
           : (sources ?? [])
-              .filter((source) => applicableOverlayEntry(gate.overlay, gate.vaultId, source.id)?.kind !== "deleted")
+              .filter((source) => {
+                const entry = applicableOverlayEntry(gate.overlay, gate.vaultId, source.id);
+                if (entry?.kind === "deleted") return false;
+                // 世代交代 overlay：別端末の新世代が未反映でローカル本文が旧世代なら、
+                // 旧本文から予定を導出しない（recentNotes と同じ扱い）。
+                if (entry?.kind === "superseded" && noteContentHash(source.content) !== entry.capturedHash) return false;
+                return true;
+              })
               .flatMap((source) => deriveNoteScheduleItems(source, todayJst));
       // 記録単位の意思遮断は由来 Memory の provenance で照合し、決定的導出で迂回しない。
       const noteItems = filterWillBlockedNoteScheduleItems(

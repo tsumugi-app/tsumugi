@@ -317,13 +317,16 @@ export function mergeScheduleItems(
   const keptNotes = noteItems.filter((note) => {
     const noteSummary = normalizeForDedupe(note.summary);
     return !memoryItems.some((memory) => {
-      if (memory.date !== note.date || memory.precision !== note.precision) return false;
+      if (memory.precision !== note.precision) return false;
       const memorySummary = normalizeForDedupe(memory.summary);
+      // 要約が一致する Memory 項目は extractUpcomingSchedule の最新言明選択を
+      // 通ったもの。日付が違う場合は訂正後の日付なので、旧日付の導出項目は落とす。
       if (
         memorySummary === noteSummary ||
         (noteSummary.length >= 2 && memorySummary.includes(noteSummary)) ||
         (memorySummary.length >= 2 && noteSummary.includes(memorySummary))
       ) return true;
+      if (memory.date !== note.date) return false;
       // 言い換え形成でも二重表示しない：同じ由来・同じ日付の項目が双方1件だけなら同一予定とみなす。
       // 複数ある場合は取り違えを避け、要約が合うものだけを落とす。
       if (!note.originId || memory.originId !== note.originId) return false;
