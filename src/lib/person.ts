@@ -36,7 +36,7 @@
  * このモジュールはサーバー（/api/capture）とクライアントの両方から使う純粋関数だけを持つ。
  */
 import { normalizeKey, normalizeText } from "./profile";
-import { computePersonBasicFacts, PERSON_FACT_LIMITS, PERSON_RELATION_WORDS } from "./personBasicFacts";
+import { computePersonBasicFacts, PERSON_FACT_LIMITS, relationAttributableToPerson } from "./personBasicFacts";
 import { PERSON_RELATIONS, type ConversationTurn, type ID, type MemoryObject, type PersonMention, type PersonRelation, type PersonRelationCorrection } from "./types";
 
 export const PERSON_MEMORY_LIMITS = {
@@ -69,6 +69,7 @@ export type PersonMentionDropReason =
   | "displayName"
   | "quote"
   | "not-user"
+  | "evidence-scope"
   | "relation"
   | "cap";
 
@@ -84,27 +85,28 @@ function isValidIso(value: unknown): value is string {
  * Correctionの決定的検証（実装方針：LLMの自己申告だけでCorrectionを確定しない）。
  * quote本文から、以下がすべて確認できた場合にのみCorrectionとして成立させる：
  * 1. 明示的なnegation particle（じゃない/じゃなく/ではない/ではなく）がquoteに含まれる
- * 2. invalidatesRelationの代表語がquoteに含まれる
- * 3. replacementRelationが指定されている場合、その代表語もquoteに含まれ、
- *    invalidatesRelationと異なること
+ * 2. invalidatesRelationの代表語が、対象人物に帰属する形で否定されている
+ * 3. replacementRelationが指定されている場合、その代表語も対象人物に帰属し、
+ *    否定されておらず、invalidatesRelationと異なること
  * 1つでも満たさなければnullを返す（呼び出し元がcorrectionを無視し、通常のmentionへ
  * 格下げする。displayName/quote自体が別途有効ならmentionとしては採用され続ける）。
  */
 function validateCorrectionShape(
   nq: string,
+  displayName: string,
   invalidatesRelationRaw: unknown,
   replacementRelationRaw: unknown
 ): PersonRelationCorrection | null {
   if (!isValidRelation(invalidatesRelationRaw)) return null;
   if (!RELATION_NEGATION.test(nq)) return null;
-  if (!PERSON_RELATION_WORDS[invalidatesRelationRaw].test(nq)) return null;
+  if (!relationAttributableToPerson(nq, displayName, invalidatesRelationRaw, true)) return null;
 
   if (replacementRelationRaw === undefined) {
     return { invalidatesRelation: invalidatesRelationRaw };
   }
   if (!isValidRelation(replacementRelationRaw)) return null;
   if (replacementRelationRaw === invalidatesRelationRaw) return null;
-  if (!PERSON_RELATION_WORDS[replacementRelationRaw].test(nq)) return null;
+  if (!relationAttributableToPerson(nq, displayName, replacementRelationRaw, false)) return null;
   return { invalidatesRelation: invalidatesRelationRaw, replacementRelation: replacementRelationRaw };
 }
 
@@ -136,6 +138,17 @@ export interface PersonMentionValidationContext {
   maxItems?: number;
   /** quoteを含むturnにtimestampが無い場合の代替 */
   fallbackStatedAt?: string;
+  /**
+   * そのMemoryのevidence発言（＋質問回答・訂正前後の文脈を失わないよう呼び出し元が
+   * 前後のuser発言を含めた範囲）。指定された場合（空配列を含む）、quoteの根拠は
+   * この範囲内のuser発言に限定する。空配列は「evidence範囲を取得できなかった」
+   * ことを表し、根拠を確認できない構造化候補は確定事実として採用しない
+   * （drop理由 "evidence-scope" で、quote不一致の検証不合格と区別する。
+   * Memory本文・evidence発言そのものは呼び出し元で失われない）。
+   * 未指定の場合は従来どおり会話全体のuser発言を見る（範囲の概念を持たない
+   * 呼び出し元・既存テスト互換）。
+   */
+  evidenceUserTurns?: ConversationTurn[];
 }
 
 export interface PersonMentionValidationResult {
@@ -167,7 +180,10 @@ export function validatePersonMentionCandidates(
   const result: PersonMentionDraft[] = [];
   let relationStripped = 0;
   const maxItems = ctx.maxItems ?? PERSON_MEMORY_LIMITS.perMemoryItem;
-  const userTurns = ctx.turns.filter((turn) => turn.role === "user");
+  const scopeUnavailable = ctx.evidenceUserTurns !== undefined && !ctx.evidenceUserTurns.some((turn) => turn.role === "user");
+  const userTurns = ctx.evidenceUserTurns !== undefined
+    ? ctx.evidenceUserTurns.filter((turn) => turn.role === "user")
+    : ctx.turns.filter((turn) => turn.role === "user");
   const aiTurns = ctx.turns.filter((turn) => turn.role !== "user");
 
   for (const item of list) {
@@ -196,7 +212,7 @@ export function validatePersonMentionCandidates(
     const nq = normalizeText(quote);
     const sourceTurn = userTurns.find((turn) => normalizeText(turn.content).includes(nq));
     if (!sourceTurn) {
-      drop(aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
+      drop(scopeUnavailable ? "evidence-scope" : aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
       continue;
     }
     // 2. 対象人物（displayName）自体がquote内に確認できること（第三者への言及であることの根拠）。
@@ -213,7 +229,9 @@ export function validatePersonMentionCandidates(
     // fail-soft）——relationだけ未設定のPersonMentionとして採用する。
     let relation: PersonRelation | undefined;
     if (c.relation !== undefined) {
-      if (isValidRelation(c.relation) && PERSON_RELATION_WORDS[c.relation].test(nq)) {
+      // 関係語がquote内にあるだけでは足りない。対象人物と同じ節にあり、その人物に
+      // 帰属する形（別人物の節の関係語・否定・引用でない）場合だけ採用する。
+      if (isValidRelation(c.relation) && relationAttributableToPerson(nq, displayName, c.relation, false)) {
         relation = c.relation;
       } else {
         relationStripped += 1;
@@ -225,7 +243,7 @@ export function validatePersonMentionCandidates(
     let assertion: "mention" | "correction" = "mention";
     let correction: PersonRelationCorrection | undefined;
     if (c.correction !== undefined && typeof c.correction === "object" && c.correction !== null) {
-      const validated = validateCorrectionShape(nq, c.correction.invalidatesRelation, c.correction.replacementRelation);
+      const validated = validateCorrectionShape(nq, displayName, c.correction.invalidatesRelation, c.correction.replacementRelation);
       if (validated) {
         assertion = "correction";
         correction = validated;

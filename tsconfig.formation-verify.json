@@ -1,0 +1,1 @@
+{"compilerOptions":{"incremental":false,"isolatedModules":false,"module":"commonjs","moduleResolution":"node","noEmit":false,"outDir":".test-out","plugins":[],"rootDir":"src"},"extends":"./tsconfig.json","files":["src/lib/formationVerify.test.ts","src/lib/captureEventTime.ts","src/lib/person.ts","src/lib/topicEvent.ts","src/lib/captureGroundingDiagnostic.ts"],"include":[]}

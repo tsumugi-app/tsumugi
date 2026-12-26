@@ -58,7 +58,7 @@ function isValidIso(value: unknown): value is string {
   return typeof value === "string" && !Number.isNaN(Date.parse(value));
 }
 
-export type TopicEventDropReason = "schema" | "quote" | "not-user" | "cap";
+export type TopicEventDropReason = "schema" | "quote" | "not-user" | "evidence-scope" | "cap";
 
 /** 検証済みの候補。id・topicId・sourceConversationId・recordedAtは、保存時にTsumugiが付ける。 */
 export interface TopicEventDraft {
@@ -72,6 +72,8 @@ export interface TopicEventValidationContext {
   maxItems?: number;
   /** quoteを含むturnにtimestampが無い場合の代替 */
   fallbackStatedAt?: string;
+  /** そのMemoryのevidence発言＋前後のuser発言。指定時（空配列＝範囲取得不能を含む）はquoteの根拠をこの範囲に限定する（person.ts参照）。 */
+  evidenceUserTurns?: ConversationTurn[];
 }
 
 export interface TopicEventValidationResult {
@@ -95,7 +97,10 @@ export function validateTopicEventQuotes(raw: unknown, ctx: TopicEventValidation
   const list = Array.isArray(raw) ? raw : [];
   const result: TopicEventDraft[] = [];
   const maxItems = ctx.maxItems ?? TOPIC_EVENT_LIMITS.perMemoryItem;
-  const userTurns = ctx.turns.filter((turn) => turn.role === "user");
+  const scopeUnavailable = ctx.evidenceUserTurns !== undefined && !ctx.evidenceUserTurns.some((turn) => turn.role === "user");
+  const userTurns = ctx.evidenceUserTurns !== undefined
+    ? ctx.evidenceUserTurns.filter((turn) => turn.role === "user")
+    : ctx.turns.filter((turn) => turn.role === "user");
   const aiTurns = ctx.turns.filter((turn) => turn.role !== "user");
 
   for (const item of list) {
@@ -113,7 +118,7 @@ export function validateTopicEventQuotes(raw: unknown, ctx: TopicEventValidation
     const nq = normalizeText(quote);
     const sourceTurn = userTurns.find((turn) => normalizeText(turn.content).includes(nq));
     if (!sourceTurn) {
-      drop(aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
+      drop(scopeUnavailable ? "evidence-scope" : aiTurns.some((turn) => normalizeText(turn.content).includes(nq)) ? "not-user" : "quote");
       continue;
     }
 

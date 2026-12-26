@@ -534,6 +534,9 @@ test("Capture Debug: Profile section aggregates the gate's drop reasons and coun
   const claim = (o: Json): Json => ({ tense: "current", change: "none", stated: "explicit", ...o });
   const canned = [{
     ...BASE, summary: "前提の候補", content: "前提の候補を含む記録", keywords: ["前提"], topicDecision: "uncertain",
+    // 実サーバー応答形：検証済みevidence indexが付く（構造化候補のquote根拠範囲は
+    // evidence発言＋前後1件。index 1 の範囲はuser発言0〜2件目をすべて含む）
+    evidenceIndexes: [1],
     profileClaims: [
       claim({ category: "household", relation: "partner", statement: "妻がいる", quote: "妻が心配するから" }),
       claim({ category: "residence", statement: "名古屋に住んでいる", value: "名古屋", quote: "名古屋に住んでいる" }),
@@ -586,6 +589,7 @@ test("Capture Debug: Profile section is finalized after a same-conversation refu
   ];
   const canned = [{
     ...BASE, summary: "前提の候補", content: "前提の候補を含む記録", keywords: ["前提"], topicDecision: "uncertain",
+    evidenceIndexes: [0],
     profileClaims: [
       { tense: "current", change: "none", stated: "explicit", category: "residence", statement: "名古屋に住んでいる", value: "名古屋", quote: "名古屋に住んでいる" },
     ],
