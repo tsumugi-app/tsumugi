@@ -58,11 +58,11 @@ test("schedule: upcoming promises are listed from the home menu button in date o
   const schedule = page.getByTestId("home-menu-schedule");
   await expect(schedule).toBeVisible();
   await expect(schedule.getByText("これからの予定", { exact: true })).toBeVisible();
-  await expect(schedule.getByText("明日の打ち合わせ", { exact: true })).toBeVisible();
+  await expect(schedule.getByText("打ち合わせ", { exact: true })).toBeVisible();
   await expect(schedule.getByText("衣装合わせの約束", { exact: true })).toBeVisible();
   await expect(schedule.getByText("昨日の出来事", { exact: true })).toHaveCount(0);
   const text = (await schedule.textContent()) ?? "";
-  expect(text.indexOf("明日の打ち合わせ")).toBeLessThan(text.indexOf("衣装合わせの約束"));
+  expect(text.indexOf("打ち合わせ")).toBeLessThan(text.indexOf("衣装合わせの約束"));
 });
 
 test("home menu: Settings no longer carries premise/rule entries", async ({ page }) => {
@@ -95,10 +95,11 @@ test("schedule: remove button has a large tap target and removes immediately", a
   await page.getByTestId("home-menu-button").click();
   const schedule = page.getByTestId("home-menu-schedule");
   const remove = schedule.getByRole("button", { name: "明日の打ち合わせを予定から外す" });
+  await expect(schedule.getByText("打ち合わせ", { exact: true })).toBeVisible();
   const box = await remove.boundingBox();
   expect(box?.width).toBeGreaterThanOrEqual(44);
   expect(box?.height).toBeGreaterThanOrEqual(44);
   await remove.click();
-  await expect(schedule.getByText("明日の打ち合わせ", { exact: true })).toHaveCount(0);
+  await expect(schedule.getByText("打ち合わせ", { exact: true })).toHaveCount(0);
   await expect(schedule.getByText("衣装合わせの約束", { exact: true })).toBeVisible();
 });

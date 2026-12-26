@@ -271,7 +271,7 @@ export function scheduleDisplaySummary(
 ): string {
   const summary = item.summary.trim();
   const [year, month, day] = item.date.split("-").map(Number);
-  const separator = String.raw`(?:\s*[（(][日月火水木金土][）)])?\s*(?:は|に|へ|の|、|:|：|-)?\s*`;
+  const separator = String.raw`(?:\s*[（(][日月火水木金土][）)]\s*(?:は|に|へ|の)?|\s*(?:は|に|へ|の|、|:|：|-)|\s+)\s*`;
   const patterns: RegExp[] = [];
   if (item.precision === "day") {
     patterns.push(

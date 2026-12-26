@@ -153,4 +153,6 @@ test("schedule display summary strips only a leading date matching the row date"
   assert.equal(scheduleDisplaySummary({ ...day, summary: "12月29日は仕事納め" }, "2026-12-26"), "12月29日は仕事納め");
   assert.equal(scheduleDisplaySummary({ ...day, summary: "12月28日は" }, "2026-12-26"), "12月28日は");
   assert.equal(scheduleDisplaySummary({ date: "2027-01", precision: "month", summary: "2027年1月に写真展" }, "2026-12-26"), "写真展");
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "28日間の海外旅行に出発" }, "2026-12-26"), "28日間の海外旅行に出発");
+  assert.equal(scheduleDisplaySummary({ date: "2026-12-27", precision: "day", summary: "明日香さんと打ち合わせ" }, "2026-12-26"), "明日香さんと打ち合わせ");
 });
