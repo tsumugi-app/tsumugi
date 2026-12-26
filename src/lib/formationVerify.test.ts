@@ -351,3 +351,14 @@ test("Codex指摘の回帰：きょうだい・昨日ユイさん・3人の並�
   assert.equal(mention(trio, { displayName: "タクさん", relation: "colleague", quote: trio }).drafts[0]?.relation, "colleague");
   assert.equal(mention(trio, { displayName: "ケンさん", relation: "colleague", quote: trio }).drafts[0]?.relation, "colleague");
 });
+
+test("Codex指摘の回帰：関係語全体（子ども・娘さん）で接続を判定する", () => {
+  const child = "うちの子どものユイは5歳です";
+  assert.equal(mention(child, { displayName: "ユイ", relation: "child", quote: child }).drafts[0]?.relation, "child");
+  const child2 = "子供のユイは5歳です";
+  assert.equal(mention(child2, { displayName: "ユイ", relation: "child", quote: child2 }).drafts[0]?.relation, "child");
+  const daughter = "娘さんのユイは5歳です";
+  assert.equal(mention(daughter, { displayName: "ユイ", relation: "child", quote: daughter }).drafts[0]?.relation, "child");
+  const negated = "ユイはうちの子どもじゃない";
+  assert.equal(mention(negated, { displayName: "ユイ", relation: "child", quote: negated }).drafts[0]?.relation, undefined);
+});

@@ -116,7 +116,14 @@ function relationOccurrences(nq: string, relation: PersonRelation): RelationOccu
   const pattern = new RegExp(PERSON_RELATION_WORDS[relation].source, "g");
   const out: RelationOccurrence[] = [];
   for (const match of nq.matchAll(pattern)) {
-    const end = match.index + match[0].length;
+    let end = match.index + match[0].length;
+    // 関係語全体を消費する：「子」は「子ども」「子供」の先頭だけに一致し、
+    // 「娘さん」「兄さん」の敬称も関係語の一部として読み飛ばす。これをしないと
+    // 「子どものユイ」の接続判定も「子どもじゃない」の否定判定も外れる。
+    const suffix = /^(?:ども|供|さん|くん|ちゃん)/.exec(nq.slice(end))?.[0];
+    if (suffix && (match[0] === "子" || suffix === "さん" || suffix === "くん" || suffix === "ちゃん")) {
+      end += suffix.length;
+    }
     out.push({ index: match.index, end, negated: RELATION_WORD_NEGATION.test(nq.slice(end)) });
   }
   return out;
