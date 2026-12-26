@@ -86,6 +86,44 @@ test("detector coverage: scenes that previously leaked", () => {
   assert.equal(needsWebSearch("違う。ブランドの"), true);
 });
 
+test("detector: public scheme amount/eligibility/deadline questions (subsidy miss)", () => {
+  // 実会話の取りこぼし：「？」も時間語も無い金額の問い
+  assert.equal(needsWebSearch("補助金っていくら出る"), true);
+  assert.equal(needsWebSearch("補助金はいくら？"), true);
+  assert.equal(needsWebSearch("補助金ってどれくらい出るの"), true);
+  assert.equal(needsWebSearch("助成金の上限は"), true);
+  assert.equal(needsWebSearch("給付金は対象になる？"), true);
+  assert.equal(needsWebSearch("現在の制度だと受給金額はいくら"), true);
+  assert.equal(needsWebSearch("受給金額は？"), true);
+  assert.equal(needsWebSearch("今の制度ではいくらもらえるの"), true);
+  assert.equal(needsWebSearch("現行制度の対象条件は"), true);
+  assert.equal(needsWebSearch("補助金の申請期限はいつまで"), true);
+  assert.equal(needsWebSearch("助成金ってまだある"), true);
+  assert.equal(needsWebSearch("給付金はいつ出る"), true);
+  assert.equal(needsWebSearch("今年度の補助金について教えて"), true);
+});
+
+test("detector does not fire on everyday reports merely mentioning a scheme", () => {
+  assert.equal(needsWebSearch("補助金が振り込まれた。助かった"), false);
+  assert.equal(needsWebSearch("助成金の申請で疲れた"), false);
+  assert.equal(needsWebSearch("子供の給付金、もう使っちゃった"), false);
+  assert.equal(needsWebSearch("制度が変わって大変だった"), false);
+  assert.equal(needsWebSearch("会社の制度ってどうなってる？"), false);
+});
+
+test("scheme conversation: condition follow-ups keep searchable state, closing releases", () => {
+  const decisions = runConversation(
+    ["補助金っていくら出る", "年収いくらまで対象？", "子供が2人いる場合", "PHEVだと上限変わる？", "ありがとう。"],
+    Array(5).fill("（制度の説明）")
+  );
+  assert.deepEqual(
+    decisions.map((d) => d.searchable),
+    [true, true, true, true, false]
+  );
+  assert.equal(decisions[0].reason, "detector");
+  assert.equal(decisions[2].reason, "continuity");
+});
+
 test("detector does not fire on everyday reports merely containing amounts or time words", () => {
   assert.equal(needsWebSearch("昨日500円のパン買った"), false);
   assert.equal(needsWebSearch("今日は仕事で疲れた"), false);

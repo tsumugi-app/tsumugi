@@ -361,6 +361,67 @@ const SOURCE_REQUEST_VERBS = ["出して", "教えて", "ない？", "ない?", 
 const SPEC_MARKERS = ["スペック", "仕様", "燃費"];
 
 /**
+ * 公的制度の給付額・対象・期限を尋ねる形（補助金・助成金・給付金・受給金額）。
+ * 金額や対象条件は年度・制度改定で変わる現在の外部情報だが、制度名だけでは
+ * 「補助金が振り込まれた」のような日常報告にも現れるため、制度語単独では
+ * 拾わず、金額・対象・期限・申請条件を尋ねる語か質問・要求の形
+ * （INTENT_MARKERS）を伴うときだけ検索を要すると判定する。
+ * 「補助金っていくら出る」のように「？」の無い問いも、金額を尋ねる語
+ * （いくら等）で拾う。
+ */
+const PUBLIC_SCHEME_TERMS = ["補助金", "助成金", "給付金", "受給金額", "受給額"];
+const PUBLIC_SCHEME_QUERY_MARKERS = [
+  "いくら",
+  "どれくらい",
+  "どのくらい",
+  "何円",
+  "上限",
+  "金額は",
+  "金額って",
+  "もらえる",
+  "受け取れる",
+  "いつ出る",
+  "いつもらえる",
+  "対象になる",
+  "対象ですか",
+  "対象は",
+  "対象条件",
+  "条件は",
+  "資格",
+  "受給できる",
+  "いつまで",
+  "期限",
+  "締切",
+  "締め切り",
+  "申請方法",
+  "申請期限",
+  "申請条件",
+  "申請できる",
+  "併用できる",
+  "まだある",
+  "まだやってる",
+  "今年度",
+  "来年度",
+  "現行",
+];
+/** 「補助金は出る」のように、制度語＋支給の有無を問う短い言い切り形。 */
+const PUBLIC_SCHEME_PAYOUT_PATTERN = /(補助金|助成金|給付金)(は|って)(出る|もらえる|受け取れる)/;
+/**
+ * 「制度」単独は会社の制度等の日常語でもあるため、制度語より強い条件にする。
+ * 金額・対象・受給を尋ねる語を伴うときだけ（「今の制度ではいくらもらえるの」
+ * 「現行制度の対象条件は」等）現在の公的制度の話として拾う。
+ */
+const PUBLIC_SCHEME_SYSTEM_QUERY_MARKERS = [
+  "いくら",
+  "もらえる",
+  "受け取れる",
+  "対象になる",
+  "対象条件",
+  "受給",
+  "支給",
+];
+
+/**
  * 「今」は「現在」を表す語として拾いたいが、「今回」のような別の意味の語には反応させない。
  * 単純な部分一致（`includes("今")`）ではこの区別ができないため、「今」の直後に「回」が
  * 続く場合だけを除外する正規表現で判定する（「今日」「今週」等は別途WEAK_TRIGGERSの
@@ -443,6 +504,23 @@ export function needsWebSearch(text: string, hasPriorConversationContext = false
     return true;
   }
   if (SPEC_MARKERS.some((word) => trimmed.includes(word)) && hasIntentMarker) return true;
+
+  // 公的制度の給付額・対象・期限の問い（上のPUBLIC_SCHEME_TERMS等のコメント参照）。
+  // 制度語だけの日常報告（振り込まれた・申請で疲れた等）はここを通らない。
+  if (
+    PUBLIC_SCHEME_TERMS.some((word) => trimmed.includes(word)) &&
+    (hasIntentMarker ||
+      PUBLIC_SCHEME_QUERY_MARKERS.some((word) => trimmed.includes(word)) ||
+      PUBLIC_SCHEME_PAYOUT_PATTERN.test(trimmed))
+  ) {
+    return true;
+  }
+  if (
+    trimmed.includes("制度") &&
+    PUBLIC_SCHEME_SYSTEM_QUERY_MARKERS.some((word) => trimmed.includes(word))
+  ) {
+    return true;
+  }
 
   // 対象が同じ発言内に直接書かれた状態で、明確に説明・外部事実を求めている
   // （「について」「気になる」だけで止まる話題提示とは区別する）。指示語の解決も
@@ -612,6 +690,8 @@ const FOLLOWUP_CONDITION_MARKERS = [
   "やっぱり",
   "じゃあ",
   "だったら",
+  "だと",
+  "場合",
   "なら",
   "込みで",
   "以内",
