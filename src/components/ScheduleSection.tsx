@@ -10,8 +10,9 @@
  * 意思・拒否の遮断対象は表示にも出さない。意思記録が読めない間は出さない
  * （fail-closed。会話配送と同じ扱い）。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { getJstTodayDateString } from "@/lib/jstDate";
+import { noteCaptureActivityVersion, subscribeNoteCaptureActivity } from "@/lib/noteCapture";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { loadProfileWillState } from "@/lib/profileWillDevice";
 import { extractUpcomingSchedule, scheduleDateLabel, type ScheduleItem } from "@/lib/schedule";
@@ -22,6 +23,13 @@ import { explicitSearchMemoryBlocked, memoryPoolDeliveryView, prepareDeliveryWil
 export function ScheduleSection() {
   const [items, setItems] = useState<ScheduleItem[] | null>(null);
   const today = getJstTodayDateString();
+  // 「書き留める」の形成は裏側で非同期に着地する。開いたまま形成が終わっても
+  // 新しい予定が出るよう、形成活動を購読して再読み込みする（2026-12-26）。
+  const captureActivityVersion = useSyncExternalStore(
+    subscribeNoteCaptureActivity,
+    noteCaptureActivityVersion,
+    noteCaptureActivityVersion
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -48,7 +56,7 @@ export function ScheduleSection() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [captureActivityVersion]);
 
   return (
     <section className="flex flex-col gap-2" data-testid="home-menu-schedule">

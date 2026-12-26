@@ -15,6 +15,11 @@ import { validStatedAt } from "./markdown";
 
 interface TurnLike { role?: string; content?: unknown; timestamp?: unknown }
 
+/** normalizeTextは改行を空白化するため、文境界として改行を保持した正規化を使う。 */
+function normalizePreservingLines(text: string): string {
+  return text.split(/\r\n|\r|\n/).map((line) => normalizeText(line)).join("\n");
+}
+
 /**
  * `evidenceTurns`は検証済みevidenceに対応するuser turnだけ。基準のJST暦日を返す（決められなければnull）。
  * 同じquoteが同じJST日の複数turnに一致する場合は、基準暦日が同じなので解決できる。異なるJST日なら決めない（latest/earliestを選ばない）。
@@ -77,8 +82,114 @@ function keepOnlyExplicitAbsoluteEventTime(memory: Record<string, unknown>, evid
   // 実在し、LLMの月（日）と一致する場合だけ、発言日の年から決定的に補う
   // （2026-12-24：約束が日付レコードにならない問題への対応）。年は発言日に
   // 最も近い年を選ぶ（12月に述べた1月は翌年、1月に述べた12月は前年）。
-  const resolved = resolveYearlessEventTime(eventTime, eventTimePrecision, evidenceTurns);
+  const resolved =
+    resolveYearlessEventTime(eventTime, eventTimePrecision, evidenceTurns) ??
+    resolveDayOnlyEventTime(eventTime, eventTimePrecision, evidenceTurns);
   return resolved ? { ...withoutTime, eventTime: resolved, eventTimePrecision } : withoutTime;
+}
+
+/**
+ * 日だけの表現（「28日が仕事納め」）の決定的解決（2026-12-26）。
+ * LLMのeventTimeの日が発言中の「◯日」と一致する場合だけ、発言日に最も近い
+ * 年月を補う（LLMの年月は使わない）。fail-closed条件：
+ * - 同じ文に年月修飾（去年・来月・12月など）がある場合は月を推測しない
+ * - 同じ文に競合する別の日付表現がある場合は付けない
+ * - 根拠発言のJST日が複数日に割れる場合は付けない
+ * - 最も近い候補が同距離で割れる、または半月（15日）より離れている場合は付けない
+ */
+function resolveDayOnlyEventTime(
+  eventTime: unknown,
+  precision: unknown,
+  evidenceTurns: readonly TurnLike[]
+): string | null {
+  if (precision !== "day") return null;
+  if (!isValidEventTimeValue(eventTime, precision)) return null;
+  const day = Number(eventTime.split("-")[2]);
+  const qualifier = /(?:一昨年|去年|昨年|今年|来年|再来年|翌年|前年|同年|先々月|先月|今月|来月|再来月|翌月|前月|\d{4}\s*(?:年|[/.\-])|\d{1,2}\s*\/\s*\d{1,2})/;
+  const basisDates = new Set<string>();
+  const explicitMonths = new Set<number>();
+  let found = false;
+  for (const turn of evidenceTurns) {
+    if (turn.role !== "user" || typeof turn.content !== "string") continue;
+    const content = normalizePreservingLines(turn.content);
+    for (const match of content.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)) {
+      if (Number(match[1]) !== day) continue;
+      const before = content.slice(0, match.index);
+      const sentenceStart = Math.max(
+        before.lastIndexOf("。"),
+        before.lastIndexOf("！"),
+        before.lastIndexOf("？"),
+        before.lastIndexOf("!"),
+        before.lastIndexOf("?"),
+        before.lastIndexOf("\n")
+      ) + 1;
+      const after = content.slice(match.index + match[0].length);
+      const sentenceEndOffset = after.search(/[。！？!?\n]/);
+      const sentence = content.slice(
+        sentenceStart,
+        sentenceEndOffset === -1 ? content.length : match.index + match[0].length + sentenceEndOffset
+      );
+      if (qualifier.test(sentence)) return null;
+      // 同じ文に別の日の表現が競合する場合は、どちらが中心か決めない
+      const competingDays = new Set(
+        [...sentence.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)].map((m) => Number(m[1]))
+      );
+      if (competingDays.size > 1) return null;
+      // 「12月の28日」のように月が明示されている場合は、その月を使う
+      for (const monthMatch of sentence.matchAll(/(?<!\d)(\d{1,2})\s*月/g)) {
+        explicitMonths.add(Number(monthMatch[1]));
+      }
+      if (explicitMonths.size > 1) return null;
+      found = true;
+      const instant = validStatedAt(turn.timestamp);
+      const basis = instant === undefined ? null : jstDateOf(instant);
+      if (basis === null) return null;
+      basisDates.add(basis);
+    }
+  }
+  if (!found || basisDates.size !== 1) return null;
+  const basis = [...basisDates][0];
+  const basisYear = Number(basis.slice(0, 4));
+  const basisMonth = Number(basis.slice(5, 7));
+  const basisTime = Date.UTC(basisYear, basisMonth - 1, Number(basis.slice(8, 10)));
+  let best: { value: string; distance: number } | null = null;
+  let tied = false;
+  const explicitMonth = explicitMonths.size === 1 ? [...explicitMonths][0] : null;
+  const candidates: { year: number; month: number }[] =
+    explicitMonth !== null
+      ? [basisYear - 1, basisYear, basisYear + 1].map((year) => ({ year, month: explicitMonth }))
+      : [-1, 0, 1].map((monthOffset) => {
+          const candidate = new Date(Date.UTC(basisYear, basisMonth - 1 + monthOffset, 1));
+          return { year: candidate.getUTCFullYear(), month: candidate.getUTCMonth() + 1 };
+        });
+  for (const { year, month } of candidates) {
+    const value = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    if (!isValidEventTimeValue(value, precision)) continue;
+    const distance = Math.abs(Date.UTC(year, month - 1, day) - basisTime);
+    if (best === null || distance < best.distance) {
+      best = { value, distance };
+      tied = false;
+    } else if (distance === best.distance) {
+      tied = true;
+    }
+  }
+  if (best === null || tied) return null;
+  if (explicitMonth === null && best.distance > 15 * 24 * 60 * 60 * 1000) return null;
+  return best.value;
+}
+
+/**
+ * 本文に明示的な日付表現があるか（日付入りメモが候補0件で着地した場合の
+ * 再試行判定に使う）。固定語・年月日・月日・日だけ表現を対象にする。
+ */
+export function hasExplicitDateExpression(text: string): boolean {
+  const content = normalizeText(text);
+  return (
+    /(?:今日|昨日|一昨日|明日|明後日|今月|来月)/.test(content) ||
+    /(?<!\d)\d{4}\s*(?:年|[/.\-])/.test(content) ||
+    /(?<!\d)\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/.test(content) ||
+    /(?<!\d)\d{1,2}\s*日(?!\s*(?:間|後|前))/.test(content)
+  );
 }
 
 function resolveYearlessEventTime(
@@ -102,7 +213,7 @@ function resolveYearlessEventTime(
   const basisDates = new Set<string>();
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
-    const content = normalizeText(turn.content);
+    const content = normalizePreservingLines(turn.content);
     let matched = false;
     for (const match of content.matchAll(pattern)) {
       const before = content.slice(0, match.index);
@@ -110,6 +221,8 @@ function resolveYearlessEventTime(
         before.lastIndexOf("。"),
         before.lastIndexOf("！"),
         before.lastIndexOf("？"),
+        before.lastIndexOf("!"),
+        before.lastIndexOf("?"),
         before.lastIndexOf("\n")
       ) + 1;
       if (yearQualifier.test(before.slice(sentenceStart))) return null;
