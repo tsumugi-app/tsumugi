@@ -119,10 +119,12 @@ function resolveDayOnlyEventTime(
         before.lastIndexOf("。"),
         before.lastIndexOf("！"),
         before.lastIndexOf("？"),
+        before.lastIndexOf("!"),
+        before.lastIndexOf("?"),
         before.lastIndexOf("\n")
       ) + 1;
       const after = content.slice(match.index + match[0].length);
-      const sentenceEndOffset = after.search(/[。！？\n]/);
+      const sentenceEndOffset = after.search(/[。！？!?\n]/);
       const sentence = content.slice(
         sentenceStart,
         sentenceEndOffset === -1 ? content.length : match.index + match[0].length + sentenceEndOffset
@@ -219,6 +221,8 @@ function resolveYearlessEventTime(
         before.lastIndexOf("。"),
         before.lastIndexOf("！"),
         before.lastIndexOf("？"),
+        before.lastIndexOf("!"),
+        before.lastIndexOf("?"),
         before.lastIndexOf("\n")
       ) + 1;
       if (yearQualifier.test(before.slice(sentenceStart))) return null;
