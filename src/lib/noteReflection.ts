@@ -291,11 +291,17 @@ export function mergeScheduleItems(
     return !memoryItems.some((memory) => {
       if (memory.date !== note.date || memory.precision !== note.precision) return false;
       const memorySummary = normalizeForDedupe(memory.summary);
-      return (
+      if (
         memorySummary === noteSummary ||
         (noteSummary.length >= 2 && memorySummary.includes(noteSummary)) ||
         (memorySummary.length >= 2 && noteSummary.includes(memorySummary))
-      );
+      ) return true;
+      // 言い換え形成でも二重表示しない：同じ由来・同じ日付の項目が双方1件だけなら同一予定とみなす。
+      // 複数ある場合は取り違えを避け、要約が合うものだけを落とす。
+      if (!note.originId || memory.originId !== note.originId) return false;
+      const sameOriginNotes = noteItems.filter((n) => n.originId === note.originId && n.date === note.date && n.precision === note.precision);
+      const sameOriginMemories = memoryItems.filter((m) => m.originId === note.originId && m.date === note.date && m.precision === note.precision);
+      return sameOriginNotes.length === 1 && sameOriginMemories.length === 1;
     });
   });
   const sortKey = (item: ScheduleItem) => (item.precision === "day" ? item.date : `${item.date}-32`);
@@ -338,13 +344,21 @@ export function filterDismissedScheduleItems<T extends ScheduleItem>(items: read
   });
   return items.filter((item) => {
     const summary = normalizeForDedupe(item.summary);
-    return !dismissed.some((d) =>
-      d.precision === item.precision && d.date === item.date &&
-      ((d.originId !== "" && d.originId === item.originId) ||
+    return !dismissed.some((d) => {
+      if (d.precision !== item.precision || d.date !== item.date) return false;
+      if (
         d.summary === summary ||
         (d.summary.length >= 2 && summary.includes(d.summary)) ||
-        (summary.length >= 2 && d.summary.includes(summary)))
-    );
+        (summary.length >= 2 && d.summary.includes(summary))
+      ) return true;
+      // 由来ID照合（言い換え形成後も再表示しない）は、同じ由来・日付の項目が
+      // 1件だけ、または全件が外されている場合に限る。複数予定のうち1件だけ
+      // 外したときに他まで消さないため。
+      if (d.originId === "" || d.originId !== item.originId) return false;
+      const sameOriginItems = items.filter((i) => i.originId === item.originId && i.date === item.date && i.precision === item.precision);
+      const sameOriginDismissed = dismissed.filter((x) => x.originId === item.originId && x.date === item.date && x.precision === item.precision);
+      return sameOriginItems.length === 1 || sameOriginDismissed.length >= sameOriginItems.length;
+    });
   });
 }
 

@@ -275,3 +275,16 @@ test("dismissal by origin hides paraphrased formed summary", () => {
   ], TODAY);
   assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
 });
+
+test("dismissing one of multiple same-date appointments in a note hides only that one; paraphrase dedupe by origin", () => {
+  const items = deriveNoteScheduleItems(note("12月28日は歯医者\n12月28日は忘年会"), TODAY);
+  assert.equal(items.length, 2);
+  const kept = filterDismissedScheduleItems(items, [scheduleDismissalKey(items[0])]);
+  assert.deepEqual(kept.map((i) => i.summary), ["忘年会"]);
+  const formed = extractUpcomingSchedule([
+    memory({ id: "m3", sourceId: "note-1", summary: "歯科を受診する", eventTime: "2026-12-27", eventTimePrecision: "day" }),
+  ], TODAY);
+  const merged = mergeScheduleItems(formed, deriveNoteScheduleItems(note("明日、歯医者"), TODAY), 20);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].summary, "歯科を受診する");
+});
