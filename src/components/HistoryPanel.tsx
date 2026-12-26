@@ -28,7 +28,7 @@ import {
   CONVERSATION_ENTRY_KIND_LABEL,
   type ConversationEntryKind,
 } from "@/lib/conversationEntryKind";
-import { buildReflectionMap, conversationHeading, conversationLogicalDay, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
+import { buildReflectionMap, conversationHeading, conversationLogicalDay, filterUnseenKeywords, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isNearDuplicateText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { getConversation, getMemoryObject } from "@/lib/db";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
 import { getAllConversations, getAllMemoryObjects, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
@@ -384,6 +384,12 @@ export default function HistoryPanel({
   /** 振り返り再試行（入り口再編・単位1）の実行中／直近の失敗。対象会話が変わったら失敗表示は消す。 */
   const [retryingReflection, setRetryingReflection] = useState(false);
   const [reflectionRetryFailedFor, setReflectionRetryFailedFor] = useState<string | null>(null);
+  /**
+   * 振り返りがある会話の詳細で、個別の記憶を開いて見せている会話ID
+   * （2026-12-26：振り返りと記憶がほぼ同じ内容で並ぶため、振り返りを主に見せて
+   * 記憶は畳む。会話が変わればIDが一致しなくなり、自然に畳んだ状態へ戻る）。
+   */
+  const [expandedMemoriesFor, setExpandedMemoriesFor] = useState<string | null>(null);
   /**
    * Conversation History（STEP 3、要件3/5/7、2026-10-01修正）：選択中の日のConversation
    * card・detailへ表示するための、本体（title・persona・turns）とReflectionの、
@@ -1509,6 +1515,22 @@ export default function HistoryPanel({
     : undefined;
   const selectedConversationMemories =
     selectedConversation && selectedConversationEntryKind === "conversation" ? memoriesByConversationId.get(selectedConversation.id) : undefined;
+  // 振り返りがある会話では振り返りを主に見せ、個別の記憶は畳む（開けば見える）。
+  // 振り返りが無い会話では、記憶がその会話の記録そのものなので従来どおり出す。
+  const memoriesExpanded = !selectedConversationReflection || expandedMemoriesFor === selectedConversation?.id;
+  // キーワードは画面で一度だけ出す：振り返りのものを先にし、記憶側は重ならない分だけ。
+  const selectedReflectionKeywords = selectedConversationReflection
+    ? filterUnseenKeywords(selectedConversationReflection.keywords, new Set())
+    : [];
+  const selectedConversationMemoryRows = (() => {
+    if (!selectedConversationMemories) return undefined;
+    const seen = new Set(selectedReflectionKeywords);
+    return selectedConversationMemories.map((memory) => {
+      const keywords = filterUnseenKeywords(memory.keywords, seen);
+      for (const keyword of keywords) seen.add(keyword);
+      return { memory, keywords };
+    });
+  })();
 
   const monthGrid = useMemo(() => buildMonthGrid(viewYear, viewMonth), [viewYear, viewMonth]);
 
@@ -1825,12 +1847,12 @@ export default function HistoryPanel({
                         <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                           {selectedConversationReflection.content}
                         </p>
-                        {/* キーワードは新しく生成せず、Reflection（MemoryObject）が既に持つkeywordsをそのまま表示する。 */}
-                        {selectedConversationReflection.keywords.length > 0 && (
+                        {/* キーワードは新しく生成せず、Reflection（MemoryObject）が既に持つkeywordsを表示する（重複は除く）。 */}
+                        {selectedReflectionKeywords.length > 0 && (
                           <div className="flex flex-col gap-1.5 pt-1">
                             <p className="text-xs text-stone-400 dark:text-stone-500">キーワード</p>
                             <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-600 dark:text-stone-300">
-                              {selectedConversationReflection.keywords.map((keyword) => (
+                              {selectedReflectionKeywords.map((keyword) => (
                                 <span key={keyword}>{keyword}</span>
                               ))}
                             </div>
@@ -1838,7 +1860,7 @@ export default function HistoryPanel({
                         )}
                       </div>
                     )}
-                    {/* conversation（話す／過去の会話）：そのConversationから作られた通常Memory。振り返りと併記する。 */}
+                    {/* conversation（話す／過去の会話）：そのConversationから作られた通常Memory。振り返りがあるときは畳んで出す。 */}
                     {/* 入り口再編・単位1：振り返り未生成（reflectionPending）の再試行導線。 */}
                     {selectedConversation.reflectionPending && !selectedConversationReflection && onRetryReflection && (
                       <div className="flex flex-col items-start gap-1.5 pt-2">
@@ -1901,22 +1923,37 @@ export default function HistoryPanel({
                     )}
                     {selectedConversationMemories && selectedConversationMemories.length > 0 && (
                       <div className="flex flex-col gap-3 pt-2">
-                        <p className="text-xs text-stone-400 dark:text-stone-500">記憶</p>
-                        {selectedConversationMemories.map((memory) => (
-                          <div key={memory.id} className="flex flex-col gap-1.5">
-                            <p className="whitespace-pre-wrap text-sm text-stone-800 dark:text-stone-100">{memory.summary}</p>
-                            {!isEffectivelySameText(memory.summary, memory.content) && (
-                              <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{memory.content}</p>
-                            )}
-                            {memory.keywords.length > 0 && (
-                              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500 dark:text-stone-400">
-                                {memory.keywords.map((keyword) => (
-                                  <span key={keyword}>{keyword}</span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                        {selectedConversationReflection ? (
+                          // 振り返りが主。個別の記憶は畳んでおき、見たいときだけ開く
+                          // （同じ内容が振り返り・要約・本文・キーワードと並ばないように）。
+                          <button
+                            type="button"
+                            data-testid="history-memories-toggle"
+                            aria-expanded={memoriesExpanded}
+                            onClick={() => setExpandedMemoriesFor(memoriesExpanded ? null : selectedConversation.id)}
+                            className="self-start text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+                          >
+                            記憶（{selectedConversationMemories.length}件）{memoriesExpanded ? "を閉じる" : "を見る"}
+                          </button>
+                        ) : (
+                          <p className="text-xs text-stone-400 dark:text-stone-500">記憶</p>
+                        )}
+                        {memoriesExpanded &&
+                          selectedConversationMemoryRows?.map(({ memory, keywords }) => (
+                            <div key={memory.id} className="flex flex-col gap-1.5">
+                              <p className="whitespace-pre-wrap text-sm text-stone-800 dark:text-stone-100">{memory.summary}</p>
+                              {!isNearDuplicateText(memory.summary, memory.content) && (
+                                <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{memory.content}</p>
+                              )}
+                              {keywords.length > 0 && (
+                                <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500 dark:text-stone-400">
+                                  {keywords.map((keyword) => (
+                                    <span key={keyword}>{keyword}</span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
                       </div>
                     )}
                   </div>
@@ -1950,13 +1987,16 @@ export default function HistoryPanel({
                       </span>
                     ))}
                   </div>
-                  <p className="text-base text-stone-800 dark:text-stone-100">{selectedMemory.summary}</p>
+                  {/* 要約と本文がほぼ同じなら、本文だけを出す（同じ文章を二重に並べない）。 */}
+                  {!isNearDuplicateText(selectedMemory.summary, selectedMemory.content) && (
+                    <p className="text-base text-stone-800 dark:text-stone-100">{selectedMemory.summary}</p>
+                  )}
                   <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                     {selectedMemory.content}
                   </p>
-                  {selectedMemory.keywords.length > 0 && (
+                  {filterUnseenKeywords(selectedMemory.keywords, new Set()).length > 0 && (
                     <div className="flex flex-wrap gap-2 pt-2">
-                      {selectedMemory.keywords.map((keyword) => (
+                      {filterUnseenKeywords(selectedMemory.keywords, new Set()).map((keyword) => (
                         <span
                           key={keyword}
                           className="rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 dark:border-stone-600/60 dark:text-stone-400"
@@ -2098,6 +2138,7 @@ export default function HistoryPanel({
                           key={row.id}
                           row={row}
                           full={conversationFullById.get(row.id)}
+                          reflection={reflectionByConversationId.get(row.id)}
                           loading={!row.full && !fetchedConversationById.has(row.id)}
                           itemKey={`day:conversation:${row.id}`}
                           onClick={(event) => {
@@ -2206,12 +2247,15 @@ export default function HistoryPanel({
 function ConversationCard({
   row,
   full,
+  reflection,
   loading,
   itemKey,
   onClick,
 }: {
   row: ConversationRow;
   full: Conversation | undefined;
+  /** その日の振り返り（読み込み済みのものだけ。無ければ題だけのカードになる）。 */
+  reflection?: MemoryObject;
   loading: boolean;
   itemKey?: string;
   onClick: (event: React.MouseEvent<HTMLButtonElement>) => void;
@@ -2242,12 +2286,18 @@ function ConversationCard({
         <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">{time ?? ""}</span>
       </div>
       {/*
-        Conversation History v1：一覧は entry kind ＋ title だけ。Reflectionのpreviewは出さない
-        （Reflectionは詳細を開いたときにだけ読む、Conversationの付属情報）。
+        一覧は会話の題と振り返りの要約くらいまで（2026-12-26）。個別の記憶は
+        一覧には出さず、詳細の中で必要なときだけ開ける。振り返りが題とほぼ同じ
+        内容なら繰り返さない。
       */}
       <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
         {displayTitle ?? (loading ? "読み込んでいます…" : "詳細を読み込めませんでした")}
       </p>
+      {reflection && displayTitle && !isNearDuplicateText(displayTitle, reflection.content) && (
+        <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+          {reflection.content}
+        </p>
+      )}
     </button>
   );
 }
