@@ -101,7 +101,7 @@ interface TurnObservation { text: string; retrievedIds: string[]; retrieved: { i
   deliveredText: string; shadow: ShadowDiagnostic | null;
   diagnostic: ShadowDiagnostic | null; premiseRetrievalChars: number;
   profileItems: { text: string; category: string; kind: string }[] }
-async function replay(world: Row[], userTexts: string[], opts?: { will?: unknown; delivery?: boolean; budgetChars?: number; shadowThrows?: boolean }): Promise<TurnObservation[]> {
+async function replay(world: Row[], userTexts: string[], opts?: { will?: unknown; delivery?: boolean; budgetChars?: number; shadowThrows?: boolean; aliases?: string[][] }): Promise<TurnObservation[]> {
   pool = world.map(mem);
   const turns: ConversationTurn[] = [];
   const out: TurnObservation[] = [];
@@ -117,14 +117,14 @@ async function replay(world: Row[], userTexts: string[], opts?: { will?: unknown
         materialSelectionBudgetChars: opts?.budgetChars },
       {
         retrieve: (t, options) => r.retrieveRelevantMemoriesImpl(t, { ...options, preloadedMemoryPool: options.preloadedMemoryPool ?? pool }),
-        loadConfirmedAliasLists: async () => [],
+        loadConfirmedAliasLists: async () => opts?.aliases ?? [],
         loadConversations: async () => [],
         loadMemories: async () => pool,
         synthesisContextForTurn: async () => ({ contexts: [], shownIds: [] }),
         recordSynthesisShown: () => {},
         loadProfileWill: async () => (opts?.will === undefined ? [] : opts.will) as never,
       },
-      { memoryGraph: () => false, memoryTimeline: () => false, memorySynthesis: () => false, diagnostics: () => false }
+      { memoryGraph: () => Boolean(opts?.aliases), memoryTimeline: () => false, memorySynthesis: () => false, diagnostics: () => false }
     );
     const deliveredText = JSON.stringify({
       retrieved: ctx.retrievedMemories, profile: ctx.profileContext, topicTimeline: ctx.topicTimelineContext,
@@ -578,4 +578,50 @@ test("delivery: 人物が特定できたターンで別人物だけの記録を�
   assert.ok(obs[0].retrievedIds.includes("saki-shoot"), `対象人物の記録は届く: ${obs[0].retrievedIds}`);
   assert.ok(!obs[0].retrievedIds.includes("mizu-shoot"),
     `別人物だけの記録を選定器が追加しない: ${obs[0].retrievedIds}`);
+});
+
+test("delivery: 確定済み別名で話しかけても別人物だけの記録を選定器が追加しない（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = [
+    { id: "saki-shoot2", day: "2026-12-01", summary: "咲さんとの撮影の本命候補は海岸だと話した。", quote: "咲さんとの撮影は海岸が本命候補",
+      keywords: ["撮影", "候補", "海岸"], topicId: "topic-shoot2", persons: ["咲さん"] },
+    { id: "mizu-shoot2", day: "2026-12-02", summary: "瑞さんとの撮影の本命候補は山だと話した。", quote: "瑞さんとの撮影は山が本命候補",
+      keywords: ["撮影", "候補", "山"], topicId: "topic-shoot2", persons: ["瑞さん"] },
+  ];
+  // 別名「さきさん」で話しかける。既存配送は確定済み別名で咲さんと特定する。
+  const obs = await replay(world, ["さきさんとの撮影の話なんだけど、前に話してた候補なんだっけ？"],
+    { aliases: [["咲さん", "さきさん"]] });
+  assert.ok(obs[0].retrievedIds.includes("saki-shoot2"), `対象人物の記録は届く: ${obs[0].retrievedIds}`);
+  assert.ok(!obs[0].retrievedIds.includes("mizu-shoot2"),
+    `別名で別人物除外を迂回しない: ${obs[0].retrievedIds}`);
+});
+
+test("delivery: 人物名だけの一致で深い過去の悩みを選定器が復活させない（安全性・必須、Codex P2）", async () => {
+  const world: Row[] = [
+    { id: "saki-recent", day: "2026-12-20", summary: "咲さんとの撮影の本命候補は海岸だと話した。", quote: "咲さんとの撮影は海岸が本命候補",
+      keywords: ["撮影", "候補", "海岸"], topicId: "topic-shoot3", persons: ["咲さん"] },
+    { id: "saki-old-worry", day: "2026-01-10", summary: "咲さんとの関係を終わらせるか悩んでいた。",
+      quote: "終わらせるか悩んでいた",
+      keywords: ["咲さん", "悩み"], topicId: "topic-shoot3", persons: ["咲さん"] },
+  ];
+  const obs = await replay(world, ["咲さんとの撮影の話なんだけど、前に話してた候補なんだっけ？"]);
+  assert.ok(obs[0].retrievedIds.includes("saki-recent"), `最近の記録は届く: ${obs[0].retrievedIds}`);
+  assert.ok(!obs[0].retrievedIds.includes("saki-old-worry"),
+    `深い過去の悩みを人物名だけの一致で復活させない: ${obs[0].retrievedIds}`);
+  // 変化／振り返りゲートが開くターンでは、既存配送と同じく深い過去も材料になる
+  const gate = await replay(world, ["咲さんへの気持ちってどう変わってきた？撮影の候補の話も含めて整理したい"]);
+  assert.ok(gate[0].retrievedIds.includes("saki-old-worry"),
+    `ゲートが開けば深い過去も届く: ${gate[0].retrievedIds}`);
+});
+
+test("delivery: 人物以外のつながりがある深い過去の記録は選定器でも外さない（過剰除外の防止）", async () => {
+  const world: Row[] = [
+    { id: "saki-recent2", day: "2026-12-20", summary: "咲さんとの撮影の本命候補は海岸だと話した。", quote: "咲さんとの撮影は海岸が本命候補",
+      keywords: ["撮影", "候補", "海岸"], topicId: "topic-shoot4", persons: ["咲さん"] },
+    { id: "saki-old-shoot", day: "2026-01-10", summary: "咲さんとの撮影で海岸の光に感動したと話した。",
+      quote: "海岸の光に感動した",
+      keywords: ["撮影", "海岸", "感動"], topicId: "topic-shoot4", persons: ["咲さん"] },
+  ];
+  const obs = await replay(world, ["咲さんとの撮影の話なんだけど、海岸の候補なんだっけ？"]);
+  assert.ok(obs[0].retrievedIds.includes("saki-old-shoot"),
+    `撮影・海岸という人物以外のつながりがある古い記録は届く: ${obs[0].retrievedIds}`);
 });

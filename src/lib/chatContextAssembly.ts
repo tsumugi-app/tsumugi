@@ -9,7 +9,7 @@
  *   この関数の外のモジュールが自分で読む時刻は、ここでは固定しない（テストは Date を固定して揃える）。
  * - AI は呼ばない。保存もしない（合成の仮説を見せた記録だけは、切り出す前と同じ位置で sources.recordSynthesisShown を呼ぶ）。
  */
-import { asksAboutReflection, excludeReflectionsCoveredByOwnRecords, finalizeCorrectionInvariants, isAboutPerson, isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, type RetrieveRelevantMemoriesOptions } from "./retrieval";
+import { asksAboutReflection, excludeReflectionsCoveredByOwnRecords, finalizeCorrectionInvariants, isReflectiveQuery, REFLECTIVE_LIMIT, REFLECTIVE_MAX_LINKED_ADDITIONS, resolveTurnPerson, turnPersonEligibility, type RetrieveRelevantMemoriesOptions } from "./retrieval";
 import { isRecordRequestTurn } from "./correction";
 import { personNameKey } from "./personKey";
 import { buildRecentConversationPayload, type RecentConversationPayload } from "./recentConversation";
@@ -282,15 +282,23 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     }
   }
   const hasActiveWill = records.some((r) => r.status === "active");
+  // 統一選定器の実配送が有効なときだけ、確定済み別名をここで一度読み、既存配送と
+  // 選定器の最終検査で同じリストを共有する（別名で話しかけたターンに、最終検査だけ
+  // 人物を特定できず別人物除外を迂回しないため）。無効時は従来どおり各経路が読む。
+  const materialPersonAliases =
+    !failClosed && input.materialSelectionDelivery && flags.memoryGraph()
+      ? await sources.loadConfirmedAliasLists()
+      : undefined;
   let assembled =
     !failClosed && !hasActiveWill
       ? await assembleChatContextLegacy(
           input,
           sources,
           flags,
-          state === null ? undefined : { records: state.status === "absent" ? [] : persisted }
+          state === null ? undefined : { records: state.status === "absent" ? [] : persisted },
+          materialPersonAliases
         )
-      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed);
+      : await assembleChatContextWithWill(input, sources, flags, records, state, failClosed, materialPersonAliases);
   // 統一材料選定器の影運転：診断コールバックがあるときだけ、意思遮断済みプールで
   // 選定を計算して比較する。配送は従来どおり。失敗しても会話送信を止めない。
   if (!failClosed && (input.onMaterialSelectionShadow || input.materialSelectionDelivery)) {
@@ -306,7 +314,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         (memory) => memory.conversationId !== input.conversationId
       );
       if (input.materialSelectionDelivery) {
-        assembled = applyMaterialSelectionDelivery(legacyAssembled, pool, input, plan, categoryCurrentEndings(records));
+        assembled = applyMaterialSelectionDelivery(legacyAssembled, pool, input, plan, categoryCurrentEndings(records), materialPersonAliases ?? []);
       }
       try {
         input.onMaterialSelectionShadow?.(
@@ -489,7 +497,9 @@ function applyMaterialSelectionDelivery(
   pool: MemoryObject[],
   input: ChatContextInput,
   plan: ReturnType<typeof prepareDeliveryWillPlan> | null,
-  endings: ReturnType<typeof categoryCurrentEndings>
+  endings: ReturnType<typeof categoryCurrentEndings>,
+  /** 既存配送と同じ確定済み別名リスト（人物適格性の再判定に使う） */
+  personAliases: string[][]
 ): AssembledChatContext {
   const budgetChars = input.materialSelectionBudgetChars ?? 1200;
   const selection = selectMaterialForDelivery({
@@ -602,22 +612,22 @@ function applyMaterialSelectionDelivery(
   // 選定器の追加処理が、既存経路が意図的に外した材料を復活させないためで、
   // 個別の材料種別への場当たり対応ではなく、最終結果への一括適用として置く。
   {
-    // 人物の適格性：人物が特定できたターンでは、別の人物だけの記録を候補に入れない
-    // （既存Retrieval・Link経由と同じ規則）。選定器が足した記録にだけ適用し、
+    // 人物の適格性：既存Retrievalと同じ共有判定（turnPersonEligibility。確定済み別名・
+    // 変化ゲート・深い過去のつながり判定を含む）で、選定器が足した記録だけを検査する。
+    // 別人物だけの記録と、人物名だけの一致で復活する深い過去の記録を外す。
     // 既存経路の保証材料（起点・訂正・Link）と既存配送は変えない。
     const recentUserTurnsTexts = input.turns
       .filter((turn) => turn.role === "user")
       .map((turn) => turn.content.trim())
       .filter(Boolean);
-    const person = resolveTurnPerson(pool, input.text.trim(), recentUserTurnsTexts);
-    if (person) {
-      const isAboutTarget = (memory: MemoryObject) => person.targetKeys.some((key) => isAboutPerson(memory, key));
-      const aboutOther = (memory: MemoryObject) =>
-        person.keys.some((key) => !person.targetKeys.includes(key) && isAboutPerson(memory, key));
+    const eligibility = turnPersonEligibility(pool, input.text.trim(), recentUserTurnsTexts, personAliases, {
+      now: input.now(),
+    });
+    if (eligibility.person) {
       retrieved = retrieved.filter((m) => {
         if (!addedRecordScores.has(m.id) || guaranteedRecord(m)) return true;
         const memory = poolById.get(m.id);
-        return !memory || !(aboutOther(memory) && !isAboutTarget(memory));
+        return !memory || !(eligibility.otherOnly(memory) || eligibility.deepPastExcluded({ memory }));
       });
     }
     // Reflection除外：同じ会話の本人の記録が最終結果（明示検索で配送済みの分も含む）に
@@ -700,7 +710,9 @@ async function assembleChatContextWithWill(
   flags: ChatContextFlags,
   records: ProfileWillRecord[],
   state: WillReadState | null,
-  failClosed: boolean
+  failClosed: boolean,
+  /** 選定器配送時に組み立て入口で読んだ確定済み別名（既存配送と最終検査で共有） */
+  preloadedPersonAliases?: string[][]
 ): Promise<AssembledChatContext> {
   const { text } = input;
   const recentUserTurnsTexts = input.turns
@@ -752,7 +764,7 @@ async function assembleChatContextWithWill(
   const diagnosticsOn = flags.diagnostics();
 
   const reflective = isReflectiveQuery(text);
-  const personAliases = flags.memoryGraph() ? await sources.loadConfirmedAliasLists() : [];
+  const personAliases = preloadedPersonAliases ?? (flags.memoryGraph() ? await sources.loadConfirmedAliasLists() : []);
   let reflectionTrace: ReflectionTrace | null = null;
   const retrievedRaw = await sources.retrieve(text, {
     excludeConversationId: input.conversationId,
@@ -952,7 +964,9 @@ async function assembleChatContextLegacy(
   input: ChatContextInput,
   sources: ChatContextSources,
   flags: ChatContextFlags,
-  preReadWill?: { records: ProfileWillRecord[] }
+  preReadWill?: { records: ProfileWillRecord[] },
+  /** 選定器配送時に組み立て入口で読んだ確定済み別名（既存配送と最終検査で共有） */
+  preloadedPersonAliases?: string[][]
 ): Promise<AssembledChatContext> {
   const { text } = input;
   // Retrieval Engine（ローカルのみ・AIを呼ばない）。毎ターン実行し、
@@ -969,7 +983,7 @@ async function assembleChatContextLegacy(
     .map((turn) => turn.content.trim())
     .filter(Boolean);
   // Memory Graph P1-B（試験フラグONのときだけ）：本人が確定した同じ人物の名前の組（端末内。読めなければ空＝従来どおり）
-  const personAliases = flags.memoryGraph() ? await sources.loadConfirmedAliasLists() : [];
+  const personAliases = preloadedPersonAliases ?? (flags.memoryGraph() ? await sources.loadConfirmedAliasLists() : []);
   // P1-F：診断（?debugLog=1）のときだけ、RetrievalがReflectionをどう扱ったかを受け取る（結果は変わらない）
   let reflectionTrace: ReflectionTrace | null = null;
   const retrievedMemories = await sources.retrieve(text, {

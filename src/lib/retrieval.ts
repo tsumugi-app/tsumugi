@@ -1062,13 +1062,14 @@ export function selectConversationWithPersons(
   const person: PersonAwareSelection["person"] = { key: resolution.key, how: resolution.how };
   const keys = resolution.keys;
   const targetKeys = resolution.targetKeys;
-  const isAboutTarget = (memory: MemoryObject) => targetKeys.some((key) => isAboutPerson(memory, key));
+  // 別人物除外は共有の人物適格性判定を使う（companion/coach・選定器最終検査と同じ規則）
+  const eligibility = personEligibilityOf(resolution, pool, trimmed, recentUserTurnsTexts, { now });
+  const { isAboutTarget, aboutOther, otherOnly } = eligibility;
   const base = selectConversationDirectMatches(pool, latest, turns, keywordFrequency, limit, recall, purpose, options).kept.map((entry) => entry.memory);
-  const aboutOther = (memory: MemoryObject) => keys.some((key) => !targetKeys.includes(key) && isAboutPerson(memory, key));
 
   const dropped: string[] = [];
   const kept = base.filter((memory) => {
-    if (aboutOther(memory) && !isAboutTarget(memory)) {
+    if (otherOnly(memory)) {
       dropped.push(memory.id);
       return false;
     }
@@ -1668,6 +1669,96 @@ export interface PersonRetrievalTrace {
 }
 
 /**
+ * 人物適格性の単一判定（段階1〜3＋P4の除外規則）。
+ * 「このターンが一人の人物の話か」「別の人物だけの記録か」「人物名だけの一致で
+ * 深い過去を復活させていないか」は、配送経路ごとに書き分けない。companion/coach の
+ * 直接一致・Link追加、analyst の選定、統一材料選定器の最終検査は、すべてこの判定を
+ * 通す（経路が増えるたびに除外規則を写すと、写し忘れた経路が裏口になるため）。
+ * 記録を足す仕組み（弧の補完・気持ちの記録・選定器の関連性）は経路ごとのままで、
+ * ここにあるのは除外側の不変条件だけ。
+ */
+export interface TurnPersonEligibility {
+  /** 特定した人物（特定できなければ null＝人物による除外は効かない） */
+  person: TurnPersonResolution | null;
+  /** 変化／振り返りゲートが開いたか（開けば深い過去の除外は全面的に緩む） */
+  gateOpen: boolean;
+  /** 判定に使った現在時刻 */
+  now: number;
+  /** 対象人物の現在の端：Reflection を除いた最新の記録（現在の状態は本人の記録で表す） */
+  newestTarget: MemoryObject | null;
+  isAboutTarget(memory: MemoryObject): boolean;
+  aboutOther(memory: MemoryObject): boolean;
+  /** 別の人物だけの記録（対象人物と別の人物の両方に関わる記録は残す） */
+  otherOnly(memory: MemoryObject): boolean;
+  /** 話題の語が人物名そのものか（人物名による話題の一致は「人物以外のつながり」に数えない） */
+  isPersonNameTerm(term: string): boolean;
+  /**
+   * P4：ゲートが閉じているとき、深い過去の対象人物の記録で、人物以外のつながりが
+   * 無いものを候補から外す。つながりの判定（最新の記録／名前以外のキーワードの一致／
+   * 話題の一致・理由の記録／名前を伏せた文字列の共有）はここで一括して行う。
+   * 話題・理由の一致は、呼び出し側が選定の中で計算済みの場合だけ渡す
+   * （渡さなければその2つは数えない＝除外側に倒れる。既存配送が届けた記録は
+   * 呼び出し側の対象外なので、配送が従来より減ることはない）。
+   */
+  deepPastExcluded(entry: { memory: MemoryObject; topicMatched?: boolean; reasonAnswer?: boolean }): boolean;
+}
+
+export function personEligibilityOf(
+  person: TurnPersonResolution | null,
+  pool: MemoryObject[],
+  trimmed: string,
+  recentUserTurnsTexts: string[],
+  options?: { now?: number; deepPastDays?: number }
+): TurnPersonEligibility {
+  const now = options?.now ?? Date.now();
+  const deepPastDays = options?.deepPastDays ?? COMPANION_DEEP_PAST_DAYS;
+  const gateOpen = person ? personChangeGate(trimmed, person) : false;
+  const isAboutTarget = (memory: MemoryObject) => person !== null && person.targetKeys.some((key) => isAboutPerson(memory, key));
+  const aboutOther = (memory: MemoryObject) => person !== null && person.keys.some((key) => !person.targetKeys.includes(key) && isAboutPerson(memory, key));
+  const otherOnly = (memory: MemoryObject) => aboutOther(memory) && !isAboutTarget(memory);
+  const newestTarget = person
+    ? (pool.filter((memory) => isAboutTarget(memory) && !isReflectionMemory(memory)).sort((a, b) => memoryTime(b) - memoryTime(a))[0] ?? null)
+    : null;
+  // 名前を除いた会話（P4 の「人物以外のつながり」の判定用。analyst の ownKeywordHits と同じ作り）
+  const personQuery = person ? personMaskedQuery(recentUserTurnsTexts.map(normalizeTwoPeople), normalizeTwoPeople(trimmed), person.keys) : "";
+  const maskNames = (text: string) => {
+    if (!person) return text;
+    let masked = text ?? "";
+    for (const key of [...person.keys].sort((a, b) => Array.from(b).length - Array.from(a).length)) masked = masked.split(key).join("■");
+    return masked.replace(/(さん|ちゃん|くん|君|様|氏)/g, "■");
+  };
+  // 名前を伏せたプール本文は、深い過去の判定が実際に必要になったときだけ作る
+  // （analyst の選定やゲート開放ターンは深い過去判定を使わない）。
+  let maskedPoolTexts: string[] | null = null;
+  const isPersonNameTerm = (term: string) => (person?.keys ?? []).some((key) => key === term || key.includes(term) || term.includes(key));
+  const hasNonPersonTie = (entry: { memory: MemoryObject; topicMatched?: boolean; reasonAnswer?: boolean }): boolean => {
+    if (!person) return true;
+    const memory = entry.memory;
+    if (newestTarget && memory.id === newestTarget.id) return true;
+    if (ownKeywordHitsOf(memory, personQuery, person.keys) >= 1) return true;
+    if (entry.topicMatched || entry.reasonAnswer) return true;
+    maskedPoolTexts ??= pool.map((m) => `${maskNames(m.summary)} ${maskNames(m.content)}`);
+    const maskedMemory = { ...memory, summary: maskNames(memory.summary), content: maskNames(memory.content) } as MemoryObject;
+    return hasDistinctSharedRun(maskNames(trimmed), maskedMemory, maskedPoolTexts);
+  };
+  const deepPastExcluded = (entry: { memory: MemoryObject; topicMatched?: boolean; reasonAnswer?: boolean }): boolean =>
+    person !== null && !gateOpen && isAboutTarget(entry.memory) && now - memoryTime(entry.memory) > deepPastDays * DAY_MS_RETRIEVAL && !hasNonPersonTie(entry);
+  return { person, gateOpen, now, newestTarget, isAboutTarget, aboutOther, otherOnly, isPersonNameTerm, deepPastExcluded };
+}
+
+/** 人物の特定（段階1。確定済み別名を含む）から適格性判定までを一括で行う入口 */
+export function turnPersonEligibility(
+  pool: MemoryObject[],
+  trimmed: string,
+  recentUserTurnsTexts: string[],
+  /** Memory Graph P1-B：本人が確定した同じ人物の名前の組（既存配送と同じリストを渡す） */
+  aliases: string[][] = [],
+  options?: { now?: number; deepPastDays?: number }
+): TurnPersonEligibility {
+  return personEligibilityOf(resolveTurnPerson(pool, trimmed, recentUserTurnsTexts, aliases), pool, trimmed, recentUserTurnsTexts, options);
+}
+
+/**
  * Vault境界の安全性（H4対応）：共有ロック＋epoch確認で包んだ公開版。実処理は
  * `retrieveRelevantMemoriesImpl`（ロックを取得しない内部専用版）。connect.tsの
  * connectMemory()は、自身が既にロックを保持している間はこの公開版ではなく
@@ -1761,9 +1852,13 @@ export async function retrieveRelevantMemoriesImpl(
   // 従来どおり。人物が特定できなければ、このターンは従来の選定と1件も変わらない。人物の特定と深掘りは分ける：
   // 特定だけでは記録は足さず、加点・他人のみの記録の除外・深い過去の除外（ゲートが閉じているとき）だけが効き、
   // 時系列の補完は補完パス（上限切りの後）で、ゲートが開いたときだけ以前の端・変化の記録まで広げる。
-  const deepPastDays = options.deepPastDays ?? COMPANION_DEEP_PAST_DAYS;
-  const personRes = weakGate ? resolveTurnPerson(searchable, trimmed, options.recentUserTurnsTexts ?? [], options.personAliases ?? []) : null;
-  const personGateOpen = personRes ? personChangeGate(trimmed, personRes) : false;
+  // 人物適格性（特定・別人物除外・深い過去除外）は共有判定 turnPersonEligibility が担う。
+  // 直接一致・Link追加・統一材料選定器の最終検査で同じ規則を使う（二重管理しない）。
+  const eligibility = weakGate
+    ? turnPersonEligibility(searchable, trimmed, options.recentUserTurnsTexts ?? [], options.personAliases ?? [], { deepPastDays: options.deepPastDays })
+    : null;
+  const personRes = eligibility?.person ?? null;
+  const personGateOpen = eligibility?.gateOpen ?? false;
   const personTrace: PersonRetrievalTrace = {
     person: personRes ? { key: personRes.key, how: personRes.how } : null,
     gateOpen: personGateOpen,
@@ -1771,39 +1866,13 @@ export async function retrieveRelevantMemoriesImpl(
     evictions: [],
     completed: [],
   };
-  const isAboutTarget = (memory: MemoryObject) => personRes !== null && personRes.targetKeys.some((key) => isAboutPerson(memory, key));
-  const aboutOther = (memory: MemoryObject) => personRes !== null && personRes.keys.some((key) => !personRes.targetKeys.includes(key) && isAboutPerson(memory, key));
-  /** 別の人物だけの記録（対象人物と別の人物の両方に関わる記録は残す。analyst と同じ規則） */
-  const otherOnly = (memory: MemoryObject) => aboutOther(memory) && !isAboutTarget(memory);
-  const personNow = Date.now();
-  /** 対象人物の現在の端：Reflection を除いた最新の記録（現在の状態は本人の記録で表す） */
-  const newestTarget = personRes
-    ? (searchable.filter((memory) => isAboutTarget(memory) && !isReflectionMemory(memory)).sort((a, b) => memoryTime(b) - memoryTime(a))[0] ?? null)
-    : null;
-  // 名前を除いた会話（P4 の「人物以外のつながり」の判定用。analyst の ownKeywordHits と同じ作り）
-  const personQuery = personRes ? personMaskedQuery((options.recentUserTurnsTexts ?? []).map(normalizeTwoPeople), normalizeTwoPeople(trimmed), personRes.keys) : "";
-  const maskNames = (text: string) => {
-    if (!personRes) return text;
-    let masked = text ?? "";
-    for (const key of [...personRes.keys].sort((a, b) => Array.from(b).length - Array.from(a).length)) masked = masked.split(key).join("■");
-    return masked.replace(/(さん|ちゃん|くん|君|様|氏)/g, "■");
-  };
-  const maskedPoolTexts = personRes && !personGateOpen ? searchable.map((memory) => `${maskNames(memory.summary)} ${maskNames(memory.content)}`) : [];
-  /** 話題の語が人物名そのものか（P4 の受け皿では、人物名による話題の一致は「人物以外のつながり」に数えない） */
-  const isPersonNameTerm = (term: string) => (personRes?.keys ?? []).some((key) => key === term || key.includes(term) || term.includes(key));
-  /** P4 の受け皿：人物以外のつながりがあるか（最新の記録／名前以外のキーワードの一致／話題の一致・理由の記録／名前を伏せた文字列の共有） */
-  const hasNonPersonTie = (entry: { memory: MemoryObject; topicMatched: boolean; reasonAnswer: boolean }): boolean => {
-    if (!personRes) return true;
-    const memory = entry.memory;
-    if (newestTarget && memory.id === newestTarget.id) return true;
-    if (ownKeywordHitsOf(memory, personQuery, personRes.keys) >= 1) return true;
-    if (entry.topicMatched || entry.reasonAnswer) return true;
-    const maskedMemory = { ...memory, summary: maskNames(memory.summary), content: maskNames(memory.content) } as MemoryObject;
-    return hasDistinctSharedRun(maskNames(trimmed), maskedMemory, maskedPoolTexts);
-  };
-  /** P4：ゲートが閉じているとき、深い過去の対象人物の記録で、人物以外のつながりが無いものを候補から外す（ゲートが開けば全面的に緩む） */
-  const deepPastExcluded = (entry: { memory: MemoryObject; topicMatched: boolean; reasonAnswer: boolean }): boolean =>
-    personRes !== null && !personGateOpen && isAboutTarget(entry.memory) && personNow - memoryTime(entry.memory) > deepPastDays * DAY_MS_RETRIEVAL && !hasNonPersonTie(entry);
+  const isAboutTarget = eligibility?.isAboutTarget ?? (() => false);
+  const aboutOther = eligibility?.aboutOther ?? (() => false);
+  const otherOnly = eligibility?.otherOnly ?? (() => false);
+  const personNow = eligibility?.now ?? Date.now();
+  const newestTarget = eligibility?.newestTarget ?? null;
+  const isPersonNameTerm = eligibility?.isPersonNameTerm ?? (() => false);
+  const deepPastExcluded = eligibility?.deepPastExcluded ?? (() => false);
 
   const candidates = searchable
     .map((memory) => {
