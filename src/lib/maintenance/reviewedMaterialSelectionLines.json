@@ -1,0 +1,15 @@
+{
+  "lines": [
+    "+// 統一材料選定器の作業集合（会話内限定。第2段階・第2単位）。",
+    "+// 実配送接続は ?materialSelection=1 のときだけ有効（既定は従来配送。本番切り替えは別途承認）。",
+    "+const materialSelectionWorkingSetRef = useRef(new Map<string, string[]>());",
+    "+const materialSelectionDelivery = (() => {",
+    "+try { return new URLSearchParams(window.location.search).get(\"materialSelection\") === \"1\"; } catch { return false; }",
+    "+})();",
+    "-{ text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId },",
+    "+{ text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },",
+    "+if (assembled.materialSelectionWorkingSetIds) {",
+    "+materialSelectionWorkingSetRef.current.set(baseConversation.id, assembled.materialSelectionWorkingSetIds);",
+    "+}"
+  ]
+}

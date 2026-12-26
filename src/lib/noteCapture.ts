@@ -17,6 +17,7 @@
  * 24時間上限（autoCapturePolicy）とは区別し、そちらへは数えない。
  */
 import { captureNote } from "./capture";
+import { hasExplicitDateExpression } from "./captureEventTime";
 import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, updateNoteCaptureAttemptsRaw } from "./db";
 import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
@@ -233,6 +234,13 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
         const status = (error as { status?: number } | undefined)?.status ?? 0;
         const noKey = name === "NoUserKeyError" || name === "AiSelectionChangedError" || (name === "CaptureRequestError" && (status === 400 || status === 401 || status === 403));
         await recordAttempt(sourceId, hash, requested, noKey ? "no-key" : "failed");
+        return "failed";
+      }
+      if (result.outcome.kind === "empty" && hasExplicitDateExpression(source.content)) {
+        // 日付表現を含むメモ（例：「12月28日は仕事納め」）が候補0件で着地すると、
+        // 予定が静かに消え、再試行導線も出ない。正常0件とはせず、未捕捉のまま
+        // 手動再試行の対象にする（自動再試行はしない。2026-12-26）。
+        await recordAttempt(sourceId, hash, requested, "all-dropped");
         return "failed";
       }
       if (result.outcome.kind === "all-dropped") {
