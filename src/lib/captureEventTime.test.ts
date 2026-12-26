@@ -52,6 +52,11 @@ test("day-only: 競合する日付が同じ文にある場合は付けない", (
   assert.equal(result.eventTime, undefined);
 });
 
+test("day-only: 期間表現（3日間）は競合日付として扱わない", () => {
+  const result = finalize("28日から3日間帰省する", "2026-12-26", "2026-12-28");
+  assert.equal(result.eventTime, "2026-12-28");
+});
+
 test("day-only: 発言に無い日は付けない", () => {
   const result = finalize("仕事納めが近い", "2026-12-26", "2026-12-28");
   assert.equal(result.eventTime, undefined);
@@ -76,6 +81,7 @@ test("hasExplicitDateExpression: 日付表現のあるメモを検出する", ()
   assert.equal(hasExplicitDateExpression("明日カフェに行く"), true);
   assert.equal(hasExplicitDateExpression("来月写真展がある"), true);
   assert.equal(hasExplicitDateExpression("今日は疲れた"), true);
+  assert.equal(hasExplicitDateExpression("3日間休みたい"), false);
   assert.equal(hasExplicitDateExpression("なんとなく疲れた"), false);
   assert.equal(hasExplicitDateExpression(""), false);
 });

@@ -107,7 +107,7 @@ function resolveDayOnlyEventTime(
   for (const turn of evidenceTurns) {
     if (turn.role !== "user" || typeof turn.content !== "string") continue;
     const content = normalizeText(turn.content);
-    for (const match of content.matchAll(/(?<!\d)(\d{1,2})\s*日/g)) {
+    for (const match of content.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)) {
       if (Number(match[1]) !== day) continue;
       const before = content.slice(0, match.index);
       const sentenceStart = Math.max(
@@ -125,7 +125,7 @@ function resolveDayOnlyEventTime(
       if (qualifier.test(sentence)) return null;
       // 同じ文に別の日の表現が競合する場合は、どちらが中心か決めない
       const competingDays = new Set(
-        [...sentence.matchAll(/(?<!\d)(\d{1,2})\s*日/g)].map((m) => Number(m[1]))
+        [...sentence.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)].map((m) => Number(m[1]))
       );
       if (competingDays.size > 1) return null;
       // 「12月の28日」のように月が明示されている場合は、その月を使う
@@ -181,7 +181,7 @@ export function hasExplicitDateExpression(text: string): boolean {
     /(?:今日|昨日|一昨日|明日|明後日|今月|来月)/.test(content) ||
     /(?<!\d)\d{4}\s*(?:年|[/.\-])/.test(content) ||
     /(?<!\d)\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/.test(content) ||
-    /(?<!\d)\d{1,2}\s*日/.test(content)
+    /(?<!\d)\d{1,2}\s*日(?!\s*(?:間|後|前))/.test(content)
   );
 }
 
