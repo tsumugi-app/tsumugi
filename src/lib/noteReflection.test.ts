@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  deriveNoteScheduleItems,
+  deterministicEventTimeComplement,
+  mergeScheduleItems,
+  noteCaptureDiagnostic,
+  parseUnambiguousNoteLineDate,
+  selectNoteResumeCandidates,
+  NOTE_RESUME_MAX_PER_SWEEP,
+  filterDismissedScheduleItems,
+  parseScheduleDismissedKeys,
+  scheduleDismissalKey,
+} from "./noteReflection";
+import { createNoteSource, noteContentHash, withNoteCaptureState, withNoteMemorize } from "./noteSource";
+import { extractUpcomingSchedule } from "./schedule";
+import type { MemoryObject, Source } from "./types";
+
+// 受け入れ条件（2026-12-26 オーナー）：「保存って打ったら反映されないと」。
+// 保存済みメモは LLM 形成の着地を待たず予定へ反映され、形成が殺されても
+// 次回起動で拾い直され、二重・費用暴走なく着地する。
+
+const SAVED_AT = "2026-12-26T03:00:00.000Z"; // JST 2026-12-26 正午
+const TODAY = "2026-12-26";
+
+function note(content: string, id = "note-1"): Source {
+  return createNoteSource(content, SAVED_AT, id);
+}
+
+function memory(over: Partial<MemoryObject> & { id: string }): MemoryObject {
+  return {
+    date: SAVED_AT,
+    types: ["event"],
+    content: over.summary ?? "",
+    summary: "",
+    keywords: [],
+    themeIds: [],
+    personIds: [],
+    emotionIds: [],
+    goalIds: [],
+    ideaIds: [],
+    eventIds: [],
+    links: [],
+    createdAt: SAVED_AT,
+    updatedAt: SAVED_AT,
+    metadata: {
+      id: `meta-${over.id}`,
+      source: "ai-capture",
+      sourceType: "note",
+      schemaVersion: "0.1",
+      createdAt: SAVED_AT,
+      updatedAt: SAVED_AT,
+    },
+    ...over,
+  } as MemoryObject;
+}
+
+test("acceptance: pressing Save (note persisted, LLM not yet landed) already reflects in schedule", () => {
+  const saved = note("12月28日は仕事納め");
+  const items = deriveNoteScheduleItems(saved, TODAY);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].date, "2026-12-28");
+  assert.equal(items[0].precision, "day");
+  assert.equal(items[0].summary, "仕事納め");
+});
+
+test("acceptance: day-only and fixed-word notes reflect deterministically", () => {
+  assert.equal(deriveNoteScheduleItems(note("28日が仕事納め"), TODAY)[0]?.date, "2026-12-28");
+  assert.equal(deriveNoteScheduleItems(note("明日、歯医者"), TODAY)[0]?.date, "2026-12-27");
+  assert.equal(deriveNoteScheduleItems(note("明後日に帰省"), TODAY)[0]?.date, "2026-12-28");
+  assert.equal(deriveNoteScheduleItems(note("来月28日に会う"), TODAY)[0]?.date, "2027-01-28");
+  assert.equal(deriveNoteScheduleItems(note("1月5日は仕事始め"), TODAY)[0]?.date, "2027-01-05");
+  assert.equal(deriveNoteScheduleItems(note("2027年1月5日は仕事始め"), TODAY)[0]?.date, "2027-01-05");
+  const month = deriveNoteScheduleItems(note("来月、写真展"), TODAY)[0];
+  assert.equal(month?.date, "2027-01");
+  assert.equal(month?.precision, "month");
+});
+
+test("deterministic derivation is fail-closed on ambiguity", () => {
+  for (const content of [
+    "28日から30日まで休む",
+    "12月28日か29日に会う",
+    "去年の12月28日に会った",
+    "先月の28日に会った",
+    "13月40日に会う",
+    "いつか会いたい",
+    "3日間帰省する",
+  ]) {
+    assert.deepEqual(deriveNoteScheduleItems(note(content), TODAY), [], content);
+  }
+  assert.equal(parseUnambiguousNoteLineDate("28日と30日", TODAY), null);
+});
+
+test("past dates and memorize-OFF notes do not reflect", () => {
+  assert.deepEqual(deriveNoteScheduleItems(note("12月20日に会った"), TODAY), []);
+  const off = withNoteMemorize(note("12月28日は仕事納め"), false);
+  assert.deepEqual(deriveNoteScheduleItems(off, TODAY), []);
+});
+
+test("note-origin Memory reaches schedule; landed Memory replaces the derived item without duplication", () => {
+  const saved = note("12月28日は仕事納め");
+  const landed = memory({
+    id: "mem-1",
+    sourceId: saved.id,
+    summary: "仕事納め",
+    eventTime: "2026-12-28",
+    eventTimePrecision: "day",
+  });
+  const memoryItems = extractUpcomingSchedule([landed], TODAY);
+  assert.equal(memoryItems.length, 1);
+  assert.equal(memoryItems[0].date, "2026-12-28");
+  const merged = mergeScheduleItems(memoryItems, deriveNoteScheduleItems(saved, TODAY), 20);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].memoryId, "mem-1");
+});
+
+test("saved-without-date landing keeps the derived schedule item", () => {
+  const saved = note("12月28日は仕事納め");
+  const landedNoDate = memory({ id: "mem-1", sourceId: saved.id, summary: "仕事納め" });
+  const merged = mergeScheduleItems(
+    extractUpcomingSchedule([landedNoDate], TODAY),
+    deriveNoteScheduleItems(saved, TODAY),
+    20
+  );
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].date, "2026-12-28");
+});
+
+test("deterministic complement attaches eventTime only when unambiguous", () => {
+  const saved = note("12月28日は仕事納め");
+  const candidate = memory({ id: "mem-1", sourceId: saved.id, summary: "仕事納め" });
+  assert.deepEqual(deterministicEventTimeComplement(saved, [candidate]), {
+    memoryId: "mem-1",
+    eventTime: "2026-12-28",
+    eventTimePrecision: "day",
+  });
+  // 既に日付がある候補は上書きしない
+  assert.equal(
+    deterministicEventTimeComplement(saved, [
+      memory({ id: "mem-1", summary: "仕事納め", eventTime: "2026-12-29", eventTimePrecision: "day" }),
+    ]),
+    null
+  );
+  // 複数候補で重なりが決まらない場合は付けない
+  assert.equal(
+    deterministicEventTimeComplement(saved, [
+      memory({ id: "a", summary: "買い物" }),
+      memory({ id: "b", summary: "散歩" }),
+    ]),
+    null
+  );
+  // 曖昧な本文には付けない
+  assert.equal(deterministicEventTimeComplement(note("28日から30日まで休む"), [candidate]), null);
+});
+
+test("acceptance: killed-after-save note is picked up on next launch, bounded and without duplicates", () => {
+  const now = new Date("2026-12-27T03:00:00.000Z");
+  const uncaptured = note("12月28日は仕事納め", "n-uncaptured");
+  const captured = withNoteCaptureState(note("12月29日は大掃除", "n-captured"), {
+    capturedHash: noteContentHash("12月29日は大掃除"),
+    currentMemoryIds: ["mem-dated"],
+  });
+  const capturedNoDate = withNoteCaptureState(note("12月30日は帰省", "n-no-date"), {
+    capturedHash: noteContentHash("12月30日は帰省"),
+    currentMemoryIds: ["mem-undated"],
+  });
+  const off = withNoteMemorize(note("12月31日は年越し", "n-off"), false);
+  const memoriesById = new Map([
+    ["mem-dated", memory({ id: "mem-dated", eventTime: "2026-12-29", eventTimePrecision: "day" })],
+    ["mem-undated", memory({ id: "mem-undated" })],
+  ]);
+  const selected = selectNoteResumeCandidates([uncaptured, captured, capturedNoDate, off], {}, memoriesById, { now });
+  assert.deepEqual(
+    selected.map((c) => [c.sourceId, c.reason]),
+    [
+      ["n-uncaptured", "uncaptured"],
+      ["n-no-date", "date-without-event-time"],
+    ]
+  );
+});
+
+test("resume selection respects failure cooldown, recency, deletion, and the per-sweep cap", () => {
+  const now = new Date("2026-12-27T03:00:00.000Z");
+  const failedRecently = note("12月28日は仕事納め", "n-failed");
+  const attempts = {
+    "n-failed": {
+      hash: noteContentHash(failedRecently.content),
+      attempts: 1,
+      lastAttemptAt: "2026-12-27T02:30:00.000Z",
+      lastResult: "failed" as const,
+    },
+  };
+  assert.deepEqual(selectNoteResumeCandidates([failedRecently], attempts, new Map(), { now }), []);
+  // クールダウンを過ぎれば再び対象（記録が無い＝殺された場合は即対象）
+  const later = new Date("2026-12-27T05:00:00.000Z");
+  assert.equal(selectNoteResumeCandidates([failedRecently], attempts, new Map(), { now: later }).length, 1);
+  assert.equal(selectNoteResumeCandidates([failedRecently], {}, new Map(), { now }).length, 1);
+  // 削除 overlay と古いメモは対象外
+  assert.deepEqual(
+    selectNoteResumeCandidates([failedRecently], {}, new Map(), { now, deletedIds: new Set(["n-failed"]) }),
+    []
+  );
+  const old = createNoteSource("12月28日は仕事納め", "2026-11-01T03:00:00.000Z", "n-old");
+  assert.deepEqual(selectNoteResumeCandidates([old], {}, new Map(), { now }), []);
+  // 件数上限
+  const many = Array.from({ length: 6 }, (_, i) => note(`12月2${i}日は予定${i}`, `n-${i}`));
+  assert.equal(selectNoteResumeCandidates(many, {}, new Map(), { now }).length, NOTE_RESUME_MAX_PER_SWEEP);
+});
+
+test("diagnostic distinguishes reflecting / failed reason / saved-without-date / pending / captured", () => {
+  const saved = note("12月28日は仕事納め");
+  assert.equal(
+    noteCaptureDiagnostic(saved, undefined, { reflecting: true, currentMemoriesHaveEventTime: false }).kind,
+    "reflecting"
+  );
+  assert.equal(
+    noteCaptureDiagnostic(saved, undefined, { reflecting: false, currentMemoriesHaveEventTime: false }).kind,
+    "pending"
+  );
+  const failed = noteCaptureDiagnostic(
+    saved,
+    { hash: noteContentHash(saved.content), attempts: 1, lastAttemptAt: SAVED_AT, lastResult: "rate-limited" },
+    { reflecting: false, currentMemoriesHaveEventTime: false }
+  );
+  assert.deepEqual(failed, { kind: "failed", reason: "rate-limited" });
+  const landed = withNoteCaptureState(saved, {
+    capturedHash: noteContentHash(saved.content),
+    currentMemoryIds: ["mem-1"],
+  });
+  assert.equal(
+    noteCaptureDiagnostic(landed, undefined, { reflecting: false, currentMemoriesHaveEventTime: false }).kind,
+    "saved-without-date"
+  );
+  assert.equal(
+    noteCaptureDiagnostic(landed, undefined, { reflecting: false, currentMemoriesHaveEventTime: true }).kind,
+    "captured"
+  );
+  assert.equal(
+    noteCaptureDiagnostic(withNoteMemorize(saved, false), undefined, {
+      reflecting: false,
+      currentMemoriesHaveEventTime: false,
+    }).kind,
+    "memorize-off"
+  );
+});
+
+test("schedule item can be removed from schedule without deleting note or Memory, and does not reappear after formation", () => {
+  const noteItems = deriveNoteScheduleItems(note("12月28日は仕事納め"), TODAY);
+  const dismissed = [scheduleDismissalKey(noteItems[0])];
+  assert.equal(filterDismissedScheduleItems(noteItems, dismissed).length, 0);
+  const formed = extractUpcomingSchedule([
+    memory({ id: "m1", summary: "仕事納めの日", eventTime: "2026-12-28", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.equal(formed.length, 1);
+  assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
+  assert.deepEqual(parseScheduleDismissedKeys(JSON.stringify(dismissed)), dismissed);
+  assert.deepEqual(parseScheduleDismissedKeys("not json"), []);
+});

@@ -3,10 +3,13 @@
 /**
  * メモ（書き留める）の Memory 化の実行調整（入り口再編・単位3）。
  *
- * 実行契機は明示的なものだけに限る：新規作成・編集したメモを閉じたときと、
- * 失敗時の手動再試行。変更のない開閉では AI を呼ばず、失敗しても自動では
- * 再試行しない（意図しない継続的 API 消費を避ける）。捕捉済み本文・空メモ・
- * メモでない Source でも呼ばない。同一メモの並行実行は Web Lock で直列化し、
+ * 実行契機：「保存」・閉じる操作（本文が変わっていなくても未捕捉なら実行する。
+ * 「保存って打ったら反映されないと」2026-12-26）、失敗時の手動再試行、
+ * そして保存直後にアプリが殺された場合の次回起動・復帰時の拾い直し
+ * （resumePendingNoteCaptures。直近・件数上限・失敗クールダウン付きで、
+ * 一括再抽出はしない）。日付表現があるのに eventTime 無しで着地した本文は
+ * 再形成の対象にする（予定が静かに消えたままにしない）。空メモ・メモでない
+ * Source・「記憶する」オフでは呼ばない。同一メモの並行実行は Web Lock で直列化し、
  * ロック取得後に保存済み状態を読み直すため、別タブが先に捕捉していれば
  * AI を呼ばずに終わる。二重着地は着地トランザクション内でも拒否される
  * （db.ts commitNoteCaptureResult）。
@@ -18,7 +21,14 @@
  */
 import { captureNote } from "./capture";
 import { hasExplicitDateExpression } from "./captureEventTime";
-import { commitNoteCaptureResult, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, updateNoteCaptureAttemptsRaw } from "./db";
+import { commitNoteCaptureResult, getAllMemoryObjects, getAllSources, getSource, loadNoteCaptureAttemptsRaw, readNoteInvalidationSnapshot, updateNoteCaptureAttemptsRaw } from "./db";
+import {
+  deterministicEventTimeComplement,
+  noteCurrentMemoriesHaveEventTime,
+  selectNoteResumeCandidates,
+  NOTE_RESUME_FAILURE_COOLDOWN_MS,
+  type NoteCaptureAttemptResult,
+} from "./noteReflection";
 import { applicableOverlayEntry } from "./noteInvalidation";
 import { withNoteCapture } from "./conversationLocks";
 import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, normalizeNoteContent, noteContentHash } from "./noteSource";
@@ -40,7 +50,7 @@ export interface NoteCaptureAttempt {
   hash: string;
   attempts: number;
   lastAttemptAt: string;
-  lastResult: "failed" | "all-dropped" | "no-key";
+  lastResult: NoteCaptureAttemptResult;
 }
 export type NoteCaptureAttempts = Record<string, NoteCaptureAttempt>;
 
@@ -53,7 +63,7 @@ export function parseNoteCaptureAttempts(raw: string | undefined): NoteCaptureAt
       if (!a || typeof a !== "object") continue;
       const attempt = a as Partial<NoteCaptureAttempt>;
       if (typeof attempt.hash !== "string" || typeof attempt.attempts !== "number" || typeof attempt.lastAttemptAt !== "string") continue;
-      if (attempt.lastResult !== "failed" && attempt.lastResult !== "all-dropped" && attempt.lastResult !== "no-key") continue;
+      if (attempt.lastResult !== "failed" && attempt.lastResult !== "all-dropped" && attempt.lastResult !== "no-key" && attempt.lastResult !== "rate-limited" && attempt.lastResult !== "no-event-time") continue;
       out[id] = { hash: attempt.hash, attempts: attempt.attempts, lastAttemptAt: attempt.lastAttemptAt, lastResult: attempt.lastResult };
     }
     return out;
@@ -126,8 +136,18 @@ export function isNoteReflecting(id: string): boolean {
 }
 
 export interface NoteCaptureRequestOptions {
-  /** 処理を始めた時点で利用者が選んでいる AI。途中で選択が変われば別の AI へは送らない */
+  /**
+   * 送り先 AI の固定。メモ形成では通常渡さない：送信直前に DB の選択を
+   * 読み直す selectedAiHeaders を正とし、画面 state（初期 gemini・非同期
+   * ロード）とのずれで形成だけが毎回失敗する経路を作らない（2026-12-26）。
+   */
   provider?: AIProviderName;
+  /**
+   * "explicit"：「保存」・閉じる・手動再試行。失敗クールダウンに掛からない。
+   * "auto"：次回起動の拾い直し・離脱時。同じ本文の失敗記録がクールダウン内
+   * なら AI を呼ばない（費用暴走防止）。既定は explicit。
+   */
+  trigger?: "explicit" | "auto";
   /** 着地した Memory の後処理（Vault flush・Connect・Revisit 生成）。パネルが閉じていても呼ばれる */
   onCaptured?: (memories: MemoryObject[]) => void;
 }
@@ -187,11 +207,16 @@ export function requestNoteCapture(sourceId: string, options: NoteCaptureRequest
     if (source && !isNoteSource(source)) return "skipped";
     if (source && !isNoteMemorizeEnabled(source)) return "skipped";
     if (source && normalizeNoteContent(source.content).trim() === "") return "skipped";
-    if (source && isNoteCaptured(source)) return "already";
+    // 捕捉済みでも日付あり・eventTime無しなら再形成対象。判定は run 側で行う。
+    // 先行処理が着地済みなら、実行中に来た要求で再形成しない
+    // （保存→すぐ閉じる、で日付なし着地を即座に再抽出しないため）。
+    if (source && (previous === "captured" || previous === "already") && existing.targetHash !== null && noteContentHash(source.content) === existing.targetHash) {
+      return "already";
+    }
     // 同じ本文への重複要求は、先行処理の失敗を自動で再試行しない。
     // （"changed" は本文が変わったため着地しなかった場合で、現在の本文への
     // 明示的要求はまだ実行されていないため、ここでは再実行する。）
-    if (source && previous === "failed" && existing.targetHash !== null && noteContentHash(source.content) === existing.targetHash) {
+    if (source && previous === "failed" && followUp.options.trigger !== "explicit" && existing.targetHash !== null && noteContentHash(source.content) === existing.targetHash) {
       return previous;
     }
     return startNoteCapture(sourceId, followUp.options).promise;
@@ -215,11 +240,33 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
       if (gate.overlay === null || applicableOverlayEntry(gate.overlay, gate.vaultId, sourceId)?.kind === "deleted") return "skipped";
       entry.targetHash = noteContentHash(source.content);
       if (normalizeNoteContent(source.content).trim() === "") return "skipped";
-      if (isNoteCaptured(source)) {
-        await clearAttempt(sourceId);
-        return "already";
-      }
       const hash = noteContentHash(source.content);
+      const attempt = (await loadNoteCaptureAttempts())[sourceId];
+      const attemptForCurrent = attempt && attempt.hash === hash ? attempt : undefined;
+      const inCooldown =
+        attemptForCurrent !== undefined &&
+        Date.now() - Date.parse(attemptForCurrent.lastAttemptAt) < NOTE_RESUME_FAILURE_COOLDOWN_MS;
+      let recapture = false;
+      if (isNoteCaptured(source)) {
+        // 日付表現があるのに eventTime 付き Memory が無い着地は「捕捉済み」で
+        // 終わらせない。予定一覧は eventTime 必須のため、そのままでは永遠に
+        // 出ない。再形成して世代を入れ替える（手動・保存・拾い直しのいずれでも）。
+        if (!hasExplicitDateExpression(source.content)) {
+          await clearAttempt(sourceId);
+          return "already";
+        }
+        const memories = await getAllMemoryObjects();
+        const byId = new Map((memories ?? []).map((m: MemoryObject) => [m.id, m]));
+        if (noteCurrentMemoriesHaveEventTime(source, byId)) {
+          await clearAttempt(sourceId);
+          return "already";
+        }
+        if (options.trigger === "auto" && inCooldown) return "already";
+        recapture = true;
+      } else if (options.trigger === "auto" && inCooldown) {
+        // 離脱・復帰の繰り返しで失敗を自動再試行し続けない。手動・保存は対象外。
+        return "failed";
+      }
       const willRecords = await loadProfileWillRecordsStrict();
       let requested = false;
       let result: Awaited<ReturnType<typeof captureNote>>;
@@ -233,7 +280,8 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
         const name = (error as Error | undefined)?.name;
         const status = (error as { status?: number } | undefined)?.status ?? 0;
         const noKey = name === "NoUserKeyError" || name === "AiSelectionChangedError" || (name === "CaptureRequestError" && (status === 400 || status === 401 || status === 403));
-        await recordAttempt(sourceId, hash, requested, noKey ? "no-key" : "failed");
+        const rateLimited = name === "CaptureRequestError" && status === 429;
+        await recordAttempt(sourceId, hash, requested, noKey ? "no-key" : rateLimited ? "rate-limited" : "failed");
         return "failed";
       }
       if (result.outcome.kind === "empty" && hasExplicitDateExpression(source.content)) {
@@ -249,7 +297,17 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
         await recordAttempt(sourceId, hash, requested, "all-dropped");
         return "failed";
       }
-      const commit = await withVaultWorldRead(() => commitNoteCaptureResult(source, result.memoryObjects, undefined, { relatedNoteCandidateIds: result.relatedNoteCandidateIds }));
+      // 決定的 eventTime 補完：候補に日付が付かず、本文の日付が一意に決まる
+      // 場合だけ付ける（曖昧なら付けない。noteReflection.ts）。
+      const complement = deterministicEventTimeComplement(source, result.memoryObjects);
+      const memoryObjects = complement
+        ? result.memoryObjects.map((m) =>
+            m.id === complement.memoryId
+              ? { ...m, eventTime: complement.eventTime, eventTimePrecision: complement.eventTimePrecision }
+              : m
+          )
+        : result.memoryObjects;
+      const commit = await withVaultWorldRead(() => commitNoteCaptureResult(source, memoryObjects, undefined, { relatedNoteCandidateIds: result.relatedNoteCandidateIds, allowRecapture: recapture }));
       if (commit.outcome === "already-captured") {
         await clearAttempt(sourceId);
         return "already";
@@ -262,7 +320,16 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
         return "failed";
       }
       if (commit.outcome !== "committed") return "skipped";
-      await clearAttempt(sourceId);
+      if (
+        hasExplicitDateExpression(source.content) &&
+        !commit.memories.some((m) => m.eventTime && (m.eventTimePrecision === "day" || m.eventTimePrecision === "month"))
+      ) {
+        // 日付なしで着地した。診断表示と自動再試行クールダウンのため記録を残す
+        // （予定自体は決定的導出で表示される。noteReflection.ts）。
+        await recordAttempt(sourceId, hash, requested, "no-event-time");
+      } else {
+        await clearAttempt(sourceId);
+      }
       try {
         options.onCaptured?.(commit.memories);
       } catch {
@@ -278,6 +345,62 @@ async function runNoteCapture(sourceId: string, options: NoteCaptureRequestOptio
     }
     return "failed";
   }
+}
+
+let resumeSweepInFlight: Promise<NoteCaptureRunResult[]> | null = null;
+
+/**
+ * 次回起動・復帰時の拾い直し（2026-12-26）。保存直後にアプリが殺されても、
+ * 未捕捉メモと日付あり・eventTime無しのメモを次に開いたときに形成する。
+ * 対象選定は selectNoteResumeCandidates（直近14日・最大3件・失敗クール
+ * ダウン・「記憶する」オフ除外）。直列実行し、同時呼び出しは1本に集約する。
+ * overlay 破損時は fail-closed で何も送らない。
+ */
+export function resumePendingNoteCaptures(
+  options: Pick<NoteCaptureRequestOptions, "onCaptured"> & {
+    onTrackMemoryTask?: <T>(promise: Promise<T>) => Promise<T>;
+  } = {}
+): Promise<NoteCaptureRunResult[]> {
+  if (resumeSweepInFlight) return resumeSweepInFlight;
+  resumeSweepInFlight = (async (): Promise<NoteCaptureRunResult[]> => {
+    try {
+      const snapshot = await withVaultWorldRead(async () => {
+        const [sources, gate, attempts, memories] = await Promise.all([
+          getAllSources(),
+          readNoteInvalidationSnapshot(),
+          loadNoteCaptureAttempts(),
+          getAllMemoryObjects(),
+        ]);
+        return { sources: sources ?? [], gate, attempts, memories: memories ?? [] };
+      });
+      if (snapshot.gate.overlay === null) return [];
+      const deletedIds = new Set(
+        snapshot.sources
+          .filter((source) => applicableOverlayEntry(snapshot.gate.overlay, snapshot.gate.vaultId, source.id)?.kind === "deleted")
+          .map((source) => source.id)
+      );
+      const byId = new Map(snapshot.memories.map((m: MemoryObject) => [m.id, m]));
+      const candidates = selectNoteResumeCandidates(snapshot.sources, snapshot.attempts, byId, {
+        now: new Date(),
+        deletedIds,
+      });
+      const results: NoteCaptureRunResult[] = [];
+      for (const candidate of candidates) {
+        const capture = requestNoteCapture(candidate.sourceId, {
+          trigger: "auto",
+          onCaptured: options.onCaptured,
+        });
+        results.push(await (options.onTrackMemoryTask ? options.onTrackMemoryTask(capture) : capture));
+      }
+      return results;
+    } catch {
+      // 拾い直しの失敗で起動・復帰を止めない。次回の契機で再選定される。
+      return [];
+    } finally {
+      resumeSweepInFlight = null;
+    }
+  })();
+  return resumeSweepInFlight;
 }
 
 /**

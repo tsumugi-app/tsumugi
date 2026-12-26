@@ -102,6 +102,7 @@ import {
   RealtimeDiaryTextNotAddedError,
 } from "@/lib/db";
 import { createZipBlob } from "@/lib/zip";
+import { resumePendingNoteCaptures } from "@/lib/noteCapture";
 import { getGreeting } from "@/lib/greeting";
 import { createInsightMemoryObject, generateSessionReflection } from "@/lib/reflection";
 import { connectMemory } from "@/lib/connect";
@@ -2169,6 +2170,38 @@ export default function ChatScreen() {
       cancelled = true;
     };
   }, []);
+
+  // 「保存って打ったら反映されないと」（2026-12-26）：保存直後にアプリが
+  // 殺されても、未捕捉メモ・日付ありeventTime無しのメモを起動時と復帰時に
+  // 拾い直す。対象は直近・最大3件・失敗クールダウン付き（noteCapture.ts）。
+  // 前面で待つ必要はなく、着地すれば予定・履歴へ購読経由で反映される。
+  useEffect(() => {
+    if (vaultStatus === "checking" || crossTabStale || isVaultSwitchingRef.current) return;
+    const resume = () => {
+      if (isVaultSwitchingRef.current) return;
+      void resumePendingNoteCaptures({
+        onTrackMemoryTask: trackMemoryTask,
+        onCaptured: (memories) => {
+          if (vaultHandle && vaultStatus === "connected" && !isVaultSwitchingRef.current && !crossTabStale) {
+            flushPendingToVaultInBackground(vaultHandle);
+          } else if ((vaultStatus === "not-connected" || vaultStatus === "unsupported") && !isVaultSwitchingRef.current && !crossTabStale) {
+            void runNoteCleanup({ kind: "none" }).catch(() => {});
+          }
+          enqueueRevisitPromptGeneration(memories, {});
+          connectConversationBoundary(Promise.resolve(memories), "interactive", {});
+        },
+      });
+    };
+    resume();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") resume();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+    // trackMemoryTask等の関数は再生成されるが、拾い直しの契機は
+    // Vault状態の確定と復帰だけに限る（重複はモジュール側でも集約される）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultStatus, vaultHandle, crossTabStale]);
 
   function handleSelectChatProvider(next: SupportedChatProvider) {
     // どちらのAIも自分のキーが無くても選べる。運営提供キーが使えるかはサーバー側のenvで決まる（Geminiと同じ扱い）。

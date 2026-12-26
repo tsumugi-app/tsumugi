@@ -31,11 +31,12 @@ import {
 import { buildReflectionMap, conversationHeading, conversationLogicalDay, historyMonthIndexesCoverDay, indexEntryHasConversationOnDay, isEffectivelySameText, resolveConversationMemories, resolvePrimaryReflection, selectConversationReflection } from "@/lib/historyConversationCard";
 import { getConversation, getMemoryObject } from "@/lib/db";
 import { loadSuspendedNoteMemoryIds } from "@/lib/noteMemoryPool";
-import { getAllConversations, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
+import { getAllConversations, getAllMemoryObjects, getAllSources, readNoteInvalidationSnapshot, setNoteMemorize } from "@/lib/db";
 import DeleteNoteDialog from "@/components/DeleteNoteDialog";
 import { HISTORY_SEARCH_KINDS, HISTORY_SEARCH_KIND_LABEL, searchHistory, type HistorySearchKind, type HistorySearchResult } from "@/lib/historySearch";
-import { isNoteCaptured, isNoteMemorizeEnabled, noteContentHash } from "@/lib/noteSource";
-import { loadNoteCaptureAttempts, noteCaptureActivityVersion, requestNoteCapture, subscribeNoteCaptureActivity, type NoteCaptureAttempts } from "@/lib/noteCapture";
+import { isNoteMemorizeEnabled } from "@/lib/noteSource";
+import { isNoteReflecting, loadNoteCaptureAttempts, noteCaptureActivityVersion, requestNoteCapture, subscribeNoteCaptureActivity, type NoteCaptureAttempts } from "@/lib/noteCapture";
+import { noteCaptureDiagnostic, noteCurrentMemoriesHaveEventTime, NOTE_CAPTURE_FAILURE_LABEL } from "@/lib/noteReflection";
 import { autoResumeNoteCleanupDeletions } from "@/lib/noteCleanup";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import type { AIProviderName } from "@/lib/ai/types";
@@ -301,7 +302,6 @@ export default function HistoryPanel({
   onRetryReflection,
   onConversationDeleted,
   onOpenNote,
-  provider,
   onNoteMemoriesCaptured,
   onTrackMemoryTask,
   onRequestVaultFlush,
@@ -450,6 +450,8 @@ export default function HistoryPanel({
   const [noteDeleteOpen, setNoteDeleteOpen] = useState(false);
   /** Memory化の試行記録（メモ詳細の失敗表示・手動再試行の判定用）。 */
   const [noteCaptureAttempts, setNoteCaptureAttempts] = useState<NoteCaptureAttempts>({});
+  /** 現行世代Memoryに日付（eventTime）があるか。メモ詳細の診断表示用。 */
+  const [noteHasEventTime, setNoteHasEventTime] = useState<Record<string, boolean>>({});
   /** 検索（2026-12-16決定）：キーワードと種類チップ。どちらか有効なら検索結果一覧を表示する。 */
   const [searchKeyword, setSearchKeyword] = useState("");
   const [searchKinds, setSearchKinds] = useState<ReadonlySet<HistorySearchKind>>(new Set());
@@ -542,10 +544,11 @@ export default function HistoryPanel({
   const reloadNoteRows = async () => {
     const requestId = ++noteReloadRequestRef.current;
     try {
-      const [sources, gate, attempts] = await Promise.all([
+      const [sources, gate, attempts, memories] = await Promise.all([
         getAllSources(),
         readNoteInvalidationSnapshot(),
         loadNoteCaptureAttempts(),
+        getAllMemoryObjects(),
       ]);
       if (noteReloadRequestRef.current !== requestId) return; // 後発の読み直しが優先
       const deletedIds = new Set(
@@ -553,6 +556,10 @@ export default function HistoryPanel({
       );
       setNoteRows(selectNoteHistoryRows(sources, deletedIds));
       setNoteCaptureAttempts(attempts);
+      const memoriesById = new Map((memories ?? []).map((memory) => [memory.id, memory]));
+      setNoteHasEventTime(
+        Object.fromEntries(sources.map((source) => [source.id, noteCurrentMemoriesHaveEventTime(source, memoriesById)]))
+      );
       // 開いているメモ詳細が削除伝播・外部変更で通常表示から外れたら閉じる
       // （PR #128 Codex P2：背景の削除伝播後に古い本文を表示し続けない）。
       // ただし切替・編集の確定結果より古い版（updatedAtが前）では上書きしない
@@ -670,7 +677,7 @@ export default function HistoryPanel({
       if (!enabled) {
         void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
       } else {
-        const capture = requestNoteCapture(result.source.id, { provider, onCaptured: onNoteMemoriesCaptured });
+        const capture = requestNoteCapture(result.source.id, { trigger: "explicit", onCaptured: onNoteMemoriesCaptured });
         void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
           void reloadNoteRows();
         });
@@ -683,7 +690,7 @@ export default function HistoryPanel({
 
   /** メモ詳細からのMemory形成手動再試行（失敗時のみ表示）。 */
   const retryNoteCapture = async (note: Source) => {
-    const capture = requestNoteCapture(note.id, { provider, onCaptured: onNoteMemoriesCaptured });
+    const capture = requestNoteCapture(note.id, { trigger: "explicit", onCaptured: onNoteMemoriesCaptured });
     await (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture);
     void reloadNoteRows();
   };
@@ -1995,25 +2002,48 @@ export default function HistoryPanel({
                   </p>
                   {(() => {
                     const memorizeEnabled = isNoteMemorizeEnabled(selectedNote);
-                    const attempt = noteCaptureAttempts[selectedNote.id];
-                    const captureFailed =
-                      memorizeEnabled &&
-                      !isNoteCaptured(selectedNote) &&
-                      !!attempt &&
-                      attempt.hash === noteContentHash(selectedNote.content);
+                    const diagnostic = noteCaptureDiagnostic(selectedNote, noteCaptureAttempts[selectedNote.id], {
+                      reflecting: isNoteReflecting(selectedNote.id),
+                      currentMemoriesHaveEventTime: noteHasEventTime[selectedNote.id] ?? false,
+                    });
+                    const retryButton = (
+                      <button
+                        type="button"
+                        data-testid="history-note-capture-retry"
+                        onClick={() => void retryNoteCapture(selectedNote)}
+                        className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100"
+                      >
+                        もう一度反映する
+                      </button>
+                    );
                     return (
                       <>
-                        {captureFailed && (
+                        {diagnostic.kind === "reflecting" && (
+                          <p data-testid="history-note-reflecting" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
+                            記憶へ反映中…
+                          </p>
+                        )}
+                        {diagnostic.kind === "failed" && (
                           <p data-testid="history-note-capture-failed" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
-                            記憶に反映できていません
-                            <button
-                              type="button"
-                              data-testid="history-note-capture-retry"
-                              onClick={() => void retryNoteCapture(selectedNote)}
-                              className="ml-2 underline decoration-stone-300 underline-offset-4 hover:text-stone-800 dark:decoration-stone-700 dark:hover:text-stone-100"
-                            >
-                              もう一度反映する
-                            </button>
+                            記憶に反映できていません（{NOTE_CAPTURE_FAILURE_LABEL[diagnostic.reason]}）
+                            {retryButton}
+                          </p>
+                        )}
+                        {diagnostic.kind === "saved-without-date" && (
+                          <p data-testid="history-note-saved-without-date" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
+                            記憶は保存されましたが、日付が付いていません
+                            {retryButton}
+                          </p>
+                        )}
+                        {diagnostic.kind === "pending" && (
+                          <p data-testid="history-note-capture-pending" className="text-xs text-stone-500 dark:text-stone-400" aria-live="polite">
+                            まだ記憶へ反映されていません
+                            {retryButton}
+                          </p>
+                        )}
+                        {diagnostic.kind === "captured" && (
+                          <p data-testid="history-note-captured" className="text-xs text-stone-400 dark:text-stone-500" aria-live="polite">
+                            記憶へ反映済み
                           </p>
                         )}
                         <label className="flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">

@@ -2982,7 +2982,7 @@ export async function commitNoteCaptureResult(
   snapshot: Source,
   memories: MemoryObject[],
   now: string = new Date().toISOString(),
-  options: { relatedNoteCandidateIds?: readonly string[] } = {},
+  options: { relatedNoteCandidateIds?: readonly string[]; allowRecapture?: boolean } = {},
 ): Promise<NoteCaptureCommitResult> {
   const db = await getDB();
   const tx = db.transaction(["sources", "memoryObjects", "vaultOutbox", "settings", "vaultIdentity"], "readwrite");
@@ -3004,7 +3004,9 @@ export async function commitNoteCaptureResult(
     else {
       const state = readNoteCaptureState(stored);
       const hash = noteContentHash(stored.content);
-      if (state?.capturedHash === hash) result = { outcome: "already-captured" };
+      // allowRecapture: 日付表現があるのに eventTime 無しで着地した本文の再形成だけが使う
+      // （noteCapture.ts が判定する）。通常の二重着地防止は従来どおり。
+      if (state?.capturedHash === hash && !options.allowRecapture) result = { outcome: "already-captured" };
       // Unit 4-5 (owner decision 6): same related-candidate landing check as the
       // conversation Capture. The note itself is unchanged and stays uncaptured,
       // so the existing manual-retry path applies (no automatic re-extraction).
