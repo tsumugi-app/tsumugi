@@ -9,6 +9,7 @@ import {
   selectNoteResumeCandidates,
   NOTE_RESUME_MAX_PER_SWEEP,
   filterDismissedScheduleItems,
+  filterWillBlockedNoteScheduleItems,
   parseScheduleDismissedKeys,
   scheduleDismissalKey,
 } from "./noteReflection";
@@ -287,4 +288,30 @@ test("dismissing one of multiple same-date appointments in a note hides only tha
   const merged = mergeScheduleItems(formed, deriveNoteScheduleItems(note("明日、歯医者"), TODAY), 20);
   assert.equal(merged.length, 1);
   assert.equal(merged[0].summary, "歯科を受診する");
+});
+
+test("invalid qualified dates are rejected, never reinterpreted as shorter expressions", () => {
+  assert.equal(parseUnambiguousNoteLineDate("来月30日は歯医者", "2027-01-26"), null);
+  assert.equal(parseUnambiguousNoteLineDate("2027年2月29日は会議", "2027-02-26"), null);
+  assert.equal(parseUnambiguousNoteLineDate("今年2月29日は会議", "2027-01-26"), null);
+  assert.equal(parseUnambiguousNoteLineDate("2027年13月1日は会議", TODAY), null);
+  assert.equal(parseUnambiguousNoteLineDate("2月30日は会議", TODAY), null);
+  assert.equal(parseUnambiguousNoteLineDate("32日は会議", TODAY), null);
+  // 有効な修飾日付は従来どおり
+  assert.equal(parseUnambiguousNoteLineDate("来月28日は歯医者", "2027-01-26")?.date, "2027-02-28");
+  assert.equal(parseUnambiguousNoteLineDate("2028年2月29日は会議", TODAY)?.date, "2028-02-29");
+});
+
+test("record-level will blocking is not bypassed by deterministic note derivation", () => {
+  const items = deriveNoteScheduleItems(note("12月28日は歯医者\n12月29日は忘年会"), TODAY);
+  assert.equal(items.length, 2);
+  const blockedMemory = memory({ id: "blocked-1", sourceId: "note-1", summary: "歯科", eventTime: "2026-12-28", eventTimePrecision: "day" });
+  const kept = filterWillBlockedNoteScheduleItems(items, [blockedMemory], new Set(["blocked-1"]));
+  assert.deepEqual(kept.map((i) => i.summary), ["忘年会"]);
+  // 日付なし遮断 Memory は対応を特定できないため全て止める（fail-closed）
+  const dateless = memory({ id: "blocked-2", sourceId: "note-1", summary: "何か" });
+  assert.equal(filterWillBlockedNoteScheduleItems(items, [dateless], new Set(["blocked-2"])).length, 0);
+  // 由来メモ自体が遮断対象IDなら止める。無関係な遮断では止めない
+  assert.equal(filterWillBlockedNoteScheduleItems(items, [], new Set(), new Set(["note-1"])).length, 0);
+  assert.equal(filterWillBlockedNoteScheduleItems(items, [blockedMemory], new Set()).length, 2);
 });

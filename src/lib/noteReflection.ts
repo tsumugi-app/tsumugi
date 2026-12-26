@@ -140,36 +140,37 @@ export function parseUnambiguousNoteLineDate(rawLine: string, basisJstDate: stri
   const basisMonth = Number(basisJstDate.slice(5, 7));
   const found: ParsedLineDate[] = [];
   const consumed: Array<[number, number]> = [];
-  const push = (date: string | null, precision: "day" | "month", match: RegExpMatchArray) => {
-    if (date === null || match.index === undefined) return;
+  const push = (date: string | null, precision: "day" | "month", match: RegExpMatchArray): boolean => {
+    if (date === null || match.index === undefined) return false;
     found.push({ date, precision, expression: match[0] });
     consumed.push([match.index, match.index + match[0].length]);
+    return true;
   };
   const overlaps = (match: RegExpMatchArray) =>
     match.index !== undefined && consumed.some(([s, e]) => match.index! < e && s < match.index! + match[0].length);
 
   // 絶対日付 YYYY年M月D日 / YYYY/M/D / YYYY-M-D
   for (const m of line.matchAll(/(?<!\d)(\d{4})\s*(?:年|[/.\-])\s*(\d{1,2})\s*(?:月|[/.\-])\s*(\d{1,2})\s*日?/g)) {
-    push(dayValue(Number(m[1]), Number(m[2]), Number(m[3])), "day", m);
+    if (!push(dayValue(Number(m[1]), Number(m[2]), Number(m[3])), "day", m)) return null;
   }
   // 今年/来年 M月D日
   for (const m of line.matchAll(/(今年|来年|再来年)\s*(?:の)?\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/g)) {
     if (overlaps(m)) continue;
     const year = basisYear + (m[1] === "今年" ? 0 : m[1] === "来年" ? 1 : 2);
-    push(dayValue(year, Number(m[2]), Number(m[3])), "day", m);
+    if (!push(dayValue(year, Number(m[2]), Number(m[3])), "day", m)) return null;
   }
   // 今月/来月 D日
   for (const m of line.matchAll(/(今月|来月|再来月)\s*(?:の)?\s*(\d{1,2})\s*日/g)) {
     if (overlaps(m)) continue;
     const total = basisYear * 12 + (basisMonth - 1) + (m[1] === "今月" ? 0 : m[1] === "来月" ? 1 : 2);
-    push(dayValue(Math.floor(total / 12), (total % 12) + 1, Number(m[2])), "day", m);
+    if (!push(dayValue(Math.floor(total / 12), (total % 12) + 1, Number(m[2])), "day", m)) return null;
   }
   // M月のD日（年なし）
   for (const m of line.matchAll(/(?<!\d)(\d{1,2})\s*月\s*の\s*(\d{1,2})\s*日/g)) {
     if (overlaps(m)) continue;
     const month = Number(m[1]);
     if (month < 1 || month > 12) return null;
-    push(nearestYearDay(basisJstDate, month, Number(m[2])), "day", m);
+    if (!push(nearestYearDay(basisJstDate, month, Number(m[2])), "day", m)) return null;
   }
   // M月D日 / M/D（年なし）
   for (const m of line.matchAll(/(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日|(?<!\d)(\d{1,2})\s*\/\s*(\d{1,2})(?!\d)/g)) {
@@ -177,7 +178,7 @@ export function parseUnambiguousNoteLineDate(rawLine: string, basisJstDate: stri
     const month = Number(m[1] ?? m[3]);
     const day = Number(m[2] ?? m[4]);
     if (month < 1 || month > 12) return null;
-    push(nearestYearDay(basisJstDate, month, day), "day", m);
+    if (!push(nearestYearDay(basisJstDate, month, day), "day", m)) return null;
   }
   // 固定語
   for (const m of line.matchAll(/(今日|明日|明後日)/g)) {
@@ -187,6 +188,7 @@ export function parseUnambiguousNoteLineDate(rawLine: string, basisJstDate: stri
   // 日だけ（月日・固定語が無い行だけ。期間「3日間」「3日後」は除く）
   if (found.length === 0) {
     for (const m of line.matchAll(/(?<!\d)(\d{1,2})\s*日(?!\s*(?:間|後|前))/g)) {
+      if (Number(m[1]) < 1 || Number(m[1]) > 31) return null;
       push(nearestMonthDay(basisJstDate, Number(m[1])), "day", m);
     }
   }
@@ -270,6 +272,32 @@ export function deriveNoteScheduleItems(source: Source, todayJst: string): NoteS
     });
   }
   return items;
+}
+
+/**
+ * 記録単位の意思遮断（targetRecordIds 等で Memory が遮断された場合）を
+ * メモ由来の決定的導出で迂回しないための照合。遮断された Memory と同じ
+ * 由来メモ・同じ日付（精度込み）の導出項目は出さない。遮断 Memory に
+ * 日付が無い場合は対応を特定できないため、そのメモ由来の項目を全て止める
+ * （fail-closed）。由来メモ自体が遮断対象IDの場合も止める。
+ */
+export function filterWillBlockedNoteScheduleItems(
+  items: readonly NoteScheduleItem[],
+  memories: readonly MemoryObject[],
+  blockedMemoryIds: ReadonlySet<string>,
+  blockedRecordIds: ReadonlySet<string> = new Set()
+): NoteScheduleItem[] {
+  if (blockedMemoryIds.size === 0 && blockedRecordIds.size === 0) return [...items];
+  const blocked = memories.filter((m) => blockedMemoryIds.has(m.id));
+  return items.filter((item) => {
+    if (blockedRecordIds.has(item.noteId)) return false;
+    return !blocked.some((memory) => {
+      const originId = memory.sourceId ?? memory.metadata?.sourceDetail?.sourceId;
+      if (originId !== item.noteId) return false;
+      if (!memory.eventTime || (memory.eventTimePrecision !== "day" && memory.eventTimePrecision !== "month")) return true;
+      return memory.eventTime === item.date && memory.eventTimePrecision === item.precision;
+    });
+  });
 }
 
 function normalizeForDedupe(text: string): string {

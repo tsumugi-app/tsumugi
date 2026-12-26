@@ -20,7 +20,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { getAllSources, readNoteInvalidationSnapshot } from "@/lib/db";
 import { getJstTodayDateString } from "@/lib/jstDate";
 import { applicableOverlayEntry } from "@/lib/noteInvalidation";
-import { deriveNoteScheduleItems, filterDismissedScheduleItems, mergeScheduleItems, parseScheduleDismissedKeys, scheduleDismissalKey, SCHEDULE_DISMISSED_STORAGE_KEY } from "@/lib/noteReflection";
+import { deriveNoteScheduleItems, filterDismissedScheduleItems, filterWillBlockedNoteScheduleItems, mergeScheduleItems, parseScheduleDismissedKeys, scheduleDismissalKey, SCHEDULE_DISMISSED_STORAGE_KEY } from "@/lib/noteReflection";
 import { noteCaptureActivityVersion, subscribeNoteCaptureActivity } from "@/lib/noteCapture";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { loadProfileWillState } from "@/lib/profileWillDevice";
@@ -68,13 +68,22 @@ export function ScheduleSection() {
       });
       // メモ由来の決定的導出。削除 overlay・overlay 破損（fail-closed）・
       // 意思遮断に当たる行は出さない。
-      const noteItems =
+      const blockedMemoryIds = new Set(
+        plan ? pool.filter((memory) => explicitSearchMemoryBlocked(memory, plan)).map((memory) => memory.id) : []
+      );
+      const derivedNoteItems =
         gate.overlay === null
           ? []
           : (sources ?? [])
               .filter((source) => applicableOverlayEntry(gate.overlay, gate.vaultId, source.id)?.kind !== "deleted")
-              .flatMap((source) => deriveNoteScheduleItems(source, todayJst))
-              .filter(
+              .flatMap((source) => deriveNoteScheduleItems(source, todayJst));
+      // 記録単位の意思遮断は由来 Memory の provenance で照合し、決定的導出で迂回しない。
+      const noteItems = filterWillBlockedNoteScheduleItems(
+        derivedNoteItems,
+        pool,
+        blockedMemoryIds,
+        plan?.topic.recordIds ?? new Set()
+      ).filter(
                 (item) =>
                   !plan ||
                   !explicitSearchMemoryBlocked(
