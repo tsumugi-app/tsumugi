@@ -25,7 +25,7 @@ import { deriveNoteScheduleItems, filterDismissedScheduleItems, filterWillBlocke
 import { noteCaptureActivityVersion, subscribeNoteCaptureActivity } from "@/lib/noteCapture";
 import { loadUsableMemoryPool } from "@/lib/noteMemoryPool";
 import { loadProfileWillState } from "@/lib/profileWillDevice";
-import { extractUpcomingSchedule, scheduleDateLabel, SCHEDULE_LIST_MAX, type ScheduleItem } from "@/lib/schedule";
+import { extractUpcomingSchedule, scheduleDateLabel, scheduleDisplaySummary, SCHEDULE_LIST_MAX, type ScheduleItem } from "@/lib/schedule";
 import type { MemoryObject } from "@/lib/types";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 import { explicitSearchMemoryBlocked, memoryPoolDeliveryView, prepareDeliveryWillPlan, willReadStateIsFailClosed } from "@/lib/willDelivery";
@@ -38,7 +38,8 @@ type ScheduleLoadState =
 
 export function ScheduleSection() {
   const [state, setState] = useState<ScheduleLoadState>({ kind: "loading" });
-  const [dismissedVersion, setDismissedVersion] = useState(0);
+  const [optimisticallyDismissed, setOptimisticallyDismissed] = useState<ReadonlySet<string>>(new Set());
+  const [dismissError, setDismissError] = useState(false);
   const today = getJstTodayDateString();
   // 「書き留める」の形成は裏側で非同期に着地する。開いたまま形成が終わっても
   // 新しい予定が出るよう、形成活動を購読して再読み込みする（2026-12-26）。
@@ -107,7 +108,7 @@ export function ScheduleSection() {
         kind: "ready",
         allItems,
         vaultId: gate.vaultId,
-        items: filterDismissedScheduleItems(allItems, dismissed, gate.vaultId).slice(0, SCHEDULE_LIST_MAX),
+        items: filterDismissedScheduleItems(allItems, dismissed, gate.vaultId),
       };
     })
       .then((loaded) => {
@@ -122,7 +123,12 @@ export function ScheduleSection() {
     return () => {
       cancelled = true;
     };
-  }, [captureActivityVersion, dismissedVersion]);
+  }, [captureActivityVersion]);
+
+  const visibleItems =
+    state.kind === "ready"
+      ? state.items.filter((item) => !optimisticallyDismissed.has(item.identity ?? item.memoryId)).slice(0, SCHEDULE_LIST_MAX)
+      : [];
 
   return (
     <section className="flex flex-col gap-2" data-testid="home-menu-schedule">
@@ -137,26 +143,43 @@ export function ScheduleSection() {
           予定を読み込めませんでした。開き直すと再び読み込みます。
         </p>
       )}
-      {state.kind === "ready" && state.items.length === 0 && (
+      {dismissError && (
+        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+          予定から外せませんでした。もう一度お試しください。
+        </p>
+      )}
+      {state.kind === "ready" && visibleItems.length === 0 && (
         <p className="text-xs text-stone-400 dark:text-stone-500">これからの予定はありません。会話や「書き留める」で話した約束が、ここに日付順に並びます。</p>
       )}
       {state.kind === "ready" &&
-        state.items.map((item) => (
-          <p key={item.memoryId} className="flex items-baseline gap-3 text-sm text-stone-700 dark:text-stone-300">
+        visibleItems.map((item) => (
+          <p key={item.identity ?? item.memoryId} className="flex items-center gap-2 text-sm text-stone-700 dark:text-stone-300">
             <span className="shrink-0 text-stone-400 dark:text-stone-500">{scheduleDateLabel(item, today)}</span>
-            <span className="flex-1">{item.summary}</span>
+            <span className="flex-1">{scheduleDisplaySummary(item, today)}</span>
             <button
               type="button"
               aria-label={`${item.summary}を予定から外す`}
               title="予定から外す（メモや記録は消えません）"
-              className="shrink-0 rounded-full px-2 text-stone-400 hover:text-stone-700 dark:text-stone-500 dark:hover:text-stone-200"
+              className="-my-2 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-lg leading-none text-stone-400 hover:text-stone-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-400 dark:text-stone-500 dark:hover:text-stone-200"
               onClick={() => {
                 if (!window.confirm(`「${item.summary}」を予定から外しますか？\nメモや記録は消えません。`)) return;
-                const dismissals = parseScheduleDismissals(localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY));
-                const dismissal = scheduleDismissalForItem(item, state.allItems, state.vaultId);
-                const next = [...dismissals.filter((d) => !(d.vaultId === dismissal.vaultId && d.identity === dismissal.identity)), dismissal].slice(-200);
-                localStorage.setItem(SCHEDULE_DISMISSED_STORAGE_KEY, JSON.stringify(next));
-                setDismissedVersion((v) => v + 1);
+                const optimisticKey = item.identity ?? item.memoryId;
+                setDismissError(false);
+                setOptimisticallyDismissed((current) => new Set(current).add(optimisticKey));
+                try {
+                  const dismissals = parseScheduleDismissals(localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY));
+                  const dismissal = scheduleDismissalForItem(item, state.allItems, state.vaultId);
+                  const next = [...dismissals.filter((d) => !(d.vaultId === dismissal.vaultId && d.identity === dismissal.identity)), dismissal].slice(-200);
+                  localStorage.setItem(SCHEDULE_DISMISSED_STORAGE_KEY, JSON.stringify(next));
+                } catch (error) {
+                  console.error("Failed to dismiss schedule item", error);
+                  setOptimisticallyDismissed((current) => {
+                    const next = new Set(current);
+                    next.delete(optimisticKey);
+                    return next;
+                  });
+                  setDismissError(true);
+                }
               }}
             >
               ×

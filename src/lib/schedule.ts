@@ -259,3 +259,44 @@ export function scheduleDateLabel(item: { date: string; precision: "day" | "mont
   const weekday = ["日", "月", "火", "水", "木", "金", "土"][new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
   return `${yearPrefix}${month}月${day}日（${weekday}）`;
 }
+
+/**
+ * 一覧表示用に、左の日付ラベルと重複する先頭の日付表現だけを落とす。
+ * 保存済み Memory／メモ本文は変更しない。対象日と一致しない日付、落とすと
+ * 空になる場合、意味が曖昧な場合は元の要約をそのまま返す。
+ */
+export function scheduleDisplaySummary(
+  item: { date: string; precision: "day" | "month"; summary: string },
+  todayJst: string
+): string {
+  const summary = item.summary.trim();
+  const [year, month, day] = item.date.split("-").map(Number);
+  const separator = String.raw`(?:\s*[（(][日月火水木金土][）)]\s*(?:は|に|へ|の)?|\s*(?:は|に|へ|の|、|:|：|-)|\s+)\s*`;
+  const patterns: RegExp[] = [];
+  if (item.precision === "day") {
+    patterns.push(
+      new RegExp(`^${year}年${month}月${day}日${separator}`),
+      new RegExp(`^${month}月${day}日${separator}`),
+      new RegExp(`^${day}日${separator}`)
+    );
+    const relative: Array<[string, number]> = [["今日", 0], ["明日", 1], ["明後日", 2]];
+    const [ty, tm, td] = todayJst.split("-").map(Number);
+    const diff = Math.round((Date.UTC(year, month - 1, day) - Date.UTC(ty, tm - 1, td)) / 86_400_000);
+    for (const [word, offset] of relative) {
+      if (diff === offset) patterns.push(new RegExp(`^${word}${separator}`));
+    }
+  } else {
+    patterns.push(
+      new RegExp(`^${year}年${month}月${separator}`),
+      new RegExp(`^${month}月${separator}`)
+    );
+  }
+  for (const pattern of patterns) {
+    if (!pattern.test(summary)) continue;
+    const rest = summary.replace(pattern, "").trim();
+    // 「12月28日は」のように落とすと意味が残らない場合は元のまま。
+    if (rest.length >= 2) return rest;
+    return summary;
+  }
+  return summary;
+}
