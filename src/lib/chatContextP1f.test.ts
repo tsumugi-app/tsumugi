@@ -274,7 +274,10 @@ test("7 the priority of the material for questions about the user's own past: on
   const note = voice.OWN_PAST_PRIORITY_NOTE;
   const order = ["1. 本人が明示した発言", "2. 後から本人が説明した理由・訂正", "3. AIの要約", "4. AIの仮説・解釈"].map((x) => note.indexOf(x));
   assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), "the four tiers in order");
-  assert.ok(note.includes("見つかったように装わない"));
+  // "do not pretend it was found" now lives once in the trust core's conditional disclosure,
+  // not duplicated in this note (which only fires when past context exists)
+  assert.ok(!note.includes("見つかったように装わない"));
+  assert.ok(withPast.systemInstruction.includes("確認できない旨は、聞かれたことに材料やこの会話の有効な内容で答えられず"));
   const none = await call(ask(QB));
   assert.ok(!none.systemInstruction.includes(voice.OWN_PAST_PRIORITY_NOTE), "no past context: the note is not added");
   assert.ok(none.systemInstruction.includes(voice.NO_PAST_CONTEXT_NOTE), "the existing note for a turn without past context stays");

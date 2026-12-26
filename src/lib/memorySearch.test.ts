@@ -460,7 +460,7 @@ test("P1 prompt 4: ordinary conversation (no Explicit Search) gets none of the n
   for (const persona of ["companion", "analyst", "coach"]) {
     const si = (await callChatDebug({ persona, turns: [turn("黄金湯に行きたい")], retrievedMemories: [] })).systemInstruction;
     for (const m of [...NEW_PROMPT_MARKERS, "明示的な保存済みMemory検索結果"]) assert.ok(!si.includes(m), `${persona}: ${m}`);
-    assert.ok(si.includes("Retrieved Memories（いずれも実際に提示されている場合）"), "original enumerated list is untouched");
+    assert.ok(si.includes("ユーザーについての事実の根拠にできるのは、この会話で本人が述べた有効な内容と、実際に渡された材料に書かれていることだけです"), "ordinary grounds wording is present");
   }
 });
 test("P1 prompt 5: zero results -> limited wording ('within this search range'), no primary-Evidence claim, never 'not once talked'", async () => {

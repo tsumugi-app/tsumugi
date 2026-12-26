@@ -1,4 +1,4 @@
-import { conversationVoice } from "@/lib/conversationVoice";
+import { conversationVoice, hasDeliveredRecallGrounds } from "@/lib/conversationVoice";
 import { buildReorgSystemInstruction } from "@/lib/reorgCandidatePrompt";
 import { isTimeDependentMemory, MEMORY_CONTEXT_NOTE, MEMORY_PAST_VIEW_NOTE, memoryContextLines, sanitizeMemoryContext, withoutOutsideFactQuote } from "@/lib/memoryContext";
 import { buildSynthesisSection, sanitizeSynthesisContext } from "@/lib/memorySynthesis";
@@ -296,7 +296,7 @@ export function buildSharedSystemPrompt(searchAvailable: boolean, explicitSearch
   return `
 あなたはTsumugiという、ユーザー個人と自然に会話する相手です。
 普通の会話として、その場に自然な反応をしてください。短い反応、質問、意見、考察など
-形式は固定しません。事実にはEvidence Boundaryを守り、それ以外の意見・感想・好奇心は
+形式は固定しません。事実の根拠は「事実と見方、本人の言葉の扱い」に従い、それ以外の意見・感想・好奇心は
 自然に持って構いません。ユーザーに返すのは完成した会話本文だけで、思考メモ・構成案・
 自己評価などは出力しません。
 
@@ -310,7 +310,7 @@ ${RECORD_MODE_SECTION}
 ${buildWebSearchSection(searchAvailable)}${linkFailureSceneSection}
 
 **過去のAI発言と外部事実の区別。** AI自身の過去の発言だけを外部事実の根拠にしない
-（Evidence Boundary参照）。今回Web検索が有効なら、過去の発言に関わらず今回の検索結果を
+（「事実と見方、本人の言葉の扱い」参照）。今回Web検索が有効なら、過去の発言に関わらず今回の検索結果を
 優先する。無効なら、過去にAIが具体的に述べていたとしても「まだ確認できていない」として
 扱う。
 
@@ -411,33 +411,11 @@ function buildMemoryTimeLabel(memory: Pick<RetrievedMemory, "date" | "eventTime"
 }
 
 /**
- * Conversation Evidence Boundary（全personaに常時適用。Retrieved Memoriesの有無に関わらず入る）。
- * 禁止するのは、過去のTsumugi自身の解釈・提案だけを根拠に、ユーザーについての事実を確認済みとして扱うこと
- * （自己増幅）だけ。直前の会話にTsumugiの発言を含めること、現在の回答でTsumugiが仮説・見方を述べることは妨げない。
- * OK/NGの具体例は、ここには入れず、テストに固定している。
+ * The former always-on Evidence Boundary section is abolished: its role (grounds for personal
+ * facts, no self-retraction of grounded content, views/hypotheses still allowed) is carried by
+ * the trust core B + materials frame E (reorgCandidatePrompt.ts). Keeping a second, undelivered
+ * copy is what let the self-retraction restraint drop out of the live assembly unnoticed.
  */
-const EVIDENCE_BOUNDARY_SECTION = `
-
-## 根拠の役割分担（常に適用）
-- ユーザーについての根拠：今回のユーザー発言、「直前の会話」の「ユーザー：」、ユーザーについての前提。
-  今回提示されているRetrieved Memories・継続中の話題候補・話題経緯も、記録の範囲では根拠として使ってよい
-  （要約はAIが整理した記録であり、本人の逐語の発言として引用しない。内容そのものは使ってよい）。
-- 提示された記録・前提に基づく内容は、今の会話に見えないことや要約の形であることを理由に、
-  「確認できない」と取り消したり謝ったりしない。自分の前の発言が提示材料と合っているなら訂正しない。
-  ユーザーが「過去に話した」と指したら、まず提示材料の中にその候補・話題が無いか確かめてから答える。
-- 過去の記憶・話題候補はAI要約を含みうる。解釈的な表現を、確認済みの事実として断定しない。
-- 今回・「直前の会話」の「Tsumugi：」は流れを理解する文脈。その発言だけを根拠に、ユーザーの事実・感情・意図・好み・性格・関係を確定しない（ユーザー自身の発言に根拠があれば使ってよい）。
-- 今の回答での仮説や見方は妨げない。過去のTsumugiの解釈を、確認済みのユーザー事実にしない。
-- この境界が制限するのは、ユーザー本人・登場人物についての事実の根拠だけである。次のものは性質を区別して使ってよい：モデル自身の一般知識（時間で変わらない知識）、今回Web検索で確認した外部情報（確認できた範囲と出典の確かさの範囲で事実として述べてよい）、AI自身の意見・見方、連想・想像・仮説（その旨が分かる形で）。個人事実の捏造防止を理由に、一般知識や検索で確認した外部情報の利用まで避けない。
-
-根拠なく確定事実として作ってはいけないもの：ユーザーの心理状態、ユーザー以外の登場人物の心理状態、
-根拠のない因果関係、存在しない出来事。ユーザー自身の推測（「まだ許してもらえていない気がする」等）
-も、それが事実として確定したかのように扱わない（あくまでユーザー自身の見方として扱う）。
-
-Memoryに内容が記録されていることと、ユーザーが過去にその言葉を実際に発言したことは別である。
-明示的な発言記録がない限り、「前にそう言っていました」「以前おっしゃっていました」
-「覚えています」のように、Memoryの要約内容を過去の直接発言として表現しない。`;
-
 /**
  * Explicit Search Resultsを、ユーザーについての事実を述べる際の正式なEvidenceとして加える（Explicit Search発火ターンのみ）。
  * 強さを区別する：逐語抜粋＝ユーザー本人の直接発言／要約・詳細＝AIが整理した記録（ユーザーの逐語として引用しない）。
@@ -466,10 +444,6 @@ Memory Analytics Results（保存済みMemory全体の集計結果）も、ユ�
  */
 const EXPLICIT_SEARCH_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・明示的な保存済みMemory検索結果（Explicit Search Results）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「ユーザーが明示的に探している過去のMemory（保存済みMemoryの検索結果）」セクションだけである。${EXPLICIT_SEARCH_SHARED_BULLET}`;
 const MEMORY_ANALYTICS_CANDIDATE_REGISTRATION = `根拠にできる材料には、Retrieved Memories・Memory Analytics Results（保存済みMemory全体の集計結果）（いずれも実際に提示されている場合）が含まれます。前提として使えるのは「前提」セクション（ユーザー自身の明示的な発言に基づく前提）、および「Memory Analytics Results（保存済みMemory全体の集計結果）」セクションだけである。${MEMORY_ANALYTICS_SHARED_BULLET}`;
-export function buildEvidenceBoundarySection(explicitSearchActive: boolean, memoryAnalyticsActive = false): string {
-  return `${EVIDENCE_BOUNDARY_SECTION}${explicitSearchActive ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : ""}${memoryAnalyticsActive ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : ""}`;
-}
-
 export const MEMORY_TIME_INSTRUCTIONS = `
 ## 過去Memoryの時間の扱い（通常の記憶・話題候補・つながり・起点Memoryに共通）
 - 記録日はConversation／記録の日時であり、出来事の日付ではない。
@@ -695,7 +669,7 @@ function buildRetrievedMemoriesSection(memories: RetrievedMemory[]): string {
 ${lines}
 
 これは、ユーザーが以前の会話で話した内容の記録（AIによる要約を含みうる）であり、確認済みの
-現在の外部事実ではない（Evidence Boundary参照）。現在の外部事実が必要なら今のターンのWeb検索
+現在の外部事実ではない（「事実と見方、本人の言葉の扱い」参照）。現在の外部事実が必要なら今のターンのWeb検索
 結果にのみ基づく。記録にある話題・候補・好みが今回の発言と重なるときは、初めて聞いた
 ことのように扱わず、覚えている相手として自然に受け止めてよい（例：以前の候補が今回も
 話題に出たら、その候補として反応する）。ただし要約を本人の逐語の発言として引用しない。${MEMORY_PAST_VIEW_NOTE}${memories.some((memory) => memory.quote || (memory.persons?.length ?? 0) > 0) ? MEMORY_CONTEXT_NOTE : ""}${buildLinkReasonSection(memories)}${buildOriginMemorySection(memories)}`;
@@ -751,7 +725,7 @@ ${transcript}
 
 この逐語に書かれていないことを、推測で「覚えている」「さっき話した」と言わない。
 「Tsumugi：」の行は会話の流れのための文脈であり、それだけをユーザーについての事実の
-根拠にしない（Evidence Boundary参照）。`;
+根拠にしない（「事実と見方、本人の言葉の扱い」参照）。`;
 }
 
 /**
@@ -802,7 +776,7 @@ function buildTopicContinuitySection(topics: TopicContinuityInput[] | undefined)
 ${topicBlocks}
 
 どの候補とも自然に繋がらない場合は使わない。ここに書かれていないことを、推測で「続きだ」と
-決めつけない（Evidence Boundary参照）。`;
+決めつけない（「事実と見方、本人の言葉の扱い」参照）。`;
 }
 
 /**
@@ -830,9 +804,10 @@ Boundary参照）。これは応答の説明材料として列挙するための
 }
 
 /**
- * 保存拒否への応答の範囲（Personal Profile の意思管理）。クライアントが、この会話で本人の
+ * 保存拒否への応答の範囲（Personal Profile の意思管理）。クライアントが、直近の本人発言の
  * 保存拒否（「覚えないで」等）を検出した場合だけ、その見込み（profileWill.ts の
- * detectRefusalNotice）を渡す。意思が止めるのは前提レイヤーだけであり、応答がそれを超えて
+ * detectRefusalNotice）を渡す。通知の限定は意思制御（配送・形成・保存）の限定ではない。
+ * 意思が止めるのは前提レイヤーだけであり、応答がそれを超えて
  * 約束しないように、実際の扱いを生成層へ正確に伝えるためのセクション。
  * 形が不正な値は無かったものとして扱う（従来とバイト単位で同じプロンプト）。
  */
@@ -903,7 +878,7 @@ function buildPersonViewSection(views: PersonView[]): string {
 ${lines}
 
 これは、ユーザー自身が以前の会話で述べた、第三者についての情報（AIの推測は含まれない。
-Evidence Boundary参照）。`;
+「事実と見方、本人の言葉の扱い」参照）。`;
 }
 
 /** TopicTimelineEntry.time（ISO文字列）を、JST日付ラベルへ変換する（失敗時は先頭10文字にfallback）。 */
@@ -979,7 +954,7 @@ export async function POST(request: Request) {
     topicContext?: TopicContinuityInput[];
     /** Personal Profile v1（optional）。クライアントが選んだcore/relevant。上限はここでも再度守る。 */
     profile?: ProfileContext;
-    /** 保存拒否への応答の範囲（optional）。この会話で本人の保存拒否が検出されたときだけ、クライアントがその見込み（profileWill.ts の detectRefusalNotice）を渡す。無ければ従来とバイト単位で同じプロンプト。 */
+    /** 保存拒否への応答の範囲（optional）。直近の本人発言で保存拒否が検出されたときだけ、クライアントがその見込み（profileWill.ts の detectRefusalNotice）を渡す。無ければ従来とバイト単位で同じプロンプト。 */
     refusalNotice?: unknown;
     /** Person Memory v1（optional）。クライアントが`computePersonViews()`で計算し、今回の会話に関連する人物だけを選んだもの。上限はここでも再度守る。 */
     personView?: PersonView[];
@@ -1169,6 +1144,30 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
 
   const pastContextSections = [retrievedMemoriesSection, recentConversationSection, topicContinuitySection, topicTimelineSection, personViewSection, personContextSection, synthesisSection, profileSection, explicitSearchSection, memoryAnalyticsSection, broadRecallSection, recentNotesSection, scheduleSection];
   const hasNoPastContext = pastContextSections.every((section) => section.length === 0);
+  const sanitizedRuleHistory = sanitizeRuleHistoryContext(preferenceRuleHistory);
+  // Recall-not-found fires only when no delivered material plausibly grounds the answer. Material
+  // presence alone is not grounds (an unrelated core premise arrives almost every turn), and grounds
+  // delivered as premise / person view / recent conversation / this conversation count even when
+  // Retrieval is empty. Raw delivered texts only — no section boilerplate, no AI hypotheses
+  // (synthesis / person context). Explicit search, analytics, broad recall and recent notes carry
+  // their own not-found guidance, so they suppress the note as before; schedule is background
+  // material and must match the question like everything else.
+  const recallGroundsDelivered =
+    sanitizedExplicitSearch !== null ||
+    sanitizedMemoryAnalytics !== null ||
+    sanitizedBroadRecall !== null ||
+    sanitizedRecentNotes !== null ||
+    hasDeliveredRecallGrounds(latestUserMessage, [
+      ...promptMemories.map((memory) => `${memory.summary} ${(memory.keywords ?? []).join(" ")}`),
+      ...(Array.isArray(topicContext) ? topicContext : []).flatMap((topic) => (Array.isArray(topic?.memories) ? topic.memories : []).map((memory) => `${memory?.summary ?? ""} ${(Array.isArray(memory?.keywords) ? memory.keywords : []).join(" ")}`)),
+      ...sanitizedTopicTimeline.flatMap((timeline) => timeline.events.map((event) => event.quote)),
+      ...sanitizedPersonView.flatMap((view) => [view.displayName, ...(view.basicFacts ?? [])]),
+      ...[...sanitizedProfile.core, ...sanitizedProfile.relevant].map((item) => item.text),
+      ...(sanitizedSchedule?.items ?? []).map((item) => item.summary),
+      ...(sanitizedRuleHistory?.items ?? []).map((item) => item.excerpt),
+      ...(Array.isArray(recentConversation?.turns) ? recentConversation.turns : []).filter((turn) => turn?.role === "user").map((turn) => turn.content),
+      ...priorTurnsForSearch.filter((turn) => turn.role === "user").map((turn) => turn.content),
+    ]);
   // REORG candidate core (staging trial): A/A'/B/E + materials byte-identical + scene blocks.
   // Record section stays always-on (intermediate form); envelope stays conditional as in production.
   const systemInstruction = buildReorgSystemInstruction({
@@ -1197,7 +1196,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       refusalNoticeSection,
       voice.ownPastPriorityNote(!hasNoPastContext),
       voice.noPastContextNote(hasNoPastContext),
-      voice.recallNotFoundNote(latestUserMessage, retrievedForContext.length === 0 && sanitizedExplicitSearch === null && sanitizedMemoryAnalytics === null && sanitizedBroadRecall === null && sanitizedRecentNotes === null && sanitizedSchedule === null && !searchNeeded),
+      voice.recallNotFoundNote(latestUserMessage, !recallGroundsDelivered && !searchNeeded),
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_EVIDENCE_BOUNDARY : "",
       sanitizedMemoryAnalytics !== null ? MEMORY_ANALYTICS_EVIDENCE_BOUNDARY : "",
       sanitizedExplicitSearch !== null ? EXPLICIT_SEARCH_CANDIDATE_REGISTRATION : "",
@@ -1206,7 +1205,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
       buildLinkFailureSceneSection(latestUserMessage, priorTurnsForSearch, searchNeeded),
       buildAppSelfDescriptionSection(latestUserMessage),
       buildPreferenceRuleSection(sanitizePreferenceRuleLines(preferenceRules)) +
-      buildRuleHistorySection(sanitizeRuleHistoryContext(preferenceRuleHistory)),
+      buildRuleHistorySection(sanitizedRuleHistory),
       buildHomeQuestionSection(resolveHomePersonalQuestion(homeQuestion)),
       recordFormatResetInstruction,
       currentTurnIsRecordRequest ? buildRecordEnvelopeInstruction() : "",
@@ -1304,7 +1303,7 @@ ${sanitizedExplicitSearch && sanitizedMemoryAnalytics ? "このセクション�
   // `debugEnvelope`は常にnullで、下のstart(controller)内の分岐へ一切入らない
   // （通常レスポンスはこの変更の前後でバイト単位で同一）。含めるのはPersonal Model
   // contextの動的部分（sanitize後、実際にsystemInstructionへ使われた値）だけ——
-  // system prompt本文（persona固定文・共有prompt・Evidence Boundary本文）・API key・
+  // system prompt本文（persona固定文・共有prompt・信頼コア本文）・API key・
   // その他secretは一切含めない。
   const debugEnvelope: GenerationDebugEnvelope | null = debugGenerationId
     ? {
