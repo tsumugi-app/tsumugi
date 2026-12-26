@@ -20,6 +20,8 @@ import { isValidEventTimeValue } from "./eventTimeResolver";
 
 export interface ScheduleItem {
   memoryId: string;
+  /** 由来（メモID等）。予定から外した項目が形成後に再表示しないための照合に使う。 */
+  originId?: string;
   /** day: "YYYY-MM-DD" / month: "YYYY-MM" */
   date: string;
   precision: "day" | "month";
@@ -72,6 +74,7 @@ export function extractUpcomingSchedule(
     if (options?.excludeMemory?.(memory)) continue;
     const item: ScheduleItem = {
       memoryId: memory.id,
+      originId: memory.sourceId ?? memory.metadata?.sourceDetail?.sourceId ?? memory.id,
       date: eventTime,
       precision: eventTimePrecision,
       summary: summary.length > SUMMARY_MAX ? `${summary.slice(0, SUMMARY_MAX)}…` : summary,

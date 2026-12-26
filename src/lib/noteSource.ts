@@ -45,6 +45,8 @@ export const NOTE_DELETED_AT_KEY = "deletedAt" as const;
  * 切り戻しでも設定は残る。マーカー化では他のキーと一緒に落とす。
  */
 export const NOTE_MEMORIZE_KEY = "memorize" as const;
+/** 本文を最後に編集した時刻。Capture 着地で進む updatedAt と違い、日付表現の基準に使う。 */
+export const NOTE_CONTENT_EDITED_AT_KEY = "contentEditedAt" as const;
 /** 削除マーカーの固定 title（本文由来の見出しを残さない。オーナー判断 2026-12-15）。 */
 export const NOTE_DELETION_MARKER_TITLE = "削除済み" as const;
 
@@ -200,7 +202,7 @@ export function createNoteSource(content: string, now?: string | Date, id?: stri
     sourceType: NOTE_SOURCE_TYPE,
     title: noteTitle(normalized),
     content: normalized,
-    sourceDetail: { [NOTE_FORMAT_KEY]: NOTE_FORMAT },
+    sourceDetail: { [NOTE_FORMAT_KEY]: NOTE_FORMAT, [NOTE_CONTENT_EDITED_AT_KEY]: timestamp },
     createdAt: timestamp,
     updatedAt: timestamp,
   };
@@ -217,11 +219,13 @@ export function createNoteSource(content: string, now?: string | Date, id?: stri
 export function updateNoteSource(source: Source, content: string, now?: string | Date): Source {
   const normalized = normalizeNoteContent(content);
   if (normalized === normalizeNoteContent(source.content)) return source;
+  const editedAt = strictlyLaterIso(source.updatedAt, toIso(now));
   return {
     ...source,
     title: noteTitle(normalized),
     content: normalized,
-    updatedAt: strictlyLaterIso(source.updatedAt, toIso(now)),
+    sourceDetail: { ...source.sourceDetail, [NOTE_CONTENT_EDITED_AT_KEY]: editedAt },
+    updatedAt: editedAt,
   };
 }
 
@@ -390,4 +394,10 @@ export function noteDeletionMarkerOverwriteIsUnconfirmed(
   if (onDiskMs > confirmedMs) return true;
   if (onDiskMs === confirmedMs && guard.deletedSourceHash !== noteContentHash(onDisk.content)) return true;
   return false;
+}
+
+/** 本文編集時刻。旧メモ（キー無し）は createdAt を基準とし、Capture 着地で進んだ updatedAt は使わない。 */
+export function noteContentEditedAt(source: Source): string {
+  const raw = source.sourceDetail?.[NOTE_CONTENT_EDITED_AT_KEY];
+  return typeof raw === "string" && Number.isFinite(Date.parse(raw)) ? raw : source.createdAt;
 }

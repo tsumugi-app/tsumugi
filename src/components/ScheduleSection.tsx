@@ -63,6 +63,7 @@ export function ScheduleSection() {
       const view = plan ? memoryPoolDeliveryView(pool, plan) : pool;
       const todayJst = getJstTodayDateString();
       const memoryItems = extractUpcomingSchedule(view, todayJst, {
+        limit: 200,
         ...(plan ? { excludeMemory: (memory: MemoryObject) => explicitSearchMemoryBlocked(memory, plan) } : {}),
       });
       // メモ由来の決定的導出。削除 overlay・overlay 破損（fail-closed）・
@@ -84,7 +85,7 @@ export function ScheduleSection() {
       const dismissed = parseScheduleDismissedKeys(
         typeof localStorage === "undefined" ? null : localStorage.getItem(SCHEDULE_DISMISSED_STORAGE_KEY)
       );
-      return { kind: "ready", items: filterDismissedScheduleItems(mergeScheduleItems(memoryItems, noteItems, SCHEDULE_LIST_MAX), dismissed) };
+      return { kind: "ready", items: filterDismissedScheduleItems(mergeScheduleItems(memoryItems, noteItems, 200), dismissed).slice(0, SCHEDULE_LIST_MAX) };
     })
       .then((loaded) => {
         if (!cancelled) setState(loaded);

@@ -24,6 +24,7 @@ import {
   isNoteMemorizeEnabled,
   isNoteSource,
   normalizeNoteContent,
+  noteContentEditedAt,
   noteContentHash,
   readNoteCaptureState,
 } from "./noteSource";
@@ -189,6 +190,20 @@ export function parseUnambiguousNoteLineDate(rawLine: string, basisJstDate: stri
       push(nearestMonthDay(basisJstDate, Number(m[1])), "day", m);
     }
   }
+  // 年修飾＋月（月精度）：2028年1月 / 来年12月
+  if (found.length === 0) {
+    for (const m of line.matchAll(/(?<!\d)(\d{4})\s*年\s*(\d{1,2})\s*月(?!\s*\d{1,2}\s*日)/g)) {
+      const month = Number(m[2]);
+      if (month < 1 || month > 12) return null;
+      push(monthValue(Number(m[1]), month), "month", m);
+    }
+    for (const m of line.matchAll(/(今年|来年|再来年)\s*(?:の)?\s*(\d{1,2})\s*月(?!\s*\d{1,2}\s*日)/g)) {
+      if (overlaps(m)) continue;
+      const month = Number(m[2]);
+      if (month < 1 || month > 12) return null;
+      push(monthValue(basisYear + (m[1] === "今年" ? 0 : m[1] === "来年" ? 1 : 2), month), "month", m);
+    }
+  }
   // 月だけ（日精度が無い行だけ）：M月 / 今月 / 来月
   if (found.length === 0) {
     for (const m of line.matchAll(/(今月|来月|再来月)/g)) {
@@ -232,7 +247,7 @@ export function noteLineSummary(line: string, expression: string): string {
  */
 export function deriveNoteScheduleItems(source: Source, todayJst: string): NoteScheduleItem[] {
   if (!isNoteSource(source) || isNoteDeletionMarker(source) || !isNoteMemorizeEnabled(source)) return [];
-  const basis = jstDateOf(source.updatedAt) ?? jstDateOf(source.createdAt);
+  const basis = jstDateOf(noteContentEditedAt(source)) ?? jstDateOf(source.createdAt);
   if (!basis) return [];
   const items: NoteScheduleItem[] = [];
   const seen = new Set<string>();
@@ -246,6 +261,7 @@ export function deriveNoteScheduleItems(source: Source, todayJst: string): NoteS
     seen.add(key);
     items.push({
       memoryId: `note:${source.id}:${parsed.date}:${summary}`,
+      originId: source.id,
       noteId: source.id,
       date: parsed.date,
       precision: parsed.precision,
@@ -296,8 +312,8 @@ export function mergeScheduleItems(
  */
 export const SCHEDULE_DISMISSED_STORAGE_KEY = "tsumugi:scheduleDismissed:v1";
 
-export function scheduleDismissalKey(item: Pick<ScheduleItem, "date" | "precision" | "summary">): string {
-  return `${item.precision}:${item.date}:${normalizeForDedupe(item.summary)}`;
+export function scheduleDismissalKey(item: Pick<ScheduleItem, "date" | "precision" | "summary" | "originId">): string {
+  return `${item.precision}:${item.date}:${item.originId ?? ""}:${normalizeForDedupe(item.summary)}`;
 }
 
 export function parseScheduleDismissedKeys(raw: string | null): string[] {
@@ -315,13 +331,17 @@ export function filterDismissedScheduleItems<T extends ScheduleItem>(items: read
   if (dismissedKeys.length === 0) return [...items];
   const dismissed = dismissedKeys.map((key) => {
     const [precision, date, ...rest] = key.split(":");
-    return { precision, date, summary: rest.join(":") };
+    // 新形式 precision:date:originId:summary / 旧形式 precision:date:summary
+    return rest.length >= 2
+      ? { precision, date, originId: rest[0], summary: rest.slice(1).join(":") }
+      : { precision, date, originId: "", summary: rest.join(":") };
   });
   return items.filter((item) => {
     const summary = normalizeForDedupe(item.summary);
     return !dismissed.some((d) =>
       d.precision === item.precision && d.date === item.date &&
-      (d.summary === summary ||
+      ((d.originId !== "" && d.originId === item.originId) ||
+        d.summary === summary ||
         (d.summary.length >= 2 && summary.includes(d.summary)) ||
         (summary.length >= 2 && d.summary.includes(summary)))
     );
@@ -339,7 +359,7 @@ export function deterministicEventTimeComplement(
 ): { memoryId: string; eventTime: string; eventTimePrecision: "day" | "month" } | null {
   if (memories.length === 0) return null;
   if (memories.some((m) => m.eventTime && (m.eventTimePrecision === "day" || m.eventTimePrecision === "month"))) return null;
-  const basis = jstDateOf(source.updatedAt) ?? jstDateOf(source.createdAt);
+  const basis = jstDateOf(noteContentEditedAt(source)) ?? jstDateOf(source.createdAt);
   if (!basis) return null;
   const parsedLines: Array<{ parsed: ParsedLineDate; summary: string }> = [];
   for (const rawLine of normalizeNoteContent(source.content).split("\n")) {

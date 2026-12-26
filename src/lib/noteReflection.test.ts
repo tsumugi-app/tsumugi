@@ -12,7 +12,7 @@ import {
   parseScheduleDismissedKeys,
   scheduleDismissalKey,
 } from "./noteReflection";
-import { createNoteSource, noteContentHash, withNoteCaptureState, withNoteMemorize } from "./noteSource";
+import { createNoteSource, noteContentHash, updateNoteSource, withNoteCaptureState, withNoteMemorize } from "./noteSource";
 import { extractUpcomingSchedule } from "./schedule";
 import type { MemoryObject, Source } from "./types";
 
@@ -255,4 +255,23 @@ test("schedule item can be removed from schedule without deleting note or Memory
   assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
   assert.deepEqual(parseScheduleDismissedKeys(JSON.stringify(dismissed)), dismissed);
   assert.deepEqual(parseScheduleDismissedKeys("not json"), []);
+});
+
+test("relative date basis is content edit time, not capture completion; year-qualified months parse correctly", () => {
+  const saved = note("明日、歯医者");
+  const landed = { ...withNoteCaptureState(saved, { capturedHash: noteContentHash(saved.content), currentMemoryIds: [] }), updatedAt: "2026-12-28T00:00:00.000Z" };
+  assert.equal(deriveNoteScheduleItems(landed, TODAY)[0]?.date, "2026-12-27");
+  const edited = updateNoteSource(saved, "明後日、歯医者", "2026-12-27T03:00:00.000Z");
+  assert.equal(deriveNoteScheduleItems(edited, "2026-12-27")[0]?.date, "2026-12-29");
+  assert.equal(parseUnambiguousNoteLineDate("2028年1月は写真展", TODAY)?.date, "2028-01");
+  assert.equal(parseUnambiguousNoteLineDate("来年12月は写真展", TODAY)?.date, "2027-12");
+});
+
+test("dismissal by origin hides paraphrased formed summary", () => {
+  const noteItems = deriveNoteScheduleItems(note("明日、歯医者"), TODAY);
+  const dismissed = [scheduleDismissalKey(noteItems[0])];
+  const formed = extractUpcomingSchedule([
+    memory({ id: "m2", sourceId: "note-1", summary: "歯科を受診する", eventTime: "2026-12-27", eventTimePrecision: "day" }),
+  ], TODAY);
+  assert.equal(filterDismissedScheduleItems(formed, dismissed).length, 0);
 });
