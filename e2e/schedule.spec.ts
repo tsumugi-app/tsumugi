@@ -79,3 +79,26 @@ test("home menu: Settings no longer carries premise/rule entries", async ({ page
   await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(0);
   await expect(page.getByText("希望ルール", { exact: true })).toHaveCount(0);
 });
+
+test("schedule: remove button has a large tap target and removes immediately", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await seed(page);
+  await page.route("**/api/**", async (route) => {
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+  page.on("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("メモや記録は消えません");
+    await dialog.accept();
+  });
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByTestId("home-menu-button").click();
+  const schedule = page.getByTestId("home-menu-schedule");
+  const remove = schedule.getByRole("button", { name: "明日の打ち合わせを予定から外す" });
+  const box = await remove.boundingBox();
+  expect(box?.width).toBeGreaterThanOrEqual(44);
+  expect(box?.height).toBeGreaterThanOrEqual(44);
+  await remove.click();
+  await expect(schedule.getByText("明日の打ち合わせ", { exact: true })).toHaveCount(0);
+  await expect(schedule.getByText("衣装合わせの約束", { exact: true })).toBeVisible();
+});

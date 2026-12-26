@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildScheduleContext, extractUpcomingSchedule, sanitizeScheduleContext, scheduleDateLabel } from "./schedule";
+import { buildScheduleContext, extractUpcomingSchedule, sanitizeScheduleContext, scheduleDateLabel, scheduleDisplaySummary } from "./schedule";
 import type { MemoryObject } from "./types";
 
 const TODAY = "2026-12-24";
@@ -141,4 +141,16 @@ test("schedule: same day and same name from separate sources are separate schedu
     TODAY
   );
   assert.equal(items.length, 3);
+});
+
+test("schedule display summary strips only a leading date matching the row date", () => {
+  const day = { date: "2026-12-28", precision: "day" as const };
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "12月28日は仕事納め" }, "2026-12-26"), "仕事納め");
+  assert.equal(scheduleDisplaySummary({ date: "2026-12-29", precision: "day", summary: "12月29日にお義父さんのところへ行く予定" }, "2026-12-26"), "お義父さんのところへ行く予定");
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "2026年12月28日（月）仕事納め" }, "2026-12-26"), "仕事納め");
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "28日は仕事納め" }, "2026-12-26"), "仕事納め");
+  assert.equal(scheduleDisplaySummary({ date: "2026-12-27", precision: "day", summary: "明日は仕事納め" }, "2026-12-26"), "仕事納め");
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "12月29日は仕事納め" }, "2026-12-26"), "12月29日は仕事納め");
+  assert.equal(scheduleDisplaySummary({ ...day, summary: "12月28日は" }, "2026-12-26"), "12月28日は");
+  assert.equal(scheduleDisplaySummary({ date: "2027-01", precision: "month", summary: "2027年1月に写真展" }, "2026-12-26"), "写真展");
 });
