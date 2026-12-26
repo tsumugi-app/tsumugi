@@ -390,9 +390,19 @@ test("immediate reflection only for clear future events: negation, question, pas
     "12月28日はたぶん仕事納め",
     "12月28日は仕事納めかもしれない",
     "12月28日は仕事納めしたい",
+    "12月28日は歯医者に行きたい",
+    "12月28日は友人に会いたい",
     "12月28日",
   ]) {
     assert.deepEqual(deriveNoteScheduleItems(note(content), TODAY), [], content);
   }
   assert.equal(deriveNoteScheduleItems(note("12月28日は仕事納め"), TODAY).length, 1);
+});
+
+
+test("dismissing one dated occurrence does not hide another date with the same summary", () => {
+  const items = deriveNoteScheduleItems(note("12月28日は歯医者\n12月29日は歯医者"), TODAY);
+  assert.equal(items.length, 2);
+  const kept = filterDismissedScheduleItems(items, [scheduleDismissalForItem(items[0], items, "vault-a")], "vault-a");
+  assert.deepEqual(kept.map((i) => i.date), ["2026-12-29"]);
 });

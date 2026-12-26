@@ -257,7 +257,8 @@ export function isClearFutureScheduleLine(rawLine: string, summary: string): boo
   const line = rawLine.normalize("NFKC").replace(/\s+/g, " ").trim();
   if (!summary || summary === line) return false;
   if (/[?？]|(?:かな|だろうか|でしょうか|ですか|ますか|行くか|するかい)(?:[、。・\s]|$)/.test(line)) return false;
-  if (/(?:ない|ません|じゃない|ではない|中止|キャンセル|取り消し|無し|なし|未定|検討中|たぶん|多分|かもしれない|かも(?:しれない)?|できれば|希望|したい|予定はない)/.test(line)) return false;
+  if (/(?:ない|ません|じゃない|ではない|中止|キャンセル|取り消し|無し|なし|未定|検討中|たぶん|多分|かもしれない|かも(?:しれない)?|できれば|希望|予定はない)/.test(line)) return false;
+  if (/(?:たい|ほしい|欲しい)(?:な|ね|よ)?(?:[、。・\s]|$)/.test(line)) return false;
   if (/(?:だった|でした|した|行った|会った|終わった|済んだ|済み|完了|だったら|していた)/.test(line)) return false;
   return true;
 }

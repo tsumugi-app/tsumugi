@@ -190,10 +190,13 @@ export function filterDismissedScheduleItems<T extends ScheduleItem>(
       if (dismissal.vaultId !== vaultId) return false;
       if (dismissal.identity === identity || dismissal.memoryId === item.memoryId) return true;
       if (dismissal.originId !== originId) return false;
-      // 同じ由来の形成置換は、要約完全一致（日付訂正を含む）か、
-      // 単独由来で同日（言い換え形成）の場合だけ同一予定とみなす。部分一致は使わない。
-      if (dismissal.summary !== "" && dismissal.summary === summary) return true;
-      return dismissal.soleOrigin && soleOrigin && dismissal.precision === item.precision && dismissal.date === item.date;
+      // 同じ由来の形成置換は、同日で要約完全一致か、単独由来で同日
+      // （言い換え形成）か、単独由来で要約完全一致（日付訂正）の場合だけ
+      // 同一予定とみなす。別日・同名の別occurrenceや部分一致では消さない。
+      const sameDate = dismissal.precision === item.precision && dismissal.date === item.date;
+      if (sameDate && dismissal.summary !== "" && dismissal.summary === summary) return true;
+      if (dismissal.soleOrigin && soleOrigin && sameDate) return true;
+      return dismissal.soleOrigin && soleOrigin && dismissal.summary !== "" && dismissal.summary === summary;
     });
   });
 }
