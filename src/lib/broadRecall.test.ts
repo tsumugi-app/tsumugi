@@ -547,3 +547,23 @@ test("全体俯瞰：期間限定要求を全期間集計の新しい俯瞰経�
   assert.equal(detectBroadOverviewMode("今までのキーワードランキングを教えて"), "ranking");
   assert.equal(detectBroadOverviewMode("自分が今まで興味を持ったことって一覧にできる？"), "interest");
 });
+
+test("全体俯瞰：対象限定の一般一覧を記憶俯瞰にせず検索を抑止しない", () => {
+  for (const text of [
+    "Pythonのキーワード一覧を教えて",
+    "英会話で使える話題を一覧にして",
+    "車に関する話題を一覧にして",
+    "自分のPythonのキーワード一覧を教えて",
+    "キーワード一覧を教えて",
+    "話題を一覧にして",
+  ]) {
+    assert.equal(detectBroadOverviewMode(text), null, text);
+    assert.equal(detectBroadRecallKind(text), null, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, [], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 個人・記憶範囲が明示された俯瞰と、一人称が含意される興味表現は従来どおり。
+  assert.equal(detectBroadOverviewMode("今までの話題を一覧にして"), "topics");
+  assert.equal(detectBroadOverviewMode("今までの車の話題を一覧にして"), "topics");
+  assert.equal(detectBroadOverviewMode("興味を持ったことを一覧にして"), "interest");
+  assert.equal(detectBroadOverviewMode("今までのキーワードランキングを教えて"), "ranking");
+});

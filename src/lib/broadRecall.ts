@@ -155,6 +155,23 @@ function isExplicitMemoryExploration(t: string): boolean {
 const OVERVIEW_TARGET = /興味|関心|好きなもの|好きなこと|話題|テーマ|キーワード|考えてきたこと|大切にしてきたこと/;
 const OVERVIEW_OPERATION = /一覧|ランキング|多い順|順位|並べ|振り返|整理|どんな|何がある|他に|ほか|以外|もっと|できる[？?]|見たい|教えて|出して/;
 const OVERVIEW_SCOPE = /今まで|これまで|過去|自分|私|俺|全体|蓄積/;
+/**
+ * 主語が省略されても一人称が含意される興味表現（「興味を持ったこと一覧にして」等）。
+ * 「Pythonのキーワード一覧」のような対象限定の一般一覧とは分ける。
+ */
+const IMPLIED_PERSONAL_INTEREST = /(?:興味|関心)を?持っ|(?:興味|関心)があること/;
+/**
+ * 対象を限定する修飾（「Pythonのキーワード」「英会話で使える話題」「車に関する話題」）。
+ * 個人の記憶全体ではなく、特定対象についての一般的な一覧・説明を求める形。
+ * 記憶範囲が明示された混合形（「今までの車の話題を一覧に」等）は俯瞰のままにする。
+ */
+const SUBJECT_LIMITED_TARGET = /[^。？?！!、,]+(?:の|に関する|についての|で使える|で使われている|で使う)(?:キーワード|話題|テーマ)/;
+function isSubjectLimitedListRequest(t: string): boolean {
+  if (!SUBJECT_LIMITED_TARGET.test(t)) return false;
+  // 記憶全体を材料にすることが明示されていれば、対象名が混ざっても俯瞰として扱う。
+  if (/(?:今まで|これまで|過去|蓄積|記憶|記録|会話|話してきた|話した)/.test(t)) return false;
+  return true;
+}
 const EXPLICIT_PERSONAL_SCOPE = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/;
 /**
  * 期間限定の俯瞰要求（「去年のキーワードランキング」等）。単位1は全期間集計だけを
@@ -206,7 +223,11 @@ export function detectBroadOverviewMode(text: string, recentUserTexts: readonly 
   if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return null;
   if (isBareExpandRequest(t) && hasOverviewChain(recentUserTexts)) return "continuation";
   if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
-  if (!OVERVIEW_SCOPE.test(t) && !/一覧|ランキング|多い順/.test(t)) return null;
+  // 一覧・ランキングという操作形だけでは俯瞰にしない。個人・記憶範囲の明示か、
+  // 一人称が含意される興味表現が必要。対象限定の一般一覧（Pythonのキーワード等）は
+  // 通常会話・Web検索側に委ね、無関係な保存済みMemoryで答えさせない。
+  if (isSubjectLimitedListRequest(t)) return null;
+  if (!OVERVIEW_SCOPE.test(t) && !IMPLIED_PERSONAL_INTEREST.test(t)) return null;
   if (/ランキング|多い順|順位/.test(t)) return "ranking";
   if (/興味|好きなもの|好きなこと/.test(t)) return "interest";
   if (/探し|考え|テーマ|アイデア|ネタ/.test(t) && !/一覧/.test(t)) return "exploration";
