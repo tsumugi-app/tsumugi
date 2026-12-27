@@ -155,6 +155,33 @@ const EXPLICIT_PERSONAL_SCOPE = /(?:今まで|これまで|過去|蓄積|保存�
 function needsCurrentExternalInfo(t: string): boolean {
   return CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t);
 }
+/**
+ * 主語を持たない「広げ」要求か（「他にもあるでしょ」「他に話題に出したものは？」
+ * 「車以外で他にもあるでしょ」）。「他に夕飯のアイデアある？」のように新しい主語を
+ * 含む発言は、直前が俯瞰でもその続きではなく新しい話題として扱う。
+ * 除外形（X以外…）では、除外対象の名指し自体は新しい主語とはみなさない。
+ */
+const BARE_EXPAND_TAIL = /^(?:で|は|にも)?(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)?(?:は|も|で)?(?:なんか|何か)?(?:アイデア|ネタ|テーマ|話題|候補|もの|こと)?(?:は|も|を)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/;
+function isBareExpandRequest(t: string): boolean {
+  if (!EXPAND_REQUEST.test(t)) return false;
+  const exclusionIdx = t.indexOf("以外");
+  if (exclusionIdx > 0) return BARE_EXPAND_TAIL.test(t.slice(exclusionIdx + 2));
+  return /^(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)(?:は|も|で)?(?:(?:今まで|これまで|過去に?)?(?:話した|出た|出した|出てきた)?(?:話題|テーマ|興味|関心|キーワード|もの|こと|候補|ネタ|アイデア)?(?:は|も|で|を|に)?(?:出した|出た|話した|出てきた)?(?:もの|こと)?(?:は|も)?)?(?:なんか|何か)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(t);
+}
+
+/**
+ * 直前のユーザー発言から俯瞰の連鎖が途切れずに続いているか。
+ * 連鎖は「独立した俯瞰要求 → 主語なしの広げ要求*」の形だけ。間に通常の発言
+ * （話題変更）が入れば連鎖は切れ、過去の俯瞰要求を拾って続きにしない。
+ */
+function hasOverviewChain(recentUserTexts: readonly string[]): boolean {
+  let i = recentUserTexts.length - 1;
+  while (i >= 0 && isBareExpandRequest(normalizeText(recentUserTexts[i]))) i -= 1;
+  if (i < 0) return false;
+  const head = detectBroadOverviewMode(recentUserTexts[i], []);
+  return head !== null && head !== "continuation";
+}
+
 export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
@@ -162,8 +189,7 @@ export function detectBroadOverviewMode(text: string, recentUserTexts: readonly 
   // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
   // （その場合の検索抑止解除は buildBroadRecallContext 側で行う）。
   if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return null;
-  const recentModes = recentUserTexts.map((x) => detectBroadOverviewMode(x, []));
-  if (EXPAND_REQUEST.test(t) && recentModes.some(Boolean)) return "continuation";
+  if (isBareExpandRequest(t) && hasOverviewChain(recentUserTexts)) return "continuation";
   if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
   if (!OVERVIEW_SCOPE.test(t) && !/一覧|ランキング|多い順/.test(t)) return null;
   if (/ランキング|多い順|順位/.test(t)) return "ranking";
@@ -179,6 +205,9 @@ export function detectBroadRecallKind(text: string, recentUserTexts: readonly st
   // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
   if (detectBroadOverviewMode(t, recentUserTexts)) return "memory";
   if (isExplicitMemoryExploration(t)) return "memory";
+  // 新しい主語を含む広げ要求（「他に夕飯のアイデアある？」）は、今の話題の代替案を
+  // 求める発言であり、記憶全体の俯瞰・創作入口ではない。索引を付けない。
+  if (EXPAND_REQUEST.test(t) && !isBareExpandRequest(t)) return null;
   if (CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) {
     // 「流行りのネタ出して」等は索引を渡しつつWeb検索も併用する（抑止しない）。
     // 創作要求の形でない現在情報要求（対象限定）は広域想起にしない。
@@ -189,9 +218,13 @@ export function detectBroadRecallKind(text: string, recentUserTexts: readonly st
   // 創作入口＋直近の過去全体言及は記憶内探索として扱う（従来の発火形）。
   if (CREATIVE_ENTRY.test(t) && SEARCH_OR_CREATE.test(t) && PAST_SCOPE.test(recent) && PAST_MATERIAL.test(recent)) return "memory";
   if (CREATIVE_REQUEST.test(t)) return "creative";
-  if (EXPAND_REQUEST.test(t) && recent) {
-    if (isExplicitMemoryExploration(recent)) return "memory";
-    if (CREATIVE_ENTRY.test(recent) || CREATIVE_REQUEST.test(recent)) return "creative";
+  // 広げ要求の再発火も、主語なしの形で直前のユーザー発言が創作・想起文脈のときだけ。
+  // 話題変更を挟んだ過去の文脈や、新しい主語を含む発言（「他に夕飯のアイデアある？」）で
+  // 索引を付け直して検索を抑止しない。
+  const previous = recentUserTexts.length ? normalizeText(recentUserTexts[recentUserTexts.length - 1]) : "";
+  if (isBareExpandRequest(t) && previous) {
+    if (isExplicitMemoryExploration(previous)) return "memory";
+    if (CREATIVE_ENTRY.test(previous) || CREATIVE_REQUEST.test(previous)) return "creative";
   }
   return null;
 }
@@ -244,8 +277,26 @@ const STANCE_PATTERNS: [BroadStanceSignal, RegExp][] = [
   ["concern", /悩|不安|心配|迷|困|しんど|つら|距離を考え|気持ちを整理/],
   ["work", /仕事|職場|会社|同僚|プレゼン|業務|調整/],
 ];
+/**
+ * 姿勢語の否定形（「興味がない」「好きではない」「乗りたくない」等）。
+ * 部分一致のまま信号にしないため、照合前に否定された句だけを取り除く。
+ * 同じ記録に肯定と否定が混ざる場合は、肯定側の信号は残る。
+ */
+const NEGATED_STANCE: RegExp[] = [
+  /(?:興味|関心)(?:が|は|も)?(?:ない|ありません|無い|持てない|持てません|湧かない|湧きません)/g,
+  /(?:好き|大好き)(?:では|じゃ|で)?(?:ない|ありません|無い)/g,
+  /(?:好き|大好き)になれ(?:ない|ません)/g,
+  /(?:楽し|嬉し|面白|しんど|つら)(?:く|め)?(?:ない|ありません|無い)/g,
+  /(?:気になら|気に入ら)(?:ない|ありません)/g,
+  /(?:気に入っ|悩ん|迷っ|困っ|目指し)て(?:い)?(?:ない|ません)/g,
+  /(?:不安|心配)(?:では|じゃ)?(?:ない|ありません|無い)/g,
+  // 「〜たい」の否定は語尾だけを落とす（肯定の「〜たい」が同じ文にあっても消さない）。
+  /たく(?:ない|ありません)/g,
+  /欲しく(?:ない|ありません)/g,
+];
 function stanceSignalsOf(memories: readonly MemoryObject[]): BroadStanceSignal[] {
-  const text = memories.map((m) => `${m.summary ?? ""} ${m.content ?? ""}`).join(" ");
+  let text = memories.map((m) => `${m.summary ?? ""} ${m.content ?? ""}`).join(" ");
+  for (const re of NEGATED_STANCE) text = text.replace(re, " ");
   const signals = STANCE_PATTERNS.filter(([, re]) => re.test(text)).map(([k]) => k);
   return signals.length ? signals : ["mention"];
 }
@@ -429,7 +480,8 @@ export function buildBroadRecallContext(
     if (overviewMode === "continuation") {
       for (let i = recentUserTexts.length - 1; i >= 0; i -= 1) {
         const mode = detectBroadOverviewMode(recentUserTexts[i], recentUserTexts.slice(0, i));
-        if (!mode) continue;
+        // 間に通常の発言（話題変更）が入れば連鎖は切れる。過去の俯瞰要求まで遡らない。
+        if (!mode) break;
         chainTexts.unshift(recentUserTexts[i]);
         if (mode !== "continuation") break;
       }

@@ -483,4 +483,28 @@ test("全体俯瞰の状態遷移：検索分離・除外追加・続き・リ�
   assert.equal(reset.overview?.presentedFrom, 1);
   // 通常会話へ戻ったら俯瞰材料を残さない。
   assert.equal(buildBroadRecallContext(many, "今日は疲れた", [firstText, "他にもあるでしょ"]), null);
+  // 話題変更を挟んだ後の広げ要求は、過去の俯瞰要求の続きにしない。
+  assert.equal(detectBroadOverviewMode("他にもあるでしょ", [firstText, "夕飯どうしようかな"]), null, "話題変更で連鎖が切れる");
+  assert.equal(buildBroadRecallContext(many, "他に夕飯のアイデアある？", [firstText, "夕飯どうしようかな"], { excludeConversationId: "NOW" }), null);
+  // 新しい主語を含む広げ要求は、直前が俯瞰でも続きにしない（検索抑止も残さない）。
+  assert.equal(detectBroadOverviewMode("他に夕飯のアイデアある？", [firstText]), null);
+  assert.equal(buildBroadRecallContext(many, "他に夕飯のアイデアある？", [firstText], { excludeConversationId: "NOW" }), null);
+  // 主語なしの続きと除外形の続きは従来どおり連鎖する。
+  assert.equal(detectBroadOverviewMode("他にもあるでしょ", [firstText, "他にもあるでしょ"]), "continuation");
+  assert.equal(detectBroadOverviewMode("車以外で他にもあるでしょ", [firstText]), "continuation");
+});
+
+test("全体俯瞰：否定された興味・好みを姿勢信号にしない", () => {
+  const negated = buildBroadRecallContext([
+    mem(["車"], "車には興味がない", "2026-09-01T03:00:00.000Z"),
+    mem(["パン"], "パンは好きではない", "2026-09-02T03:00:00.000Z"),
+    mem(["コーヒー"], "コーヒーは飲みたくないし、気にならない", "2026-09-03T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好きで、もっと知りたい", "2026-09-04T03:00:00.000Z"),
+  ], "自分が今まで興味を持ったことって一覧にできる？", [], { excludeConversationId: "NOW" })!;
+  const byKeyword = new Map(negated.topics.map((t) => [t.keyword, t.stanceSignals]));
+  assert.ok(!byKeyword.get("車")!.includes("curiosity"), "「興味がない」を好奇心信号にしない");
+  assert.ok(!byKeyword.get("パン")!.includes("interest"), "「好きではない」を興味信号にしない");
+  assert.ok(!byKeyword.get("コーヒー")!.includes("curiosity"), "「気にならない」を好奇心信号にしない");
+  assert.ok(byKeyword.get("ガンダム")!.includes("interest"), "肯定の好みは信号に残る");
+  assert.ok(byKeyword.get("ガンダム")!.includes("curiosity"), "肯定の知りたいは信号に残る");
 });
