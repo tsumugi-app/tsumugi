@@ -94,6 +94,11 @@ const CREATIVE_ENTRY = /ネタ|テーマ|話題|アイデア|題材/;
  * オーナー判断（2026-12-20）で単独でも発火する。単なる言及（「アイデアが浮かんだ」）は拾わない。
  */
 const CREATIVE_REQUEST = /(?:アイデア|ネタ|テーマ|話題|題材)[^。！!]*(?:出して|ください|ほしい|欲しい|ちょうだい|考えて|提案|ありそう|ある[？?かな]|ない[？?かな]|無かった|なかった|なりそう|探して|選んで)/;
+/**
+ * 明示的な創作の生産要求（「もっと面白いアイデア出して」等）。広げ要求の早期除外より
+ * 優先し、創作入口として扱う。「他に夕飯のアイデアある？」のような有無の問いとは分ける。
+ */
+const EXPLICIT_CREATIVE_REQUEST = /(?:アイデア|ネタ|テーマ|話題|題材)[^。！!]*(?:出して|考えて|提案して|提案ください)/;
 /** 「X以外／他には」型の広げ要求（直近に創作・想起の文脈があるときだけ再発火） */
 const EXPAND_REQUEST = /(?:以外|他に|ほか|別の|もっと)[^。！!]*(?:ない|無|ある|ほしい|欲しい|出して|考えて|？|\?|かな|っけ)/;
 /** 否定・中止（「過去の話はやめて」等は広域想起にしない） */
@@ -207,7 +212,7 @@ export function detectBroadRecallKind(text: string, recentUserTexts: readonly st
   if (isExplicitMemoryExploration(t)) return "memory";
   // 新しい主語を含む広げ要求（「他に夕飯のアイデアある？」）は、今の話題の代替案を
   // 求める発言であり、記憶全体の俯瞰・創作入口ではない。索引を付けない。
-  if (EXPAND_REQUEST.test(t) && !isBareExpandRequest(t)) return null;
+  if (EXPAND_REQUEST.test(t) && !isBareExpandRequest(t) && !EXPLICIT_CREATIVE_REQUEST.test(t)) return null;
   if (CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) {
     // 「流行りのネタ出して」等は索引を渡しつつWeb検索も併用する（抑止しない）。
     // 創作要求の形でない現在情報要求（対象限定）は広域想起にしない。
@@ -301,7 +306,10 @@ function stanceSignalsOf(memories: readonly MemoryObject[]): BroadStanceSignal[]
   return signals.length ? signals : ["mention"];
 }
 function candidateId(kind: "keyword" | "person", keyword: string): string {
-  return `${kind}:${normalizeAnalyticsKeyword(keyword).replace(/(さん|くん|ちゃん|様|氏)$/, "")}`;
+  // 候補IDは表記そのもので分ける。敬称の有無（リュウ／リュウさん）だけで異なる候補を
+  // 同一IDにすると、作業集合で片方が配送済み扱いになり欠落する。人物とキーワードの
+  // 重複寄せは personNameKey 側の別判定で行い、IDでは推測統合しない。
+  return `${kind}:${normalizeAnalyticsKeyword(keyword)}`;
 }
 
 export function buildBroadRecallContext(

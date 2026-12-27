@@ -508,3 +508,24 @@ test("全体俯瞰：否定された興味・好みを姿勢信号にしない",
   assert.ok(byKeyword.get("ガンダム")!.includes("interest"), "肯定の好みは信号に残る");
   assert.ok(byKeyword.get("ガンダム")!.includes("curiosity"), "肯定の知りたいは信号に残る");
 });
+
+test("全体俯瞰：敬称の有無だけで異なる候補は別IDになる", () => {
+  const ctx = buildBroadRecallContext([
+    mem(["リュウ"], "リュウの話", "2026-09-01T03:00:00.000Z"),
+    mem(["リュウさん"], "リュウさんの話", "2026-09-02T03:00:00.000Z"),
+  ], "今までの話題を一覧にして", [], { excludeConversationId: "NOW" })!;
+  const ids = ctx.topics.filter((t) => t.keyword.startsWith("リュウ")).map((t) => t.candidateId);
+  assert.equal(ids.length, 2);
+  assert.equal(new Set(ids).size, 2, "敬称の有無だけで候補IDを同一にしない");
+  const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)))!;
+  const roundIds = round.topics.filter((t) => t.keyword.startsWith("リュウ")).map((t) => t.candidateId);
+  assert.equal(new Set(roundIds).size, 2, "sanitize後も別IDを保つ");
+});
+
+test("明示的な創作要求は広げ要求の早期除外で落とさない", () => {
+  assert.equal(detectBroadRecallKind("もっと面白いアイデア出して"), "creative");
+  assert.equal(detectBroadRecallKind("もっと面白いアイデア出して", ["自分が今まで興味を持ったことって一覧にできる？"]), "creative");
+  assert.equal(detectBroadOverviewMode("もっと面白いアイデア出して", ["自分が今まで興味を持ったことって一覧にできる？"]), null, "俯瞰の続きにはしない");
+  // 新しい主語の有無の問いは従来どおり索引を付けない。
+  assert.equal(detectBroadRecallKind("他に夕飯のアイデアある？", ["自分が今まで興味を持ったことって一覧にできる？"]), null);
+});
