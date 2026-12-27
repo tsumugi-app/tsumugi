@@ -108,10 +108,11 @@ test("「もう一度確認する」は、前回の確認が終わっていれ�
   assert.ok(start.includes("recoveryCheckInFlightRef.current = generation;") && /finally \{\s+if \(recoveryCheckInFlightRef\.current === generation\) recoveryCheckInFlightRef\.current = null;/.test(start), "the in-flight mark is always cleared");
 });
 
-test("同じ記録が複数のファイルにある場合：無い「内容を見る」を案内せず、ファイルを外す操作を案内する。選べる記録が混ざれば両方を案内する", () => {
+test("同じ記録が複数のファイルにある場合：「内容を見る」で確認できることと、消す選択はまだ無いことを案内する。選べる記録が混ざれば両方を案内する", () => {
   const withGroups = (reasons: ("multiple-copies" | "different-content")[]) => attentionSections({ ...report("attention", { needsChoice: reasons.length }), groups: reasons.map((reason) => ({ category: "needsChoice" as const, reason, recordType: "memory" as const, count: 1 })) });
   assert.equal(withGroups(["multiple-copies"])[0].action, MULTIPLE_COPIES_ACTION_TEXT);
-  assert.ok(!withGroups(["multiple-copies"])[0].action?.includes("内容を見る"));
+  assert.ok(withGroups(["multiple-copies"])[0].action?.includes("「内容を見る」で、どの記録か確認できます"));
+  assert.ok(withGroups(["multiple-copies"])[0].action?.includes("画面から余分なものを選んで消すことはできません"));
   assert.ok(withGroups(["multiple-copies", "different-content"])[0].action?.includes("内容を見る"));
   assert.equal(withGroups(["different-content"])[0].action, undefined);
 });

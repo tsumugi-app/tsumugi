@@ -92,15 +92,15 @@ export type RecoveryUserView =
   | { kind: "unknown" }
   | { kind: "saving"; count: number; checking: boolean }
   | { kind: "unsettled"; checking: boolean }
-  | { kind: "attention"; sections: RecoveryAttentionSection[]; canRepair: boolean; checking: boolean; message: string | null }
+  | { kind: "attention"; sections: RecoveryAttentionSection[]; canRepair: boolean; checking: boolean; message: string | null; detailRefs: AttentionDetailRef[] }
   | { kind: "interrupted" }
   | { kind: "repairing" };
 
-export const MULTIPLE_COPIES_ACTION_TEXT = "同じ記録が複数のファイルにあります。どのファイルも変更していません。今のバージョンでは、画面から余分なものを選んで消すことはできません。先に「バックアップを作成」で書き出しておくと安心です。";
+export const MULTIPLE_COPIES_ACTION_TEXT = "同じ記録が複数のファイルにあります。「内容を見る」で、どの記録か確認できます。どのファイルも変更していません。今のバージョンでは、画面から余分なものを選んで消すことはできません。先に「バックアップを作成」で書き出しておくと安心です。";
 export const NOTE_DELETED_ACTION_TEXT = "「内容を見る」で、削除を受け入れるか、別のメモとして保存してから削除を受け入れるか選べます。選ぶまで、この端末の本文はそのまま残し、記憶への反映と保存先への保存は止めています。";
 
 export const UNREADABLE_FILE_ACTION_TEXT = "「内容を見る」から中身を確認して、削除して表示を消すこともできます。先に「バックアップを作成」で書き出しておくと安心です。";
-export const NO_EXIT_YET_ACTION_TEXT = "今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。先に「バックアップを作成」で書き出しておくと安心です。";
+export const NO_EXIT_YET_ACTION_TEXT = "「内容を見る」で、どの記録か確認できます。今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。先に「バックアップを作成」で書き出しておくと安心です。";
 
 /** 確認結果（report）から、要確認の表示（種類ごとの見出し・説明・件数×理由の行）を作る。保存待ちも隠さず最後に数える。 */
 export function attentionSections(report: ConsistencyReport): RecoveryAttentionSection[] {
@@ -138,15 +138,111 @@ export function deriveRecoveryUserView(
   if (status.kind === "interrupted") return { kind: "interrupted" };
   const message = status.kind === "error" ? status.message ?? null : null;
   if (report) {
-    if (message) return { kind: "attention", sections: attentionSections(report), canRepair: false, checking, message };
+    if (message) return { kind: "attention", sections: attentionSections(report), canRepair: false, checking, message, detailRefs: attentionDetailRefsOf(report) };
     if (report.state === "clean") return { kind: "none" };
     if (report.state === "saving") return { kind: "saving", count: report.counts.saving, checking };
     if (report.state === "unsettled") return { kind: "unsettled", checking };
-    return { kind: "attention", sections: attentionSections(report), canRepair: report.repairTargets.length > 0, checking, message: null };
+    return { kind: "attention", sections: attentionSections(report), canRepair: report.repairTargets.length > 0, checking, message: null, detailRefs: attentionDetailRefsOf(report) };
   }
-  if (message) return { kind: "attention", sections: [], canRepair: false, checking, message };
+  if (message) return { kind: "attention", sections: [], canRepair: false, checking, message, detailRefs: [] };
   if (status.kind === "clean") return { kind: "none" };
   return options.detectionFailed ? { kind: "unknown" } : checking ? { kind: "checking" } : { kind: "pending" };
+}
+
+/**
+ * 1件ごとの特定表示（「内容を見る」）への参照。対象は、既存の詳細経路が無い分類：
+ * repairLater / unknown（ファイル単位の unreadable-file は #152 の経路があるので除く）/
+ * retryable / needsChoice の multiple-copies（different-content・note-deleted は競合選択がある）。
+ * 詳細そのもの（日付・冒頭）は開いたときに実体を読み直して作る。ここには参照だけを持つ。
+ */
+export interface AttentionDetailRef {
+  category: ConsistencyCategory;
+  reason: ConsistencyReason;
+  recordType: ConsistencyRecordType;
+  recordId?: string;
+  heldReason?: string;
+  date?: string;
+  path?: string;
+}
+export const attentionDetailRefsOf = (report: ConsistencyReport | null): AttentionDetailRef[] => {
+  const seen = new Set<string>();
+  return (report?.findings ?? []).flatMap((f) => {
+    const target =
+      f.category === "repairLater" || f.category === "retryable" ||
+      (f.category === "unknown" && f.reason !== "unreadable-file") ||
+      (f.category === "needsChoice" && f.reason === "multiple-copies");
+    if (!target) return [];
+    const key = f.recordId !== undefined ? `${f.recordType}:${f.recordId}` : `file:${f.path ?? ""}:${f.reason}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{
+      category: f.category, reason: f.reason, recordType: f.recordType,
+      ...(f.recordId !== undefined ? { recordId: f.recordId } : {}),
+      ...(f.heldReason ? { heldReason: f.heldReason } : {}),
+      ...(f.date ? { date: f.date } : {}),
+      ...(f.path ? { path: f.path } : {}),
+    }];
+  });
+};
+
+/** 管理情報の食い違いのうち、どの管理情報かを平易に言う（設計 §3.3）。生の保留理由は画面に出さない。 */
+const MANAGEMENT_DETAIL_TEXT: Record<string, string> = {
+  "ledger-differs": "保存した時刻の記録が古くなっています。",
+  "index-differs": "記録の場所の記録が、実際のファイルと違います。",
+  "history-row-differs": "履歴の記録が、実際のファイルと違います。",
+  "history-extra-rows": "履歴の記録が、実際のファイルと違います。",
+  "history-incomplete-day": "履歴の記録が、実際のファイルと違います。",
+  "history-v1-day": "履歴の記録が古い形式のまま残っています。",
+  "history-missing-for-multi-member-dayfile-out-of-scope-v1": "履歴の記録が、実際のファイルと違います。",
+  "history-meta-month-mismatch": "履歴の集計の記録が、実際のファイルと違います。",
+  "history-meta-total-mismatch": "履歴の集計の記録が、実際のファイルと違います。",
+  "registry-entry-differs": "ファイルの状態の記録が、実際のファイルと違います。",
+  "registry-entry-missing": "ファイルの状態の記録がありません。",
+  "registry-path-differs": "ファイルの場所の記録が、実際のファイルと違います。",
+  "registry-path-owned-by-other-key": "ファイルの場所が、別の記録のものとして記録されています。",
+  "registry-recordtype-differs": "記録の種類の記録が、実際のファイルと違います。",
+  "registry-member-hash-differs": "ファイルの中身の確認用の記録が、実際のファイルと一致しません。",
+  "registry-memberhashes-missing": "ファイルの中身の確認用の記録がありません。",
+  "registry-size-differs": "ファイルの大きさの記録が、実際のファイルと違います。",
+  "registry-mtime-differs": "ファイルの更新時刻の記録が、実際のファイルと違います。",
+};
+
+/** 1件の詳細で、何が起きていてなぜ自動で直せないかを平易に説明する（表示のみ）。 */
+export function attentionDetailExplanation(ref: AttentionDetailRef): string {
+  const management = ref.heldReason ? MANAGEMENT_DETAIL_TEXT[ref.heldReason] : undefined;
+  if (management) return `${management}記録の中身そのものではなく、保存先の状態の記録の食い違いです。今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。`;
+  switch (ref.reason) {
+    case "registry-mismatch":
+      return "保存先の状態の記録と、実際のファイルが一致しません。記録の中身そのものではなく、状態の記録の食い違いです。今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。";
+    case "management-unreadable":
+      return "保存先の管理用のファイルが読み取れないため、この記録を確認できません。データは変更せず、そのまま残しています。";
+    case "file-shape":
+      return "記録としては読めていますが、ファイルの形が今の形式と違うため、直すための確認ができません。データは変更せず、そのまま残しています。";
+    case "place-unknown":
+      return "保存先のどこにこの記録があるかを特定できません。データは変更せず、そのまま残しています。";
+    case "save-held":
+      return "保存先への書き込みが止められています。自動では上書きしません。データは変更せず、そのまま残しています。";
+    case "trace-without-file":
+      return "状態の記録だけが残り、本体のファイルが見つかりません。今のバージョンでは、画面から直したり消したりすることはできません。";
+    case "invalid-local":
+      return "端末側の記録の形が壊れていて読み取れません。保存先の記録は変更していません。";
+    case "record-file-unreadable":
+      return "保存先のファイルを読み取れません。端末の記録は変更していません。";
+    case "record-file-missing":
+      return "保存先のファイルが見つかりません。端末の記録は変更していません。";
+    case "multiple-copies":
+      return "同じ記録が複数のファイルにあります。どのファイルも変更していません。今のバージョンでは、画面から余分なものを選んで消すことはできません。";
+    case "save-retrying":
+      return "保存先への保存に失敗し、自動で再試行しています。時間をおいて「もう一度確認する」で確認し直せます。";
+    case "read-error":
+      return "保存先のファイルを一時的に読めませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
+    case "read-during-save":
+      return "保存中だったため、ファイルの内容を確認できませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
+    case "record-changed":
+      return "確認している間に記録が変わりました。「もう一度確認する」で確認し直せます。";
+    default:
+      return "データは変更せず、そのまま残しています。";
+  }
 }
 
 /** 「✓ 最新の状態です」を出してよいか（保存待ち・未確定・要確認・未確認・修復中の間は出さない）。 */

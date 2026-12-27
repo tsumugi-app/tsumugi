@@ -10,7 +10,7 @@ import {
   classifyConsistency, heldReasonDisplay, hasPendingSaves, heldReasonKind, runConsistencyCheck, saveProgressFingerprint, STALLED_SAVE_ATTEMPTS, ConsistencyCheckCancelledError,
   type ConsistencyPlanLike, type SaveProgress, type SaveProgressEntry,
 } from "./vaultConsistency";
-import { attentionSections, conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
+import { attentionDetailExplanation, attentionDetailRefsOf, attentionSections, conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
 import { heldSaveNeedsRecheck, isAppOutdated } from "./recoveryBackgroundCheck";
 import { doneIntegrityIsDue } from "./vaultStartupState";
 
@@ -528,7 +528,8 @@ test("単位1：実機の形（equivalent-existing＋管理情報の食い違い
   assert.equal(sections.length, 1);
   assert.equal(sections[0].title, "今は自動で直せない記録");
   assert.deepEqual(sections[0].lines, ["記録 1件：保存先の状態の記録と、実際のファイルが一致しません"]);
-  assert.doesNotMatch(sections[0].action ?? "", /内容を見る/);
+  assert.match(sections[0].action ?? "", /「内容を見る」で、どの記録か確認できます/);
+  assert.doesNotMatch(sections[0].action ?? "", /削除して表示を消す/);
   assert.match(sections[0].action ?? "", /画面から直したり消したりすることはできません/);
 });
 
@@ -539,7 +540,8 @@ test("単位1：案内文は実態と合う（unreadable-fileだけ「内容を�
     records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["metadata-trace-without-confirmed-markdown"] })],
     held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
   }), idle, idle);
-  assert.doesNotMatch(attentionSections(trace)[0].action ?? "", /内容を見る/);
+  assert.match(attentionSections(trace)[0].action ?? "", /「内容を見る」で、どの記録か確認できます/);
+  assert.doesNotMatch(attentionSections(trace)[0].action ?? "", /削除して表示を消す/);
   const copies = classifyConsistency(plan({
     records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"] })],
     held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
@@ -554,4 +556,40 @@ test("単位1：day-has-unresolved-member は異常ではなく待ちとして�
   }), idle, idle);
   assert.equal(r.state, "saving");
   assert.deepEqual(r.groups, [{ category: "saving", reason: "waiting-same-day", recordType: "memory", count: 1 }]);
+});
+
+test("単位2：管理情報の食い違い1件は、保留理由・日付つきで詳細参照になり、平易な説明が付く", () => {
+  const r = classifyConsistency(plan({
+    records: [rec("memory", "m1", "equivalent-existing", { date: "2026-12-20T09:00:00.000Z" })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "ledger-differs" }],
+  }), idle, idle);
+  const refs = attentionDetailRefsOf(r);
+  assert.equal(refs.length, 1);
+  assert.equal(refs[0].recordId, "m1");
+  assert.equal(refs[0].heldReason, "ledger-differs");
+  assert.equal(refs[0].date, "2026-12-20T09:00:00.000Z");
+  const explanation = attentionDetailExplanation(refs[0]);
+  assert.match(explanation, /保存した時刻の記録が古くなっています/);
+  assert.doesNotMatch(explanation, /ledger-differs/, "生の保留理由は画面に出さない");
+  const view = deriveRecoveryUserView({ kind: "plan" }, r);
+  assert.ok(view.kind === "attention" && view.detailRefs.length === 1);
+});
+
+test("単位2：既存の詳細経路があるもの（競合選択・ファイル削除）は詳細参照に入らない", () => {
+  const conflict = classifyConsistency(plan({
+    records: [rec("memory", "m1", "conflict")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "conflict" }],
+  }), idle, idle);
+  assert.deepEqual(attentionDetailRefsOf(conflict), []);
+  const file = classifyConsistency(plan({ issues: [{ path: "Memories/x.md", status: "invalid", error: "markdown-parse-or-shape-failure" }] }), idle, idle);
+  assert.deepEqual(attentionDetailRefsOf(file), [], "unreadable-file は #152 の経路がある");
+  const copies = classifyConsistency(plan({
+    records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"], date: "2026-12-20T09:00:00.000Z" })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
+  }), idle, idle);
+  assert.equal(attentionDetailRefsOf(copies).length, 1, "multiple-copies は詳細参照に入る");
+  const readError = classifyConsistency(plan({ issues: [{ path: "Memories/y.md", status: "read-error" }] }), idle, idle);
+  const fileRefs = attentionDetailRefsOf(readError);
+  assert.equal(fileRefs.length, 1);
+  assert.equal(fileRefs[0].path, "Memories/y.md");
 });

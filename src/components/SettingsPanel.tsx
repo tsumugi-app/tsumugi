@@ -7,6 +7,7 @@ import RealtimeDiaryAutoSettings from "./RealtimeDiaryAutoSettings";
 import { APP_BUILD_ID } from "@/lib/recoveryBackgroundCheck";
 import { useCallback, useEffect, useState } from "react";
 import RecoveryMemoryDiagnosticPanel from "./RecoveryMemoryDiagnosticPanel";
+import VaultAttentionDetailSection from "./VaultAttentionDetailSection";
 import VaultAttentionFileSection from "./VaultAttentionFileSection";
 import VaultBackupSection from "./VaultBackupSection";
 import VaultRestoreIntoEmptySection, { VaultRestoreIntoEmptyOpfsSection } from "./VaultRestoreIntoEmptySection";
@@ -1212,6 +1213,9 @@ export default function SettingsPanel({
               )}
               {recoveryUserView.kind === "attention" && recoveryUserView.sections.some((s) => s.category === "unknown" && s.reasons.includes("unreadable-file")) && (
                 <VaultAttentionFileSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled || recoveryUserView.checking} onChanged={onAttentionFileDeleted ?? onRecheckRecovery} />
+              )}
+              {recoveryUserView.kind === "attention" && recoveryUserView.detailRefs.length > 0 && (
+                <VaultAttentionDetailSection root={vaultHandle} refs={recoveryUserView.detailRefs} disabled={vaultActionsDisabled || recoveryUserView.checking} />
               )}
               {recoveryUserView.kind === "attention" && recoveryUserView.canRepair && vaultBackend === "opfs" && (
                 <span className="text-[11px] text-amber-700 dark:text-amber-400">{OPFS_REPAIR_NOTE}</span>
