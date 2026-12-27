@@ -52,7 +52,7 @@ export default function VaultAttentionFileSection({ root, backend, disabled, onC
     if (busy) return;
     setBusy(true); setMessage(null); setConfirming(null); setAcknowledged(false);
     try {
-      const result = await inspectAttentionFiles(root);
+      const result = await inspectAttentionFiles(root, backend);
       setInspection(result);
       if (!result.candidates.length) setMessage("読み取れないファイルは見つかりませんでした。もう一度確認してください。");
     } catch {

@@ -79,7 +79,7 @@ export const CONSISTENCY_CATEGORIES: readonly ConsistencyCategory[] = ["saving",
 export type ConsistencyReason =
   | "save-pending" | "shared-save-pending" | "save-retrying" | "read-error" | "read-during-save" | "record-changed"
   | "local-only" | "metadata"
-  | "day-file-merge" | "registry-mismatch" | "save-held"
+  | "day-file-merge" | "registry-mismatch" | "save-held" | "management-unreadable" | "file-shape" | "place-unknown" | "waiting-same-day" | "record-file-unreadable" | "record-file-missing"
   | "different-content" | "multiple-copies" | "note-deleted"
   | "unreadable-file" | "trace-without-file" | "invalid-local" | "other";
 
@@ -212,6 +212,44 @@ function ledgerOnlyProvenByOutbox(op: ConsistencyPlanLike["ops"][number], outbox
 const asRecordType = (t: string): ConsistencyRecordType =>
   t === "conversation" || t === "memory" || t === "reflection" || t === "source" ? t : "memory";
 
+/**
+ * 保留理由（planRecoveryApply の held.reason）から表示分類への振り分け（設計 §4.1）。
+ * 表示だけの対応で、保存・修復・削除の挙動は変えない。現行コードの全保留理由を
+ * ここで振り分け切り、unknown/other は将来の未知の理由の受け皿としてだけ残す。
+ */
+const MANAGEMENT_DIFFERS = new Set([
+  "ledger-differs",
+  "index-differs",
+  "history-row-differs", "history-extra-rows", "history-incomplete-day", "history-v1-day",
+  "history-missing-for-multi-member-dayfile-out-of-scope-v1",
+  "history-meta-month-mismatch", "history-meta-total-mismatch",
+  "registry-entry-differs", "registry-entry-missing", "registry-path-differs",
+  "registry-path-owned-by-other-key", "registry-recordtype-differs",
+  "registry-member-hash-differs", "registry-memberhashes-missing",
+  "registry-size-differs", "registry-mtime-differs",
+]);
+const MANAGEMENT_UNREADABLE = new Set([
+  "ledger-unreadable", "index-unreadable",
+  "history-unreadable", "history-malformed", "history-meta-unreadable", "history-meta-malformed",
+  "registry-unreadable", "registry-malformed",
+]);
+export function heldReasonDisplay(reason: string): { category: ConsistencyCategory; reason: ConsistencyReason } | null {
+  if (MANAGEMENT_DIFFERS.has(reason)) return { category: "repairLater", reason: "registry-mismatch" };
+  if (MANAGEMENT_UNREADABLE.has(reason)) return { category: "repairLater", reason: "management-unreadable" };
+  switch (reason) {
+    case "registry-stat-unavailable": return { category: "retryable", reason: "read-error" };
+    case "dayfile-unparseable": return { category: "repairLater", reason: "file-shape" };
+    case "day-has-unresolved-member": return { category: "saving", reason: "waiting-same-day" };
+    case "path-collision": return { category: "needsChoice", reason: "multiple-copies" };
+    case "path-unresolved": return { category: "repairLater", reason: "place-unknown" };
+    // 記録単位の読み取り不可。ファイル単位の削除経路（unreadable-file）とは分け、無いボタンを案内しない
+    case "markdown-unreadable": return { category: "unknown", reason: "record-file-unreadable" };
+    case "markdown-missing": return { category: "unknown", reason: "record-file-missing" };
+    case "markdown-changed": case "target-exists-with-other-content": return { category: "needsChoice", reason: "different-content" };
+    default: return null;
+  }
+}
+
 /** Recovery planと、その走査の前後の保存の進行状況から、整合性の結果を作る（純粋関数。何も書かない）。 */
 export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgress, after: SaveProgress): ConsistencyReport {
   const settled = saveProgressFingerprint(before) === saveProgressFingerprint(after);
@@ -317,7 +355,10 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     else if (own.includes("orphan-registry-key") || own.includes("registry-identity-mismatch")) add({ ...base, category: "repairLater", reason: "registry-mismatch" });
     else if (own.includes("metadata-trace-without-confirmed-markdown")) add({ ...base, category: "unknown", reason: "trace-without-file" });
     else if (own.includes("invalid-local-record")) add({ ...base, category: "unknown", reason: "invalid-local" });
-    else add({ ...base, category: "unknown", reason: "other" });
+    else {
+      const display = heldReasonDisplay(h.reason);
+      add(display ? { ...base, ...display } : { ...base, category: "unknown", reason: "other" });
+    }
   }
 
   // 走査では差分として見えなかったが、まだ保存待ち・再試行中の記録も隠さない（保存待ちが続く間は「成功」にしない）

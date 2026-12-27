@@ -29,7 +29,7 @@ export const CATEGORY_TEXT: Record<ConsistencyCategory, { title: string; note: s
   repairLater: { title: "今は自動で直せない記録", note: "今のバージョンでは自動で直せません。データは変更せず、そのまま残しています。" },
   needsChoice: { title: "どちらを残すかの確認が必要", note: "どちらが正しいかを自動では決めません。選ぶまで、両方の記録を変更せず残します。" },
   retryable: { title: "時間をおくと解決する可能性がある記録", note: "「もう一度確認する」で確認し直せます。" },
-  unknown: { title: "原因を特定できない記録", note: "データは変更せず、そのまま残しています。" },
+  unknown: { title: "読み取れない・見つからない記録", note: "データは変更せず、そのまま残しています。" },
 };
 
 export const REASON_TEXT: Record<ConsistencyReason, string> = {
@@ -51,6 +51,12 @@ export const REASON_TEXT: Record<ConsistencyReason, string> = {
   "trace-without-file": "状態の記録だけが残り、本体のファイルが見つかりません",
   "invalid-local": "端末側の記録を読み取れません",
   other: "原因を特定できません",
+  "management-unreadable": "保存先の管理用のファイルが読み取れません",
+  "file-shape": "保存先のファイルの形が、今の形式と違います",
+  "place-unknown": "記録の場所を特定できません",
+  "waiting-same-day": "同じ日の別の記録の確認が終わるまで待っています",
+  "record-file-unreadable": "保存先のファイルを読み取れません",
+  "record-file-missing": "保存先のファイルが見つかりません",
 };
 
 export const RECORD_TYPE_TEXT: Record<ConsistencyRecordType, string> = {
@@ -90,8 +96,11 @@ export type RecoveryUserView =
   | { kind: "interrupted" }
   | { kind: "repairing" };
 
-export const MULTIPLE_COPIES_ACTION_TEXT = "同じ記録が複数のファイルにあります。どのファイルも変更していません。保存先のフォルダで、移動やコピーをしたファイルのうち余分なものを外してから「もう一度確認する」を押してください。";
+export const MULTIPLE_COPIES_ACTION_TEXT = "同じ記録が複数のファイルにあります。どのファイルも変更していません。今のバージョンでは、画面から余分なものを選んで消すことはできません。先に「バックアップを作成」で書き出しておくと安心です。";
 export const NOTE_DELETED_ACTION_TEXT = "「内容を見る」で、削除を受け入れるか、別のメモとして保存してから削除を受け入れるか選べます。選ぶまで、この端末の本文はそのまま残し、記憶への反映と保存先への保存は止めています。";
+
+export const UNREADABLE_FILE_ACTION_TEXT = "「内容を見る」から中身を確認して、削除して表示を消すこともできます。先に「バックアップを作成」で書き出しておくと安心です。";
+export const NO_EXIT_YET_ACTION_TEXT = "今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。先に「バックアップを作成」で書き出しておくと安心です。";
 
 /** 確認結果（report）から、要確認の表示（種類ごとの見出し・説明・件数×理由の行）を作る。保存待ちも隠さず最後に数える。 */
 export function attentionSections(report: ConsistencyReport): RecoveryAttentionSection[] {
@@ -105,7 +114,16 @@ export function attentionSections(report: ConsistencyReport): RecoveryAttentionS
       if (copies) return { ...section, action: groups.every((g) => g.reason === "multiple-copies") ? MULTIPLE_COPIES_ACTION_TEXT : `${MULTIPLE_COPIES_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` };
       // 削除されたメモは「どちらを残すか」ではなく削除受入／別メモ保存の選択。案内を合わせる
       const noteDeleted = groups.some((g) => g.reason === "note-deleted");
-      return noteDeleted ? { ...section, action: groups.every((g) => g.reason === "note-deleted") ? NOTE_DELETED_ACTION_TEXT : `${NOTE_DELETED_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` } : section;
+      if (noteDeleted) return { ...section, action: groups.every((g) => g.reason === "note-deleted") ? NOTE_DELETED_ACTION_TEXT : `${NOTE_DELETED_ACTION_TEXT} ${NEEDS_CHOICE_ACTION_TEXT}` };
+      // 「内容を見る」削除経路があるのはファイル単位の unreadable-file だけ。無いボタンを案内しない
+      if (category === "unknown") {
+        const hasFile = groups.some((g) => g.reason === "unreadable-file");
+        const onlyFile = groups.every((g) => g.reason === "unreadable-file");
+        return { ...section, action: onlyFile ? UNREADABLE_FILE_ACTION_TEXT : hasFile ? `${UNREADABLE_FILE_ACTION_TEXT} それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}` : NO_EXIT_YET_ACTION_TEXT };
+      }
+      // repairLater は今のバージョンで直す・消す出口が無いことを正直に言う
+      if (category === "repairLater") return { ...section, action: NO_EXIT_YET_ACTION_TEXT };
+      return section;
     })
     .filter((s) => s.count > 0);
 }

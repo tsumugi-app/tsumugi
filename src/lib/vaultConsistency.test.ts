@@ -7,10 +7,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
-  classifyConsistency, hasPendingSaves, heldReasonKind, runConsistencyCheck, saveProgressFingerprint, STALLED_SAVE_ATTEMPTS, ConsistencyCheckCancelledError,
+  classifyConsistency, heldReasonDisplay, hasPendingSaves, heldReasonKind, runConsistencyCheck, saveProgressFingerprint, STALLED_SAVE_ATTEMPTS, ConsistencyCheckCancelledError,
   type ConsistencyPlanLike, type SaveProgress, type SaveProgressEntry,
 } from "./vaultConsistency";
-import { conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
+import { attentionSections, conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
 import { heldSaveNeedsRecheck, isAppOutdated } from "./recoveryBackgroundCheck";
 import { doneIntegrityIsDue } from "./vaultStartupState";
 
@@ -138,7 +138,7 @@ test("分類：自動で直せる／対応待ち／確認が必要／再試行�
   if (view.kind === "attention") assert.deepEqual(view.sections.map((s) => s.category), ["repairable", "needsChoice", "repairLater", "retryable", "unknown"]);
 });
 
-test("Registry stat drift（day-file）: 計画側で修復opになった記録は「自動で直せる記録」、保留のままの記録は「原因を特定できない記録」になる", () => {
+test("Registry stat drift（day-file）: 計画側で修復opになった記録は「自動で直せる記録」、保留のままの記録は「今は自動で直せない記録」として特定表示される", () => {
   // 修正後の計画の形：memberがrepair op（Registry step不足）に載り、保留には入らない。
   const T = "2026-10-01T00:00:00.000Z";
   const notNeeded = { markdown: "not-needed", index: "not-needed", history: "not-needed", registry: "not-needed" };
@@ -148,12 +148,14 @@ test("Registry stat drift（day-file）: 計画側で修復opになった記録�
   assert.equal(fixed.counts.unknown, 0);
   assert.deepEqual(fixed.repairTargets.map((t) => `${t.action}:${t.recordType}:${t.recordId}`), ["apply:memory:m1"]);
   // 修正前の計画の形：inspectRegistryの矛盾（registry-size-differs）で保留された記録は、
-  // 分類側に対応分岐が無いため「原因を特定できない記録」になる（だから計画側で直す必要があった）。
+  // 管理情報の食い違いとして特定表示される（単位1。直す対象化は単位3）。
   const wedged = classifyConsistency(plan({
     records: [rec("memory", "m1", "equivalent-existing")],
     held: [{ recordType: "memory", recordId: "m1", reason: "registry-size-differs" }],
   }), idle, idle);
-  assert.equal(wedged.counts.unknown, 1);
+  assert.equal(wedged.counts.unknown, 0);
+  assert.equal(wedged.counts.repairLater, 1);
+  assert.deepEqual(wedged.groups, [{ category: "repairLater", reason: "registry-mismatch", recordType: "memory", count: 1 }]);
   assert.equal(wedged.counts.repairable, 0);
 });
 
@@ -366,10 +368,10 @@ test("同じday-fileの別のMemoryが保存中の間は、保存済みのMemory
   assert.equal(r.state, "saving");
   const otherDay = progress([entry("memory:a", "done"), entry("memory:c", "pending")]);
   const o = classifyConsistency(plan({ records, held }), otherDay, otherDay);
-  assert.equal(o.findings.find((f) => f.recordId === "a")?.category, "unknown", "a save on another day does not hide a genuine difference");
+  assert.equal(o.findings.find((f) => f.recordId === "a")?.category, "repairLater", "a save on another day does not hide a genuine difference");
   assert.equal(o.state, "attention");
   const stalled = progress([entry("memory:a", "done"), entry("memory:b", "pending", { attempts: STALLED_SAVE_ATTEMPTS, lastError: "x" })]);
-  assert.equal(classifyConsistency(plan({ records, held }), stalled, stalled).findings.find((f) => f.recordId === "a")?.category, "unknown", "a stalled save does not hide it either");
+  assert.equal(classifyConsistency(plan({ records, held }), stalled, stalled).findings.find((f) => f.recordId === "a")?.category, "repairLater", "a stalled save does not hide it either");
 });
 
 test("History月ファイルの集計の差分：同じ月の保存中なら保存待ち（別の日でも）、別の月の保存中では隠さない。全体の件数・Historyの管理情報の更新は保存中なら保存待ち", () => {
@@ -379,7 +381,7 @@ test("History月ファイルの集計の差分：同じ月の保存中なら保�
   assert.equal(classifyConsistency(plan({ records, held: month }), sameMonth, sameMonth).findings.find((f) => f.recordId === "a")?.reason, "shared-save-pending");
   const otherMonth = progress([entry("memory:a", "done"), entry("memory:c", "pending")]);
   const o = classifyConsistency(plan({ records, held: month }), otherMonth, otherMonth);
-  assert.equal(o.findings.find((f) => f.recordId === "a")?.category, "unknown"); assert.equal(o.state, "attention");
+  assert.equal(o.findings.find((f) => f.recordId === "a")?.category, "repairLater"); assert.equal(o.state, "attention");
   const total = [{ recordType: "memory", recordId: "a", reason: "history-meta-total-mismatch" }];
   assert.equal(classifyConsistency(plan({ records, held: total }), otherMonth, otherMonth).findings.find((f) => f.recordId === "a")?.category, "saving");
   const done = progress([entry("memory:a", "done")]);
@@ -490,4 +492,66 @@ test("doneIntegrityIsDue：同じビルドで期限内なら照合しない。�
   assert.equal(doneIntegrityIsDue(JSON.stringify({ build: "b", at: "2026-11-03T00:00:00.000Z", missing: 1 }), "b", now, day, 1), false, "a moved file stays counted");
   assert.equal(doneIntegrityIsDue(JSON.stringify({ build: "b", at: "2026-11-03T00:00:00.000Z", missing: 1 }), "b", now, day, 2), true, "one more is missing");
   assert.equal(doneIntegrityIsDue("{not json", "b", now, day), true);
+});
+
+test("単位1：現行コードの全保留理由が振り分けられ、unknown/otherに落ちない", () => {
+  const heldReasons = [
+    // planRecoveryApply の hold() 直接
+    "day-has-unresolved-member", "path-collision", "path-unresolved", "markdown-unreadable", "dayfile-unparseable",
+    // inspect の conflict detail
+    "markdown-missing", "markdown-changed", "target-exists-with-other-content",
+    "index-unreadable", "index-differs",
+    "history-unreadable", "history-malformed", "history-v1-day", "history-row-differs", "history-extra-rows",
+    "history-incomplete-day", "history-missing-for-multi-member-dayfile-out-of-scope-v1",
+    "history-meta-unreadable", "history-meta-malformed", "history-meta-month-mismatch", "history-meta-total-mismatch",
+    "registry-unreadable", "registry-malformed", "registry-entry-differs", "registry-entry-missing",
+    "registry-path-differs", "registry-path-owned-by-other-key", "registry-recordtype-differs",
+    "registry-member-hash-differs", "registry-memberhashes-missing", "registry-size-differs",
+    "registry-mtime-differs", "registry-stat-unavailable",
+    "ledger-unreadable", "ledger-differs",
+  ];
+  for (const reason of heldReasons) {
+    const display = heldReasonDisplay(reason);
+    assert.ok(display, reason);
+    assert.notEqual(display.reason, "other", reason);
+  }
+  assert.equal(heldReasonDisplay("some-future-reason"), null, "将来の未知の理由だけが other の受け皿に残る");
+});
+
+test("単位1：実機の形（equivalent-existing＋管理情報の食い違い）は特定表示になり、無いボタンを案内しない", () => {
+  const r = classifyConsistency(plan({
+    records: [rec("memory", "m1", "equivalent-existing")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "ledger-differs" }],
+  }), idle, idle);
+  assert.equal(r.state, "attention");
+  const sections = attentionSections(r);
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].title, "今は自動で直せない記録");
+  assert.deepEqual(sections[0].lines, ["記録 1件：保存先の状態の記録と、実際のファイルが一致しません"]);
+  assert.doesNotMatch(sections[0].action ?? "", /内容を見る/);
+  assert.match(sections[0].action ?? "", /画面から直したり消したりすることはできません/);
+});
+
+test("単位1：案内文は実態と合う（unreadable-fileだけ「内容を見る」、multiple-copiesはフォルダ操作を案内しない）", () => {
+  const fileOnly = classifyConsistency(plan({ issues: [{ path: "Memories/x.md", status: "invalid", error: "markdown-parse-or-shape-failure" }] }), idle, idle);
+  assert.match(attentionSections(fileOnly)[0].action ?? "", /「内容を見る」から中身を確認して、削除して表示を消すこともできます/);
+  const trace = classifyConsistency(plan({
+    records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["metadata-trace-without-confirmed-markdown"] })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
+  }), idle, idle);
+  assert.doesNotMatch(attentionSections(trace)[0].action ?? "", /内容を見る/);
+  const copies = classifyConsistency(plan({
+    records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"] })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
+  }), idle, idle);
+  assert.doesNotMatch(attentionSections(copies)[0].action ?? "", /保存先のフォルダで/);
+});
+
+test("単位1：day-has-unresolved-member は異常ではなく待ちとして表示される", () => {
+  const r = classifyConsistency(plan({
+    records: [rec("memory", "m1", "local-only-safe")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "day-has-unresolved-member" }],
+  }), idle, idle);
+  assert.equal(r.state, "saving");
+  assert.deepEqual(r.groups, [{ category: "saving", reason: "waiting-same-day", recordType: "memory", count: 1 }]);
 });

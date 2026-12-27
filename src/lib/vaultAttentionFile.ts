@@ -319,7 +319,7 @@ async function readFileAt(root: FileSystemDirectoryHandle, path: string): Promis
  * 内容を見る：いまの要確認のうち「ファイルの形式を読み取れません」に当たるファイルを、
  * パス・大きさ・日時・冒頭・理由つきで返す。読み取りのみ。
  */
-export async function inspectAttentionFiles(root: FileSystemDirectoryHandle): Promise<AttentionFileInspection> {
+export async function inspectAttentionFiles(root: FileSystemDirectoryHandle, backend?: string | null): Promise<AttentionFileInspection> {
   const { report, plan } = await checkVaultConsistency(root, () => false);
   const issues = plan.plan.issues.filter((i) => i.status !== "read-error");
   const localIds = new Set<string>([
@@ -335,8 +335,8 @@ export async function inspectAttentionFiles(root: FileSystemDirectoryHandle): Pr
     let deletable = true;
     let notDeletableReason: string | undefined;
     if (!settled) { deletable = false; notDeletableReason = "保存の途中かもしれないため、いまは削除できません。少し待って、もう一度確認してください。"; }
-    else if (issue.error === "depth-limit") { deletable = false; notDeletableReason = "フォルダの中身をまとめて消すことはしません。保存先のフォルダを直接開いて、中身を確認してください。"; }
-    else if (issue.error === "duplicate-path") { deletable = false; notDeletableReason = "どちらのファイルか特定できないため、ここからは削除できません。保存先のフォルダを直接開いて確認してください。"; }
+    else if (issue.error === "depth-limit") { deletable = false; notDeletableReason = backend === "opfs" ? "フォルダの中身をまとめて消すことはしません。この端末では保存先のフォルダを直接開けません。先に「バックアップを作成」で書き出しておくと安心です。" : "フォルダの中身をまとめて消すことはしません。保存先のフォルダを直接開いて、中身を確認してください。"; }
+    else if (issue.error === "duplicate-path") { deletable = false; notDeletableReason = backend === "opfs" ? "どちらのファイルか特定できないため、ここからは削除できません。この端末では保存先のフォルダを直接開けません。先に「バックアップを作成」で書き出しておくと安心です。" : "どちらのファイルか特定できないため、ここからは削除できません。保存先のフォルダを直接開いて確認してください。"; }
     else if (!file) { deletable = false; notDeletableReason = "ファイルを読めなかったため、内容を確認できません。もう一度確認してください。"; }
     candidates.push({
       path: issue.path,
