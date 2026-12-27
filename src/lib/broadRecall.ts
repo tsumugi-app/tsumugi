@@ -155,6 +155,9 @@ export function detectBroadOverviewMode(text: string, recentUserTexts: readonly 
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
   const recentModes = recentUserTexts.map((x) => detectBroadOverviewMode(x, []));
   if (EXPAND_REQUEST.test(t) && recentModes.some(Boolean)) return "continuation";
+  // 現在の外部情報を求めるランキング等は、保存済みMemoryの俯瞰として扱って検索を抑止しない。
+  const explicitPersonalScope = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/.test(t);
+  if ((CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) && !explicitPersonalScope) return null;
   if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
   if (!OVERVIEW_SCOPE.test(t) && !/一覧|ランキング|多い順/.test(t)) return null;
   if (/ランキング|多い順|順位/.test(t)) return "ranking";
@@ -253,9 +256,11 @@ export function buildBroadRecallContext(
   const kind = detectBroadRecallKind(text, recentUserTexts);
   if (kind === null) return null;
   const overviewMode = detectBroadOverviewMode(text, recentUserTexts);
+  const priorOverviewMode = [...recentUserTexts].reverse().map((x, i, arr) => detectBroadOverviewMode(x, arr.slice(i + 1).reverse())).find((x) => x && x !== "continuation") ?? null;
+  const effectiveOverviewMode = overviewMode === "continuation" ? priorOverviewMode : overviewMode;
   const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
-    limit: CANDIDATE_LIMIT,
+    internalCandidateLimit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
     // 一般語除外は切り捨て前に行う（候補枠を一般語に消費させない）
     excludeKeywords: GENERIC_TOPICS,
@@ -282,7 +287,9 @@ export function buildBroadRecallContext(
       list.push(memory); memoriesByKeyword.set(key, list);
       const prev = representative.get(key);
       const stanceRank = (m: MemoryObject) => stanceSignalsOf([m]).some((x) => x === "interest" || x === "curiosity" || x === "goal") ? 1 : 0;
-      if (!prev || (overviewMode === "interest" && stanceRank(memory) > stanceRank(prev)) || (stanceRank(memory) === stanceRank(prev) && String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
+      if (!prev || (effectiveOverviewMode === "interest"
+        ? stanceRank(memory) > stanceRank(prev) || (stanceRank(memory) === stanceRank(prev) && String(memory.date ?? "") > String(prev.date ?? ""))
+        : String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
     }
   }
   const keywordCandidates = results
@@ -387,22 +394,23 @@ export function buildBroadRecallContext(
   let overview: BroadRecallContext["overview"];
   if (overviewMode) {
     const stanceWeight = (t: BroadRecallTopic) => t.stanceSignals.reduce((n, x) => n + (x === "interest" || x === "curiosity" || x === "goal" ? 3 : x === "concern" || x === "work" ? 1 : 0), 0);
-    const universe = [...dedupedKeywords, ...personCandidates].sort((a, b) => {
+    const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) => {
       if (demoted(a) !== demoted(b)) return Number(demoted(a)) - Number(demoted(b));
-      if (overviewMode === "interest") return stanceWeight(b) - stanceWeight(a) || byRank(a, b);
+      if (effectiveOverviewMode === "interest") return stanceWeight(b) - stanceWeight(a) || byRank(a, b);
       return byRank(a, b);
     });
+    // 初回の人物枠保証も含めた提示順を固定し、続きでは同じ順序の次範囲を渡す。
+    const firstPage = ranked.slice(0, limit);
+    const topPersons = personCandidates.filter((t) => !demoted(t)).slice(0, PERSON_SLOTS_MAX);
+    for (const person of topPersons) {
+      if (!firstPage.some((t) => t.candidateId === person.candidateId) && firstPage.length >= limit) firstPage[firstPage.length - 1] = person;
+      else if (!firstPage.some((t) => t.candidateId === person.candidateId)) firstPage.push(person);
+    }
+    const firstIds = new Set(firstPage.map((t) => t.candidateId));
+    const universe = [...firstPage, ...ranked.filter((t) => !firstIds.has(t.candidateId))];
     const priorOverviewTurns = recentUserTexts.filter((x, i) => detectBroadOverviewMode(x, recentUserTexts.slice(0, i))).length;
     const offset = overviewMode === "continuation" ? Math.min(universe.length, limit * Math.max(1, priorOverviewTurns)) : 0;
     topics = universe.slice(offset, offset + limit);
-    // 初回だけ人物枠を保証する（続きでは未提示候補を優先し、同じ人物を繰り返さない）。
-    if (offset === 0) {
-      const topPersons = personCandidates.filter((t) => !demoted(t)).slice(0, PERSON_SLOTS_MAX);
-      for (const person of topPersons) {
-        if (!topics.some((t) => t.candidateId === person.candidateId) && topics.length >= limit) topics[topics.length - 1] = person;
-        else if (!topics.some((t) => t.candidateId === person.candidateId)) topics.push(person);
-      }
-    }
     overview = {
       mode: overviewMode,
       candidateCount: universe.length,

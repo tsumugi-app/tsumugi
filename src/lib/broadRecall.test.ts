@@ -427,4 +427,11 @@ test("全体俯瞰：興味一覧・話題一覧・続きで候補と被覆が�
   const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(first)))!;
   assert.equal(round.overview?.mode, "interest");
   assert.ok(round.topics[0].candidateId);
+  assert.ok(first.overview!.candidateCount > 20, "分析用20件上限を超えて候補を収集する");
+  assert.equal(detectBroadRecallKind("最新の人気の話題ランキングを教えて"), null, "現在の外部ランキングで検索を抑止しない");
+  const stale = buildBroadRecallContext([
+    mem(["車"], "車が好き", "2026-01-01T03:00:00.000Z"),
+    mem(["車"], "車を売却した", "2026-02-01T03:00:00.000Z"),
+  ], "今まで話してきた内容から探して", [], { excludeConversationId: "NOW" })!;
+  assert.ok(stale.topics.find((t) => t.keyword === "車")!.representativeSummary.includes("売却"), "興味俯瞰以外では最新の代表記録を使う");
 });
