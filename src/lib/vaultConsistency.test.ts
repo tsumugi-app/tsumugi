@@ -584,10 +584,12 @@ test("単位2：既存の詳細経路があるもの（競合選択・ファイ�
   const file = classifyConsistency(plan({ issues: [{ path: "Memories/x.md", status: "invalid", error: "markdown-parse-or-shape-failure" }] }), idle, idle);
   assert.deepEqual(attentionDetailRefsOf(file), [], "unreadable-file は #152 の経路がある");
   const copies = classifyConsistency(plan({
-    records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"], date: "2026-12-20T09:00:00.000Z" })],
+    records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"], date: "2026-12-20T09:00:00.000Z", vaultPaths: ["Memories/2026-12-20.md", "Memories/2026-12-20-copy.md"] })],
     held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
   }), idle, idle);
-  assert.equal(attentionDetailRefsOf(copies).length, 1, "multiple-copies は詳細参照に入る");
+  const copyRefs = attentionDetailRefsOf(copies);
+  assert.equal(copyRefs.length, 1, "multiple-copies は詳細参照に入る");
+  assert.deepEqual(copyRefs[0].paths, ["Memories/2026-12-20.md", "Memories/2026-12-20-copy.md"], "走査で見つかった場所を詳細参照に保持する");
   const readError = classifyConsistency(plan({ issues: [{ path: "Memories/y.md", status: "read-error" }] }), idle, idle);
   const fileRefs = attentionDetailRefsOf(readError);
   assert.equal(fileRefs.length, 1);

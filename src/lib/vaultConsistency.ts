@@ -52,6 +52,8 @@ export interface ConsistencyPlanLike {
       recordId: string;
       /** 記録の日付（Memoryのday-fileの日）。 */
       date?: string;
+      /** 走査で実際に見つかった、この記録を含むファイルの場所。 */
+      vaultPaths?: readonly string[];
       classification: string;
       reasons: readonly string[];
       syncState: { savedUpdatedAt: string | null; matchesLocal: boolean | null };
@@ -108,6 +110,8 @@ export interface ConsistencyFinding {
   date?: string;
   /** ファイル単位の問題のパス（分かる場合だけ）。 */
   path?: string;
+  /** 走査で実際に見つかった、この記録を含むファイルの場所（複数ありうる）。詳細表示が端末記録の有無と独立に読むための参照。 */
+  paths?: string[];
 }
 
 export type ConsistencyState =
@@ -352,7 +356,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     if (h.reason === "unreadable-or-indeterminate" && own.length === 0) continue;
     const save = bySave(stateOf(type, h.recordId), type, h.recordId, { heldReason: h.reason });
     if (save) { add(save); continue; }
-    const base = { recordType: type, recordId: h.recordId, heldReason: h.reason, ...(r?.date ? { date: r.date } : {}) };
+    const base = { recordType: type, recordId: h.recordId, heldReason: h.reason, ...(r?.date ? { date: r.date } : {}), ...(r?.vaultPaths?.length ? { paths: [...r.vaultPaths] } : {}) };
     if (h.reason === "record-unavailable") add({ ...base, category: "retryable", reason: "record-changed" });
     else if (h.reason === "conflict") add({ ...base, category: "needsChoice", reason: "different-content" });
     // 同じ日のファイルはあるが、この記録が入っていない：通常の保存（既存の記録をすべて残して追加する）をやり直す。

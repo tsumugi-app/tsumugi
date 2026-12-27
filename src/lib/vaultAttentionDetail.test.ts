@@ -78,3 +78,32 @@ test("単位2：削除マーカーの本文は冒頭に出さない", () => {
   } as unknown as Source;
   assert.equal(deviceExcerptOf("source", marker), null);
 });
+
+test("単位2修正：端末に記録が無くても、走査で見つかった保存先ファイルを読む（multiple-copies）", async () => {
+  const vault = new MemVault({
+    "Memories/2026-12-20-copy.md": "---\nid: m1\n---\n\n## Summary\n\n保存先にだけある記録です。\n",
+  });
+  const copiesRef: AttentionDetailRef = {
+    category: "needsChoice", reason: "multiple-copies", recordType: "memory",
+    recordId: "m1", date: T,
+    paths: ["Memories/2026-12-20.md", "Memories/2026-12-20-copy.md"],
+  };
+  const detail = await inspectAttentionDetail(vault.dir(), copiesRef, async () => null);
+  assert.equal(detail.deviceMissing, true);
+  assert.equal(detail.vaultMissing, false, "見つかっているコピーを「見つかりません」と言わない");
+  assert.equal(detail.vaultExcerpt, "保存先にだけある記録です。");
+  assert.equal(detail.vaultPath, "Memories/2026-12-20-copy.md");
+});
+
+test("単位2修正：複数記録のday-fileでは2件目以降のfrontmatterも冒頭に出さない", () => {
+  const dayFile = [
+    "---", "id: m1", "---", "", "## Summary", "", "1件目の本文です。", "",
+    "<!-- tsumugi:entry -->", "",
+    "---", "id: m2", "secret: x", "---", "", "## Summary", "", "2件目の本文です。", "",
+  ].join("\n");
+  const excerpt = vaultExcerptOf(dayFile);
+  assert.ok(excerpt);
+  assert.match(excerpt, /1件目の本文です。/);
+  assert.match(excerpt, /2件目の本文です。/);
+  assert.doesNotMatch(excerpt, /secret|id: m2/);
+});

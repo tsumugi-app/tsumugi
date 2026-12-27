@@ -163,6 +163,8 @@ export interface AttentionDetailRef {
   heldReason?: string;
   date?: string;
   path?: string;
+  /** 走査で実際に見つかったファイルの場所（複数ありうる）。端末に記録が無くても詳細表示がこれを読む。 */
+  paths?: string[];
 }
 export const attentionDetailRefsOf = (report: ConsistencyReport | null): AttentionDetailRef[] => {
   const seen = new Set<string>();
@@ -181,6 +183,7 @@ export const attentionDetailRefsOf = (report: ConsistencyReport | null): Attenti
       ...(f.heldReason ? { heldReason: f.heldReason } : {}),
       ...(f.date ? { date: f.date } : {}),
       ...(f.path ? { path: f.path } : {}),
+      ...(f.paths?.length ? { paths: [...f.paths] } : {}),
     }];
   });
 };

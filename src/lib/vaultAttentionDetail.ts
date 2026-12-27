@@ -49,15 +49,21 @@ export function deviceExcerptOf(recordType: string, record: Conversation | Memor
   return excerpt(m.summary || m.content);
 }
 
-/** Markdownファイルの本文の冒頭（frontmatterと見出し行を除く。純粋関数）。 */
+/** Markdownファイルの本文の冒頭（frontmatterと見出し行を除く。純粋関数）。
+ *  複数の記録を含むday-fileでは、記録の区切りごとにfrontmatterを除く（2件目以降の
+ *  管理情報が抜粋に混ざらないように）。 */
 export function vaultExcerptOf(markdown: string): string | null {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  let i = 0;
-  if (lines[0]?.trim() === "---") {
-    const end = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
-    if (end > 0) i = end + 1;
-  }
-  const body = lines.slice(i).filter((l) => !/^#{1,6}\s/.test(l.trim()) && l.trim() !== "---");
+  const blocks = markdown.replace(/\r\n/g, "\n").split(/\n<!-- tsumugi:entry -->\n/);
+  const body = blocks.flatMap((block) => {
+    const lines = block.split("\n");
+    let i = 0;
+    while (i < lines.length && !lines[i].trim()) i++;
+    if (lines[i]?.trim() === "---") {
+      const end = lines.findIndex((l, idx) => idx > i && l.trim() === "---");
+      if (end > i) i = end + 1;
+    }
+    return lines.slice(i).filter((l) => !/^#{1,6}\s/.test(l.trim()) && l.trim() !== "---");
+  });
   return excerpt(body.join(" "));
 }
 
@@ -118,26 +124,31 @@ export async function inspectAttentionDetail(
   const date = found ? dateOf(found.recordType, found.record) : ref.date?.slice(0, 10) ?? null;
   const deviceExcerpt = found ? deviceExcerptOf(found.recordType, found.record) : null;
 
-  let vaultPath: string | null = ref.path ?? null;
-  if (!vaultPath && found) {
+  // 走査で実際に見つかった場所（paths / path）は、端末に記録が無くてもそのまま読む。
+  // 無い場合だけ、状態の記録→既定の場所の順に端末記録から場所を決める。
+  let candidates: string[] = ref.paths?.length ? [...ref.paths] : ref.path ? [ref.path] : [];
+  if (candidates.length === 0 && found) {
     const key = found.recordType === "memory" ? dayFileRegistryKey((found.record as MemoryObject).date.slice(0, 10)) : found.record.id;
+    let registryPath: string | null = null;
     try {
       const shard = await readVaultRegistryShard(root, vaultRegistryBucketOf(key));
-      vaultPath = shard.records[key] ?? null;
-    } catch { vaultPath = null; }
-    vaultPath = vaultPath ?? defaultPathOf(found.recordType, found.record);
+      registryPath = shard.records[key] ?? null;
+    } catch { registryPath = null; }
+    candidates = [registryPath ?? defaultPathOf(found.recordType, found.record)];
   }
+  let vaultPath: string | null = candidates[0] ?? null;
   let vaultExcerpt: string | null = null;
-  let vaultMissing = false;
+  let vaultMissing = candidates.length === 0;
   let vaultUnreadable = false;
-  if (vaultPath) {
-    const text = await readVaultFile(root, vaultPath);
-    if (text === null) vaultMissing = true;
-    else if (text === "unreadable") vaultUnreadable = true;
-    else vaultExcerpt = vaultExcerptOf(text);
-  } else {
-    vaultMissing = true;
+  for (const candidate of candidates) {
+    const text = await readVaultFile(root, candidate);
+    if (text === null) continue;
+    vaultPath = candidate;
+    vaultMissing = false;
+    if (text === "unreadable") vaultUnreadable = true;
+    else { vaultExcerpt = vaultExcerptOf(text); vaultUnreadable = false; break; }
   }
+  if (candidates.length > 0 && vaultExcerpt === null && !vaultUnreadable) vaultMissing = true;
   return {
     date,
     deviceExcerpt,
