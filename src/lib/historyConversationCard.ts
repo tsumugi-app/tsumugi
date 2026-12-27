@@ -104,6 +104,81 @@ export function isEffectivelySameText(a: string, b: string): boolean {
 }
 
 /**
+ * 要約と本文が「言い換え程度の違い」しかないか（表示の重複整理用、2026-12-26）。
+ * Captureの要約と本文は、短い会話では助詞・語尾・句読点だけが違うほぼ同じ文章に
+ * なりやすく、そのまま並べると同じ内容が何度も目に入る。空白と句読点・括弧を
+ * 除いたうえで、包含（短い方が長い方にほぼ収まる）か文字bigramの類似度で判定する。
+ * 本文が要約より実質的に詳しい（長さ・内容が増えている）場合は重複とみなさない。
+ * 表示専用——記憶そのもの・検索・配送・形成には影響しない。
+ */
+export function isNearDuplicateText(a: string, b: string): boolean {
+  const normalize = (text: string) =>
+    text.replace(/[\s、。・「」『』（）()【】!！?？:：;；,，.．…‥"'’“”]/g, "");
+  const x = normalize(a);
+  const y = normalize(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const [shorter, longer] = x.length <= y.length ? [x, y] : [y, x];
+  if (shorter.length / longer.length >= 0.65 && longer.includes(shorter)) return true;
+  const bigrams = (text: string) => {
+    const counts = new Map<string, number>();
+    for (let i = 0; i + 1 < text.length; i++) {
+      const gram = text.slice(i, i + 2);
+      counts.set(gram, (counts.get(gram) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const bx = bigrams(x);
+  const by = bigrams(y);
+  let shared = 0;
+  for (const [gram, count] of bx) shared += Math.min(count, by.get(gram) ?? 0);
+  const total = [...bx.values()].reduce((sum, n) => sum + n, 0) + [...by.values()].reduce((sum, n) => sum + n, 0);
+  return total > 0 && (2 * shared) / total >= 0.75;
+}
+
+/**
+ * 記憶の要約・本文の表示（2026-12-26、PR #175 Codex P2）。
+ * 近重複なら一方だけ出すが、短い方を残すと長い方にだけある追加の事実
+ * （例：要約の繰り返し＋「明日は病院に行く。」）が見えなくなるため、
+ * 包含関係にあれば長い方を残し、包含関係になく片方にだけ内容語がある場合は固有の事実を失わないよう両方出す。
+ */
+export function memoryDisplayTexts(summary: string, content: string): string[] {
+  if (!isNearDuplicateText(summary, content)) return [summary, content];
+  const normalize = (text: string) =>
+    text.replace(/[\s、。・「」『』（）()【】!！?？:：;；,，.．…‥"'’“”]/g, "");
+  const x = normalize(summary);
+  const y = normalize(content);
+  const [shorter, longer, longerText] = x.length <= y.length ? [x, y, content] : [y, x, summary];
+  // 包含関係にある近重複は、追加の事実を含む長い方だけを残す。
+  if (longer.includes(shorter)) return [longerText];
+  // 包含関係にない近重複（例：要約「…病院と銀行に行く」本文「…病院と郵便局に行く」）では、
+  // 片方にだけある内容語（漢字・カタカナ・英数字の連なり）が固有の事実の可能性があるため、
+  // 長い方だけに絞らず両方出す。助詞・語尾だけの言い換えでは内容語が一致するので一方に絞れる。
+  const contentTokens = (text: string) => text.match(/[一-龯々]+|[ァ-ヶー]+|[A-Za-z0-9]+(?:\.[0-9]+)?/g) ?? [];
+  const hasUniqueToken = (text: string, other: string) =>
+    contentTokens(text).some((token) => !other.includes(token));
+  if (hasUniqueToken(x, y) || hasUniqueToken(y, x)) return [summary, content];
+  return [longerText];
+}
+
+/**
+ * 既に表示したキーワード（振り返りや先の記憶のもの）と重なるものを除く。
+ * 同じ画面で「体重 トレーニング ルール」が何度も並ばないようにするための表示整理。
+ * 前後の空白は落とし、空文字は出さない。順序は元のまま。
+ */
+export function filterUnseenKeywords(keywords: string[], seen: ReadonlySet<string>): string[] {
+  const shown = new Set(seen);
+  const result: string[] = [];
+  for (const keyword of keywords) {
+    const trimmed = keyword.trim();
+    if (!trimmed || shown.has(trimmed)) continue;
+    shown.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
  * 「会話」Conversationの詳細に出す通常Memory。既存データだけを使う：
  * - `Conversation.memoryObjectIds`のうち、通常Memory（Reflectionでないもの）。Captureが新規Memoryを作るとき
  *   `date: conversation.startedAt`を付けるため（capture.ts）、そのMemoryは`startedAt`のUTC日付の日ファイル
