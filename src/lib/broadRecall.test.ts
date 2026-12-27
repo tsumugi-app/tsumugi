@@ -407,3 +407,24 @@ test("検索抑止の分岐：明示的な記憶内探索だけ抑止し、流�
     assert.equal(detectBroadRecallRequest(text), false, text);
   }
 });
+
+test("全体俯瞰：興味一覧・話題一覧・続きで候補と被覆が渡る", () => {
+  const many = fixture();
+  for (let i = 0; i < 25; i += 1) many.push(mem([`話題${i}`], i === 24 ? "パンが好きでよく食べたい" : `話題${i}の記録`, `2026-08-${String((i % 28) + 1).padStart(2, "0")}T03:00:00.000Z`));
+  const first = buildBroadRecallContext(many, "自分が今まで興味を持ったことって一覧にできる？", [], { excludeConversationId: "NOW" })!;
+  assert.equal(first.overview?.mode, "interest");
+  assert.ok(first.topics.length >= 15 && first.topics.length <= 20);
+  assert.ok(first.overview!.candidateCount > first.topics.length);
+  assert.equal(first.overview?.hasMore, true);
+  assert.ok(first.topics.some((t) => t.keyword === "車" && t.stanceSignals.includes("interest")));
+  const second = buildBroadRecallContext(many, "他にもあるでしょ", ["自分が今まで興味を持ったことって一覧にできる？"], { excludeConversationId: "NOW" })!;
+  assert.equal(second.overview?.mode, "continuation");
+  const firstIds = new Set(first.topics.map((t) => t.candidateId));
+  assert.ok(second.topics.every((t) => !firstIds.has(t.candidateId)), "続きで提示済み候補を繰り返さない");
+  const topics = buildBroadRecallContext(many, "他に話題に出したものは？", ["自分が今まで興味を持ったことって一覧にできる？"], { excludeConversationId: "NOW" })!;
+  assert.ok(topics.overview);
+  assert.equal(buildBroadRecallContext(many, "今日は疲れた", []), null, "通常会話へ俯瞰材料を残さない");
+  const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(first)))!;
+  assert.equal(round.overview?.mode, "interest");
+  assert.ok(round.topics[0].candidateId);
+});

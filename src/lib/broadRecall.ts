@@ -24,9 +24,10 @@ import { computePersonViews } from "./person";
 import type { MemoryObject } from "./types";
 
 export const BROAD_RECALL_INTENT = "broad-recall";
-export const BROAD_RECALL_MAX_TOPICS = 10;
+export const BROAD_RECALL_MAX_TOPICS = 20;
+export const BROAD_OVERVIEW_DEFAULT_TOPICS = 18;
 /** 集計の候補プール（一般語除外は切り捨て前に行うため、実質の候補が痩せない）。 */
-const CANDIDATE_LIMIT = 20;
+const CANDIDATE_LIMIT = 80;
 const SUMMARY_MAX = 80;
 const KEYWORD_MAX = 60;
 /** 人物話題の下限枠（最大）。キーワード候補が多いときは2枠に抑え、継続話題を落とさない。 */
@@ -35,9 +36,15 @@ const PERSON_SLOTS_MAX = 3;
 /** WHEN/HOWを表す語（memorySynthesis.ts の GENERIC_THEMES と同じ集合）。話題の索引には載せない。 */
 const GENERIC_TOPICS = new Set(["週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り"]);
 
+export type BroadOverviewMode = "interest" | "topics" | "ranking" | "exploration" | "continuation";
+export type BroadStanceSignal = "interest" | "curiosity" | "goal" | "concern" | "work" | "mention";
 export interface BroadRecallTopic {
+  /** 会話内の一時的な作業集合で使う候補ID（恒久保存しない）。 */
+  candidateId: string;
   /** キーワード話題はキーワード、人物話題は表示名（displayName）。概念ラベル（恋愛等）は付けない。 */
   keyword: string;
+  /** 記録文面から決定的に読めた姿勢の手がかり。頻度・好き嫌いの確定事実ではない。 */
+  stanceSignals: BroadStanceSignal[];
   /** "person" のとき人物話題。relationは表示しない（断定・contested時の表示を避ける）。 */
   kind?: "keyword" | "person";
   conversationCount: number;
@@ -59,6 +66,15 @@ export interface BroadRecallContext {
    * 旧payload（フィールド無し）は従来どおり抑止する。
    */
   suppressWebSearch?: boolean;
+  /** 全体俯瞰場面だけ。母集団は保存済みMemoryの範囲であり、本人の全発言ではない。 */
+  overview?: {
+    mode: BroadOverviewMode;
+    candidateCount: number;
+    presentedFrom: number;
+    presentedTo: number;
+    hasMore: boolean;
+    period: { firstDate: string | null; lastDate: string | null };
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -131,11 +147,28 @@ function isExplicitMemoryExploration(t: string): boolean {
  *   「X以外／他には」型の広げ要求。索引は渡すがWeb検索は抑止しない。
  * 明示外部検索要求・対象限定の現在情報要求・否定では発火しない。
  */
+const OVERVIEW_TARGET = /興味|関心|好きなもの|好きなこと|話題|テーマ|キーワード|考えてきたこと|大切にしてきたこと/;
+const OVERVIEW_OPERATION = /一覧|ランキング|多い順|順位|並べ|振り返|整理|どんな|何がある|他に|ほか|以外|もっと|できる[？?]|見たい|教えて|出して/;
+const OVERVIEW_SCOPE = /今まで|これまで|過去|自分|私|俺|全体|蓄積/;
+export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
+  const t = normalizeText(text);
+  if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  const recentModes = recentUserTexts.map((x) => detectBroadOverviewMode(x, []));
+  if (EXPAND_REQUEST.test(t) && recentModes.some(Boolean)) return "continuation";
+  if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
+  if (!OVERVIEW_SCOPE.test(t) && !/一覧|ランキング|多い順/.test(t)) return null;
+  if (/ランキング|多い順|順位/.test(t)) return "ranking";
+  if (/興味|好きなもの|好きなこと/.test(t)) return "interest";
+  if (/探し|考え|テーマ|アイデア|ネタ/.test(t) && !/一覧/.test(t)) return "exploration";
+  return "topics";
+}
+
 export function detectBroadRecallKind(text: string, recentUserTexts: readonly string[] = []): BroadRecallKind | null {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t)) return null;
   if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
   // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
+  if (detectBroadOverviewMode(t, recentUserTexts)) return "memory";
   if (isExplicitMemoryExploration(t)) return "memory";
   if (CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) {
     // 「流行りのネタ出して」等は索引を渡しつつWeb検索も併用する（抑止しない）。
@@ -195,6 +228,22 @@ function personNameKey(name: string): string {
  * キーワード話題で埋める。キーワード側は件数順を基本に、最後の1枠だけ期間の古い話題を
  * 混ぜる（件数順の継続話題を落とさず、直近話題だけにも寄らない）。
  */
+const STANCE_PATTERNS: [BroadStanceSignal, RegExp][] = [
+  ["interest", /好き|大好き|楽し|嬉し|欲しい|乗りたい|食べたい|行きたい|気に入/],
+  ["curiosity", /気になる|知りたい|調べ|興味|面白|やってみたい|試してみたい/],
+  ["goal", /目標|目指|将来|いつか|なりたい|できるよう|続けたい|再開したい/],
+  ["concern", /悩|不安|心配|迷|困|しんど|つら|距離を考え|気持ちを整理/],
+  ["work", /仕事|職場|会社|同僚|プレゼン|業務|調整/],
+];
+function stanceSignalsOf(memories: readonly MemoryObject[]): BroadStanceSignal[] {
+  const text = memories.map((m) => `${m.summary ?? ""} ${m.content ?? ""}`).join(" ");
+  const signals = STANCE_PATTERNS.filter(([, re]) => re.test(text)).map(([k]) => k);
+  return signals.length ? signals : ["mention"];
+}
+function candidateId(kind: "keyword" | "person", keyword: string): string {
+  return `${kind}:${normalizeAnalyticsKeyword(keyword).replace(/(さん|くん|ちゃん|様|氏)$/, "")}`;
+}
+
 export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
   text: string,
@@ -203,7 +252,8 @@ export function buildBroadRecallContext(
 ): BroadRecallContext | null {
   const kind = detectBroadRecallKind(text, recentUserTexts);
   if (kind === null) return null;
-  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? BROAD_RECALL_MAX_TOPICS)));
+  const overviewMode = detectBroadOverviewMode(text, recentUserTexts);
+  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
     limit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
@@ -221,22 +271,28 @@ export function buildBroadRecallContext(
     !(options.excludeRepresentative?.(memory) ?? false) &&
     !(options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId);
   const representative = new Map<string, MemoryObject>();
+  const memoriesByKeyword = new Map<string, MemoryObject[]>();
   for (const memory of memories) {
     if (!eligible(memory)) continue;
     for (const raw of memory.keywords ?? []) {
       if (typeof raw !== "string") continue;
       const key = normalizeAnalyticsKeyword(raw);
       if (!key) continue;
+      const list = memoriesByKeyword.get(key) ?? [];
+      list.push(memory); memoriesByKeyword.set(key, list);
       const prev = representative.get(key);
-      if (!prev || String(memory.date ?? "") > String(prev.date ?? "")) representative.set(key, memory);
+      const stanceRank = (m: MemoryObject) => stanceSignalsOf([m]).some((x) => x === "interest" || x === "curiosity" || x === "goal") ? 1 : 0;
+      if (!prev || (overviewMode === "interest" && stanceRank(memory) > stanceRank(prev)) || (stanceRank(memory) === stanceRank(prev) && String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
     }
   }
   const keywordCandidates = results
     .map((row): BroadRecallTopic => {
       const rep = representative.get(normalizeAnalyticsKeyword(row.keyword));
       return {
+        candidateId: candidateId("keyword", row.keyword),
         keyword: clip(row.keyword, KEYWORD_MAX),
         kind: "keyword",
+        stanceSignals: stanceSignalsOf(memoriesByKeyword.get(normalizeAnalyticsKeyword(row.keyword)) ?? []),
         conversationCount: row.conversationCount,
         memoryCount: row.memoryCount,
         firstDate: row.firstDate,
@@ -261,8 +317,10 @@ export function buildBroadRecallContext(
       const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
       const rep = own.filter(eligible).sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
       return {
+        candidateId: candidateId("person", view.displayName),
         keyword: clip(view.displayName, KEYWORD_MAX),
         kind: "person",
+        stanceSignals: stanceSignalsOf(own.filter(eligible)),
         conversationCount: conversations.size,
         memoryCount: own.length,
         firstDate: days[0] ?? null,
@@ -326,11 +384,40 @@ export function buildBroadRecallContext(
     topics = [...topics, ...fillers.slice(0, limit - topics.length)];
   }
   topics = topics.sort(byRankDemoted).slice(0, limit);
+  let overview: BroadRecallContext["overview"];
+  if (overviewMode) {
+    const stanceWeight = (t: BroadRecallTopic) => t.stanceSignals.reduce((n, x) => n + (x === "interest" || x === "curiosity" || x === "goal" ? 3 : x === "concern" || x === "work" ? 1 : 0), 0);
+    const universe = [...dedupedKeywords, ...personCandidates].sort((a, b) => {
+      if (demoted(a) !== demoted(b)) return Number(demoted(a)) - Number(demoted(b));
+      if (overviewMode === "interest") return stanceWeight(b) - stanceWeight(a) || byRank(a, b);
+      return byRank(a, b);
+    });
+    const priorOverviewTurns = recentUserTexts.filter((x, i) => detectBroadOverviewMode(x, recentUserTexts.slice(0, i))).length;
+    const offset = overviewMode === "continuation" ? Math.min(universe.length, limit * Math.max(1, priorOverviewTurns)) : 0;
+    topics = universe.slice(offset, offset + limit);
+    // 初回だけ人物枠を保証する（続きでは未提示候補を優先し、同じ人物を繰り返さない）。
+    if (offset === 0) {
+      const topPersons = personCandidates.filter((t) => !demoted(t)).slice(0, PERSON_SLOTS_MAX);
+      for (const person of topPersons) {
+        if (!topics.some((t) => t.candidateId === person.candidateId) && topics.length >= limit) topics[topics.length - 1] = person;
+        else if (!topics.some((t) => t.candidateId === person.candidateId)) topics.push(person);
+      }
+    }
+    overview = {
+      mode: overviewMode,
+      candidateCount: universe.length,
+      presentedFrom: topics.length ? offset + 1 : 0,
+      presentedTo: offset + topics.length,
+      hasMore: offset + topics.length < universe.length,
+      period: { firstDate: scope.firstDate, lastDate: scope.lastDate },
+    };
+  }
   return {
     intent: BROAD_RECALL_INTENT,
     topics,
     scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount },
     suppressWebSearch: kind === "memory",
+    ...(overview ? { overview } : {}),
   };
 }
 
@@ -367,9 +454,14 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     const rowConversations = asCount(row.conversationCount);
     const rowMemories = asCount(row.memoryCount);
     if (rowConversations === null || rowMemories === null || rowConversations > rowMemories) continue;
+    const kind = row.kind === "person" ? "person" : "keyword";
+    const allowedStance = new Set(["interest", "curiosity", "goal", "concern", "work", "mention"]);
+    const stanceSignals = Array.isArray(row.stanceSignals) ? row.stanceSignals.filter((x): x is BroadStanceSignal => typeof x === "string" && allowedStance.has(x)) : [];
     topics.push({
+      candidateId: candidateId(kind, keyword),
       keyword,
-      kind: row.kind === "person" ? "person" : "keyword",
+      kind,
+      stanceSignals: stanceSignals.length ? [...new Set(stanceSignals)] : ["mention"],
       conversationCount: rowConversations,
       memoryCount: rowMemories,
       firstDate: asDate(row.firstDate),
@@ -379,10 +471,26 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     });
     if (topics.length >= BROAD_RECALL_MAX_TOPICS) break;
   }
+  const rawOverview = typeof r.overview === "object" && r.overview !== null && !Array.isArray(r.overview) ? r.overview as Record<string, unknown> : null;
+  const modes = new Set(["interest", "topics", "ranking", "exploration", "continuation"]);
+  const overview = rawOverview && typeof rawOverview.mode === "string" && modes.has(rawOverview.mode)
+    ? {
+        mode: rawOverview.mode as BroadOverviewMode,
+        candidateCount: asCount(rawOverview.candidateCount) ?? topics.length,
+        presentedFrom: asCount(rawOverview.presentedFrom) ?? (topics.length ? 1 : 0),
+        presentedTo: asCount(rawOverview.presentedTo) ?? topics.length,
+        hasMore: rawOverview.hasMore === true,
+        period: {
+          firstDate: typeof rawOverview.period === "object" && rawOverview.period !== null ? asDate((rawOverview.period as Record<string, unknown>).firstDate) : null,
+          lastDate: typeof rawOverview.period === "object" && rawOverview.period !== null ? asDate((rawOverview.period as Record<string, unknown>).lastDate) : null,
+        },
+      }
+    : undefined;
   return {
     intent: BROAD_RECALL_INTENT,
     topics,
     scope: { memoryCount, conversationCount },
+    ...(overview ? { overview } : {}),
     // 明示的にfalseのときだけ検索を許可する（旧payload・不正値は従来どおり抑止側）。
     suppressWebSearch: r.suppressWebSearch !== false,
   };
