@@ -3174,12 +3174,11 @@ export function isVaultSupported() {
 }
 
 // ---------------------------------------------------------------------------
-// データ管理（エクスポート・削除）：iPhone/iPad等、OPFS（この端末の安全な領域）に
-// 保存されたMarkdownを、ユーザーが端末外へ取り出したり削除したりできるようにする。
-// PC/AndroidのFile System Access API Vault（ユーザーが選んだ実フォルダ）は、
-// Finder/エクスプローラーから直接読み書きできるため対象外（呼び出し側で
-// vaultBackend === "opfs" の場合のみ使うこと。この2関数自体はバックエンドを
-// 判定しない）。
+// データ管理：Vault内の全Markdown収集（移行検出等が使う）と、OPFS保存先の
+// 全削除。PC/AndroidのFile System Access API Vault（ユーザーが選んだ実フォルダ）は、
+// Finder/エクスプローラーから直接読み書きできるため削除の対象外（呼び出し側で
+// vaultBackend === "opfs" の場合のみ使うこと。関数自体はバックエンドを判定しない）。
+// 記録の書き出しはバックアップ（vaultBackup.ts）に一本化されている。
 // ---------------------------------------------------------------------------
 
 export interface VaultFileEntry {
@@ -3189,9 +3188,9 @@ export interface VaultFileEntry {
 }
 
 /**
- * Vaultルート配下の`.md`ファイルをすべて再帰的に収集する（エクスポート用）。
+ * Vaultルート配下の`.md`ファイルをすべて再帰的に収集する。
  * `scanVaultForRestore`（復元用）と違い、"Conversations"/"Memories"のような
- * 特定フォルダ名には絞り込まず、Vault全体を対象にする（エクスポートは「保存されて
+ * 特定フォルダ名には絞り込まず、Vault全体を対象にする（「保存されて
  * いる全Markdown」を過不足なく取り出すことが目的のため）。`.tsumugi/`のような
  * 隠しディレクトリ・隠しファイル（`.`始まり）は内部管理用データであり
  * ユーザー向けのMarkdownではないため対象外にする。
