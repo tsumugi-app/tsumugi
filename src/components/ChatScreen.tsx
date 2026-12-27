@@ -8,7 +8,6 @@ import { runSynthesisAfterSession } from "@/lib/synthesisChat";
 import { waitUntilIdle, waitUntilIdleOrGenerationChange } from "@/lib/waitUntilIdle";
 import { logRecoveryArchiveDiagnostic } from "@/lib/vaultRecoveryArchiveDebug";
 import { requestFullWipe } from "@/lib/dataWipe";
-import { getJstTodayDateString } from "@/lib/jstDate";
 import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib/timeLabel";
 import { appendGenerationDebugEntry, createGenerationId, debugLogEnabled as generationDebugLogEnabled } from "@/lib/generationDebugLog";
 import { DEBUG_ENVELOPE_DELIMITER, type GenerationDebugContext, type GenerationDebugEnvelope } from "@/lib/generationDebugProtocol";
@@ -51,7 +50,6 @@ import {
   checkVaultIdentity,
   classifyVaultLightCheckCandidates,
   confirmNoteSourcesAfterZeroCandidateLightCheck,
-  collectAllMarkdownFiles,
   countVaultLightCheckCandidates,
   ensureVaultBaseline,
   ensureVaultSkeleton,
@@ -101,7 +99,6 @@ import {
   endRealtimeDiaryWithOutbox,
   RealtimeDiaryTextNotAddedError,
 } from "@/lib/db";
-import { createZipBlob } from "@/lib/zip";
 import { resumePendingNoteCaptures } from "@/lib/noteCapture";
 import { getGreeting } from "@/lib/greeting";
 import { createInsightMemoryObject, generateSessionReflection } from "@/lib/reflection";
@@ -153,7 +150,6 @@ import { dbRecoveryJournalStore } from "@/lib/vaultRecoveryJournal";
 import {
   runLegacyHeldCleanup,
   planRecoveryApplyExcludingArchived,
-  collectRecoveryArchiveFiles,
   type LegacyHeldCleanupResult,
 } from "@/lib/vaultRecoveryLegacyCleanup";
 import { runProductionBootstrapOnce, driveOutboxReconcileInSession } from "@/lib/productionBootstrap";
@@ -290,8 +286,8 @@ type CaptureStatusState = { kind: CaptureStatus; conversationId: string | null }
 type ReflectionStatus = "idle" | "capturing" | "generating" | "done" | "error" | "unavailable" | "pending" | "other-ai";
 export type RestoreStatus = "idle" | "restoring" | "done";
 /**
- * 「Markdownをエクスポート」「この端末のデータを削除」（iPhone/iPad＝OPFSが対象）の
- * 進行状況・結果表示用。busy中はボタンをdisabledにし、他の結果（success/empty/error）は
+ * 「この端末のデータを削除」（SettingsPanelのデータ欄）の進行状況・結果表示用。
+ * busy中はボタンをdisabledにし、他の結果（success/empty/error）は
  * 既存のvaultConnectFeedback等と同じく数秒後に自動で消す。
  */
 export type DataActionFeedback = { kind: "busy" | "success" | "empty" | "error"; message: string };
@@ -722,8 +718,7 @@ export default function ChatScreen() {
     logTimingEvent("Startup vaultStatus:change", { status: vaultStatus });
   }, [vaultStatus]);
   const [vaultConnectFeedback, setVaultConnectFeedback] = useState<VaultConnectFeedback | null>(null);
-  /** 「Markdownをエクスポート」「この端末のデータを削除」（SettingsPanelのデータ欄）の状態。 */
-  const [exportDataFeedback, setExportDataFeedback] = useState<DataActionFeedback | null>(null);
+  /** 「この端末のデータを削除」（SettingsPanelのデータ欄）の状態。 */
   const [deleteDataFeedback, setDeleteDataFeedback] = useState<DataActionFeedback | null>(null);
   /** 軽量「外部の変更」検知フロー（Level 1〜4）のUI状態。詳細は`VaultLightCheckStatus`参照。 */
   const [vaultLightCheckStatus, setVaultLightCheckStatus] = useState<VaultLightCheckStatus>({ kind: "idle" });
@@ -4819,76 +4814,6 @@ export default function ChatScreen() {
   }
 
   /**
-   * 「Markdownをエクスポート」（データ管理機能・iPhone/iPad等のOPFSバックエンドのみ）。
-   * PC/AndroidのFile System Access API Vaultは、ユーザーが選んだ実フォルダを
-   * Finder/エクスプローラーから直接読み書きできるため、この機能自体をSettingsPanel側で
-   * 表示しない（vaultBackend === "opfs"の場合だけ呼ばれる想定。この関数自体もそれを
-   * 前提にガードする）。
-   *
-   * Vault内の全Markdownを集めてZIPへまとめ、iOS/iPadOS Web環境で実際に動作する
-   * 経路（Web Share API→ファイル共有、対応していなければ<a download>）で端末外へ
-   * 出せるようにする。「安全な領域」から直接どこかへ移動する必要はなく、あくまで
-   * ユーザー自身がOSの共有・保存UIを使って選んだ先へコピーを渡すだけ。
-   */
-  async function handleExportData() {
-    if (vaultBackend !== "opfs" || !vaultHandle) return;
-    setExportDataFeedback({ kind: "busy", message: "エクスポートを準備しています…" });
-    try {
-      // Recovery Archive（`.tsumugi/recovery-archive/`）は通常のMarkdown export
-      // （`collectAllMarkdownFiles`）から意図的に除外される隠しフォルダの中にあるため、
-      // 別途明示的に収集してexportへ含める（Recovery最終整理フェーズ、原本保持の一環）。
-      const [markdownFiles, archiveFiles] = await Promise.all([
-        collectAllMarkdownFiles(vaultHandle),
-        collectRecoveryArchiveFiles(vaultHandle),
-      ]);
-      const files = [...markdownFiles, ...archiveFiles];
-      if (files.length === 0) {
-        setExportDataFeedback({ kind: "empty", message: "エクスポートするデータがありません。" });
-        window.setTimeout(() => setExportDataFeedback(null), 4000);
-        return;
-      }
-
-      const blob = createZipBlob(files);
-      // Logical Date（JST、Phase 1修正）：以前はUTC基準の日付をファイル名に使っていた。
-      const fileName = `tsumugi-export-${getJstTodayDateString()}.zip`;
-      const zipFile = new File([blob], fileName, { type: "application/zip" });
-
-      let shared = false;
-      if (typeof navigator.canShare === "function" && navigator.canShare({ files: [zipFile] })) {
-        try {
-          await navigator.share({ files: [zipFile], title: "tsumugiのMarkdownエクスポート" });
-          shared = true;
-        } catch (shareError) {
-          if (shareError instanceof DOMException && shareError.name === "AbortError") {
-            // ユーザーが共有シートをキャンセルしただけなので、エラーとしては扱わない。
-            setExportDataFeedback(null);
-            return;
-          }
-          // 共有自体に失敗した場合は、下のダウンロードへフォールバックする。
-        }
-      }
-
-      if (!shared) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-      }
-
-      setExportDataFeedback({ kind: "success", message: "エクスポートしました。" });
-      window.setTimeout(() => setExportDataFeedback(null), 4000);
-    } catch (error) {
-      console.error("Failed to export data", error);
-      setExportDataFeedback({ kind: "error", message: "データのエクスポートに失敗しました。" });
-      window.setTimeout(() => setExportDataFeedback(null), 4000);
-    }
-  }
-
-  /**
    * 「この端末のTsumugiデータを完全に削除」（PC / Android / iPhone / iPad共通）。
    * ここでは削除しない。確認画面（SettingsPanel）を通った後、durable wipe markerを書いてページを
    * リロードするだけ。実際の削除は、リロード後にアプリ本体が起動する前に`WipeGate`が行う
@@ -7381,9 +7306,7 @@ export default function ChatScreen() {
               vaultLightCheckStatus.kind === "applying"
             }
             appOutdated={appOutdated}
-            exportDataFeedback={exportDataFeedback}
             deleteDataFeedback={deleteDataFeedback}
-            onExportData={() => void handleExportData()}
             onWipeAllData={handleWipeAllData}
             onAutoCaptureRetry={() => trackMemoryTask(autoCaptureRunnerRef.current(true))}
             vaultLightCheckStatus={vaultLightCheckStatus}

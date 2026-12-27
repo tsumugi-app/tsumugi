@@ -63,9 +63,7 @@ export default function SettingsPanel({
   onReauthorizeVault,
   onRestoreFromVault,
   vaultActionsDisabled = false,
-  exportDataFeedback,
   deleteDataFeedback,
-  onExportData,
   onWipeAllData,
   onAutoCaptureRetry,
   vaultLightCheckStatus,
@@ -127,10 +125,8 @@ export default function SettingsPanel({
   /** Vault境界の安全性：別Vaultへの切替処理中はtrue。切替中は「変更する」「保存先を選ぶ」
    * 「アクセスを再許可」「復元する」を無効化する（新規のVault操作の開始を防ぐ）。既定false。 */
   vaultActionsDisabled?: boolean;
-  /** データ管理（エクスポート/削除）。iPhone/iPad等のOPFSバックエンド時のみUIを表示する。 */
-  exportDataFeedback: DataActionFeedback | null;
+  /** データ管理（削除）。 */
   deleteDataFeedback: DataActionFeedback | null;
-  onExportData: () => void;
   onWipeAllData: () => void;
   onAutoCaptureRetry: () => Promise<string>;
   /**
@@ -1466,8 +1462,8 @@ export default function SettingsPanel({
 
         {/*
           データ管理。「データ」セクションは全プラットフォームで表示する。
-          - Markdownエクスポート：OPFS（この端末の安全な領域）に保存している場合のみ。PC等のFile System
-            Access API Vault（ユーザーが選んだ実フォルダ）は、Finder/エクスプローラーから直接読み書きできる。
+          - バックアップと「控えから戻す」：記録の書き出しと戻しはこれに一本化する
+            （Markdownだけのエクスポートは、バックアップが上位互換のため2026-12-27に廃止）。
           - 「この端末のTsumugiデータを完全に削除」：全プラットフォーム。通常の操作とは分けた危険操作として、
             セクション末尾の赤い枠に置き、確認画面（チェック＋明示ボタン）を通った場合だけ削除を開始する
             （実際の削除はdataWipe.ts）。
@@ -1515,37 +1511,6 @@ export default function SettingsPanel({
               控えから戻す場合は、先に新しい空のフォルダを保存先として接続してください。接続すると、ここから控えファイルを選べます。
             </p>
           ) : null}
-
-          {vaultBackend === "opfs" && (
-          <>
-            <div className="flex items-center justify-between gap-4 text-xs text-stone-500 dark:text-stone-400">
-              <div className="flex flex-col gap-0.5">
-                <span>Markdownをエクスポート</span>
-                <span className="text-[11px] text-stone-400 dark:text-stone-500">
-                  この端末に保存されているtsumugiのデータを外部へ保存します。
-                </span>
-              </div>
-              <button
-                onClick={onExportData}
-                disabled={exportDataFeedback?.kind === "busy"}
-                className="shrink-0 rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
-              >
-                {exportDataFeedback?.kind === "busy" ? "エクスポート中…" : "エクスポート"}
-              </button>
-            </div>
-            {exportDataFeedback && exportDataFeedback.kind !== "busy" && (
-              <p
-                className={`text-xs ${
-                  exportDataFeedback.kind === "error"
-                    ? "text-red-600 dark:text-red-400"
-                    : "text-stone-500 dark:text-stone-400"
-                }`}
-              >
-                {exportDataFeedback.message}
-              </p>
-            )}
-          </>
-          )}
 
           <div className="mt-2 flex flex-col gap-2 rounded-xl border border-red-300/60 bg-red-50/40 px-3 py-3 dark:border-red-800/60 dark:bg-red-950/20">
             <p className="text-xs font-medium text-red-600 dark:text-red-400">危険な操作</p>
