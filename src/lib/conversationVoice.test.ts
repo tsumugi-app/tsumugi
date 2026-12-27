@@ -125,3 +125,61 @@ test("the realtime diary section says what the owner decided, without a fixed co
     "感想、意見があれば", "文の数にこだわらず、必要なだけ答える", "同じ日のこれまでの発言", "自分のペースで一日を記録することを優先"]) assert.ok(s.includes(words), words);
   assert.ok(s.includes("こちらを優先する"));
 });
+
+// ---------------------------------------------------------------------------
+// Recall-not-found firing: delivered grounds count through every route, mere
+// material presence does not (an unrelated core premise is not "found")
+// ---------------------------------------------------------------------------
+const RECALL_Q = "過去にどんな車がいいって言ったっけ？";
+const NOTE_HEAD = "## 過去を尋ねられたが、このターンの記憶の検索で一致する記録が見つからなかったとき";
+
+test("hasDeliveredRecallGrounds: topic match in delivered texts, unrelated material is not grounds", () => {
+  assert.equal(voice.hasDeliveredRecallGrounds(RECALL_Q, ["車はアウトランダーが本命"]), true, "relevant premise");
+  assert.equal(voice.hasDeliveredRecallGrounds(RECALL_Q, ["妹がいる"]), false, "unrelated core premise");
+  assert.equal(voice.hasDeliveredRecallGrounds(RECALL_Q, ["電車で通勤している"]), false, "電車 is not about 車");
+  assert.equal(voice.hasDeliveredRecallGrounds(RECALL_Q, []), false);
+  assert.equal(voice.hasDeliveredRecallGrounds("前に何て言ったっけ？", ["妹がいる"]), true, "no topic run: delivered grounds count");
+  assert.equal(voice.hasDeliveredRecallGrounds("前に何て言ったっけ？", []), false);
+  assert.equal(voice.hasDeliveredRecallGrounds("千葉のお義父さんの病名ってなんだっけ？", ["義父は急性腎不全で入院している"]), true, "material about the father-in-law plausibly grounds it");
+  assert.equal(voice.hasDeliveredRecallGrounds("千葉のお義父さんの病名ってなんだっけ？", ["妻は元気でいる"]), false, "unrelated person is not grounds");
+  assert.equal(voice.hasDeliveredRecallGrounds("千葉のお義父さんの病名ってなんだっけ？", ["病名は急性腎不全"]), true);
+});
+
+test("recall note: grounds via premise / person view / recent conversation / this conversation suppress it; unrelated material does not", async () => {
+  const ask = (extra: Record<string, unknown> = {}) => call({ persona: "analyst", turns: [{ role: "user", content: RECALL_Q, timestamp: T }], ...extra });
+  // nothing delivered: note fires
+  assert.ok((await ask()).systemInstruction.includes(NOTE_HEAD), "no grounds");
+  // relevant premise, Retrieval empty: no note (the entrance-test leak)
+  const premise = { core: [{ text: "車はアウトランダーが本命", category: "preference", kind: "current" }], relevant: [] };
+  assert.ok(!(await ask({ profile: premise })).systemInstruction.includes(NOTE_HEAD), "relevant premise grounds");
+  // unrelated core premise alone: still not found
+  const unrelatedPremise = { core: [{ text: "妹がいる", category: "household", kind: "current" }], relevant: [] };
+  assert.ok((await ask({ profile: unrelatedPremise })).systemInstruction.includes(NOTE_HEAD), "unrelated premise is not found");
+  // person view grounds
+  const personQ = "前にタクさんについて何て言ったっけ？";
+  const person = [{ groupingKey: "タク", displayName: "タクさん", relation: "colleague", relationContested: false, memoryIds: ["m1"], basicFacts: ["先輩"] }];
+  const withPerson = await call({ persona: "analyst", turns: [{ role: "user", content: personQ, timestamp: T }], personView: person });
+  assert.ok(!withPerson.systemInstruction.includes(NOTE_HEAD), "person view grounds");
+  const withoutPerson = await call({ persona: "analyst", turns: [{ role: "user", content: personQ, timestamp: T }] });
+  assert.ok(withoutPerson.systemInstruction.includes(NOTE_HEAD), "no person view: note fires");
+  // recent conversation: the user's own turn grounds, an AI-only mention does not
+  const recentUser = { id: "c1", endedAt: T, elapsedMs: 600000, turns: [{ role: "user", content: "車はアウトランダーがいい", timestamp: T }] };
+  assert.ok(!(await ask({ recentConversation: recentUser })).systemInstruction.includes(NOTE_HEAD), "recent conversation user turn grounds");
+  const recentAi = { id: "c1", endedAt: T, elapsedMs: 600000, turns: [{ role: "assistant", content: "車はアウトランダーがいいですね", timestamp: T }] };
+  assert.ok((await ask({ recentConversation: recentAi })).systemInstruction.includes(NOTE_HEAD), "AI mention alone is not grounds");
+  // this conversation: what the user validly said earlier grounds the answer
+  const inConversation = await call({
+    persona: "analyst",
+    turns: [
+      { role: "user", content: "車はアウトランダーがいいと思ってる", timestamp: T },
+      { role: "assistant", content: "なるほど", timestamp: T },
+      { role: "user", content: RECALL_Q, timestamp: T },
+    ],
+  });
+  assert.ok(!inConversation.systemInstruction.includes(NOTE_HEAD), "this conversation grounds");
+  // schedule is background material: unrelated schedule does not suppress, a matching one does
+  const unrelatedSchedule = { items: [{ date: "2026-10-30", precision: "day", summary: "衣装合わせ" }] };
+  assert.ok((await ask({ schedule: unrelatedSchedule })).systemInstruction.includes(NOTE_HEAD), "unrelated schedule is not found");
+  const matchingSchedule = { items: [{ date: "2026-10-30", precision: "day", summary: "車の試乗" }] };
+  assert.ok(!(await ask({ schedule: matchingSchedule })).systemInstruction.includes(NOTE_HEAD), "matching schedule grounds");
+});

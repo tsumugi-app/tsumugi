@@ -1166,6 +1166,25 @@ test("refusal notice: マーカーは Capture と共有され、従来の6形す
   }
 });
 
+test("refusal notice: 通知は拒否が直近の本人発言のターンだけ（後続の無関係なターンに付け続けない）", () => {
+  const refusalThenOther = [
+    { role: "user", content: "子どものことは覚えないでほしい" },
+    { role: "assistant", content: "わかりました" },
+    { role: "user", content: "今日はいい天気だね" },
+  ];
+  assert.equal(detectRefusalNotice(refusalThenOther, true), null, "notice does not follow every later turn");
+  assert.equal(detectRefusalNotice(refusalThenOther, false), null, "will-unavailable notice is limited the same way");
+  // the refusal turn itself still gets the notice, and a repeated refusal gets it again
+  assert.deepEqual(detectRefusalNotice(refusalThenOther.slice(0, 1), true), { status: "recordable" });
+  assert.deepEqual(
+    detectRefusalNotice([...refusalThenOther, { role: "assistant", content: "そうですね" }, { role: "user", content: "やっぱり子どものことは覚えないでほしい" }], true),
+    { status: "recordable" }
+  );
+  // limiting the notice does not limit will control: Capture-side standalone refusal
+  // derivation over the whole conversation is unchanged
+  assert.deepEqual(deriveStandaloneRefusals(["子どものことは覚えないでほしい", "今日はいい天気だね"]).map((i) => i.slot), ["household:child"]);
+});
+
 test("意思：計画の使い回し（prepareWillApplication）は Memory ごとの再計算と結果が一致する（Issue #77）", () => {
   // 配送・設定画面の形：claim 全体で一度だけ計画を作り、Memory ごとに絞り込む。
   // 従来の「Memory ごとに全体を文脈として渡して再計算する」呼び方と、残る claim が完全に一致すること。

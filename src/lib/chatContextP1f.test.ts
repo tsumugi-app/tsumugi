@@ -274,7 +274,10 @@ test("7 the priority of the material for questions about the user's own past: on
   const note = voice.OWN_PAST_PRIORITY_NOTE;
   const order = ["1. 本人が明示した発言", "2. 後から本人が説明した理由・訂正", "3. AIの要約", "4. AIの仮説・解釈"].map((x) => note.indexOf(x));
   assert.ok(order.every((i, k) => i > 0 && (k === 0 || i > order[k - 1])), "the four tiers in order");
-  assert.ok(note.includes("見つかったように装わない"));
+  // "do not pretend it was found" now lives once in the trust core's conditional disclosure,
+  // not duplicated in this note (which only fires when past context exists)
+  assert.ok(!note.includes("見つかったように装わない"));
+  assert.ok(withPast.systemInstruction.includes("確認できない旨は、聞かれたことに材料やこの会話の有効な内容で答えられず"));
   const none = await call(ask(QB));
   assert.ok(!none.systemInstruction.includes(voice.OWN_PAST_PRIORITY_NOTE), "no past context: the note is not added");
   assert.ok(none.systemInstruction.includes(voice.NO_PAST_CONTEXT_NOTE), "the existing note for a turn without past context stays");
@@ -285,7 +288,7 @@ test("8 an opinion is still asked for and allowed: a view and a hypothesis, kept
   // Conversation candidate (2026-12-18): the old voice section is replaced by
   // the X2 role line + trust-core, which keep the same intent (own view and
   // hypotheses allowed, kept apart from the user's words).
-  assert.ok(got.systemInstruction.includes("相談でも何気ない日常の話でも、自分の知識や連想、考え、見方を自然に交わしてください。意見を求められたときは、自分の考えをはっきり返してください。"), "the X2 role line asks for the AI's own view");
+  assert.ok(got.systemInstruction.includes("相談でも何気ない日常の話でも、自分の知識や連想、考え、見方を自然に交わし、思いついたことがあれば「〜してみてもいいかも」「〜してみない？」のように、決めるのは本人に残る形で提案してください。意見を求められたときは、自分の考えをはっきり返してください。"), "the X2 role line asks for the AI's own view");
   assert.ok(got.systemInstruction.includes("見方・仮説・想像は、あなたの見方としてなら述べてよい"), "trust-core allows views/hypotheses as the AI's own");
   assert.ok(voice.OWN_PAST_PRIORITY_NOTE.includes("自分の見解や仮説を具体的に述べてよい"));
   assert.ok(voice.OWN_PAST_PRIORITY_NOTE.includes("本人が言ったことと自分の見方を分けて伝える"));

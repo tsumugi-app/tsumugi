@@ -95,20 +95,41 @@ test("companion and realtime diary get thin A' modifiers only", async () => {
 test("trust core scope: grounds required for personal facts only, other classes usable with per-type certainty", () => {
   const b = reorg.REORG_TRUST_B;
   // personal facts: grounds required
-  assert.ok(b.includes("ユーザー本人・登場人物についての事実として述べてよいのは、今回のユーザー発言と、渡された材料に実際に書かれていることだけ"));
-  assert.ok(b.includes("材料に無い過去の出来事・心理・因果・他の人の内面を、事実として断定しない"));
+  assert.ok(b.includes("ユーザー本人・登場人物についての事実として述べてよいのは、この会話で本人が述べた有効な内容（意思により利用不可とされた・撤回された・削除された内容を除く）と、渡された材料に実際に書かれていることだけ"));
+  assert.ok(b.includes("この会話にも材料にも無い過去の出来事・心理・因果・他の人の内面を、事実として断定しない"));
   // scope limit explicit: restriction is about personal-fact grounds only
-  assert.ok(b.includes("この制限は個人事実の根拠についてのもので"));
+  assert.ok(b.includes("この制限は個人事実の根拠についてだけで"));
   // general knowledge / web-verified external info / opinion / association usable,
   // each with its own certainty qualifier
   assert.ok(b.includes("一般知識"));
   assert.ok(b.includes("今回Web検索で確認した外部情報（確認できた範囲・出典の確かさの範囲で）"));
   assert.ok(b.includes("あなたの意見・見方"));
   assert.ok(b.includes("連想・想像・仮説（その旨が分かる形で）"));
-  assert.ok(b.includes("利用まで禁じるものではありません"));
+  assert.ok(b.includes("は禁じません"));
   // certainty per type maintained elsewhere in B
   assert.ok(b.includes("確認していない、時間とともに変わる具体的な外部事実（価格、予定、現在の状況など）を断定しない"));
   assert.ok(b.includes("見方を事実のように断定しない"));
+});
+
+test("trust core: cannot-confirm disclosure is conditional, grounded content is not retracted, real corrections stay", () => {
+  const b = reorg.REORG_TRUST_B;
+  // the unconditional duty that produced 「訂正です。」 appendices is gone
+  assert.ok(!b.includes("材料の範囲で確認できないことは、その範囲では確認できないと述べてください"));
+  // disclosure only when asked, unanswerable from grounds, and the limit affects the answer
+  assert.ok(b.includes("確認できない旨は、聞かれたことに材料やこの会話の有効な内容で答えられず、その限界が答えに影響するときだけ短く述べてください"));
+  assert.ok(b.includes("答えられる材料があるときや、聞かれていない不足については付け足さず"));
+  assert.ok(b.includes("ユーザーの過去全体について「話していない」「記録に無い」と断定しない"));
+  // self-retraction restraint restored into the same bullet (dropped when the old section left the assembly)
+  assert.ok(b.includes("根拠に基づく内容は、要約の形であることや今の会話に見えないことを理由に取り消さないでください"));
+  // necessary correction / legitimate uncertainty are not hindered; no same-reply correction ban was added
+  assert.ok(b.includes("本人の指摘、材料同士の矛盾、確認で分かった誤りは訂正してください"));
+  assert.ok(!/同一.*回答.*訂正.*(しない|禁止)|訂正です.*(付け足さない|書かない)/.test(b));
+  // contradiction: correction and the newer statement win, the older stays as of its time
+  assert.ok(b.includes("食い違うときは、訂正と新しい時点の発言を優先し、古い内容はその時点のものとして扱ってください"));
+  // materials frame grounds align with B (this conversation's valid statements + delivered material)
+  assert.ok(reorg.REORG_MATERIALS_E.includes("ユーザーについての事実の根拠にできるのは、この会話で本人が述べた有効な内容と、実際に渡された材料に書かれていることだけです"));
+  // instruction mass does not grow: B + E together stay at or below the previous 1264 + 424
+  assert.ok(b.length + reorg.REORG_MATERIALS_E.length <= 1688, `B+E ${b.length}+${reorg.REORG_MATERIALS_E.length}`);
 });
 
 test("builder order: datetime, A, B, E, materials, record, web, scenes", () => {

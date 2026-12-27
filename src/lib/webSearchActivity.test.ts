@@ -396,9 +396,11 @@ test("文面A: 信頼核の適用範囲（5分類）とおすすめ検索・強�
   const { readFileSync } = await import("node:fs");
   const route = readFileSync("src/app/api/chat/route.ts", "utf8");
   // 個人事実の根拠規則が一般知識・検索確認済み外部情報を抑制しないこと
-  assert.ok(route.includes("この境界が制限するのは、ユーザー本人・登場人物についての事実の根拠だけである"));
-  assert.ok(route.includes("今回Web検索で確認した外部情報（確認できた範囲と出典の確かさの範囲で事実として述べてよい）"));
-  assert.ok(route.includes("個人事実の捏造防止を理由に、一般知識や検索で確認した外部情報の利用まで避けない"));
+  // （適用範囲の文面は信頼コア reorgCandidatePrompt.ts に一本化されている）
+  const trustCore = readFileSync("src/lib/reorgCandidatePrompt.ts", "utf8");
+  assert.ok(trustCore.includes("この制限は個人事実の根拠についてだけで"));
+  assert.ok(trustCore.includes("今回Web検索で確認した外部情報（確認できた範囲・出典の確かさの範囲で）"));
+  assert.ok(trustCore.includes("一般知識") && trustCore.includes("は禁じません"));
   // おすすめ・候補提示が必ず使う列挙に入っていること
   assert.ok(route.includes("おすすめ・候補提示を求める質問"));
   // 「確認できなかった」は検索実行後の出口であり、未検索の回避に使えないこと

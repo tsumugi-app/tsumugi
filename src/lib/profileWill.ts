@@ -682,14 +682,20 @@ export interface RefusalNotice {
  * 上限から外れる話題については単独の記録は作られないため、その発話全体としては recordable に
  * しない。claim 照合で解決される可能性は残るが、記録の見込みとしては言えないため
  * target-unclear とする。
- * 拒否が無ければ null。
+ * 通知は、拒否が直近の本人発言であるターンだけに出す（応答がその拒否に答えるターン）。
+ * 会話のどこかに拒否があっただけで全後続ターンに付け続けると、無関係な回答にまで免責の
+ * 圧力が掛かるためである。これは通知文の限定であり、意思制御そのもの（配送時の遮断、
+ * Capture での保存停止、意思記録の形成）は従来どおり会話全体・記録全体に効く。
+ * 直近の本人発言が拒否でなければ null。
  */
 export function detectRefusalNotice(
   turns: readonly { role: string; content: string }[],
   willReadable: boolean
 ): RefusalNotice | null {
-  const refusalTexts = turns.filter((t) => t.role === "user" && REFUSAL_MARKER.test(t.content)).map((t) => t.content);
-  if (refusalTexts.length === 0) return null;
+  const userTexts = turns.filter((t) => t.role === "user").map((t) => t.content);
+  const latestUserText = userTexts[userTexts.length - 1];
+  if (latestUserText === undefined || !REFUSAL_MARKER.test(latestUserText)) return null;
+  const refusalTexts = userTexts.filter((text) => REFUSAL_MARKER.test(text));
   if (!willReadable) return { status: "will-unavailable" };
   // 状態は直近の拒否について判定する。会話全体で解決すると、前に特定できた拒否の対象が、
   // 直近の曖昧な拒否にも「特定できた」見込みを与えてしまう。

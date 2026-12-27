@@ -1,11 +1,11 @@
 /**
  * Conversation voice: how Tsumugi uses what it knows about the user when it answers (opinions, noticing changes, using past Memories).
  * Prompt text only — it does not change what is retrieved (Retrieval / Timeline / Capture / Connect / Synthesis are untouched), adds no AI call,
- * leaves the thinking budget as it is and keeps the Evidence Boundary: facts about the user still come only from what the user said;
+ * leaves the thinking budget as it is; the trust core (reorgCandidatePrompt.ts) carries the grounds boundary for personal facts.
  * a view or a hypothesis is offered as Tsumugi's own.
  * Chosen by comparing the previous prompt and this one on Preview with fictional Memories (opinion requests, ordinary turns, diary, record mode).
  */
-import { isRecallQuestion } from "./recallQuestion";
+import { isRecallQuestion, questionTopicRuns } from "./recallQuestion";
 
 /** A. shared: how to move a conversation forward (all personas; record mode keeps its own stricter rules) */
 export const CONVERSATION_VOICE_SECTION = `
@@ -53,13 +53,13 @@ export const OWN_PAST_PRIORITY_NOTE = `
 
 ## 本人の過去の理由・考え・変化・訂正を聞かれたとき
 本人が自分の過去について、理由・考え・望み・考えの変化・訂正を尋ねているときは、渡された材料を次の順に使う。
-1. 本人が明示した発言（「本人の発言」「ユーザー発言の抜粋（逐語）」「ユーザー自身の発言そのもの」と示されたもの、今回と「直前の会話」の「ユーザー：」）
+1. 本人が明示した発言（「本人の発言」「ユーザー発言の抜粋（逐語）」「ユーザー自身の発言そのもの」と示されたもの、この会話と「直前の会話」で本人が述べた有効な内容）
 2. 後から本人が説明した理由・訂正（「後から本人が説明した理由」「ユーザー自身の訂正」など）。以前の言葉と違うときは、どちらも時期とともに扱い、以前の言葉を消さない。今の考えや、なぜそう言ったのかを尋ねられたら、後からの説明・訂正をその答えとして扱う。
 3. AIの要約（記録の要約、経緯の要約、AIが書いた日記の振り返り）
 4. AIの仮説・解釈（「Tsumugiの仮説」「AIの要約の解釈」、記憶同士のつながり、名前の無い記録の候補）
 - まず1と2で答える。1と2で答えられることを、3や4の言い換えで置き換えない。3と4は、1と2に無い部分を補うときだけ、AIの整理や見方だと分かる形で使い、本人が言ったことにしない。
 - 本人が「どう思う？」のように見方を求めているときは、1と2を踏まえて、自分の見解や仮説を具体的に述べてよい。そのときも、本人が言ったことと自分の見方を分けて伝える。一般論だけで返さない。
-- 1と2に当たる材料が無く、本人の話をまとめたAIの要約だけがあるときは、記録の要約に基づくと分かる形で答えてよい（本人の言葉として引用しない）。材料が何も無いときは、見つかったように装わない。今見えている記録では確認できないと伝え、必要なら本人に尋ねる。`;
+- 1と2に当たる材料が無く、本人の話をまとめたAIの要約だけがあるときは、記録の要約に基づくと分かる形で答えてよい（本人の言葉として引用しない）。`;
 
 /** a turn that carries nothing about the user's past (no Memories, no earlier conversations, no Profile / Person View / Timeline / search):
  * say so explicitly, because a model asked for a grounded view otherwise tends to invent "これまでのお話" */
@@ -90,18 +90,42 @@ export const REALTIME_DIARY_VOICE_SECTION = `
 - 求められない限り、一日のまとめや振り返りはしない（日記の本文は一日の終わりに別に作る）。`;
 
 /**
- * A recall question (「過去にどんな車がいいって言ったっけ？」, recallQuestion.ts) for which the Memory search of this turn found nothing: the search has limits,
- * so the answer must not turn "not found" into "never said", and must not become an apology. Only in such a turn (the client sent no Memory, no explicit
- * search or analytics result, no web search this turn); other turns get nothing.
+ * Whether material actually delivered this turn plausibly grounds an answer to a recall question.
+ * Presence of a section is not grounds: an unrelated premise (core premises arrive almost every turn)
+ * must not count as "found", and grounds that arrived through premise / person view / recent
+ * conversation / this conversation must count even when Retrieval itself is empty. The caller passes
+ * the raw texts of delivered grounds (premise items, person names/facts, the user's own turns in this
+ * and the recent conversation, retrieved/topic/schedule summaries, timeline quotes) — not section
+ * boilerplate, and not AI hypotheses. Matching is by the question's topic runs against word runs in
+ * the material (a run that is the term or starts with it; 「電車」 is not about 「車」), the same shape
+ * as recallTopic matching. A question with no topic run left cannot be matched this way, so any
+ * delivered grounds text counts. A lexical miss (synonyms, hiragana names) still fires the note,
+ * whose first bullet tells the model to answer from material that is there — the safe direction.
+ */
+export function hasDeliveredRecallGrounds(question: string, materialTexts: readonly string[]): boolean {
+  const texts = materialTexts.filter((t) => typeof t === "string" && t.trim().length > 0);
+  if (texts.length === 0) return false;
+  const terms = questionTopicRuns(question);
+  if (terms.length === 0) return true;
+  const runs = texts.flatMap((t) => t.normalize("NFKC").match(/[一-鿿々]+|[ァ-ヺー]{2,}|[A-Za-z0-9]{2,}/g) ?? []);
+  // a single-kanji term matches only as a word of its own (「本当に…」 is not about 「本」), as in recallTopic matching
+  return terms.some((term) => runs.some((run) => run === term || (Array.from(term).length >= 2 && run.startsWith(term))));
+}
+
+/**
+ * A recall question (「過去にどんな車がいいって言ったっけ？」, recallQuestion.ts) for which no delivered
+ * material grounds an answer (hasDeliveredRecallGrounds, plus the explicit-search / analytics /
+ * broad-recall / recent-notes procedures, which carry their own not-found guidance): the search has
+ * limits, so the answer must not turn "not found" into "never said", and must not become an apology.
+ * Kept, shortened, because the trust core's conditional disclosure alone does not fix the shape of
+ * this specific answer; everything else it used to repeat now lives in the trust core only.
  */
 export const RECALL_NOT_FOUND_NOTE = `
 
 ## 過去を尋ねられたが、このターンの記憶の検索で一致する記録が見つからなかったとき
-本人が自分の過去の発言や出来事を尋ねている。このターンの記憶の検索では、その質問に一致する記録が見つからなかった。これは検索の限界で、記録が無いという意味ではない。
-- 答えが今回の会話の中、「直前の会話」、またはほかの節にあれば、それを使って答える（この節の伝え方は使わない）。
-- どこにも無いときだけ、「記録が無い」「話していない」「言っていない」と断定せず、「今回参照できた記録では確認できなかった」と短く一度だけ伝える。
-- 謝罪や検索の仕組みの説明を重ねない。必要なら思い出す手がかり（具体的な名前や時期）を一つだけ尋ねるか、今の話の続きに応じる。
-- 「このターンの過去の情報」の節があっても、確認できなかったことはこの形で短く伝えてよい。`;
+このターンの検索では、質問に一致する根拠が見つからなかった。これは検索の限界で、記録が無いという意味ではない。
+- 答えがこの会話、「直前の会話」、前提・人物などほかの材料にあれば、それを使って答える（この節の伝え方は使わない）。
+- どこにも無いときだけ、「記録が無い」「話していない」と断定せず、「今回参照できた記録では確認できなかった」と短く一度だけ伝える。謝罪や検索の仕組みの説明を重ねない。必要なら手がかりを一つだけ尋ねるか、今の話の続きに応じる。`;
 
 export type ConversationVoiceMode = "realtime-diary";
 
