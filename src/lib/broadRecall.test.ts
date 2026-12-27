@@ -5,7 +5,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildBroadRecallContext, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
+import { buildBroadRecallContext, detectBroadOverviewMode, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
 import { isReflectiveQuery, selectConversationDirectMatches } from "./retrieval";
 import { isRecallQuestion, recallTopicOf } from "./recallQuestion";
 import { explicitSearchMemoryBlocked, finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
@@ -453,4 +453,34 @@ test("全体俯瞰：興味一覧・話題一覧・続きで候補と被覆が�
   for (const name of ["甲さん", "乙さん", "丙さん"]) personHeavy.push(personMem(name, [`${name}の話題`], `${name}と話した`, "2026-07-01T03:00:00.000Z"));
   const guaranteed = buildBroadRecallContext(personHeavy, "今までの話題を一覧にして", [], { excludeConversationId: "NOW" })!;
   for (const name of ["甲さん", "乙さん", "丙さん"]) assert.ok(guaranteed.topics.some((t) => t.keyword === name), `${name}の人物枠を上書きしない`);
+});
+
+test("全体俯瞰の状態遷移：検索分離・除外追加・続き・リセット", () => {
+  const many = fixture();
+  for (let i = 0; i < 40; i += 1) many.push(mem([`話題${i}`], `話題${i}の記録`, `2026-08-${String((i % 28) + 1).padStart(2, "0")}T03:00:00.000Z`));
+  const firstText = "自分が今まで興味を持ったことって一覧にできる？";
+  const first = buildBroadRecallContext(many, firstText, [], { excludeConversationId: "NOW" })!;
+  // 現在情報への話題変更は俯瞰の続きにせず、検索を抑止しない（材料自体を付けない）。
+  assert.equal(detectBroadOverviewMode("他に最新のニュースはある？", [firstText]), null);
+  assert.equal(buildBroadRecallContext(many, "他に最新のニュースはある？", [firstText], { excludeConversationId: "NOW" }), null);
+  // 記憶と外部情報の混合要求は、俯瞰材料を渡しつつ検索を抑止しない。
+  const mixed = buildBroadRecallContext(many, "今までの興味を一覧にして、最新のニュースも教えて", [], { excludeConversationId: "NOW" })!;
+  assert.ok(mixed.overview);
+  assert.equal(mixed.suppressWebSearch, false);
+  // 続き途中での除外条件追加：配送済みと重ならず、除外対象を出さず、枠は次候補で埋まる。
+  const excluded = buildBroadRecallContext(many, "車以外で他にもあるでしょ", [firstText], { excludeConversationId: "NOW" })!;
+  const firstIds = new Set(first.topics.map((t) => t.candidateId));
+  assert.ok(excluded.topics.every((t) => !firstIds.has(t.candidateId)), "除外追加で配送済みを繰り返さない");
+  assert.ok(excluded.topics.every((t) => t.keyword !== "車"), "除外対象を出さない");
+  assert.equal(excluded.topics.length, 18, "除外で空いた枠を次候補で埋める");
+  // 除外は連鎖で累積し、複数回の続きでも重複しない。
+  const third = buildBroadRecallContext(many, "他にもあるでしょ", [firstText, "車以外で他にもあるでしょ"], { excludeConversationId: "NOW" })!;
+  const seen = new Set([...firstIds, ...excluded.topics.map((t) => t.candidateId)]);
+  assert.ok(third.topics.every((t) => !seen.has(t.candidateId)), "複数回の続きで重複しない");
+  assert.ok(third.topics.every((t) => t.keyword !== "車"), "除外条件が連鎖で維持される");
+  // 独立した新しい俯瞰要求（目的変更）は最初から数え直す。
+  const reset = buildBroadRecallContext(many, "今までの話題をランキングにして", [firstText, "他にもあるでしょ"], { excludeConversationId: "NOW" })!;
+  assert.equal(reset.overview?.presentedFrom, 1);
+  // 通常会話へ戻ったら俯瞰材料を残さない。
+  assert.equal(buildBroadRecallContext(many, "今日は疲れた", [firstText, "他にもあるでしょ"]), null);
 });

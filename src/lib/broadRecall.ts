@@ -150,14 +150,20 @@ function isExplicitMemoryExploration(t: string): boolean {
 const OVERVIEW_TARGET = /興味|関心|好きなもの|好きなこと|話題|テーマ|キーワード|考えてきたこと|大切にしてきたこと/;
 const OVERVIEW_OPERATION = /一覧|ランキング|多い順|順位|並べ|振り返|整理|どんな|何がある|他に|ほか|以外|もっと|できる[？?]|見たい|教えて|出して/;
 const OVERVIEW_SCOPE = /今まで|これまで|過去|自分|私|俺|全体|蓄積/;
+const EXPLICIT_PERSONAL_SCOPE = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/;
+/** 現在の外部情報が必要らしいか。記憶俯瞰の継続とは独立に判定する。 */
+function needsCurrentExternalInfo(t: string): boolean {
+  return CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t);
+}
 export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  // 現在情報の必要性は俯瞰状態の継続より先に判定する。「他に最新のニュースはある？」を
+  // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
+  // （その場合の検索抑止解除は buildBroadRecallContext 側で行う）。
+  if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return null;
   const recentModes = recentUserTexts.map((x) => detectBroadOverviewMode(x, []));
   if (EXPAND_REQUEST.test(t) && recentModes.some(Boolean)) return "continuation";
-  // 現在の外部情報を求めるランキング等は、保存済みMemoryの俯瞰として扱って検索を抑止しない。
-  const explicitPersonalScope = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/.test(t);
-  if ((CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) && !explicitPersonalScope) return null;
   if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
   if (!OVERVIEW_SCOPE.test(t) && !/一覧|ランキング|多い順/.test(t)) return null;
   if (/ランキング|多い順|順位/.test(t)) return "ranking";
@@ -393,15 +399,15 @@ export function buildBroadRecallContext(
   topics = topics.sort(byRankDemoted).slice(0, limit);
   let overview: BroadRecallContext["overview"];
   if (overviewMode) {
+    // 候補集合と並び順は除外条件から独立に固定する。除外・配送済みは候補IDの集合で扱い、
+    // offsetで数えない。除外条件が途中で増えても、並び替えによる欠落・重複を作らない。
     const stanceWeight = (t: BroadRecallTopic) => t.stanceSignals.reduce((n, x) => n + (x === "interest" || x === "curiosity" || x === "goal" ? 3 : x === "concern" || x === "work" ? 1 : 0), 0);
-    const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) => {
-      if (demoted(a) !== demoted(b)) return Number(demoted(a)) - Number(demoted(b));
-      if (effectiveOverviewMode === "interest") return stanceWeight(b) - stanceWeight(a) || byRank(a, b);
-      return byRank(a, b);
-    });
-    // 初回の人物枠保証も含めた提示順を固定し、続きでは同じ順序の次範囲を渡す。
+    const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) =>
+      effectiveOverviewMode === "interest" ? stanceWeight(b) - stanceWeight(a) || byRank(a, b) : byRank(a, b)
+    );
+    // 初回の人物枠保証も含めた候補順を固定する。
     const firstPage = ranked.slice(0, limit);
-    const topPersons = personCandidates.filter((t) => !demoted(t)).slice(0, PERSON_SLOTS_MAX);
+    const topPersons = personCandidates.slice(0, PERSON_SLOTS_MAX);
     let replaceAt = firstPage.length - 1;
     for (const person of topPersons) {
       if (firstPage.some((t) => t.candidateId === person.candidateId)) continue;
@@ -413,23 +419,46 @@ export function buildBroadRecallContext(
     }
     const firstIds = new Set(firstPage.map((t) => t.candidateId));
     const universe = [...firstPage, ...ranked.filter((t) => !firstIds.has(t.candidateId))];
-    // 続きのページは、直近の独立した俯瞰要求から始まる連鎖だけで数える。
-    // 別の俯瞰要求を挟んだ場合に、過去の連鎖まで累積して1ページ飛ばさない。
-    let chainPages = 0;
-    for (let i = recentUserTexts.length - 1; i >= 0; i -= 1) {
-      const mode = detectBroadOverviewMode(recentUserTexts[i], recentUserTexts.slice(0, i));
-      if (!mode) continue;
-      chainPages += 1;
-      if (mode !== "continuation") break;
+    const universeIds = new Set(universe.map((t) => t.candidateId));
+
+    // 続きの作業集合は、直近の独立した俯瞰要求から始まる連鎖だけから再構成する。
+    // 新しい俯瞰要求（目的・期間の変更を含む）は連鎖をリセットする。
+    // ここで数えるのは「会話AIへ配送した候補」であり、回答に実際に提示された候補ではない。
+    // 実際の提示はこの層では把握できないため、配送済みとして扱う限界を明示する。
+    const chainTexts: string[] = [];
+    if (overviewMode === "continuation") {
+      for (let i = recentUserTexts.length - 1; i >= 0; i -= 1) {
+        const mode = detectBroadOverviewMode(recentUserTexts[i], recentUserTexts.slice(0, i));
+        if (!mode) continue;
+        chainTexts.unshift(recentUserTexts[i]);
+        if (mode !== "continuation") break;
+      }
+      // 起点の独立要求が見つからない連鎖は、配送済みを推測しない。
+      if (!chainTexts.length || detectBroadOverviewMode(chainTexts[0], []) === "continuation") chainTexts.length = 0;
     }
-    const offset = overviewMode === "continuation" ? Math.min(universe.length, limit * Math.max(1, chainPages)) : 0;
-    topics = universe.slice(offset, offset + limit);
+    const excludedBy = (topic: BroadRecallTopic, segments: readonly string[]) =>
+      segments.some((seg) => seg.length > 0 && seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "")));
+    const deliveredIds = new Set<string>();
+    const chainSegments: string[] = [];
+    for (const chainText of chainTexts) {
+      chainSegments.push(exclusionSegment(chainText));
+      const page = universe
+        .filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, chainSegments))
+        .slice(0, limit);
+      for (const t of page) deliveredIds.add(t.candidateId);
+    }
+    // 除外条件は連鎖の中で累積する（「車以外」→「他にも」で車が戻らない）。
+    const segments = [...chainSegments, exclusionSegment(text)];
+    const deliveredInUniverse = [...deliveredIds].filter((id) => universeIds.has(id)).length;
+    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, segments));
+    topics = remaining.slice(0, limit);
     overview = {
       mode: overviewMode,
-      candidateCount: universe.length,
-      presentedFrom: topics.length ? offset + 1 : 0,
-      presentedTo: offset + topics.length,
-      hasMore: offset + topics.length < universe.length,
+      // 候補総数は「配送済み＋まだ渡せる候補」。除外された未配送候補は数えない。
+      candidateCount: deliveredInUniverse + remaining.length,
+      presentedFrom: topics.length ? deliveredInUniverse + 1 : 0,
+      presentedTo: deliveredInUniverse + topics.length,
+      hasMore: remaining.length > topics.length,
       period: { firstDate: scope.firstDate, lastDate: scope.lastDate },
     };
   }
@@ -437,7 +466,9 @@ export function buildBroadRecallContext(
     intent: BROAD_RECALL_INTENT,
     topics,
     scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount },
-    suppressWebSearch: kind === "memory",
+    // 記憶俯瞰と現在情報が混ざる要求では、俯瞰材料を渡しつつ検索は抑止しない。
+    // 検索の要否と個人情報の外部送信可否は、既存の検索実行制御側の判断に残す。
+    suppressWebSearch: kind === "memory" && !(overviewMode && needsCurrentExternalInfo(normalizeText(text))),
     ...(overview ? { overview } : {}),
   };
 }
