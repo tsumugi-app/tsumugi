@@ -434,4 +434,23 @@ test("全体俯瞰：興味一覧・話題一覧・続きで候補と被覆が�
     mem(["車"], "車を売却した", "2026-02-01T03:00:00.000Z"),
   ], "今まで話してきた内容から探して", [], { excludeConversationId: "NOW" })!;
   assert.ok(stale.topics.find((t) => t.keyword === "車")!.representativeSummary.includes("売却"), "興味俯瞰以外では最新の代表記録を使う");
+  const independent = buildBroadRecallContext(many, "他にもあるでしょ", [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "他にもあるでしょ",
+    "今までの話題を一覧にして",
+  ], { excludeConversationId: "NOW" })!;
+  assert.equal(independent.overview?.presentedFrom, 19, "独立した俯瞰要求で続きのoffsetを累積しない");
+  const exhausted = buildBroadRecallContext(many, "他にもあるでしょ", [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "他にもあるでしょ",
+    "他にもあるでしょ",
+    "他にもあるでしょ",
+  ], { excludeConversationId: "NOW" })!;
+  assert.equal(exhausted.topics.length, 0);
+  assert.ok(exhausted.overview!.candidateCount > 0, "候補末尾でも候補集合があったことを保持する");
+  assert.equal(exhausted.overview?.hasMore, false);
+  const personHeavy = many.filter((m) => !(m as unknown as Record<string, unknown>).personMentions);
+  for (const name of ["甲さん", "乙さん", "丙さん"]) personHeavy.push(personMem(name, [`${name}の話題`], `${name}と話した`, "2026-07-01T03:00:00.000Z"));
+  const guaranteed = buildBroadRecallContext(personHeavy, "今までの話題を一覧にして", [], { excludeConversationId: "NOW" })!;
+  for (const name of ["甲さん", "乙さん", "丙さん"]) assert.ok(guaranteed.topics.some((t) => t.keyword === name), `${name}の人物枠を上書きしない`);
 });

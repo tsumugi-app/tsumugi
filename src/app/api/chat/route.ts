@@ -617,6 +617,9 @@ function buildBroadRecallSection(ctx: BroadRecallContext | null): string {
   if (ctx === null) return "";
   const header = `\n\n## 話題の索引（蓄積した記憶全体から）\n\nユーザーは、今まで話してきた内容全体から探して考えてほしいと求めている。以下は、保存済みMemory全体（対象Memory ${ctx.scope.memoryCount}件、会話 ${ctx.scope.conversationCount}件）からプログラムで作った話題の索引である。直前の話題だけに寄せず、話題を横断して探し、考え、アウトプットするための材料として使う。`;
   if (ctx.topics.length === 0) {
+    if (ctx.overview && ctx.overview.candidateCount > 0) {
+      return `${header}\n俯瞰候補${ctx.overview.candidateCount}件はここまでで、未提示候補は残っていない。話題が無いとは言わず、保存済みMemoryの範囲では候補を出し切ったことを自然に伝える。話題を補って作らない。`;
+    }
     return `${header}\n索引に載せられる話題はまだ無い。無いことを、保存されているMemoryの範囲で事実として伝える。話題を補って作らない。`;
   }
   const stanceLabel: Record<string, string> = { interest: "興味・好みの手がかり", curiosity: "好奇心の手がかり", goal: "目標・希望の手がかり", concern: "悩み・関心事の手がかり", work: "仕事上の関心の手がかり", mention: "言及のみ" };

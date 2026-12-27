@@ -402,14 +402,27 @@ export function buildBroadRecallContext(
     // 初回の人物枠保証も含めた提示順を固定し、続きでは同じ順序の次範囲を渡す。
     const firstPage = ranked.slice(0, limit);
     const topPersons = personCandidates.filter((t) => !demoted(t)).slice(0, PERSON_SLOTS_MAX);
+    let replaceAt = firstPage.length - 1;
     for (const person of topPersons) {
-      if (!firstPage.some((t) => t.candidateId === person.candidateId) && firstPage.length >= limit) firstPage[firstPage.length - 1] = person;
-      else if (!firstPage.some((t) => t.candidateId === person.candidateId)) firstPage.push(person);
+      if (firstPage.some((t) => t.candidateId === person.candidateId)) continue;
+      if (firstPage.length < limit) { firstPage.push(person); continue; }
+      while (replaceAt >= 0 && topPersons.some((t) => t.candidateId === firstPage[replaceAt].candidateId)) replaceAt -= 1;
+      if (replaceAt < 0) break;
+      firstPage[replaceAt] = person;
+      replaceAt -= 1;
     }
     const firstIds = new Set(firstPage.map((t) => t.candidateId));
     const universe = [...firstPage, ...ranked.filter((t) => !firstIds.has(t.candidateId))];
-    const priorOverviewTurns = recentUserTexts.filter((x, i) => detectBroadOverviewMode(x, recentUserTexts.slice(0, i))).length;
-    const offset = overviewMode === "continuation" ? Math.min(universe.length, limit * Math.max(1, priorOverviewTurns)) : 0;
+    // 続きのページは、直近の独立した俯瞰要求から始まる連鎖だけで数える。
+    // 別の俯瞰要求を挟んだ場合に、過去の連鎖まで累積して1ページ飛ばさない。
+    let chainPages = 0;
+    for (let i = recentUserTexts.length - 1; i >= 0; i -= 1) {
+      const mode = detectBroadOverviewMode(recentUserTexts[i], recentUserTexts.slice(0, i));
+      if (!mode) continue;
+      chainPages += 1;
+      if (mode !== "continuation") break;
+    }
+    const offset = overviewMode === "continuation" ? Math.min(universe.length, limit * Math.max(1, chainPages)) : 0;
     topics = universe.slice(offset, offset + limit);
     overview = {
       mode: overviewMode,
