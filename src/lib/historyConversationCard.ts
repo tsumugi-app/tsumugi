@@ -140,12 +140,25 @@ export function isNearDuplicateText(a: string, b: string): boolean {
  * 記憶の要約・本文の表示（2026-12-26、PR #175 Codex P2）。
  * 近重複なら一方だけ出すが、短い方を残すと長い方にだけある追加の事実
  * （例：要約の繰り返し＋「明日は病院に行く。」）が見えなくなるため、
- * 正規化後の長さで長い方を残す。実質的に違う場合は要約→本文の順で両方出す。
+ * 包含関係にあれば長い方を残し、包含関係になく片方にだけ内容語がある場合は固有の事実を失わないよう両方出す。
  */
 export function memoryDisplayTexts(summary: string, content: string): string[] {
   if (!isNearDuplicateText(summary, content)) return [summary, content];
-  const length = (text: string) => text.replace(/[\s、。・「」『』（）()【】!！?？:：;；,，.．…‥"'’“”]/g, "").length;
-  return [length(content) >= length(summary) ? content : summary];
+  const normalize = (text: string) =>
+    text.replace(/[\s、。・「」『』（）()【】!！?？:：;；,，.．…‥"'’“”]/g, "");
+  const x = normalize(summary);
+  const y = normalize(content);
+  const [shorter, longer, longerText] = x.length <= y.length ? [x, y, content] : [y, x, summary];
+  // 包含関係にある近重複は、追加の事実を含む長い方だけを残す。
+  if (longer.includes(shorter)) return [longerText];
+  // 包含関係にない近重複（例：要約「…病院と銀行に行く」本文「…病院と郵便局に行く」）では、
+  // 片方にだけある内容語（漢字・カタカナ・英数字の連なり）が固有の事実の可能性があるため、
+  // 長い方だけに絞らず両方出す。助詞・語尾だけの言い換えでは内容語が一致するので一方に絞れる。
+  const contentTokens = (text: string) => text.match(/[一-龯々]+|[ァ-ヶー]+|[A-Za-z0-9]+(?:\.[0-9]+)?/g) ?? [];
+  const hasUniqueToken = (text: string, other: string) =>
+    contentTokens(text).some((token) => !other.includes(token));
+  if (hasUniqueToken(x, y) || hasUniqueToken(y, x)) return [summary, content];
+  return [longerText];
 }
 
 /**
