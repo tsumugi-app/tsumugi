@@ -288,7 +288,7 @@ test("8 an opinion is still asked for and allowed: a view and a hypothesis, kept
   // Conversation candidate (2026-12-18): the old voice section is replaced by
   // the X2 role line + trust-core, which keep the same intent (own view and
   // hypotheses allowed, kept apart from the user's words).
-  assert.ok(got.systemInstruction.includes("相談でも何気ない日常の話でも、自分の知識や連想、考え、見方を自然に交わしてください。意見を求められたときは、自分の考えをはっきり返してください。"), "the X2 role line asks for the AI's own view");
+  assert.ok(got.systemInstruction.includes("相談でも何気ない日常の話でも、自分の知識や連想、考え、見方を自然に交わし、思いついたことがあれば「〜してみてもいいかも」「〜してみない？」のように、決めるのは本人に残る形で提案してください。意見を求められたときは、自分の考えをはっきり返してください。"), "the X2 role line asks for the AI's own view");
   assert.ok(got.systemInstruction.includes("見方・仮説・想像は、あなたの見方としてなら述べてよい"), "trust-core allows views/hypotheses as the AI's own");
   assert.ok(voice.OWN_PAST_PRIORITY_NOTE.includes("自分の見解や仮説を具体的に述べてよい"));
   assert.ok(voice.OWN_PAST_PRIORITY_NOTE.includes("本人が言ったことと自分の見方を分けて伝える"));
