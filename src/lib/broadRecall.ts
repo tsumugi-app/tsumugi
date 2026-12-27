@@ -156,6 +156,15 @@ const OVERVIEW_TARGET = /興味|関心|好きなもの|好きなこと|話題|�
 const OVERVIEW_OPERATION = /一覧|ランキング|多い順|順位|並べ|振り返|整理|どんな|何がある|他に|ほか|以外|もっと|できる[？?]|見たい|教えて|出して/;
 const OVERVIEW_SCOPE = /今まで|これまで|過去|自分|私|俺|全体|蓄積/;
 const EXPLICIT_PERSONAL_SCOPE = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/;
+/**
+ * 期間限定の俯瞰要求（「去年のキーワードランキング」等）。単位1は全期間集計だけを
+ * 扱うため、未対応の期間限定要求を新しい俯瞰経路へ入れない。全期間の結果を指定期間の
+ * 結果として返さず、従来の時間軸・検索・想起経路に委ねる。
+ */
+const PERIOD_LIMITED_OVERVIEW = /(?:去年|昨年|一昨年|今年|先月|今月|先週|今週|昨日|今日|最近|直近|上半期|下半期|(?:過去|この|ここ)\s*(?:\d+|[一二三四五六七八九十]+)\s*(?:年|か月|ヶ月|カ月|週間|日)|(?:\d{4})\s*年|(?:\d{1,2})\s*月)/;
+function isPeriodLimitedOverviewRequest(t: string): boolean {
+  return PERIOD_LIMITED_OVERVIEW.test(t) && OVERVIEW_TARGET.test(t) && OVERVIEW_OPERATION.test(t);
+}
 /** 現在の外部情報が必要らしいか。記憶俯瞰の継続とは独立に判定する。 */
 function needsCurrentExternalInfo(t: string): boolean {
   return CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t);
@@ -190,6 +199,7 @@ function hasOverviewChain(recentUserTexts: readonly string[]): boolean {
 export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  if (isPeriodLimitedOverviewRequest(t)) return null;
   // 現在情報の必要性は俯瞰状態の継続より先に判定する。「他に最新のニュースはある？」を
   // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
   // （その場合の検索抑止解除は buildBroadRecallContext 側で行う）。
@@ -207,6 +217,8 @@ export function detectBroadRecallKind(text: string, recentUserTexts: readonly st
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t)) return null;
   if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  // 期間限定俯瞰は全期間索引を付けず、従来経路に委ねる（検索抑止もしない）。
+  if (isPeriodLimitedOverviewRequest(t)) return null;
   // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
   if (detectBroadOverviewMode(t, recentUserTexts)) return "memory";
   if (isExplicitMemoryExploration(t)) return "memory";

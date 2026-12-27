@@ -529,3 +529,21 @@ test("明示的な創作要求は広げ要求の早期除外で落とさない",
   // 新しい主語の有無の問いは従来どおり索引を付けない。
   assert.equal(detectBroadRecallKind("他に夕飯のアイデアある？", ["自分が今まで興味を持ったことって一覧にできる？"]), null);
 });
+
+test("全体俯瞰：期間限定要求を全期間集計の新しい俯瞰経路に入れない", () => {
+  for (const text of [
+    "去年のキーワードランキングを教えて",
+    "今年興味を持ったことを一覧にして",
+    "先月の話題をランキングにして",
+    "過去1年の関心事を整理して",
+    "2025年の話題を一覧にして",
+    "12月のキーワードランキングを見たい",
+  ]) {
+    assert.equal(detectBroadOverviewMode(text), null, text);
+    assert.equal(detectBroadRecallKind(text), null, text);
+    assert.equal(buildBroadRecallContext(fixture(), text, [], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 全期間の俯瞰は従来どおり発火する。
+  assert.equal(detectBroadOverviewMode("今までのキーワードランキングを教えて"), "ranking");
+  assert.equal(detectBroadOverviewMode("自分が今まで興味を持ったことって一覧にできる？"), "interest");
+});
