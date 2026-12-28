@@ -507,7 +507,7 @@ test("単位1：現行コードの全保留理由が振り分けられ、unknown
     "registry-unreadable", "registry-malformed", "registry-entry-differs", "registry-entry-missing",
     "registry-path-differs", "registry-path-owned-by-other-key", "registry-recordtype-differs",
     "registry-member-hash-differs", "registry-memberhashes-missing", "registry-size-differs",
-    "registry-mtime-differs", "registry-stat-unavailable",
+    "registry-mtime-differs", "registry-stat-unavailable", "registry-index-contradiction",
     "ledger-unreadable", "ledger-differs",
   ];
   for (const reason of heldReasons) {

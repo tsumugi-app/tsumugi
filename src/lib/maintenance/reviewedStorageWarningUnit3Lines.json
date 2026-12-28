@@ -1,0 +1,33 @@
+{
+ "note": "Reviewed (storage warning unit 3, owner approval 2026-12-28): history-meta totals are recalculated even when only the totals disagree with the month aggregates (updateHistoryIndex and its read-only noop mirror), and a registry upsert that moves a record to a new path removes the old path entry in the same shard unless another key in that shard still points to it. Exact added / removed lines of vault.ts only (never a pattern).",
+ "lines": [
+  "-const metaChanged = !isMonthAggregateEqual(meta.months[month], monthAggregate);",
+  "+// 総計だけがmonthsの合計と食い違う場合も直す（月の集計が正しいと、以前は",
+  "+// metaを書かず総計の食い違いが残り続けた）。",
+  "+const expectedTotals = Object.entries(meta.months).reduce(",
+  "+(sum, [m, value]) => {",
+  "+const aggregate = m === month ? monthAggregate : value;",
+  "+return { memories: sum.memories + aggregate.memories, conversations: sum.conversations + aggregate.conversations };",
+  "+},",
+  "+meta.months[month] ? { memories: 0, conversations: 0 } : { memories: monthAggregate.memories, conversations: monthAggregate.conversations }",
+  "+);",
+  "+const metaChanged = !isMonthAggregateEqual(meta.months[month], monthAggregate) ||",
+  "+meta.totalMemories !== expectedTotals.memories || meta.totalConversations !== expectedTotals.conversations;",
+  "+const previousPath = shard.records[input.registryKey];",
+  "+// 場所が変わった場合、旧パスのentryを残すと孤児の管理情報になる。",
+  "+// 同じshardの別keyが旧パスを指している場合は、そのentryなので残す。",
+  "+if (previousPath && previousPath !== input.path &&",
+  "+!Object.entries(shard.records).some(([key, path]) => key !== input.registryKey && path === previousPath)) {",
+  "+delete shard.files[previousPath];",
+  "+}",
+  "-return isMonthAggregateEqual(meta.months[update.day.slice(0, 7)], computeMonthAggregate(monthIndex));",
+  "+const month = update.day.slice(0, 7);",
+  "+if (!isMonthAggregateEqual(meta.months[month], computeMonthAggregate(monthIndex))) return false;",
+  "+// 総計だけがmonthsの合計と食い違う場合も、書き込みで直るためno-opではない",
+  "+const totals = Object.values(meta.months).reduce(",
+  "+(sum, value) => ({ memories: sum.memories + value.memories, conversations: sum.conversations + value.conversations }),",
+  "+{ memories: 0, conversations: 0 }",
+  "+);",
+  "+return meta.totalMemories === totals.memories && meta.totalConversations === totals.conversations;"
+ ]
+}
