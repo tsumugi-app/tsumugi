@@ -726,7 +726,9 @@ function splitConditionComponents(segment: string): string[] {
       // 後続に別対象があっても（「あやかさんと車」）長さが膨らまない。
       const next = right.split(/[、,・とや]/)[0] ?? "";
       const nextBareLength = next.replace(HONORIFIC_SUFFIX, "").length;
-      if (left.length < 2 && nextBareLength > 0 && nextBareLength < 3) continue;
+      // 保護するのは敬称を除いた次要素が1字のときだけ（あやかさん／さとみさん）。
+      // 「車と仕事」のような短い話題名＋カテゴリの正当な並びは分割する。
+      if (left.length < 2 && nextBareLength === 1) continue;
     }
     parts.push(left);
     start = i + 1;

@@ -851,6 +851,10 @@ test("条件対象の共通判定：カテゴリ除外は姿勢信号の候補�
   // 複数対象でもカテゴリと具体名を同じ判定で扱う。
   assert.deepEqual(new Set(names("仕事関係と車は除いて一覧にして")), new Set(["ガンダム", "コーヒー"]));
   assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
+  // 短い話題名＋カテゴリの並びも語順によらず分割する（除外でも同じ）。
+  assert.deepEqual(new Set(names("車と仕事だけ出して")), new Set(["車", "商談", "株式会社A", "株式会社B"]));
+  assert.deepEqual(new Set(names("仕事と車だけ出して")), new Set(["車", "商談", "株式会社A", "株式会社B"]));
+  assert.ok(!names("車と仕事は除いて一覧にして").includes("商談"));
   // 種別も包含・除外で同じ判定（このプールに人物話題は無い）。
   assert.deepEqual(names("人物だけ出して"), []);
   assert.deepEqual(names("人は除いて一覧にして"), names("キーワードだけ出して"));
