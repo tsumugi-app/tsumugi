@@ -1131,6 +1131,21 @@ async function deleteAcceptedDivergenceInTx(tx: { objectStore(name: string): any
   if (outboxId in map) { delete map[outboxId]; await store.put(JSON.stringify(map), ACCEPTED_DIVERGENCE_KEY); }
 }
 
+// ---- Given-up save: 本人が内容を見て「この記録の保存をやめて、警告を消す」を選んだ記録（保存先警告 単位5）。
+// marker（outbox id -> そのときの記録の版）は settings に置く。その版の間だけ、整合性確認はその記録の警告を出さず、
+// 起動時の保存確認もその記録を保存し直さない。記録自体は端末に残り、保存先は変更しない。記録を書き換えれば
+// 新しい版として通常どおり保存が再開する（版が一致しなくなるため）。「保存をやり直す」（retryOutboxEntry）でも解除される。
+export const GIVEN_UP_SAVE_KEY = "saveGivenUp:v1";
+export async function getGivenUpSaves(): Promise<Record<string, string>> {
+  const db = await getDB();
+  return parseDivergence(await db.get("settings", GIVEN_UP_SAVE_KEY));
+}
+async function deleteGivenUpSaveInTx(tx: { objectStore(name: string): any }, outboxId: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const store = tx.objectStore("settings");
+  const map = parseDivergence(await store.get(GIVEN_UP_SAVE_KEY));
+  if (outboxId in map) { delete map[outboxId]; await store.put(JSON.stringify(map), GIVEN_UP_SAVE_KEY); }
+}
+
 /** Thrown by the lifecycle mutators while a maintenance window / recovery owns the durable gate. Nothing is written. */
 export class RecoveryPendingError extends Error { constructor() { super("recovery-or-maintenance-in-progress"); this.name = "RecoveryPendingError"; } }
 /** Must equal RECOVERY_JOURNAL_VERSION in vaultRecoveryJournal.ts (asserted by a test; db.ts can not import that module: it imports db.ts). */
@@ -2008,7 +2023,7 @@ export async function retryOutboxEntry(id: string, now: string = new Date().toIS
         await store.put({ ...e, status: "held", heldReason: sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "source-tombstoned", updatedAt: now });
         result = "held";
       } else if (noteBlock) { await store.put(adjustEntryForNoteBlock({ ...e, status: "pending", heldReason: null }, noteBlock, now)); result = "held"; }
-      else { await deleteAcceptedDivergenceInTx(tx, id); await store.put({ ...e, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
+      else { await deleteAcceptedDivergenceInTx(tx, id); await deleteGivenUpSaveInTx(tx, id); await store.put({ ...e, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
     }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
@@ -2050,6 +2065,56 @@ export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVe
         accepted[e.id] = rec.updatedAt;
         await tx.objectStore("settings").put(JSON.stringify(accepted), ACCEPTED_DIVERGENCE_KEY);
         result = "accepted";
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return result;
+}
+
+/**
+ * 「この記録の保存をやめて、警告を消す」（保存先警告 単位5）。本人が内容を見て明示的に選んだときだけ呼ぶ。
+ * その記録の今の版の保存を止める：Outbox entry を閉じ（done）、「保存をやめた版」を記録する。記録自体は
+ * 端末に残し、保存先のファイル・台帳（sync ledger）は変更しない（保存できたとは言わない）。
+ * 記録を書き換えれば新しい版として通常どおり保存が再開する。
+ * 次の場合は何も書かずに止まる：確認した entry から変わった（changed）／端末に記録が無い（record-missing。
+ * その場合は痕跡の後始末が出口）／削除済み・メモの待ち・保存先の食い違い等、保存をやめる判断の対象でない
+ * 保留（blocked。保存先の食い違いは保存先の選び直しが出口であり、ここで閉じると別の保存先へ書き出す
+ * 「直す」を招くため対象にしない）。
+ */
+export async function giveUpVaultSave(id: string, evidence: { seenOutboxUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"given-up" | "not-found" | "record-missing" | "changed" | "blocked"> {
+  if (typeof evidence?.seenOutboxUpdatedAt !== "string") throw new Error("seen-outbox-updated-at-required");
+  const db = await getDB();
+  const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "settings", "vaultIdentity"], "readwrite");
+  let result: "given-up" | "not-found" | "record-missing" | "changed" | "blocked" = "not-found";
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const store = tx.objectStore("vaultOutbox");
+    const e = await store.get(id);
+    if (e && e.updatedAt !== evidence.seenOutboxUpdatedAt) result = "changed";
+    else if (e) {
+      const memoryLike = e.recordType === "memory" || e.recordType === "reflection";
+      const rec = memoryLike ? await tx.objectStore("memoryObjects").get(e.recordId)
+        : e.recordType === "conversation" ? await tx.objectStore("conversations").get(e.recordId)
+        : e.recordType === "source" ? await tx.objectStore("sources").get(e.recordId) : undefined;
+      const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+      const blocked = !rec ? false
+        : e.heldReason === "vault-identity-mismatch" || e.heldReason === "canonical-record-missing"
+          || isNoteWriteBackHeldReason(e.heldReason) || e.heldReason === "source-tombstoned"
+          || (typeof e.heldReason === "string" && e.heldReason.startsWith("unknown-record-type"))
+          ? true
+        : e.recordType === "source" ? (await sourceWriteBlockInTx(tx, rec as Source, rec as Source)) !== null
+        : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
+        : blockedByTombstone(tombs, "conversation", e.recordId);
+      if (!rec) result = "record-missing";
+      else if (blocked) result = "blocked";
+      else {
+        const steps = { ...e.steps }; for (const k of Object.keys(steps) as (keyof typeof steps)[]) steps[k] = "not-needed";
+        await store.put({ ...e, recordUpdatedAt: rec.updatedAt, status: "done", heldReason: null, steps, updatedAt: now });
+        const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+        givenUp[e.id] = rec.updatedAt;
+        await tx.objectStore("settings").put(JSON.stringify(givenUp), GIVEN_UP_SAVE_KEY);
+        result = "given-up";
       }
     }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
@@ -2459,11 +2524,12 @@ export async function getHeldVaultOutboxEntries(): Promise<VaultOutboxEntry[]> {
  */
 export async function readVaultSaveProgress(): Promise<import("./vaultConsistency").SaveProgress> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "vaultSyncState"], "readonly");
-  const [entries, keys, values] = await Promise.all([
+  const tx = db.transaction(["vaultOutbox", "vaultSyncState", "settings"], "readonly");
+  const [entries, keys, values, givenUpRaw] = await Promise.all([
     tx.objectStore("vaultOutbox").getAll(),
     tx.objectStore("vaultSyncState").getAllKeys(),
     tx.objectStore("vaultSyncState").getAll(),
+    tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY),
   ]);
   await tx.done;
   const ledger: Record<string, string> = {};
@@ -2471,6 +2537,7 @@ export async function readVaultSaveProgress(): Promise<import("./vaultConsistenc
   return {
     outbox: (entries as VaultOutboxEntry[]).map((e) => ({ id: e.id, status: e.status, recordUpdatedAt: e.recordUpdatedAt, attempts: e.attempt?.count ?? 0, lastError: e.attempt?.lastError ?? null, updatedAt: e.updatedAt, heldReason: e.heldReason ?? null })),
     ledger,
+    givenUpSaves: parseDivergence(givenUpRaw),
   };
 }
 
@@ -3971,10 +4038,16 @@ export async function markVaultWorldJournalMigrated(): Promise<void> {
 const VAULT_RECOVERY_JOURNAL_KEY = "vaultRecoveryJournal";
 
 /**
- * Recovery背景検査の「検査済み」記録（Vaultごと）。値は`{ build, clean }`のJSON文字列1つ。`build`はアプリのビルド識別子
+ * Recovery背景検査の「検査済み」記録（Vaultごと）。値は`{ build, clean, retryable? }`のJSON文字列1つ。`build`はアプリのビルド識別子
  * （新しいバージョンになったら1回だけ再検査する）、`clean`は検査結果（正常か）。plan本体や件数は保存しない。
+ * `retryable` は「時間をおくと解決する可能性がある記録」の連続回数だけ（記録・ファイルの参照と理由・回数。本文は含まない）。
+ * 上限まで繰り返したら「今は自動で直せない記録」へ移すため（vaultConsistency.ts `applyRetryableEscalation`）。
  */
-export interface RecoveryCheckMarker { build: string; clean: boolean }
+export interface RecoveryCheckMarker {
+  build: string;
+  clean: boolean;
+  retryable?: Record<string, { reason: string; count: number }>;
+}
 const recoveryCheckKey = (worldKey: string) => `recoveryCheck:${worldKey}`;
 /**
  * Recovery検査の記録の鍵。Vault identityがあれば`vaultId`、まだ無ければ（identityが保留の保存先でも検査できるよう）
@@ -3991,13 +4064,28 @@ export async function getRecoveryCheckMarker(vaultId: string): Promise<RecoveryC
   if (typeof raw !== "string") return undefined;
   try {
     const value: unknown = JSON.parse(raw);
-    return value && typeof value === "object" && typeof (value as RecoveryCheckMarker).build === "string" && typeof (value as RecoveryCheckMarker).clean === "boolean"
-      ? { build: (value as RecoveryCheckMarker).build, clean: (value as RecoveryCheckMarker).clean } : undefined;
+    if (!value || typeof value !== "object" || typeof (value as RecoveryCheckMarker).build !== "string" || typeof (value as RecoveryCheckMarker).clean !== "boolean") return undefined;
+    const marker: RecoveryCheckMarker = { build: (value as RecoveryCheckMarker).build, clean: (value as RecoveryCheckMarker).clean };
+    const retryable = (value as RecoveryCheckMarker).retryable;
+    if (retryable && typeof retryable === "object" && !Array.isArray(retryable)) {
+      const counts: Record<string, { reason: string; count: number }> = {};
+      for (const [key, entry] of Object.entries(retryable)) {
+        if (entry && typeof entry === "object" && typeof entry.reason === "string"
+          && typeof entry.count === "number" && Number.isFinite(entry.count) && entry.count > 0) {
+          counts[key] = { reason: entry.reason, count: Math.floor(entry.count) };
+        }
+      }
+      if (Object.keys(counts).length) marker.retryable = counts;
+    }
+    return marker;
   } catch { return undefined; }
 }
 export async function setRecoveryCheckMarker(vaultId: string, marker: RecoveryCheckMarker): Promise<void> {
   const db = await getDB();
-  await db.put("settings", JSON.stringify({ build: marker.build, clean: marker.clean }), recoveryCheckKey(vaultId));
+  await db.put("settings", JSON.stringify({
+    build: marker.build, clean: marker.clean,
+    ...(marker.retryable && Object.keys(marker.retryable).length ? { retryable: marker.retryable } : {}),
+  }), recoveryCheckKey(vaultId));
 }
 
 export async function readRecoveryJournalRaw(): Promise<string | undefined> {

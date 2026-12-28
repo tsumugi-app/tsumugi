@@ -1,0 +1,10 @@
+{
+  "lines": [
+    "-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from \"./db\";",
+    "+import { getAcceptedDivergences, getGivenUpSaves, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from \"./db\";",
+    "+// 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、保存先にコピーが無くても保存し直さない",
+    "+// （記録は端末に残る。新しい版へ進めば通常どおり再projectionされる）。",
+    "+const givenUp = await getGivenUpSaves();",
+    "+if (givenUp[e.id] === e.recordUpdatedAt) continue;"
+  ]
+}
