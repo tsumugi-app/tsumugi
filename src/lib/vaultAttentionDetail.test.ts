@@ -95,6 +95,34 @@ test("単位2修正：端末に記録が無くても、走査で見つかった�
   assert.equal(detail.vaultPath, "Memories/2026-12-20-copy.md");
 });
 
+test("単位2修正2：ファイルはあるが表示できる本文が無い場合、「見つかりません」にしない", async () => {
+  const vault = new MemVault({
+    // 削除マーカー・見出しだけの記録：frontmatterと見出しのみで本文が無い
+    "Sources/2026-12-20-s1.md": "---\nid: s1\ntitle: 削除済み\n---\n\n## Content\n",
+  });
+  const markerRef: AttentionDetailRef = {
+    category: "unknown", reason: "trace-without-file", recordType: "source",
+    recordId: "s1", date: T, path: "Sources/2026-12-20-s1.md",
+  };
+  const detail = await inspectAttentionDetail(vault.dir(), markerRef, async () => null);
+  assert.equal(detail.vaultExcerpt, null, "表示できる本文は無い");
+  assert.equal(detail.vaultMissing, false, "ファイルは見つかっている");
+  assert.equal(detail.vaultUnreadable, false);
+  assert.equal(detail.vaultPath, "Sources/2026-12-20-s1.md");
+});
+
+test("単位2修正2：候補のファイルがどれも無い場合は「見つかりません」になる", async () => {
+  const copiesRef: AttentionDetailRef = {
+    category: "needsChoice", reason: "multiple-copies", recordType: "memory",
+    recordId: "m1", date: T,
+    paths: ["Memories/2026-12-20.md", "Memories/2026-12-20-copy.md"],
+  };
+  const detail = await inspectAttentionDetail(new MemVault({}).dir(), copiesRef, async () => null);
+  assert.equal(detail.vaultMissing, true);
+  assert.equal(detail.vaultExcerpt, null);
+  assert.equal(detail.vaultUnreadable, false);
+});
+
 test("単位2修正：複数記録のday-fileでは2件目以降のfrontmatterも冒頭に出さない", () => {
   const dayFile = [
     "---", "id: m1", "---", "", "## Summary", "", "1件目の本文です。", "",

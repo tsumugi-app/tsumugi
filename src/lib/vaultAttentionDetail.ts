@@ -138,17 +138,19 @@ export async function inspectAttentionDetail(
   }
   let vaultPath: string | null = candidates[0] ?? null;
   let vaultExcerpt: string | null = null;
-  let vaultMissing = candidates.length === 0;
   let vaultUnreadable = false;
+  // ファイルが存在して読めたが表示できる本文が無い（削除マーカー・見出しだけ等）場合と、
+  // ファイルが見つからない場合を区別する。抜粋がnullでも、見つかっていればmissingではない。
+  let vaultFound = false;
   for (const candidate of candidates) {
     const text = await readVaultFile(root, candidate);
     if (text === null) continue;
     vaultPath = candidate;
-    vaultMissing = false;
+    vaultFound = true;
     if (text === "unreadable") vaultUnreadable = true;
     else { vaultExcerpt = vaultExcerptOf(text); vaultUnreadable = false; break; }
   }
-  if (candidates.length > 0 && vaultExcerpt === null && !vaultUnreadable) vaultMissing = true;
+  const vaultMissing = !vaultFound;
   return {
     date,
     deviceExcerpt,
