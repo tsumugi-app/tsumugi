@@ -1,0 +1,29 @@
+{
+ "lines": [
+  "+* （実施済みの頻度型が翌日分として通常表示に戻る）。日付が変わったときだけ読み込むため、",
+  "+/** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは「今日済み」で薄く残す）。 */",
+  "+/** ルールボタン発動（継続含む）ターンだけ true。検索可能状態を用意する印（強い検索指示は付けない）。 */",
+  "+: \"rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900\"",
+  "+? \"rounded-full border border-stone-200/70 px-4 py-2 text-sm text-stone-400 transition hover:border-stone-400 hover:bg-stone-100 hover:text-stone-600 disabled:opacity-50 dark:border-stone-800/70 dark:text-stone-500 dark:hover:border-stone-500 dark:hover:bg-stone-900 dark:hover:text-stone-300\"",
+  "+aria-label={doneToday ? `${rule.title}（今日済み）` : undefined}",
+  "+className={",
+  "+const [homeRules, setHomeRules] = useState<HomeRuleButton[]>([]);",
+  "+const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch, { preferenceRuleActivated: preferenceRuleActivated === true });",
+  "+const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, schedule, memoryTimeline, personContext, preferenceRules, preferenceRuleActivated, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {",
+  "+data-done-today={doneToday || undefined}",
+  "+doneToday",
+  "+import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule } from \"@/lib/preferenceRules\";",
+  "+preferenceRuleActivated?: unknown;",
+  "+{doneToday && <span className=\"ml-2 text-xs\">今日済み</span>}",
+  "+{homeRules.map(({ rule, doneToday }) => (",
+  "+}",
+  "-* （実施済みの頻度型が翌日分として戻る）。日付が変わったときだけ読み込むため、",
+  "-/** ホームの3ボタンの下に並べる希望ルールのボタン（有効・オン、頻度型は今日分が未実施のもの）。 */",
+  "-className=\"rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900\"",
+  "-const [homeRules, setHomeRules] = useState<PreferenceRule[]>([]);",
+  "-const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);",
+  "-const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, schedule, memoryTimeline, personContext, preferenceRules, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {",
+  "-import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from \"@/lib/preferenceRules\";",
+  "-{homeRules.map((rule) => ("
+ ]
+}

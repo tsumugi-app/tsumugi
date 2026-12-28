@@ -14,10 +14,10 @@ const RULE_COUNT = 12;
 
 test.use({ timezoneId: "Asia/Tokyo" });
 
-async function seed(page: Page, ruleCount = RULE_COUNT) {
+async function seed(page: Page, ruleCount = RULE_COUNT, doneTodayDate?: string) {
   await page.goto(`${BASE}/data`);
   await page.addScriptTag({ path: bundle });
-  await page.evaluate(async (ruleCount) => {
+  await page.evaluate(async ({ ruleCount, doneTodayDate }) => {
     const { dbm, bootstrap } = (window as any).D; const root = await navigator.storage.getDirectory();
     const T = new Date(Date.now() - 86_400_000).toISOString();
     const meta = { id: "meta-home-rules-conv", source: "ai-capture", sourceType: "chat", schemaVersion: "0.1", createdAt: T, updatedAt: T };
@@ -28,7 +28,8 @@ async function seed(page: Page, ruleCount = RULE_COUNT) {
     if (!identity?.vaultId) throw new Error("vault identity was not created by bootstrap");
     const rules = Array.from({ length: ruleCount }, (_, i) => ({
       id: `home-rule-${i + 1}`,
-      kind: "scene",
+      kind: doneTodayDate && i === 0 ? "daily" : "scene",
+      ...(doneTodayDate && i === 0 ? { lastDoneDate: doneTodayDate } : {}),
       title: `架空のルール${i + 1}番目`,
       instruction: `架空のルール${i + 1}番目の指示`,
       triggerTerms: [],
@@ -43,7 +44,7 @@ async function seed(page: Page, ruleCount = RULE_COUNT) {
       value: JSON.stringify({ version: 1, rules }),
       result: undefined,
     }));
-  }, ruleCount);
+  }, { ruleCount, doneTodayDate });
 }
 
 async function fakeApi(page: Page) {
@@ -136,4 +137,24 @@ test("home entries: same fixed layout at a wider phone width", async ({ page }) 
   await expect(noteEditor).toBeVisible();
   const noteFontSize = await noteEditor.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   expect(noteFontSize).toBeGreaterThanOrEqual(16);
+});
+
+test("home rule buttons: a daily rule done today stays, greyed with 今日済み, and can be pressed again", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.clock.setFixedTime(new Date("2026-12-28T10:00:00+09:00"));
+  await seed(page, 2, "2026-12-28");
+  await fakeApi(page);
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  const ruleButtons = page.getByTestId("preference-rule-buttons").getByRole("button");
+  // done today: still there (not vanished), marked, and pressable again
+  await expect(ruleButtons).toHaveCount(2);
+  await expect(ruleButtons.nth(0)).toContainText("今日済み");
+  await expect(ruleButtons.nth(0)).toHaveAttribute("data-done-today", "true");
+  await expect(ruleButtons.nth(0)).toBeEnabled();
+  const doneColor = await ruleButtons.nth(0).evaluate((el) => getComputedStyle(el).color);
+  const plainColor = await ruleButtons.nth(1).evaluate((el) => getComputedStyle(el).color);
+  expect(doneColor).not.toBe(plainColor);
+  await expect(ruleButtons.nth(1)).not.toContainText("今日済み");
 });

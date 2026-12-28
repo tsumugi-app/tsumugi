@@ -215,12 +215,14 @@ test("意思遮断：遮断対象語を含むルールは発火しない", () =>
   assert.ok(selectSceneRule("体重は74kg", state.rules, [{ ...will[0], status: "released" }]));
 });
 
-test("頻度型：今日分が未実施ならボタン表示、実施後は同日再表示しない", () => {
+test("頻度型：実施後もボタンは残り今日済みとして示す（再起動できる）", () => {
   let state = stateWith("自分の出来事を少し混ぜて1日1回物語を創作してほしい。ルール化して");
-  assert.equal(homeRuleButtons(state, "2026-12-19").length, 1);
+  assert.deepEqual(homeRuleButtons(state, "2026-12-19").map((b) => b.doneToday), [false]);
   state = markPreferenceRuleDone(state, state.rules[0].id, "2026-12-19", "2026-12-19T04:00:00.000Z");
-  assert.equal(homeRuleButtons(state, "2026-12-19").length, 0);
-  assert.equal(homeRuleButtons(state, "2026-12-20").length, 1);
+  // 消えずに残り、今日済みが分かる（使う人に理由が見える形）
+  assert.deepEqual(homeRuleButtons(state, "2026-12-19").map((b) => b.doneToday), [true]);
+  // 翌日（午前4時境界を過ぎた日）は通常表示に戻る
+  assert.deepEqual(homeRuleButtons(state, "2026-12-20").map((b) => b.doneToday), [false]);
   // オフでは出ない
   state = setPreferenceRuleEnabled(state, state.rules[0].id, false, "2026-12-19T05:00:00.000Z");
   assert.equal(homeRuleButtons(state, "2026-12-20").length, 0);
@@ -368,12 +370,12 @@ test("日付境界：読み込んだ日付と今日が違えばホームボタ�
   assert.equal(homeRulesDateChanged("2026-12-19", "2026-12-19"), false);
   // 初回読み込み前は読み直しの対象にしない（初回effectが担う）
   assert.equal(homeRulesDateChanged(null, "2026-12-19"), false);
-  // 実施済みの頻度型は翌日にはボタンへ戻る
+  // 実施済みの頻度型は同日は今日済み表示、翌日には通常表示へ戻る
   const state = stateWith("自分の出来事を少し混ぜて、毎日物語を作ってほしい");
   const rule = state.rules[0];
   const done = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
-  assert.equal(homeRuleButtons(done, "2026-12-19").length, 0);
-  assert.equal(homeRuleButtons(done, "2026-12-20").length, 1);
+  assert.deepEqual(homeRuleButtons(done, "2026-12-19").map((b) => b.doneToday), [true]);
+  assert.deepEqual(homeRuleButtons(done, "2026-12-20").map((b) => b.doneToday), [false]);
 });
 
 test("ホーム質問：再読み込み後の再試行でも場面行を復元する（初回ターンのみ）", () => {

@@ -951,7 +951,7 @@ export async function POST(request: Request) {
   if (quota.response) return quota.response;
 
 
-  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, schedule, memoryTimeline, personContext, preferenceRules, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
+  const { persona, turns, retrievedMemories, recentConversation, topicContext, profile, refusalNotice, personView, topicTimeline, explicitSearch, memoryAnalytics, broadRecall, recentNotes, schedule, memoryTimeline, personContext, preferenceRules, preferenceRuleActivated, preferenceRuleHistory, homeQuestion, debugGenerationId, conversationVoiceMode, contextDedupe } = (await request.json()) as {
     /** リアルタイム日記の会話だけ"realtime-diary"（conversationVoice.ts）。返し方の指示だけを変える */
     conversationVoiceMode?: unknown;
     persona: Persona;
@@ -993,6 +993,8 @@ export async function POST(request: Request) {
     contextDedupe?: unknown;
     /** 希望ルール（optional）。発火・形成・ボタン発動のターンだけクライアントが1行渡す。無ければ従来とバイト単位で同じプロンプト。 */
     preferenceRules?: unknown;
+    /** ルールボタン発動（継続含む）ターンだけ true。検索可能状態を用意する印（強い検索指示は付けない）。 */
+    preferenceRuleActivated?: unknown;
     /** ルール履歴（optional）。ルール発火ターンだけクライアントが渡す直近の同種報告。無ければ従来とバイト単位で同じプロンプト。 */
     preferenceRuleHistory?: unknown;
     /** ホーム前提質問（optional）。回答の初回ターンだけクライアントが質問IDを渡す。場面行はカタログから組み立てる。無ければ従来とバイト単位で同じプロンプト。 */
@@ -1026,7 +1028,7 @@ export async function POST(request: Request) {
   const sanitizedBroadRecall = sanitizeBroadRecallContext(broadRecall);
   const sanitizedRecentNotes = sanitizeRecentNotesContext(recentNotes);
   const sanitizedSchedule = sanitizeScheduleContext(schedule);
-  const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch);
+  const searchState = decideSearchState(latestUserMessage, priorTurnsForSearch, { preferenceRuleActivated: preferenceRuleActivated === true });
   // 広域想起でも、創作要求単独（suppressWebSearch=false）では検索を抑止しない（外部情報が要る創作相談を邪魔しない）。
   const broadRecallSuppressesSearch = sanitizedBroadRecall !== null && sanitizedBroadRecall.suppressWebSearch !== false;
   // 「流行りの」等の創作要求は、索引とWeb検索を併用する（検索判定の語彙に無いためここで有効化）。
