@@ -868,7 +868,7 @@ export default function ChatScreen() {
   /** ホームのパーソナル質問（前提に未充足の項目を時々聞く）。出さない日はnullで、ホームは従来通り。 */
   const [homeQuestion, setHomeQuestion] = useState<HomePersonalQuestion | null>(null);
   const [homeQuestionInput, setHomeQuestionInput] = useState("");
-  /** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは「今日済み」で薄く残す）。 */
+  /** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは薄く残す）。 */
   const [homeRules, setHomeRules] = useState<HomeRuleButton[]>([]);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
@@ -6661,9 +6661,10 @@ export default function ChatScreen() {
               Conversationを作り直し、persona・entryTypeを確定時点の値で直接渡す
               （placeholder Conversationを使い続ける旧バグの再発防止）。
             */}
-            {/* 入口の並びは固定（オーナー決定 2026-12-28）：上段「話す」「書き留める」、下段「リアルタイム日記」。
-                flex-wrapだと画面幅で並びが変わり、iPhoneとAndroidで見え方が違ったため、行を分けて固定する。 */}
-            <div className="flex shrink-0 flex-col items-center gap-3" data-testid="home-entries">
+            {/* 入口の並び（オーナー決定 2026-12-28）：スマホ幅は上段「話す」「書き留める」・
+                下段「リアルタイム日記」の2+1固定（flex-wrapだとiPhoneとAndroidで見え方が違った）。
+                PC幅（sm以上）は3つ横並び。 */}
+            <div className="flex shrink-0 flex-col items-center gap-3 sm:flex-row sm:justify-center" data-testid="home-entries">
               <div className="flex justify-center gap-3">
                 <button
                   onClick={() => {
@@ -6709,7 +6710,6 @@ export default function ChatScreen() {
                     }
                   >
                     {rule.title}
-                    {doneToday && <span className="ml-2 text-xs">今日済み</span>}
                   </button>
                 ))}
               </div>

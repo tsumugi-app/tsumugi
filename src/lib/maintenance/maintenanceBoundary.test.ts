@@ -215,6 +215,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // ChatScreen.tsx and the chat route only (never a pattern).
   const ruleGrayoutSearchLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedRuleGrayoutSearchLines.json"), "utf8")).lines);
   const ruleGrayoutSearch = (l: string) => ruleGrayoutSearchLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (home entry PC row + no done label, owner decision 2026-12-28): entries are
+  // one row of three at sm width and up, the fixed 2+1 layout stays on phone widths, and
+  // a daily rule done today is greyed only (the 「今日済み」 text is dropped).
+  // Exact added / removed lines of ChatScreen.tsx only (never a pattern).
+  const homeEntryPcRowLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHomeEntryPcRowLines.json"), "utf8")).lines);
+  const homeEntryPcRow = (l: string) => homeEntryPcRowLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts
   // explicitly stated basic facts (age / birth / grade / affiliation) with verbatim validation, the chat
   // route renders them with their as-of month in the person section, and vaultProjection refuses a
@@ -567,7 +573,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (schedule(chatDiff[i])) chatDiff.splice(i, 1); // schedule-reviewed lines are pre-approved (home menu button + panel wiring)
-  for (const l of chatDiff) assert.ok(ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)

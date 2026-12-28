@@ -1,0 +1,14 @@
+{
+ "lines": [
+  "+/** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは薄く残す）。 */",
+  "+<div className=\"flex shrink-0 flex-col items-center gap-3 sm:flex-row sm:justify-center\" data-testid=\"home-entries\">",
+  "+PC幅（sm以上）は3つ横並び。 */}",
+  "+{/* 入口の並び（オーナー決定 2026-12-28）：スマホ幅は上段「話す」「書き留める」・",
+  "+下段「リアルタイム日記」の2+1固定（flex-wrapだとiPhoneとAndroidで見え方が違った）。",
+  "-/** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは「今日済み」で薄く残す）。 */",
+  "-<div className=\"flex shrink-0 flex-col items-center gap-3\" data-testid=\"home-entries\">",
+  "-flex-wrapだと画面幅で並びが変わり、iPhoneとAndroidで見え方が違ったため、行を分けて固定する。 */}",
+  "-{/* 入口の並びは固定（オーナー決定 2026-12-28）：上段「話す」「書き留める」、下段「リアルタイム日記」。",
+  "-{doneToday && <span className=\"ml-2 text-xs\">今日済み</span>}"
+ ]
+}
