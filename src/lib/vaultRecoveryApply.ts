@@ -913,7 +913,7 @@ function checkIndexInvariant(op: RecoveryJournalOp) {
       if (a[k] === v) continue;
       // repairで場所の記録を直す場合だけ、このop自身のidが期待パスへ変わることを許す。
       // 他のidの変更・削除・期待と違う値への変更は従来どおり違反。
-      if (op.kind === "repair" && expected.get(k) === a[k]) continue;
+      if (op.kind === "repair" && expected.has(k) && expected.get(k) === a[k]) continue;
       return "index-entry-changed";
     }
     for (const k of Object.keys(a)) if (!(k in b) && !expected.has(k)) return "index-unexpected-entry";
@@ -1280,6 +1280,13 @@ export async function planRecoveryApply(env: RecoveryApplyEnv, confirmedIds: Set
     const inspected = await inspectOp(planEnv, op, ctx);
     if (inspected.conflict) { hold(r, inspected.conflict); continue; }
     if (STEP_ORDER.every((s) => op.steps[s] === "not-needed")) continue; // 不足なし（既に整っている）
+    // 現行世代のregistry-index.jsonが実ファイルと違う場所を指している場合、
+    // shard等を直しても実行後の再確認（verify-registry-index-contradiction）で
+    // 必ず弾かれ、直した分だけ進んで再試行も提示されない出口なしの失敗になる。
+    // registry-index.jsonはfull resyncだけが作り直すファイルで、世代を進めずに
+    // Recoveryが書くと「最新」と誤認されうるため、ここでは書かず、提示前に
+    // 保留として特定表示に回す（直せる分だけ先に書かない）。
+    if (await registryIndexHasContradiction(planEnv, op.registryKey, op.path)) { hold(r, "registry-index-contradiction"); continue; }
     ops.push(op);
   }
 
@@ -1511,7 +1518,7 @@ async function verifyOps(env: RecoveryApplyEnv, journal: RecoveryJournal, before
  * 異なるpathが記載されている場合だけ、真の矛盾として扱う（recoveredにしない）。
  */
 async function registryIndexHasContradiction(env: RecoveryApplyEnv, registryKey: string, expectedPath: string): Promise<boolean> {
-  const read = await readJsonAt(env.root, ".tsumugi/registry-index.json");
+  const read = await readJsonAt(env.root, ".tsumugi/registry-index.json", env.planReads);
   if (read.state !== "ok") return false;
   const builtAt = read.value.builtAtGeneration;
   if (typeof builtAt !== "string") return false;
@@ -1523,7 +1530,7 @@ async function registryIndexHasContradiction(env: RecoveryApplyEnv, registryKey:
   // ＝`vault.ts`の`generateVaultRegistryGeneration()`／`meta.registryGeneration = newGeneration`／
   // `index.builtAtGeneration = newGeneration`を追跡して確認済み）。registry-meta.json自体が読めない・
   // `registryGeneration`が未確立の場合は、比較のしようがないため権威的とはみなさない。
-  const metaRead = await readJsonAt(env.root, ".tsumugi/registry-meta.json");
+  const metaRead = await readJsonAt(env.root, ".tsumugi/registry-meta.json", env.planReads);
   if (metaRead.state !== "ok") return false;
   const currentGeneration = metaRead.value.registryGeneration;
   if (typeof currentGeneration !== "string" || builtAt !== currentGeneration) return false;

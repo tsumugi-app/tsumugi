@@ -1239,9 +1239,14 @@ test("T14: 現在のgeneration（registry-meta.jsonのregistryGeneration、UUID�
   vault.put(".tsumugi/registry-meta.json", registryMetaWithGeneration(CURRENT_GENERATION_TOKEN));
   vault.put(".tsumugi/registry-index.json", JSON.stringify({ schemaVersion: 1, builtAtGeneration: CURRENT_GENERATION_TOKEN, records: { c1: { path: "Conversations/some-other-path.md", mtime: 1, size: 1, recordType: "conversation" } } }));
   db.conversations.set("c1", c);
+  // 単位3修正ラウンド1以降は、提示前に矛盾を検出して保留する（書き込んでから
+  // 再確認で弾く出口なしの失敗にしない）。recoveredにならない点は同じ。
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-index-contradiction"]]);
   const result = await applyOnce(db, vault);
   assert.equal(result.recovered, 0);
-  assert.ok(result.failed >= 1);
+  assert.equal(result.failed, 0);
+  assert.equal(result.held, 1);
 });
 
 test("T14b: registry-index.jsonのbuiltAtGenerationが、registry-meta.jsonの現在のregistryGenerationと一致しない（古い＝権威的でない）場合は、記載されたpathが違っていても矛盾扱いしない", async () => {
@@ -1871,6 +1876,43 @@ test("単位3 負の対照: 旧entryが中身を証明できないpath-differs�
   const result = await applyOnce(db, vault);
   assert.equal(result.recovered, 0);
   assert.equal(vault.get(f.shardPath), before);
+});
+
+test("単位3 修正ラウンド1: 現行世代のregistry-indexも旧パスを指す場合は「直す」を提示せず、何も書かない", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const oldPath = "Conversations/old-place.md";
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.records = { c1: oldPath };
+  shard.files = { [oldPath]: shard.files[f.path] };
+  vault.put(f.shardPath, JSON.stringify(shard));
+  vault.put(".tsumugi/registry-meta.json", registryMetaWithGeneration(CURRENT_GENERATION_TOKEN));
+  vault.put(".tsumugi/registry-index.json", JSON.stringify({ schemaVersion: 1, builtAtGeneration: CURRENT_GENERATION_TOKEN, records: { c1: { path: oldPath, mtime: 1, size: 1, recordType: "conversation" } } }));
+  const before = vault.get(f.shardPath);
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.ops, [], "再確認で必ず弾かれる修復を提示しない");
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-index-contradiction"]]);
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+  assert.equal(result.failed, 0, "出口なしの検証失敗を作らない");
+  assert.equal(vault.get(f.shardPath), before, "shardだけ先に書き換えない");
+  assert.equal(vault.get(f.path), f.content, "Markdown本文には触れない");
+});
+
+test("単位3 修正ラウンド1: index書き込みで無関係なentryが落ちたら違反として元に戻し、再実行で直る", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const beforeIndex = JSON.stringify({ c1: "Conversations/old-place.md", "other-id": "Conversations/other.md" });
+  vault.put(".tsumugi/index.json", beforeIndex);
+  // 修復のindex書き込みが、対象c1だけを残して無関係なother-idを落とした形を注入する
+  vault.corruptOnCommit.set(".tsumugi/index.json", JSON.stringify({ c1: f.path }));
+  const first = await applyOnce(db, vault);
+  assert.equal(first.recovered, 0, JSON.stringify(first));
+  assert.equal(vault.get(".tsumugi/index.json"), beforeIndex, "無関係なentryの消失を見逃さず、書き込み前の内容へ戻す");
+  const second = await applyOnce(db, vault);
+  assert.equal(second.recovered, 1, JSON.stringify(second));
+  assert.deepEqual(JSON.parse(vault.get(".tsumugi/index.json")!), { c1: f.path, "other-id": "Conversations/other.md" });
+  await assertCleanAfter(db, vault);
 });
 
 test("単位3 負の対照: member hashが一致しない場合は、直せる食い違いと同時でも保留し先に書かない", async () => {

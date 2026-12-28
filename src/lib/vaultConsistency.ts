@@ -236,7 +236,7 @@ const MANAGEMENT_DIFFERS = new Set([
   "registry-entry-differs", "registry-entry-missing", "registry-path-differs",
   "registry-path-owned-by-other-key", "registry-recordtype-differs",
   "registry-member-hash-differs", "registry-memberhashes-missing",
-  "registry-size-differs", "registry-mtime-differs",
+  "registry-size-differs", "registry-mtime-differs", "registry-index-contradiction",
 ]);
 const MANAGEMENT_UNREADABLE = new Set([
   "ledger-unreadable", "index-unreadable",

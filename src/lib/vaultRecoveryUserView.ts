@@ -208,6 +208,7 @@ const MANAGEMENT_DETAIL_TEXT: Record<string, string> = {
   "registry-memberhashes-missing": "ファイルの中身の確認用の記録がありません。",
   "registry-size-differs": "ファイルの大きさの記録が、実際のファイルと違います。",
   "registry-mtime-differs": "ファイルの更新時刻の記録が、実際のファイルと違います。",
+  "registry-index-contradiction": "ファイルの場所の記録が、実際のファイルと違います。",
 };
 
 /** 1件の詳細で、何が起きていてなぜ自動で直せないかを平易に説明する（表示のみ）。 */
