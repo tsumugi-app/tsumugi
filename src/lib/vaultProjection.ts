@@ -20,7 +20,7 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
+import { getAcceptedDivergences, getGivenUpSaves, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
 import { noteWriteBackBlockNow } from "./noteMemoryPool";
 import { applicableOverlayEntry, isNoteWriteBackHeldReason, SOURCE_DELETED_OVERLAY_REASON } from "./noteInvalidation";
 import { isNoteDeletionMarker, isNoteSource, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
@@ -1719,8 +1719,12 @@ export async function reconcileDoneVaultOutboxIntegrity(env: ProjectionEnv): Pro
   // Only the CONTENT comparison is skipped: an accepted entry whose Vault copy is gone ("absent") is checked like any other done entry (so a lost copy is re-projected
   // and the local record is not the only one); "present" and "unknown" (unreadable / too large to decide) leave it alone.
   const accepted = await getAcceptedDivergences();
+  // 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、保存先にコピーが無くても保存し直さない
+  // （記録は端末に残る。新しい版へ進めば通常どおり再projectionされる）。
+  const givenUp = await getGivenUpSaves();
   const entries: VaultOutboxEntry[] = [];
   for (const e of await getDoneVaultOutboxEntries()) {
+    if (givenUp[e.id] === e.recordUpdatedAt) continue;
     if (accepted[e.id] !== e.recordUpdatedAt) { entries.push(e); continue; }
     if ((await findRecordInVault(env.root, e.recordId)) === "absent") entries.push(e);
   }

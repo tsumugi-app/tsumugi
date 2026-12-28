@@ -2210,3 +2210,35 @@ test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a cand
   await vault.classifyVaultLightCheckCandidates(v.dir(), discovery);
   assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.status, "held", "候補がある間は確認済みにしない");
 });
+
+test("unit5 fix: flushPendingToVault does not write a version whose save the user gave up (no ledger mark)", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  await db.putMemoryObjectWithOutbox(memory("u5-given-up"));
+  await db.putMemoryObject(memory("u5-normal"));
+  const entry = await db.getVaultOutboxEntry("memory:u5-given-up");
+  assert.ok(entry, "outbox entry exists");
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt }), "given-up");
+  const result = await vault.flushPendingToVault(v.dir());
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+  const dayFiles = [...v.files.keys()].filter((p) => p.startsWith("Memories/"));
+  const written = dayFiles.map((p) => v.text(p)).join("\n");
+  assert.ok(written.includes("u5-normal"), "normal record still writes");
+  assert.ok(!written.includes("u5-given-up"), "given-up version is not written by legacy flush");
+  assert.equal(await db.getVaultSyncState("memory:u5-given-up"), undefined, "not marked synced");
+  assert.ok(await db.getMemoryObject("u5-given-up"), "record remains on device");
+});
+
+test("unit5 fix: stale projection outcome does not overwrite the given-up done entry", async () => {
+  await prepareResyncWorld();
+  await db.putMemoryObjectWithOutbox(memory("u5-stale"));
+  const entry = await db.getVaultOutboxEntry("memory:u5-stale");
+  assert.ok(entry);
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt }), "given-up");
+  // projection が「やめる」前に読んだ entry で outcome を書こうとする形
+  await db.putMemoryProjectionOutcome({ ...entry, status: "pending", heldReason: "write-failed", updatedAt: T2 });
+  await db.putVaultOutboxEntry({ ...entry, status: "held", heldReason: "write-failed", updatedAt: T2 });
+  const after = await db.getVaultOutboxEntry("memory:u5-stale");
+  assert.equal(after?.status, "done", "given-up entry stays done");
+  assert.equal(after?.heldReason, null);
+});

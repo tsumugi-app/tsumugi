@@ -6,7 +6,7 @@ import type { MemoryObject } from "./types";
 import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 
 const {
-  decideAttentionRecordAction, buildAttentionRecordFileCandidates, buildTraceDeletionPlan,
+  decideAttentionRecordAction, decideAttentionRecordExits, buildAttentionRecordFileCandidates, buildTraceDeletionPlan,
   attentionChildMemoriesText, attentionDeleteErrorClearsInspection,
   attentionDeviceRecordHash, attentionDeleteReviewUnchanged,
 } = require("./vaultAttentionRecord") as typeof import("./vaultAttentionRecord");
@@ -107,19 +107,11 @@ test("対象判定：消せる4形", () => {
 
 test("対象判定：消せない形は理由つきで action=null", () => {
   const cases: [Parameters<typeof decideAttentionRecordAction>[0], string][] = [
-    [{ category: "repairLater", reason: "management-unreadable", recordType: "memory" }, "management-unreadable"],
-    [{ category: "repairLater", reason: "save-held", recordType: "memory" }, "save-held"],
-    [{ category: "repairLater", reason: "place-unknown", recordType: "memory" }, "place-unknown"],
-    [{ category: "repairLater", reason: "registry-mismatch", recordType: "memory", paths: [] }, "registry-mismatch paths不足"],
-    [{ category: "repairLater", reason: "file-shape", recordType: "memory", paths: ["a.md", "b.md"] }, "file-shape paths複数"],
     [{ category: "needsChoice", reason: "multiple-copies", recordType: "memory", paths: ["Memories/2026-09-24.md"] }, "multiple paths1件"],
     [{ category: "needsChoice", reason: "multiple-copies", recordType: "memory", paths: [] }, "multiple paths空"],
     [{ category: "needsChoice", reason: "different-content", recordType: "memory", paths: ["a.md"] }, "different-content"],
     [{ category: "retryable", reason: "read-error", recordType: "memory" }, "retryable"],
     [{ category: "retryable", reason: "save-retrying", recordType: "memory" }, "save-retrying"],
-    [{ category: "unknown", reason: "record-file-unreadable", recordType: "memory", paths: ["a.md"] }, "record-file-unreadable"],
-    [{ category: "unknown", reason: "record-file-missing", recordType: "memory" }, "record-file-missing"],
-    [{ category: "unknown", reason: "other", recordType: "memory" }, "other"],
     [{ category: "unknown", reason: "invalid-local", recordType: "source" }, "invalid-local メモでない資料"],
     [{ category: "repairable", reason: "local-only", recordType: "memory" }, "repairable"],
     [{ category: "saving", reason: "save-pending", recordType: "memory" }, "saving"],
@@ -129,6 +121,19 @@ test("対象判定：消せない形は理由つきで action=null", () => {
     assert.equal(d.action, null, label);
     assert.ok(d.notDeletableReason && d.notDeletableReason.length > 0, `${label}：理由がある`);
     assert.deepEqual(d.paths, [], label);
+  }
+  // 単位5：消す出口は無いが「保存をやめて警告を消す」出口がある形
+  for (const finding of [
+    { category: "repairLater", reason: "management-unreadable", recordType: "memory" },
+    { category: "repairLater", reason: "place-unknown", recordType: "memory" },
+    { category: "unknown", reason: "record-file-unreadable", recordType: "memory", paths: ["a.md"] },
+    { category: "unknown", reason: "record-file-missing", recordType: "memory" },
+    { category: "unknown", reason: "other", recordType: "memory" },
+  ] as const) {
+    const exits = decideAttentionRecordExits(finding, "attention", { deviceRecordExists: true, entry: { status: "done" } });
+    assert.equal(exits.action, null, finding.reason);
+    assert.equal(exits.canGiveUpSave, true, finding.reason);
+    assert.equal(exits.canRetrySave, false, finding.reason);
   }
   // 警告が消えている・保存途中かもしれない状態
   assert.equal(decideAttentionRecordAction(null, "attention").action, null);
@@ -390,4 +395,90 @@ test("invalid-local 削除前の再検証：確認した版・確認材料が変
   // 再検証で止まったときは、画面側が確認結果を捨てて再確認に戻る（出口が残る）
   assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError("record-changed")), true);
   assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError("issue-gone")), true);
+});
+
+test("単位5：save-held は理由別出口に着地する（やり直す／選び直し／痕跡整理／詳細な管理）", () => {
+  const held = (heldReason: string) => ({ category: "repairLater", reason: "save-held", recordType: "conversation", heldReason } as const);
+  const opts = { deviceRecordExists: true, entry: { status: "held" } };
+  // 書き込み失敗・読み取れない・確認の食い違い：保存をやり直す＋保存をやめる
+  for (const heldReason of ["markdown-write-failed", "registry-unreadable", "markdown-unreadable", "memory-dayfile-not-mergeable"]) {
+    const exits = decideAttentionRecordExits(held(heldReason), "attention", opts);
+    assert.equal(exits.canRetrySave, true, heldReason);
+    assert.equal(exits.canGiveUpSave, true, heldReason);
+    assert.equal(exits.reselectVault, false, heldReason);
+  }
+  // identity mismatch：選び直し案内のみ（やり直し・やめるは出さない）
+  const identity = decideAttentionRecordExits(held("vault-identity-mismatch"), "attention", opts);
+  assert.equal(identity.reselectVault, true);
+  assert.equal(identity.canRetrySave, false);
+  assert.equal(identity.canGiveUpSave, false);
+  assert.match(identity.notDeletableReason!, /選び直してください/);
+  // 端末に記録が無い：痕跡＋保存の記録の整理
+  const missing = decideAttentionRecordExits(held("canonical-record-missing"), "attention", { deviceRecordExists: false, entry: { status: "held" } });
+  assert.equal(missing.action, "delete-traces");
+  assert.equal(missing.orphanEntryCleanup, true);
+  assert.equal(missing.canGiveUpSave, false);
+  // 削除済み・未知の種類：詳細な管理の案内つきで出口なしを正直に言う
+  for (const heldReason of ["source-tombstoned", "unknown-record-type:person"]) {
+    const exits = decideAttentionRecordExits(held(heldReason), "attention", opts);
+    assert.equal(exits.action, null, heldReason);
+    assert.equal(exits.canRetrySave, false, heldReason);
+    assert.equal(exits.canGiveUpSave, false, heldReason);
+    assert.match(exits.notDeletableReason!, /詳細な管理/, heldReason);
+  }
+  // 保存の記録が無い・端末に記録が無い場合は、やり直し・やめるを出さない
+  const noEntry = decideAttentionRecordExits(held("markdown-write-failed"), "attention", { deviceRecordExists: true, entry: null });
+  assert.equal(noEntry.canRetrySave, false);
+  assert.equal(noEntry.canGiveUpSave, false);
+  assert.ok(noEntry.notDeletableReason);
+  const noDevice = decideAttentionRecordExits(held("markdown-write-failed"), "attention", { deviceRecordExists: false, entry: { status: "held" } });
+  assert.equal(noDevice.canGiveUpSave, false);
+});
+
+test("単位5：retryable 上限移行後は理由のまま消す／やり直す／やめる出口に着地する", () => {
+  const opts = { repeated: true, deviceRecordExists: true, entry: { status: "pending" } };
+  // save-retrying（生 finding は retryable のまま）：やり直す＋やめる
+  const retrying = decideAttentionRecordExits(
+    { category: "retryable", reason: "save-retrying", recordType: "memory", heldReason: "memory-dayfile-write-failed" }, "attention", opts);
+  assert.equal(retrying.canRetrySave, true);
+  assert.equal(retrying.canGiveUpSave, true);
+  // read-error でファイル1件：そのファイルを消す（＋やめる）
+  const readError = decideAttentionRecordExits(
+    { category: "repairLater", reason: "read-error", recordType: "memory", paths: ["Memories/2026-09-24.md"], repeated: true },
+    "attention", { deviceRecordExists: true, entry: { status: "done" } });
+  assert.equal(readError.action, "delete-vault-file");
+  assert.deepEqual(readError.paths, ["Memories/2026-09-24.md"]);
+  assert.equal(readError.canGiveUpSave, true);
+  // read-error でファイル特定できず：やめる出口
+  const readErrorNoPath = decideAttentionRecordExits(
+    { category: "repairLater", reason: "read-error", recordType: "memory", paths: [], repeated: true },
+    "attention", { deviceRecordExists: true, entry: { status: "done" } });
+  assert.equal(readErrorNoPath.action, null);
+  assert.equal(readErrorNoPath.canGiveUpSave, true);
+  // record-changed：やめる出口
+  const changed = decideAttentionRecordExits(
+    { category: "repairLater", reason: "record-changed", recordType: "memory", repeated: true },
+    "attention", { deviceRecordExists: true, entry: { status: "done" } });
+  assert.equal(changed.canGiveUpSave, true);
+  // read-during-save：保存中かもしれないため消す出口は出さず、理由を言う
+  const duringSave = decideAttentionRecordExits(
+    { category: "repairLater", reason: "read-during-save", recordType: "file", repeated: true }, "attention", opts);
+  assert.equal(duringSave.action, null);
+  assert.equal(duringSave.canGiveUpSave, false);
+  assert.match(duringSave.notDeletableReason!, /保存が終わっていない可能性/);
+  // 単発 retryable（移行前）は再確認のまま
+  const single = decideAttentionRecordExits(
+    { category: "retryable", reason: "save-retrying", recordType: "memory" }, "attention",
+    { deviceRecordExists: true, entry: { status: "pending" } });
+  assert.equal(single.canRetrySave, false);
+  assert.match(single.notDeletableReason!, /もう一度確認する/);
+});
+
+test("単位5：registry-mismatch でファイル特定できない形にも、やめる出口がある", () => {
+  const exits = decideAttentionRecordExits(
+    { category: "repairLater", reason: "registry-mismatch", recordType: "memory", paths: [] },
+    "attention", { deviceRecordExists: true, entry: { status: "done" } });
+  assert.equal(exits.action, null);
+  assert.equal(exits.canGiveUpSave, true);
+  assert.equal(exits.notDeletableReason, undefined);
 });

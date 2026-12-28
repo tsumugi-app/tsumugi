@@ -1,0 +1,27 @@
+{
+  "lines": [
+    "-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from \"./db\";",
+    "+import { getAcceptedDivergences, getGivenUpSaves, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from \"./db\";",
+    "+// 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、保存先にコピーが無くても保存し直さない",
+    "+// （記録は端末に残る。新しい版へ進めば通常どおり再projectionされる）。",
+    "+const givenUp = await getGivenUpSaves();",
+    "+if (givenUp[e.id] === e.recordUpdatedAt) continue;",
+    "+getGivenUpSaves,",
+    "+const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));",
+    "-for (const conversation of conversations) if (!(await isAlreadySyncedToVault(\"conversation\", conversation.id, conversation.updatedAt))) unsynced += 1;",
+    "-for (const memoryObject of memoryObjects) if (!(await isAlreadySyncedToVault(\"memory\", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;",
+    "-for (const source of sources) if (!(await isAlreadySyncedToVault(\"source\", source.id, source.updatedAt))) unsynced += 1;",
+    "+for (const conversation of conversations) if (givenUp[`conversation:${conversation.id}`] !== conversation.updatedAt && !(await isAlreadySyncedToVault(\"conversation\", conversation.id, conversation.updatedAt))) unsynced += 1;",
+    "+for (const memoryObject of memoryObjects) if (givenUp[`memory:${memoryObject.id}`] !== memoryObject.updatedAt && givenUp[`reflection:${memoryObject.id}`] !== memoryObject.updatedAt && !(await isAlreadySyncedToVault(\"memory\", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;",
+    "+for (const source of sources) if (givenUp[`source:${source.id}`] !== source.updatedAt && !(await isAlreadySyncedToVault(\"source\", source.id, source.updatedAt))) unsynced += 1;",
+    "+// 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、旧 flush 経路でも書き出さない",
+    "+// （台帳に無い版でも同じ。同期済みの印付けはしない。記録を書き換えれば新しい版として保存再開）。",
+    "+// flush の途中で「やめる」が選ばれた場合にも効くよう、書く直前に毎回読み直す。",
+    "+const givenUpVersion = async (keys: string[], updatedAt: string): Promise<boolean> => {",
+    "+return keys.some((k) => givenUp[k] === updatedAt);",
+    "+};",
+    "+if (await givenUpVersion([`conversation:${conversation.id}`], conversation.updatedAt)) continue;",
+    "+if (await givenUpVersion([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt)) continue;",
+    "+if (await givenUpVersion([`source:${source.id}`], source.updatedAt)) continue;"
+  ]
+}

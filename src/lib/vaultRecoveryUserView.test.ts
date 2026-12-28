@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { attentionDetailExplanation, attentionSections, CATEGORY_TEXT, DELETE_EXIT_ACTION_TEXT, deriveRecoveryUserView, MULTIPLE_COPIES_ACTION_TEXT, NO_EXIT_YET_ACTION_TEXT, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON, UNREADABLE_FILE_ACTION_TEXT } from "./vaultRecoveryUserView";
+import { attentionDetailExplanation, attentionSections, saveHeldReasonText, CATEGORY_TEXT, DELETE_EXIT_ACTION_TEXT, deriveRecoveryUserView, MULTIPLE_COPIES_ACTION_TEXT, NO_EXIT_YET_ACTION_TEXT, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON, UNREADABLE_FILE_ACTION_TEXT } from "./vaultRecoveryUserView";
 import { NEXT_ACTION_TEXT } from "./vaultAutoRepair";
 import type { ConsistencyCategory, ConsistencyReport, ConsistencyState } from "./vaultConsistency";
 
@@ -119,42 +119,42 @@ test("同じ記録が複数のファイルにある場合：「内容を見る�
   assert.equal(withGroups(["different-content"])[0].action, undefined);
 });
 
-test("単位4：repairLaterは消す出口がある理由（registry-mismatch/file-shape）と無い理由（management-unreadable/save-held/place-unknown）を分けて案内する", () => {
+test("単位5：repairLaterは出口がある理由（消す・やり直す・やめる）と無い理由（read-during-save）を分けて案内する", () => {
   const withReasons = (reasons: string[]) => attentionSections({ ...report("attention", { repairLater: reasons.length }), groups: reasons.map((reason) => ({ category: "repairLater" as const, reason: reason as never, recordType: "memory" as const, count: 1 })) })[0].action;
-  assert.equal(withReasons(["registry-mismatch"]), DELETE_EXIT_ACTION_TEXT);
-  assert.equal(withReasons(["file-shape"]), DELETE_EXIT_ACTION_TEXT);
-  assert.equal(withReasons(["registry-mismatch", "file-shape"]), DELETE_EXIT_ACTION_TEXT);
-  for (const reason of ["management-unreadable", "save-held", "place-unknown"]) assert.equal(withReasons([reason]), NO_EXIT_YET_ACTION_TEXT, reason);
-  assert.equal(withReasons(["management-unreadable", "save-held", "place-unknown"]), NO_EXIT_YET_ACTION_TEXT);
-  const mixed = withReasons(["registry-mismatch", "save-held"]) ?? "";
+  for (const reason of ["registry-mismatch", "file-shape", "management-unreadable", "save-held", "place-unknown", "save-retrying", "read-error", "record-changed"]) {
+    assert.equal(withReasons([reason]), DELETE_EXIT_ACTION_TEXT, reason);
+  }
+  assert.equal(withReasons(["read-during-save"]), NO_EXIT_YET_ACTION_TEXT);
+  const mixed = withReasons(["registry-mismatch", "read-during-save"]) ?? "";
   assert.ok(mixed.includes(DELETE_EXIT_ACTION_TEXT) && mixed.includes(`それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`), mixed);
 });
 
-test("単位4：unknownは消す出口（trace-without-file/invalid-local）・ファイル削除（unreadable-file）・出口なしを混在でも分けて案内する", () => {
+test("単位5：unknownは消す出口（trace/invalid-local/record-file-*）・ファイル削除（unreadable-file）・出口なし（other）を混在でも分けて案内する", () => {
   const withReasons = (reasons: string[]) => attentionSections({ ...report("attention", { unknown: reasons.length }), groups: reasons.map((reason) => ({ category: "unknown" as const, reason: reason as never, recordType: "memory" as const, count: 1 })) })[0].action;
   assert.equal(withReasons(["trace-without-file"]), DELETE_EXIT_ACTION_TEXT);
   assert.equal(withReasons(["invalid-local"]), DELETE_EXIT_ACTION_TEXT);
   assert.equal(withReasons(["trace-without-file", "invalid-local"]), DELETE_EXIT_ACTION_TEXT);
   assert.equal(withReasons(["unreadable-file"]), UNREADABLE_FILE_ACTION_TEXT);
-  assert.equal(withReasons(["record-file-missing"]), NO_EXIT_YET_ACTION_TEXT);
-  assert.equal(withReasons(["unreadable-file", "record-file-unreadable"]), `${UNREADABLE_FILE_ACTION_TEXT} それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`);
+  assert.equal(withReasons(["record-file-missing"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["record-file-unreadable"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["unreadable-file", "record-file-unreadable"]), `${UNREADABLE_FILE_ACTION_TEXT} ${DELETE_EXIT_ACTION_TEXT}`);
   const fileAndTrace = withReasons(["unreadable-file", "trace-without-file"]) ?? "";
   assert.ok(fileAndTrace.includes(UNREADABLE_FILE_ACTION_TEXT) && fileAndTrace.includes(DELETE_EXIT_ACTION_TEXT) && !fileAndTrace.includes(NO_EXIT_YET_ACTION_TEXT), fileAndTrace);
-  const traceAndNoExit = withReasons(["trace-without-file", "record-file-missing"]) ?? "";
+  const traceAndNoExit = withReasons(["trace-without-file", "other"]) ?? "";
   assert.ok(traceAndNoExit.includes(DELETE_EXIT_ACTION_TEXT) && traceAndNoExit.includes(`それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`), traceAndNoExit);
   const all = withReasons(["unreadable-file", "invalid-local", "other"]) ?? "";
   assert.ok(all.includes(UNREADABLE_FILE_ACTION_TEXT) && all.includes(DELETE_EXIT_ACTION_TEXT) && all.includes(NO_EXIT_YET_ACTION_TEXT), all);
 });
 
-test("単位4：詳細の説明は消す出口があるものだけ「この警告を消す方法を見る」を案内し、無いものは従来どおり", () => {
+test("単位5：詳細の説明は出口があるものを「この警告を消す方法を見る」へ案内する", () => {
   const explain = (reason: string, heldReason?: string) => attentionDetailExplanation({ category: "repairLater", reason: reason as never, recordType: "memory", ...(heldReason ? { heldReason } : {}) });
   for (const reason of ["registry-mismatch", "file-shape", "trace-without-file", "invalid-local", "multiple-copies"]) {
     assert.match(explain(reason), /「この警告を消す方法を見る」で、.*消せるかどうか確認できます/, reason);
     assert.doesNotMatch(explain(reason), /消すことはできません/, reason);
   }
   assert.match(explain("registry-mismatch", "ledger-differs"), /消せるかどうか確認できます/);
-  for (const reason of ["management-unreadable", "save-held", "place-unknown", "record-file-unreadable", "record-file-missing"]) {
-    assert.doesNotMatch(explain(reason), /この警告を消す方法を見る/, reason);
+  for (const reason of ["management-unreadable", "place-unknown", "record-file-unreadable", "record-file-missing"]) {
+    assert.match(explain(reason), /「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります/, reason);
   }
 });
 
@@ -165,4 +165,55 @@ test("単位4：分類の注記と次の操作は、消せるものと消せな�
     assert.doesNotMatch(NEXT_ACTION_TEXT[category], /直したり消したりすることはできません/);
   }
   assert.match(CATEGORY_TEXT.repairLater.note, /今のバージョンでは自動で直せません/);
+});
+
+test("単位5：保存が止められた理由は平易な言葉に翻訳され、生値は出ない", () => {
+  const cases: [string, RegExp][] = [
+    ["vault-identity-mismatch", /前に使っていた保存先と違うため/],
+    ["canonical-record-missing", /端末に記録が見つからないため/],
+    ["markdown-write-failed", /書き込みに失敗したため/],
+    ["registry-write-failed", /書き込みに失敗したため/],
+    ["verify-history-mismatch", /書き込んだ後の確認で食い違い/],
+    ["verify-markdown-mismatch", /書き込んだ後の確認で食い違い/],
+    ["markdown-unreadable", /保存先のファイルを読み取れないため/],
+    ["memory-dayfile-unreadable", /保存先のファイルを読み取れないため/],
+    ["registry-unreadable", /管理用のファイルを読み取れないため/],
+    ["history-meta-unreadable", /管理用のファイルを読み取れないため/],
+    ["memory-dayfile-not-mergeable", /同じ日のファイルへ、この記録を追加できないため/],
+    ["markdown-conflict", /食い違うため、自動では上書きせず/],
+    ["source-tombstoned", /削除済みの記録のため/],
+    ["unknown-record-type:person", /種類を今のバージョンでは扱えないため/],
+  ];
+  for (const [heldReason, pattern] of cases) {
+    const text = saveHeldReasonText(heldReason);
+    assert.ok(text, heldReason);
+    assert.match(text, pattern, heldReason);
+    assert.doesNotMatch(text, new RegExp(heldReason.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "生値を出さない");
+  }
+  assert.equal(saveHeldReasonText(undefined), null);
+  assert.equal(saveHeldReasonText("something-else"), null);
+});
+
+test("単位5：save-held の詳細説明は理由別出口を案内する（やり直す／やめる／痕跡／選び直し）", () => {
+  const explain = (heldReason: string, backend?: string) =>
+    attentionDetailExplanation({ category: "repairLater", reason: "save-held", recordType: "conversation", heldReason }, { backend });
+  assert.match(explain("markdown-write-failed"), /書き込みに失敗したため/);
+  assert.match(explain("markdown-write-failed"), /「保存をやり直す」か「この記録の保存をやめて、警告を消す」を選べます/);
+  assert.match(explain("canonical-record-missing"), /痕跡だけを消せるかどうか/);
+  assert.match(explain("vault-identity-mismatch"), /「変更する」から選び直せます/);
+  assert.doesNotMatch(explain("vault-identity-mismatch", "opfs"), /「変更する」/);
+  assert.match(explain("vault-identity-mismatch", "opfs"), /バックアップを作成/);
+  assert.match(explain("source-tombstoned"), /詳細な管理/);
+});
+
+test("単位5：上限移行後の詳細説明は、繰り返したことと出口を言う。単発は再確認のまま", () => {
+  const repeated = (reason: string) => attentionDetailExplanation(
+    { category: "repairLater", reason: reason as never, recordType: "memory", repeated: true });
+  assert.match(repeated("read-error"), /何度確認しても保存先のファイルを読めない/);
+  assert.match(repeated("read-error"), /消せるかどうか確認できます/);
+  assert.match(repeated("record-changed"), /保存をやめて、警告を消す/);
+  assert.match(repeated("read-during-save"), /ここからは消せません/);
+  const single = attentionDetailExplanation({ category: "retryable", reason: "read-error", recordType: "memory" });
+  assert.match(single, /もう一度確認する/);
+  assert.doesNotMatch(single, /何度確認しても/);
 });
