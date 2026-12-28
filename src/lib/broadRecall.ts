@@ -244,8 +244,29 @@ const INSUFFICIENCY_FORM = /^(?:候補|一覧|リスト|話題|数|量)?(?:が|�
  */
 function isConditionForm(s: string): boolean {
   if (/^[^。？?！!]{1,30}?(?:以外|は除いて|を除いて|は抜いて|を抜いて|はなしで|なしで|はいらない|は要らない|だけじゃなくて?|だけではなくて?)(?:で|に|は)?(?:なんか|何か)?(?:他にも?|ほかにも?|もっと|全部|残りも?)?(?:ある|ない|無い|無かった|なかった|出して|教えて|見せて|見たい|ほしい|欲しい)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s)) return true;
-  if (/^[^。？?！!]{1,30}?(?:に絞って|だけに絞って|に限定して|関係だけ|のものだけ|のことだけ|だけ)(?:で|に)?(?:他にも?|もっと|全部)?(?:ある|ない|出して|教えて|見せて|見たい)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s)) return true;
+  // 絞り込み（だけ／絞って／限定して）は、絞り込み対象として読める形だけを条件にする。
+  // 「旅行に必要なものだけ出して」「夕飯の候補だけ出して」のような具体的な新しい対象の
+  // 一覧要求を俯瞰の条件にすると、無関係な保存済み話題を絞り込んだ結果として渡してしまう。
+  if (/^[^。？?！!]{1,30}?(?:に絞って|だけに絞って|に限定して|関係だけ|のものだけ|のことだけ|だけ)(?:で|に)?(?:他にも?|もっと|全部)?(?:ある|ない|出して|教えて|見せて|見たい)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s)) return narrowingSegment(s) !== "";
   return false;
+}
+
+/**
+ * 絞り込み条件の対象部分（「仕事関係だけ出して」→「仕事」、「車だけ一覧にして」→「車」）。
+ * 除外形（だけじゃなく／だけではなく）や、不足の指摘（それだけ／一部だけ）は含めない。
+ * 具体的な新しい対象の一覧要求（必要なもの／やること／候補等）も、絞り込みとして
+ * 読めないため空を返す。候補との照合は matchesNarrowing が行う。
+ */
+function narrowingSegment(text: string): string {
+  const s = stripCorrectionPrefix(normalizeText(text));
+  const m = s.match(/^(.{1,30}?)(?:関係だけ|のものだけ|のことだけ|だけに絞って|に絞って|だけに限定して|に限定して|だけ)(?!じゃ|では|しか)/);
+  if (!m) return "";
+  const segment = m[1].trim();
+  if (!segment || /^(?:それ|これ|あれ|一部|全部|全て|すべて|残り|続き|他|ほか)$/.test(segment)) return "";
+  if (/(?:候補|持ち物)$/.test(segment)) return "";
+  // 〜こと／〜もの形の対象は、過去の自分の状態を表す抽象的な基準のときだけ絞り込みにする。
+  if (/(?:こと|もの|やつ)$/.test(segment) && !isAbstractCriterion(segment, s)) return "";
+  return segment;
 }
 
 /**
@@ -254,13 +275,37 @@ function isConditionForm(s: string): boolean {
  * 対象限定の一般一覧（「Pythonのキーワード」「夕飯の候補」）は基準にしない。
  * 個人・記憶範囲は俯瞰の連鎖が供給するため、連鎖の外ではこの形だけでは発火しない。
  */
+/** 過去・現在の自分の状態を表す語（姿勢の手がかりと同じ方向。話題名のトリガーではない）。 */
+const PERSONAL_STATE = /気にな|引っかか|心に残|興味|関心|好き|大切|大事|悩|迷|困|不安|心配|目指|考え|思っ|感じ|思い出|残っ|楽し|嬉し|面白|てきた|て来た/;
 function isAbstractCriterion(raw: string, wholeText: string): boolean {
   const x = raw.replace(/(?:を|は|も|って)$/, "").trim();
   if (!x || x.length > 40) return false;
   if (isSubjectLimitedListRequest(wholeText)) return false;
-  if (/(?:こと|もの|やつ|話題|テーマ|キーワード|関心事|興味|関心)$/.test(x)) return true;
-  // 「引っかかったの」のような過去状態の名詞化
-  if (/(?:た|だ)の$/.test(x)) return true;
+  if (/(?:話題|テーマ|キーワード)$/.test(x)) {
+    // 「旅行に必要な話題」のような具体対象の修飾は基準にしない。
+    if (/(?:必要な|やる|買う|使う|持ち)(?:話題|テーマ|キーワード)$/.test(x)) return false;
+    return true;
+  }
+  if (/(?:関心事|興味|関心)$/.test(x)) {
+    // 「車への興味」「旅行の興味」のような具体対象への興味は、全体の基準の言い換えではない。
+    if (!/^(?:自分|私|俺|今まで|これまで|過去|保存済み)/.test(x) && /(?:への|に対する|に関する|についての|の)(?:興味|関心|関心事)$/.test(x)) return false;
+    return true;
+  }
+  if (/(?:こと|もの|やつ)$/.test(x)) {
+    // 〜こと／〜ものという語尾だけでは基準にしない。「旅行に必要なもの」
+    // 「引っ越しでやること」「買い物で買うもの」のような具体的な新しい対象の
+    // 一覧要求を、記憶俯瞰の言い換えとして拾って検索を抑止しないため、
+    // 過去・現在の自分の状態を表す形（気になったこと／好きなもの／考えてきたこと等）
+    // だけを基準にする。
+    if (/^(?:思い出|記憶|記録)の(?:こと|もの|やつ)$/.test(x)) return true;
+    if (/(?:た|だ)(?:こと|もの|やつ)$/.test(x)) return PERSONAL_STATE.test(x);
+    if (/(?:好きな|大好きな|大切な|大事な|気になる|引っかかる|心に残る)(?:こと|もの|やつ)$/.test(x)) return true;
+    if (/(?:興味|関心)(?:が|の)?ある(?:こと|もの|やつ)$/.test(x)) return true;
+    if (/(?:ている|てる)(?:こと|もの|やつ)$/.test(x)) return PERSONAL_STATE.test(x) || /(?:続け|大切にし|大事にし)/.test(x);
+    return false;
+  }
+  // 「引っかかったの」のような過去状態の名詞化（「旅行で買ったの」は含めない）
+  if (/(?:た|だ)の$/.test(x)) return PERSONAL_STATE.test(x);
   return false;
 }
 
@@ -273,7 +318,12 @@ function isRephraseForm(t: string): boolean {
   const s = stripCorrectionPrefix(t);
   const corrected = s !== t;
   // 条件＋一覧操作は、条件を適用して最初から出し直す要求として扱う。
-  if (/(?:以外|は除いて|を除いて|は抜いて|を抜いて|なしで|だけ|に絞って|に限定して)[^。？?！!]*?(?:一覧|リスト|並べて|整理して|まとめて|ランキング)/.test(s) && !isSubjectLimitedListRequest(t)) return true;
+  // 絞り込み形（だけ／絞って／限定して）は、絞り込み対象として読める場合だけ。
+  // 「旅行に必要なものだけ一覧にして」のような具体対象の一覧要求は言い換えにしない。
+  if (/(?:以外|は除いて|を除いて|は抜いて|を抜いて|なしで|だけ|に絞って|に限定して)[^。？?！!]*?(?:一覧|リスト|並べて|整理して|まとめて|ランキング)/.test(s) && !isSubjectLimitedListRequest(t)) {
+    const narrowingForm = /(?:だけ|に絞って|に限定して)/.test(s) && !/(?:だけじゃなく|だけではなく)/.test(s);
+    if (!narrowingForm || narrowingSegment(s) !== "") return true;
+  }
   const criterionOf = (re: RegExp): string | null => {
     const m = s.match(re);
     return m && isAbstractCriterion(m[1], t) ? m[1] : null;
@@ -511,6 +561,41 @@ function candidateId(kind: "keyword" | "person", keyword: string): string {
   return `${kind}:${normalizeAnalyticsKeyword(keyword)}`;
 }
 
+/**
+ * 絞り込み条件に候補が合うか。条件の対象名そのものを話題トリガーにはせず、
+ * 候補の種別・姿勢信号・話題名・代表要約との照合で決める。
+ * 「仕事関係だけ」は仕事の姿勢信号を持つ話題と、話題名・代表要約に仕事を含む話題に合う。
+ * 照合できる手がかりが無い条件では、無関係な候補を絞り込んだ結果として渡さず空になる。
+ */
+const NARROWING_STANCE: [RegExp, BroadStanceSignal[]][] = [
+  [/仕事|職場|会社|同僚|業務|プレゼン/, ["work"]],
+  [/好き|大好き/, ["interest"]],
+  [/興味|関心|気にな|引っかか|心に残|大切|大事/, ["interest", "curiosity"]],
+  [/悩|不安|心配|迷|困/, ["concern"]],
+  [/目標|目指|将来/, ["goal"]],
+];
+function matchesNarrowing(topic: BroadRecallTopic, segment: string): boolean {
+  const seg = segment.trim();
+  if (!seg) return true;
+  // 「今までの話題だけ」のような全体を指す言い方は、候補をさらに絞らない。
+  if (/^(?:今までの|これまでの|過去の|自分の|私の|俺の|全部の|すべての)?(?:話題|テーマ)$/.test(seg)) return true;
+  // 種別そのものの絞り込み（「人物だけ」「キーワードだけ」）は候補の種別で決める。
+  // 「仕事の人物だけ」のように対象が付く場合は、種別に加えて下の照合も必要。
+  const personOnly = /(?:^|の|と|や|、)(?:人物|人)$/.test(seg);
+  const keywordOnly = /(?:^|の|と|や|、)キーワード$/.test(seg);
+  if (personOnly && topic.kind !== "person") return false;
+  if (keywordOnly && topic.kind === "person") return false;
+  if ((personOnly || keywordOnly) && /^(?:人物|人|キーワード)$/.test(seg)) return true;
+  const bare = topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "");
+  if (bare && seg.includes(bare)) return true;
+  for (const [re, signals] of NARROWING_STANCE) {
+    if (re.test(seg) && topic.stanceSignals.some((x) => signals.includes(x))) return true;
+  }
+  const core = seg.replace(/(?:関係|の話題|のテーマ|のキーワード|の人物|の人)$/, "");
+  if (core.length >= 2 && core.length <= 20 && topic.representativeSummary.includes(core)) return true;
+  return false;
+}
+
 export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
   text: string,
@@ -707,17 +792,29 @@ export function buildBroadRecallContext(
       });
     const deliveredIds = new Set<string>();
     const chainSegments: string[] = [];
+    const chainNarrowings: string[] = [];
     for (const chainText of chainTexts) {
       chainSegments.push(exclusionSegment(chainText));
+      const narrowing = narrowingSegment(chainText);
+      if (narrowing) {
+        // 絞り込みは続きのページではなく、条件に合う候補を最初から出し直す。
+        // 配送済みの一致候補を欠落させず、以降の続きでも条件を保持する。
+        chainNarrowings.push(narrowing);
+        deliveredIds.clear();
+      }
       const page = universe
-        .filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, chainSegments))
+        .filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, chainSegments) && chainNarrowings.every((seg) => matchesNarrowing(t, seg)))
         .slice(0, limit);
       for (const t of page) deliveredIds.add(t.candidateId);
     }
     // 除外条件は連鎖の中で累積する（「車以外」→「他にも」で車が戻らない）。
     const segments = [...chainSegments, exclusionSegment(text)];
+    const currentNarrowing = narrowingSegment(text);
+    const narrowings = currentNarrowing ? [...chainNarrowings, currentNarrowing] : chainNarrowings;
+    // 現在の発言が絞り込み条件なら、未配送の続きではなく条件に合う候補の先頭から渡す。
+    if (currentNarrowing && overviewMode === "continuation") deliveredIds.clear();
     const deliveredInUniverse = [...deliveredIds].filter((id) => universeIds.has(id)).length;
-    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, segments));
+    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, segments) && narrowings.every((seg) => matchesNarrowing(t, seg)));
     topics = remaining.slice(0, limit);
     overview = {
       mode: overviewMode,
