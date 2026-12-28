@@ -3,7 +3,7 @@
 /**
  * 希望ルールの一覧（ホーム右上の丸いボタンから開く管理・確認の場所
  * HomeMenuPanel の中。ProfileWillPanel と同じ流儀。単体でも開ける）。
- * 本人が明示した希望だけが並ぶ。内容・場面・根拠発言・時点が見え、オンオフ・削除ができる。
+ * 本人が明示した希望だけが並ぶ。内容・場面・時点が見え（根拠発言は指示文と違う情報があるときだけ）、オンオフ・削除ができる。
  * 置き換え済みも分かる形で残す（削除済みは表示しない）。
  */
 import { PanelCloseButton } from "@/components/PanelCloseButton";
@@ -13,7 +13,7 @@ import {
   removePreferenceRuleOnDevice,
   setPreferenceRuleEnabledOnDevice,
 } from "@/lib/preferenceRulesDevice";
-import type { PreferenceRule } from "@/lib/preferenceRules";
+import { preferenceRuleQuoteAddsInfo, type PreferenceRule } from "@/lib/preferenceRules";
 import { withVaultWorldRead } from "@/lib/vaultWorldLock";
 
 function formatDate(iso: string): string {
@@ -56,8 +56,7 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
   const content = (
         <div className="flex flex-col gap-3">
           <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
-            あなたが「次から〜して」「ルール化して」と明示した希望だけが、ここに残ります。通知はしません。
-            場面に合う発言をしたときと、ホームのボタンを押したときだけ発動します。いつでも止めたり消したりできます。
+            明示した希望だけが残ります。通知はしません。場面に合う発言と、ホームのボタンで発動します。
           </p>
           {unreadable && (
             <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
@@ -104,7 +103,9 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
                 {" ／ "}
                 {formatDate(rule.createdAt)}に作成
               </p>
-              <p className="text-xs text-stone-400 dark:text-stone-500">根拠：「{rule.quote}」</p>
+              {preferenceRuleQuoteAddsInfo(rule) && (
+                <p className="text-xs text-stone-400 dark:text-stone-500">根拠：「{rule.quote}」</p>
+              )}
             </div>
           ))}
         </div>

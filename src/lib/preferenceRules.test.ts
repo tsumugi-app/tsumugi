@@ -15,6 +15,7 @@ import {
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
   preferenceRuleDeliveryLine,
+  preferenceRuleQuoteAddsInfo,
   preferenceRuleWouldExceedCap,
   removePreferenceRule,
   retryActivatedPreferenceRuleId,
@@ -408,4 +409,25 @@ test("ホーム質問：場面行とCapture注記（回答初回ターンの短�
   assert.ok(note.includes("category=preference"));
   assert.ok(note.includes("積極的に検討"));
   assert.ok(note.includes("推測"));
+});
+
+
+test("ルールカード表示：指示文と実質同じ根拠は出さず、固有情報がある根拠だけ出す", () => {
+  // 体重ルール（実例）：根拠は指示文＋「ルール化して」だけ
+  assert.equal(preferenceRuleQuoteAddsInfo({
+    instruction: "体重とトレーニング内容や食事の内容を伝えるのでフィードバックをもらいたい。基本的に朝の体重を記録する。トレーニングや食べたものは前日のものを記載する。",
+    quote: "体重とトレーニング内容や食事の内容を伝えるのでフィードバックをもらいたい。基本的に朝の体重を記録する。トレーニングや食べたものは前日のものを記載する。 ルール化して",
+  }), false);
+  // 天気ルール（実例）：根拠は「毎朝、」＋指示文＋「をルール化して」
+  assert.equal(preferenceRuleQuoteAddsInfo({
+    instruction: "その日に雨が降るか、傘が必要かをネットで調べて教えてくれることを 場所は松戸市と東京都中央区",
+    quote: "毎朝、その日に雨が降るか、傘が必要かをネットで調べて教えてくれることをルール化して。 場所は松戸市と東京都中央区",
+  }), false);
+  // 根拠にだけ地名・条件がある場合は出す
+  assert.equal(preferenceRuleQuoteAddsInfo({
+    instruction: "雨が降るか教えてほしい",
+    quote: "毎朝、松戸市で雨が降るか教えてほしい。ルール化して",
+  }), true);
+  // 空の根拠は出さない
+  assert.equal(preferenceRuleQuoteAddsInfo({ instruction: "何か", quote: "" }), false);
 });
