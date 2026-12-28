@@ -23,6 +23,9 @@
  * （「ノアは好きじゃない」は negative。姿勢に関わるカテゴリの former/ended も negative）。
  * 居住歴・職歴など姿勢と無関係なカテゴリの終了は、嫌い・興味の喪失ではないので
  * negativeにせず中立（言及水準）のままにする。カテゴリ判定を終了変換より先に行う。
+ * 終了した好み・目標のclaimがある記録では、要約・本文がその言明を繰り返しても
+ * 文単位パスで肯定証拠にしない（claimの時制がその記録の構造化された真実）。
+ * 同じ文に現在・再開の明示（「今も」「また再開したい」等）がある場合だけ肯定を残す。
  * 頻度は証拠に含めない：何回出たかと、どういう姿勢で出たかは別の軸のまま渡す。
  */
 import { normalizeAnalyticsKeyword } from "./memoryAnalytics";
@@ -73,7 +76,13 @@ const STANCE_PATTERNS: [Exclude<keyof StanceEvidence, "negative" | "positiveConv
  */
 const NEGATED_STANCE: { pattern: RegExp; negativeEvidence: boolean }[] = [
   // 二重否定は先に取り除き、後段の「嫌い」「苦手」に拾わせない。
-  { pattern: /(?:嫌い|苦手)(?:では|じゃ)?(?:ない|ありません|無い)/g, negativeEvidence: false },
+  { pattern: /(?:嫌い|苦手)(?:では|じゃ)?(?:ない|なかった|ありません|無い)/g, negativeEvidence: false },
+  // 終了した好み・興味・目標の過去形は現在の肯定証拠にせず、negativeとして分ける。
+  { pattern: /(?:好き|大好き)(?:だった|でした|でいた|でいました)/g, negativeEvidence: true },
+  { pattern: /(?:興味|関心)(?:が|は|も)?(?:あった|ありました|を持っていた|を持っていました)/g, negativeEvidence: true },
+  { pattern: /目標(?:にしていた|にしていました|だった|でした)/g, negativeEvidence: true },
+  { pattern: /目指(?:していた|していました)/g, negativeEvidence: true },
+  { pattern: /気に入(?:っていた|っていました)/g, negativeEvidence: true },
   { pattern: /(?:興味|関心)(?:が|は|も)?(?:ない|ありません|無い|持てない|持てません|湧かない|湧きません)/g, negativeEvidence: true },
   { pattern: /(?:好き|大好き)(?:では|じゃ|で)?(?:ない|ありません|無い)/g, negativeEvidence: true },
   { pattern: /(?:好き|大好き)になれ(?:ない|ません)/g, negativeEvidence: true },
@@ -184,6 +193,20 @@ export function computeStanceEvidence(
     const conv = conversationKeyOf(memory);
     const texts = [memory.summary ?? "", memory.content ?? "", ...(memory.evidenceQuotes ?? [])].filter(Boolean);
     const sentences = texts.flatMap(sentencesOf);
+    // この記録で終了済みの姿勢claim（好み・目標・取り組み）が指すキーワード。
+    // 要約・本文が終了言明を繰り返しても、文単位パスで肯定証拠に戻さない。
+    const endedStanceKeys = new Set<string>();
+    for (const claim of memory.profileClaims ?? []) {
+      if (!claim || typeof claim.statement !== "string") continue;
+      if (claim.category !== "preference" && claim.category !== "goal" && claim.category !== "project") continue;
+      if (claim.tense !== "former" && claim.change !== "ended") continue;
+      const claimText = normalizeAnalyticsKeyword(`${claim.statement} ${claim.quote ?? ""} ${claim.value ?? ""}`);
+      for (const [key, surface] of keywords) {
+        if (claimText.includes(normalizeAnalyticsKeyword(surface))) endedStanceKeys.add(key);
+      }
+    }
+    // 現在・再開の明示がある文は、終了言明の繰り返しではなく現在の姿勢として扱う。
+    const CURRENT_STANCE_MARKER = /今は|今も|現在|最近は|また|再び|再開|戻りた|始め直し/;
     for (const [key, surface] of keywords) {
       const normSurface = normalizeAnalyticsKeyword(surface);
       const relevant = keywords.size === 1
@@ -194,8 +217,12 @@ export function computeStanceEvidence(
       for (const sentence of relevant) {
         const { rest, negativeEvidence } = stripNegatedStance(sentence);
         if (negativeEvidence) e.sets.negative.add(conv);
+        const endedRepeat = endedStanceKeys.has(key) && !CURRENT_STANCE_MARKER.test(sentence);
+        if (endedRepeat) e.sets.negative.add(conv);
         for (const [stance, re] of STANCE_PATTERNS) {
           if (!re.test(rest)) continue;
+          // 終了claimの繰り返しは肯定（interest/curiosity/goal）に数えない。
+          if (endedRepeat && (stance === "interest" || stance === "curiosity" || stance === "goal")) continue;
           e.sets[stance].add(conv);
           if (stance === "interest" || stance === "curiosity" || stance === "goal") e.positiveMemoryIds.add(memory.id);
         }

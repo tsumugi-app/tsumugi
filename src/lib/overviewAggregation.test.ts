@@ -278,4 +278,47 @@ test("姿勢と無関係なカテゴリの終了claim：居住歴・職歴はneg
     endedClaim("goal", "以前はマラソンを目標にしていた", "マラソン"));
   assert.equal(computeStanceEvidence([endedGoal]).get("マラソン")?.evidence.negative, 1,
     "終了した目標はnegativeのまま");
+
+  // 要約・本文が終了claimを繰り返しても、文単位パスで肯定証拠に戻らない。
+  seq = 0;
+  const repeated = mem(["釣り"], "以前は釣りが好きだった", "2026-08-01T03:00:00.000Z",
+    endedClaim("preference", "以前は釣りが好きだった", "釣り"));
+  const repeatedEvidence = computeStanceEvidence([repeated]).get("釣り")!;
+  assert.equal(repeatedEvidence.evidence.interest, 0, "要約の繰り返しを現在の好みにしない");
+  assert.equal(repeatedEvidence.evidence.positiveConversations, 0, "肯定会話数にも数えない");
+  assert.equal(repeatedEvidence.evidence.negative, 1, "終了した好みとしてnegativeに残る");
+  assert.equal(repeatedEvidence.positiveMemoryIds.size, 0, "代表記録の肯定証拠にもしない");
+
+  seq = 0;
+  const repeatedGoal = mem(["マラソン"], "以前はマラソンを目標にしていた", "2026-08-01T03:00:00.000Z",
+    endedClaim("goal", "以前はマラソンを目標にしていた", "マラソン"));
+  const repeatedGoalEvidence = computeStanceEvidence([repeatedGoal]).get("マラソン")!;
+  assert.equal(repeatedGoalEvidence.evidence.goal, 0, "終了した目標の繰り返しを現在の目標にしない");
+  assert.equal(repeatedGoalEvidence.evidence.negative, 1);
+
+  // claimが無くても、過去形の好みそのものは現在の肯定証拠にしない。
+  seq = 0;
+  const pastOnly = mem(["編み物"], "以前は編み物が好きだった", "2026-08-01T03:00:00.000Z");
+  const pastEvidence = computeStanceEvidence([pastOnly]).get("編み物")!;
+  assert.equal(pastEvidence.evidence.interest, 0, "好きだったを現在の好みにしない");
+  assert.equal(pastEvidence.evidence.negative, 1);
+
+  // 現在・再開の明示がある文は、終了claimがあっても現在の姿勢として残す。
+  seq = 0;
+  const resumed = mem(["釣り"], "以前は釣りが好きだった。今も釣りが好きで、また再開したい。",
+    "2026-08-01T03:00:00.000Z", endedClaim("preference", "以前は釣りが好きだった", "釣り"));
+  const resumedEvidence = computeStanceEvidence([resumed]).get("釣り")!;
+  assert.equal(resumedEvidence.evidence.interest, 1, "今も好きは現在の肯定証拠");
+  assert.equal(resumedEvidence.evidence.negative, 1, "終了した時期もnegativeとして残る");
+
+  // 別の記録で現在の好みが明示されれば、終了claimに引きずられず肯定に数える。
+  seq = 0;
+  const later = [
+    mem(["釣り"], "以前は釣りが好きだった", "2026-08-01T03:00:00.000Z",
+      endedClaim("preference", "以前は釣りが好きだった", "釣り")),
+    mem(["釣り"], "釣りが好き", "2026-09-01T03:00:00.000Z"),
+  ];
+  const laterEvidence = computeStanceEvidence(later).get("釣り")!;
+  assert.equal(laterEvidence.evidence.interest, 1, "後日の現在の好みは肯定証拠");
+  assert.equal(laterEvidence.evidence.negative, 1, "終了した時期はnegativeのまま");
 });
