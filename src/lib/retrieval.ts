@@ -268,13 +268,13 @@ function distinctivenessScore(memory: MemoryObject, freq: Map<string, number>): 
   return 1 / Math.min(...freqs);
 }
 
-function daysAgo(dateISO: string): number {
-  return (Date.now() - new Date(dateISO).getTime()) / (24 * 60 * 60 * 1000);
+function daysAgo(dateISO: string, now: number): number {
+  return (now - new Date(dateISO).getTime()) / (24 * 60 * 60 * 1000);
 }
 
 /** 90日分を上限に0〜3のスケールへ正規化し、distinctivenessScoreと同じ程度の重みで足し合わせられるようにする。 */
-function ageScore(dateISO: string): number {
-  return Math.min(daysAgo(dateISO) / 30, 3);
+function ageScore(dateISO: string, now: number): number {
+  return Math.min(daysAgo(dateISO, now) / 30, 3);
 }
 
 /** 重複無しでn件をランダムに選ぶ（候補が少なければ全件返す）。完全な均一ランダムではなく、
@@ -297,13 +297,14 @@ function pickRandomN<T>(items: T[], n: number): T[] {
 function selectDivergentMemories(
   candidates: MemoryObject[],
   keywordFrequency: Map<string, number>,
-  count: number
+  count: number,
+  now: number = Date.now()
 ): MemoryObject[] {
   if (candidates.length === 0 || count <= 0) return [];
   const scored = candidates
     .map((memory) => ({
       memory,
-      score: distinctivenessScore(memory, keywordFrequency) + ageScore(memory.date),
+      score: distinctivenessScore(memory, keywordFrequency) + ageScore(memory.date, now),
     }))
     .sort((a, b) => b.score - a.score);
   const shortlist = scored.slice(0, Math.max(count * 3, 6)).map((entry) => entry.memory);
@@ -1188,6 +1189,8 @@ async function retrieveCreativeMemories(
     purposeRelevance?: boolean;
     /** 意思適用の配送ビュー（RetrieveRelevantMemoriesOptions.preloadedMemoryPool と同じ） */
     preloadedMemoryPool?: MemoryObject[];
+    /** 評価用「現在時刻」（RetrieveRelevantMemoriesOptions.now と同じ。未指定は Date.now()） */
+    now?: number;
   },
   context?: string[],
   /** P1-F：会話のRetrievalだけ。Reflectionを本人の記録の後に回し、その扱いを知らせる */
@@ -1206,7 +1209,7 @@ async function retrieveCreativeMemories(
     options.recentUserTurnsTexts ?? [],
     keywordFrequency,
     directLimit,
-    Date.now(),
+    options.now ?? Date.now(),
     options.personAliases ?? [],
     withPoolEvidence(options.recall ?? null, pool),
     purpose,
@@ -1225,7 +1228,7 @@ async function retrieveCreativeMemories(
   if (options.includeDivergent) {
     const directIds = new Set(directMatches.map((memory) => memory.id));
     const divergentPool = pool.filter((memory) => !directIds.has(memory.id));
-    divergentMatches = selectDivergentMemories(divergentPool, keywordFrequency, CREATIVE_DIVERGENT_COUNT);
+    divergentMatches = selectDivergentMemories(divergentPool, keywordFrequency, CREATIVE_DIVERGENT_COUNT, options.now ?? Date.now());
   }
 
   return [
@@ -1643,6 +1646,11 @@ export interface RetrieveRelevantMemoriesOptions {
    * 未指定は COMPANION_DEEP_PAST_DAYS。境界は暫定値であり、恒久的な製品ルールではない（評価で比較して決める）。
    */
   deepPastDays?: number;
+  /**
+   * 評価用（会話画面は渡さない）：「現在時刻」を差し替える（深い過去の除外・人物の弧・analyst の人物選定・遠いMemoryの経過日数）。
+   * 未指定は Date.now()。固定日付のフィクスチャで評価するテストが、実行日によって結果が変わらないようにするためのもの。
+   */
+  now?: number;
   /** 診断・評価用：人物機構の判定（特定した人物・ゲート・深い過去の除外・補完の入れ替え）を知らせる。結果は変えない */
   onPersonTrace?: (trace: PersonRetrievalTrace) => void;
 }
@@ -1855,7 +1863,7 @@ export async function retrieveRelevantMemoriesImpl(
   // 人物適格性（特定・別人物除外・深い過去除外）は共有判定 turnPersonEligibility が担う。
   // 直接一致・Link追加・統一材料選定器の最終検査で同じ規則を使う（二重管理しない）。
   const eligibility = weakGate
-    ? turnPersonEligibility(searchable, trimmed, options.recentUserTurnsTexts ?? [], options.personAliases ?? [], { deepPastDays: options.deepPastDays })
+    ? turnPersonEligibility(searchable, trimmed, options.recentUserTurnsTexts ?? [], options.personAliases ?? [], { now: options.now, deepPastDays: options.deepPastDays })
     : null;
   const personRes = eligibility?.person ?? null;
   const personGateOpen = eligibility?.gateOpen ?? false;
@@ -1869,7 +1877,7 @@ export async function retrieveRelevantMemoriesImpl(
   const isAboutTarget = eligibility?.isAboutTarget ?? (() => false);
   const aboutOther = eligibility?.aboutOther ?? (() => false);
   const otherOnly = eligibility?.otherOnly ?? (() => false);
-  const personNow = eligibility?.now ?? Date.now();
+  const personNow = eligibility?.now ?? options.now ?? Date.now();
   const newestTarget = eligibility?.newestTarget ?? null;
   const isPersonNameTerm = eligibility?.isPersonNameTerm ?? (() => false);
   const deepPastExcluded = eligibility?.deepPastExcluded ?? (() => false);

@@ -807,7 +807,13 @@ export function finalCheckBroadRecall(
   const topics = context.topics.filter(
     (t) => !topicTextBlocked(t.keyword, plan) && !blockedText(t.keyword, plan) && !blockedText(t.representativeSummary, plan)
   );
-  return topics.length === context.topics.length ? context : { ...context, topics };
+  if (topics.length === context.topics.length) return context;
+  const removed = context.topics.length - topics.length;
+  return {
+    ...context,
+    topics,
+    ...(context.overview ? { overview: { ...context.overview, candidateCount: Math.max(topics.length, context.overview.candidateCount - removed), presentedTo: context.overview.presentedFrom ? context.overview.presentedFrom + topics.length - 1 : 0, hasMore: context.overview.candidateCount - removed > context.overview.presentedFrom + topics.length - 1 } } : {}),
+  };
 }
 
 

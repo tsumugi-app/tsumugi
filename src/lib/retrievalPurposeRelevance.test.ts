@@ -95,12 +95,16 @@ const CASES: Case[] = [
   { q: "過去にどんな質問をしていた？", needed: ["q1", "q2", "q3"], low: ["which"], why: "質問した記録が中心" },
 ];
 
+// 調査日（2026-11-13）に固定する。フィクスチャは固定日付なので、実行日の現在時刻で判定すると
+// 「深い過去」の除外などに掛かり始めて結果が変わる（2026-12-27 に base が90日を超えて実際に落ちた）。
+const SURVEY_NOW = Date.parse("2026-11-13T12:00:00.000Z");
 async function run(q: string, persona: Persona, purposeRelevance: boolean, memories: MemoryObject[] = POOL) {
   pool = memories;
   const reflective = r.isReflectiveQuery(q);
   return r.retrieveRelevantMemoriesImpl(q, {
     excludeConversationId: "now", limit: reflective ? r.REFLECTIVE_LIMIT : undefined, maxLinkedAdditions: reflective ? r.REFLECTIVE_MAX_LINKED_ADDITIONS : undefined,
     persona, recentUserTurnsTexts: [q], includeContext: true, deferReflections: true, recallTopic: true, purposeRelevance,
+    now: SURVEY_NOW,
   });
 }
 const ids = async (q: string, persona: Persona, on: boolean, memories?: MemoryObject[]) => (await run(q, persona, on, memories)).map((m) => m.id);

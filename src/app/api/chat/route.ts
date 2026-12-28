@@ -617,12 +617,19 @@ function buildBroadRecallSection(ctx: BroadRecallContext | null): string {
   if (ctx === null) return "";
   const header = `\n\n## 話題の索引（蓄積した記憶全体から）\n\nユーザーは、今まで話してきた内容全体から探して考えてほしいと求めている。以下は、保存済みMemory全体（対象Memory ${ctx.scope.memoryCount}件、会話 ${ctx.scope.conversationCount}件）からプログラムで作った話題の索引である。直前の話題だけに寄せず、話題を横断して探し、考え、アウトプットするための材料として使う。`;
   if (ctx.topics.length === 0) {
+    if (ctx.overview && ctx.overview.candidateCount > 0) {
+      return `${header}\n俯瞰候補${ctx.overview.candidateCount}件はここまでで、未提示候補は残っていない。話題が無いとは言わず、保存済みMemoryの範囲では候補を出し切ったことを自然に伝える。話題を補って作らない。`;
+    }
     return `${header}\n索引に載せられる話題はまだ無い。無いことを、保存されているMemoryの範囲で事実として伝える。話題を補って作らない。`;
   }
+  const stanceLabel: Record<string, string> = { interest: "興味・好みの手がかり", curiosity: "好奇心の手がかり", goal: "目標・希望の手がかり", concern: "悩み・関心事の手がかり", work: "仕事上の関心の手がかり", mention: "言及のみ" };
   const lines = ctx.topics
-    .map((t) => `- ${t.kind === "person" ? `人物：${t.keyword}` : t.keyword}（${t.conversationCount}会話、${t.firstDate ?? "?"}〜${t.lastDate ?? "?"}）${t.representativeSummary ? `代表: ${t.representativeSummary}` : ""}`)
+    .map((t) => `- ${t.kind === "person" ? `人物：${t.keyword}` : t.keyword}（${t.conversationCount}会話、${t.firstDate ?? "?"}〜${t.lastDate ?? "?"}、${t.stanceSignals.map((x) => stanceLabel[x]).join("・")}）${t.representativeSummary ? `代表: ${t.representativeSummary}` : ""}`)
     .join("\n");
-  return `${header}\n${lines}\n\nこの索引への回答のルール：\n- これは話題の索引の上位の抜粋であり、全話題の一覧ではない。ここに無い話題が存在しないことにはならない。「確認できる話題は○つ」「話していない」「記録にない」のように列挙・断定しない。\n- 人物話題は表示名と代表要約だけが材料であり、関係の種類や気持ちを断定しない。\n- 代表要約の範囲を超えて、過去の発言・出来事の細部を語らない。細部が必要なら、索引を入口に話題を絞って聞き返すか、要約の範囲で提案する。\n- 直前の話題だけに狭めず、複数の話題を横断して候補・視点・つながりを出す。解釈・提案は述べてよいが、記録に基づく事実とは区別する。\n- 内部のMemory ID・実装の説明は出さない。`;
+  const overview = ctx.overview
+    ? `\n俯瞰の範囲：保存済みMemoryの範囲（${ctx.overview.period.firstDate ?? "?"}〜${ctx.overview.period.lastDate ?? "?"}）で集めた候補${ctx.overview.candidateCount}件中、${ctx.overview.presentedFrom}〜${ctx.overview.presentedTo}件目を渡している。${ctx.overview.hasMore ? "未提示候補が残っている。" : "この候補集合はここまで。"}これは本人が話した内容のすべてではない。`
+    : "";
+  return `${header}${overview}\n${lines}\n\nこの索引への回答のルール：\n- これは話題の索引の抜粋であり、全話題の一覧ではない。ここに無い話題が存在しないことにはならない。「確認できる話題は○つ」「話していない」「記録にない」のように列挙・断定しない。範囲は一度だけ自然に示し、材料不足を謝罪や自己取り消しの形にしない。\n- 会話頻度と興味は別である。頻度が高い話題を好きなものと同一視せず、悩み・仕事上の関心・目標・単なる言及を分ける。姿勢の手がかりは記録文面からの手がかりであり、本人が確定した興味・価値観ではない。\n- 複数の話題から共通する関心・傾向・価値観・つながりを考えることは、AIの見方として述べてよい。ただし本人が明示した事実とは区別し、推測を確定した興味として扱わない。\n- 人物話題は表示名と代表要約だけが材料であり、関係の種類や気持ちを断定しない。確定済みでない人物表記を推測統合しない。\n- 代表要約の範囲を超えて、過去の発言・出来事の細部を語らない。細部が必要なら、索引を入口に話題を絞って聞き返すか、要約の範囲で提案する。\n- 直前の話題だけに狭めず、複数の話題を横断して候補・視点・つながりを出す。解釈・提案は述べてよいが、記録に基づく事実とは区別する。\n- 内部のMemory ID・実装の説明は出さない。`;
 }
 
 
