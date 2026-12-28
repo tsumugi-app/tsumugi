@@ -23,3 +23,14 @@ body {
   background: var(--background);
   color: var(--foreground);
 }
+
+/* iPhone Safari zooms in when a focused text input's font size is under 16px,
+   and the user then has to pinch back out. Keep every text input at 16px or
+   more instead of disabling pinch zoom (maximum-scale), so accessibility
+   zoom stays available. Unlayered on purpose: it must win over Tailwind's
+   layered text-* utilities on individual inputs. */
+input:not([type="checkbox"]):not([type="radio"]),
+textarea,
+select {
+  font-size: 16px;
+}
