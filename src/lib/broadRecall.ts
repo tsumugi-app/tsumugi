@@ -255,7 +255,7 @@ function isConditionForm(s: string): boolean {
  * 絞り込み条件の対象部分（「仕事関係だけ出して」→「仕事」、「車だけ一覧にして」→「車」）。
  * 除外形（だけじゃなく／だけではなく）や、不足の指摘（それだけ／一部だけ）は含めない。
  * 具体的な新しい対象の一覧要求（必要なもの／やること／候補等）も、絞り込みとして
- * 読めないため空を返す。候補との照合は matchesNarrowing が行う。
+ * 読めないため空を返す。候補との照合は parseConditionTarget / matchesConditionTarget が行う。
  */
 function narrowingSegment(text: string): string {
   const s = stripCorrectionPrefix(normalizeText(text));
@@ -562,38 +562,205 @@ function candidateId(kind: "keyword" | "person", keyword: string): string {
 }
 
 /**
- * 絞り込み条件に候補が合うか。条件の対象名そのものを話題トリガーにはせず、
- * 候補の種別・姿勢信号・話題名・代表要約との照合で決める。
- * 「仕事関係だけ」は仕事の姿勢信号を持つ話題と、話題名・代表要約に仕事を含む話題に合う。
- * 照合できる手がかりが無い条件では、無関係な候補を絞り込んだ結果として渡さず空になる。
+ * 条件対象の共通判定。包含（「〜だけ」）と除外（「〜は除いて」「〜以外」）は極性だけが
+ * 違い、「対象が候補に当たるか」の判定は共通にする。包含だけ姿勢カテゴリで広く拾い、
+ * 除外だけ文字列一致で狭く外す、という非対称を作らない。
+ *
+ * 対象は発言の形で分ける（話題名の個別例外は作らない）：
+ * - category（広いカテゴリ）：対象そのものがカテゴリ語・抽象基準で構成される形
+ *   （「仕事関係」「会社関係」「好きなもの」「気になったこと」「仕事の悩み」）。
+ *   姿勢信号・話題名・代表要約のカテゴリ語で広く当てる。
+ * - specific（固有名・具体名）：「株式会社A」「車」「咲さん」のような名前全体。
+ *   名前全体の一致（話題名＝名前／名前で始まる話題名／代表要約中の名前全体／
+ *   名前の中の区切られた構成要素＝話題名）だけで当て、姿勢信号では当てない。
+ *   名前の中の一般語（「株式会社A」の「会社」）からカテゴリを推測して、
+ *   無関係な候補（株式会社B・商談等）を含めない。
+ * - candidate-kind（種別）：「人物」「キーワード」。修飾（「仕事の人物」
+ *   「好きな人」「車の人物」）があれば、修飾対象も同じ共通判定で当てる。
+ * - all（全体）：「今までの話題」「全部」等。
+ * 複数対象（「車とガンダム以外」「仕事関係と車は除いて」）はいずれかに当たれば当たる。
+ *
+ * 条件の変更と同条件の継続は、ここではなく目的分類と配送済み管理が分ける：
+ * 同条件の拡大・不足（expand / insufficiency）は条件を保持したまま続きを渡し、
+ * 条件追加（condition）は連鎖の中で累積し、条件＋一覧操作（rephrase）は基準を
+ * 替えて先頭から出し直す。絞り込み条件は一致候補を先頭から渡す。
  */
-const NARROWING_STANCE: [RegExp, BroadStanceSignal[]][] = [
-  [/仕事|職場|会社|同僚|業務|プレゼン/, ["work"]],
-  [/好き|大好き/, ["interest"]],
-  [/興味|関心|気にな|引っかか|心に残|大切|大事/, ["interest", "curiosity"]],
-  [/悩|不安|心配|迷|困/, ["concern"]],
-  [/目標|目指|将来/, ["goal"]],
+type ConditionTarget =
+  | { kind: "all" }
+  | { kind: "candidate-kind"; candidateKind: "person" | "keyword"; qualifier: ConditionTarget | null }
+  | { kind: "category"; signals: BroadStanceSignal[]; terms: string[] }
+  | { kind: "specific"; name: string }
+  | { kind: "any"; targets: ConditionTarget[] };
+
+/** カテゴリ語の語幹と姿勢信号。長い語幹を先に置き、部分一致の二重数えを避ける。 */
+const CATEGORY_STEMS: [string, BroadStanceSignal[]][] = [
+  ["プレゼン", ["work"]],
+  ["大好き", ["interest"]],
+  ["引っかか", ["interest", "curiosity"]],
+  ["心に残", ["interest", "curiosity"]],
+  ["気にな", ["interest", "curiosity"]],
+  ["仕事", ["work"]],
+  ["職場", ["work"]],
+  ["会社", ["work"]],
+  ["同僚", ["work"]],
+  ["業務", ["work"]],
+  ["好き", ["interest"]],
+  ["興味", ["interest", "curiosity"]],
+  ["関心", ["interest", "curiosity"]],
+  ["大切", ["interest", "curiosity"]],
+  ["大事", ["interest", "curiosity"]],
+  ["悩み", ["concern"]],
+  ["不安", ["concern"]],
+  ["心配", ["concern"]],
+  ["迷い", ["concern"]],
+  ["目標", ["goal"]],
+  ["目指", ["goal"]],
+  ["将来", ["goal"]],
+  ["悩", ["concern"]],
+  ["迷", ["concern"]],
+  ["困", ["concern"]],
 ];
-function matchesNarrowing(topic: BroadRecallTopic, segment: string): boolean {
-  const seg = segment.trim();
-  if (!seg) return true;
-  // 「今までの話題だけ」のような全体を指す言い方は、候補をさらに絞らない。
-  if (/^(?:今までの|これまでの|過去の|自分の|私の|俺の|全部の|すべての)?(?:話題|テーマ)$/.test(seg)) return true;
-  // 種別そのものの絞り込み（「人物だけ」「キーワードだけ」）は候補の種別で決める。
-  // 「仕事の人物だけ」のように対象が付く場合は、種別に加えて下の照合も必要。
-  const personOnly = /(?:^|の|と|や|、)(?:人物|人)$/.test(seg);
-  const keywordOnly = /(?:^|の|と|や|、)キーワード$/.test(seg);
-  if (personOnly && topic.kind !== "person") return false;
-  if (keywordOnly && topic.kind === "person") return false;
-  if ((personOnly || keywordOnly) && /^(?:人物|人|キーワード)$/.test(seg)) return true;
-  const bare = topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "");
-  if (bare && seg.includes(bare)) return true;
-  for (const [re, signals] of NARROWING_STANCE) {
-    if (re.test(seg) && topic.stanceSignals.some((x) => signals.includes(x))) return true;
+/**
+ * カテゴリ語と組み合わさって抽象基準を作る語（助詞・活用・「〜こと／〜もの」等）。
+ * カテゴリ語とこれらだけで構成される対象はカテゴリであり、具体名が残れば specific。
+ * 例：「株式会社A」は「会社」を除いても「株式A」が残るため specific。
+ * 「仕事部屋」は「部屋」が残るため specific。「好きなもの」は何も残らないため category。
+ */
+const CATEGORY_FILLERS = [
+  "してきました", "して来ました", "してきた", "して来た", "てきました", "て来ました",
+  "される", "された", "りごと", "する", "した", "して",
+  "てきた", "て来た", "している", "してる", "んでいます", "んでいて", "んでいた",
+  "んでいる", "んでる", "でいる", "ている", "てる", "関係", "関連", "話題", "テーマ",
+  "こと", "もの", "やつ", "ごと", "ある", "あった", "ない", "った", "んだ", "話", "事", "件",
+  "の", "な", "に", "で", "は", "が", "を", "と", "や", "も", "へ", "る", "い",
+  "く", "し", "ん", "っ", "た", "だ",
+];
+function categoryTargetOf(core: string): ConditionTarget | null {
+  let residue = core;
+  const signals = new Set<BroadStanceSignal>();
+  const terms: string[] = [];
+  for (const [stem, stemSignals] of CATEGORY_STEMS) {
+    if (!residue.includes(stem)) continue;
+    terms.push(stem);
+    for (const signal of stemSignals) signals.add(signal);
+    residue = residue.split(stem).join("");
   }
-  const core = seg.replace(/(?:関係|の話題|のテーマ|のキーワード|の人物|の人)$/, "");
-  if (core.length >= 2 && core.length <= 20 && topic.representativeSummary.includes(core)) return true;
+  if (terms.length === 0) return null;
+  for (const filler of CATEGORY_FILLERS) residue = residue.split(filler).join("");
+  return residue === "" ? { kind: "category", signals: [...signals], terms } : null;
+}
+
+/** 対象の先頭の範囲表現（「今までの仕事」→「仕事」）。範囲そのものは対象を絞らない。 */
+const CONDITION_SCOPE_PREFIX = /^(?:今までの|これまでの|過去の|自分の|私の|俺の|保存済みの|全部の|すべての|全ての)/;
+/** 対象の末尾の関係・話題表現（「仕事関係の話題」→「仕事」、「株式会社Aの話」→「株式会社A」）。 */
+const CONDITION_SUFFIX = /(?:関係|関連|の話題|のテーマ|の話|のこと|のもの|のやつ|の事|の件)$/;
+
+function parseConditionComponent(raw: string): ConditionTarget | null {
+  let core = raw.trim().replace(/[？?。！!]+$/, "");
+  while (CONDITION_SCOPE_PREFIX.test(core)) core = core.replace(CONDITION_SCOPE_PREFIX, "");
+  if (!core) return null;
+  if (/^(?:話題|テーマ|全部|すべて|全て|今まで|これまで)$/.test(core)) return { kind: "all" };
+  while (CONDITION_SUFFIX.test(core) && core.replace(CONDITION_SUFFIX, "").length > 0) {
+    core = core.replace(CONDITION_SUFFIX, "");
+  }
+  if (/^(?:話題|テーマ|全部|すべて|全て)$/.test(core)) return { kind: "all" };
+  // 種別そのもの（修飾付きを含む）。「隣人」「芸能人」のような具体名の末尾の「人」は
+  // 種別にしないため、「人」は助詞・活用に続く形（仕事の人／好きな人／気になる人）だけ。
+  if (core === "人") return { kind: "candidate-kind", candidateKind: "person", qualifier: null };
+  const kindMatch = core.match(/^(.*?)(人物|キーワード)$/) ?? core.match(/^(.+?(?:の|な|る))(人)$/);
+  if (kindMatch) {
+    const qualifierText = kindMatch[1].replace(/(?:の|な)$/, "").trim();
+    const qualifier = qualifierText ? parseConditionComponent(qualifierText) : null;
+    return {
+      kind: "candidate-kind",
+      candidateKind: kindMatch[2] === "キーワード" ? "keyword" : "person",
+      qualifier: qualifier && qualifier.kind !== "all" ? qualifier : null,
+    };
+  }
+  return categoryTargetOf(core) ?? { kind: "specific", name: core };
+}
+
+/**
+ * 複数対象の並びを分ける。「車とガンダム」「仕事関係と車」「好きなものや気になること」。
+ * 「こと」の内部の「と」（好きなこと）や、名前内部の短い「と／や」（さとみ／あやか）は
+ * 区切りにしない。句読点（、・）は常に対象の区切りとして読む。
+ */
+function splitConditionComponents(segment: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 1; i < segment.length; i += 1) {
+    const sep = segment[i];
+    if (sep !== "、" && sep !== "," && sep !== "・" && sep !== "と" && sep !== "や") continue;
+    const left = segment.slice(start, i);
+    const right = segment.slice(i + 1);
+    if (!left || !right) continue;
+    if (sep === "と" || sep === "や") {
+      if (left.endsWith("こ")) continue;
+      if (left.length < 2 && right.length < 3) continue;
+    }
+    parts.push(left);
+    start = i + 1;
+  }
+  parts.push(segment.slice(start));
+  return parts.filter((part) => part.trim().length > 0);
+}
+
+/** 除外・絞り込みの対象部分の文字列を、共通判定の対象へ読む。空なら null（条件なし）。 */
+function parseConditionTarget(segment: string): ConditionTarget | null {
+  const seg = segment.trim();
+  if (!seg) return null;
+  const targets = splitConditionComponents(seg)
+    .map(parseConditionComponent)
+    .filter((target): target is ConditionTarget => target !== null);
+  if (targets.length === 0) return null;
+  return targets.length === 1 ? targets[0] : { kind: "any", targets };
+}
+
+const CONDITION_BOUNDARY = /[のでにをはがとやも、,・\s]/;
+/** needle が haystack の中で区切られた構成要素として現れるか（一般語の埋め込みを当てない）。 */
+function includesDelimited(haystack: string, needle: string): boolean {
+  if (!needle) return false;
+  let idx = haystack.indexOf(needle);
+  while (idx >= 0) {
+    const before = idx === 0 ? "" : haystack[idx - 1];
+    const after = haystack[idx + needle.length] ?? "";
+    if ((before === "" || CONDITION_BOUNDARY.test(before)) && (after === "" || CONDITION_BOUNDARY.test(after))) return true;
+    idx = haystack.indexOf(needle, idx + 1);
+  }
   return false;
+}
+
+function matchesConditionTarget(topic: BroadRecallTopic, target: ConditionTarget): boolean {
+  switch (target.kind) {
+    case "all":
+      return true;
+    case "any":
+      return target.targets.some((t) => matchesConditionTarget(topic, t));
+    case "candidate-kind":
+      if ((topic.kind === "person") !== (target.candidateKind === "person")) return false;
+      return target.qualifier === null || matchesConditionTarget(topic, target.qualifier);
+    case "category":
+      // 広いカテゴリは姿勢信号でも当てる。包含で拾う候補は除外でも同じだけ外れる。
+      return (
+        topic.stanceSignals.some((x) => target.signals.includes(x)) ||
+        target.terms.some((term) => topic.keyword.includes(term) || topic.representativeSummary.includes(term))
+      );
+    case "specific": {
+      // 具体名は名前全体だけで当てる。姿勢信号・名前の中の一般語では当てない。
+      const name = target.name;
+      const bareName = name.replace(/(さん|くん|ちゃん|様|氏)$/, "");
+      const bareKeyword = topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "");
+      if (bareKeyword && (bareKeyword === bareName || topic.keyword.startsWith(name))) return true;
+      // 「仕事の調整」の構成要素（仕事／調整）のような、区切られた話題名は当てる。
+      // 「株式会社A」の中の「会社」「株式会社」「A」は区切られていないため当てない。
+      if (bareKeyword && includesDelimited(name, bareKeyword)) return true;
+      const summary = topic.representativeSummary;
+      // 代表要約中の名前全体。1文字の名前は埋め込み（株式会社Aの中のA）を当てない。
+      if (name.length >= 2 && summary.includes(name)) return true;
+      if (bareName.length >= 2 && summary.includes(bareName)) return true;
+      return includesDelimited(summary, bareName);
+    }
+  }
 }
 
 export function buildBroadRecallContext(
@@ -695,8 +862,9 @@ export function buildBroadRecallContext(
   const dedupedKeywords = keywordCandidates.filter((t) => !personKeys.has(personNameKey(t.keyword)));
 
   // 「X以外」で名指しされた話題は下位に回す（除外対象を索引の上位に出さない）。
-  const segment = exclusionSegment(text);
-  const demoted = (t: BroadRecallTopic) => segment.length > 0 && segment.includes(t.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
+  // 対象の当たり方は俯瞰の除外・絞り込みと共通（カテゴリは広く、具体名は名前全体だけ）。
+  const exclusionTarget = parseConditionTarget(exclusionSegment(text));
+  const demoted = (t: BroadRecallTopic) => exclusionTarget !== null && matchesConditionTarget(t, exclusionTarget);
   const byRank = (a: BroadRecallTopic, b: BroadRecallTopic) =>
     b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? ""));
   // 最終並びでも除外対象の下位化を保つ（件数順の再ソートで「X以外」が上位に戻らない）。
@@ -782,20 +950,16 @@ export function buildBroadRecallContext(
       // 起点の独立要求が見つからない連鎖は、配送済みを推測しない。
       if (!chainTexts.length || detectBroadOverviewMode(chainTexts[0], []) === "continuation") chainTexts.length = 0;
     }
-    const excludedBy = (topic: BroadRecallTopic, segments: readonly string[]) =>
-      segments.some((seg) => {
-        if (!seg) return false;
-        // 種別そのものの除外（「人物は除いて」「キーワードは除いて」）は候補の種別で外す。
-        if (topic.kind === "person" && /(?:^|と|や|、)(?:人物|人)$/.test(seg.trim())) return true;
-        if (topic.kind !== "person" && /(?:^|と|や|、)キーワード$/.test(seg.trim())) return true;
-        return seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
-      });
+    // 除外も絞り込みも、対象が候補に当たるかは共通判定（matchesConditionTarget）で決める。
+    // 極性だけが違い、カテゴリ除外は姿勢信号の候補まで外れ、具体名の絞り込みは
+    // 名前の中の一般語で無関係な候補を含めない。
     const deliveredIds = new Set<string>();
-    const chainSegments: string[] = [];
-    const chainNarrowings: string[] = [];
+    const chainExclusions: ConditionTarget[] = [];
+    const chainNarrowings: ConditionTarget[] = [];
     for (const chainText of chainTexts) {
-      chainSegments.push(exclusionSegment(chainText));
-      const narrowing = narrowingSegment(chainText);
+      const exclusion = parseConditionTarget(exclusionSegment(chainText));
+      if (exclusion) chainExclusions.push(exclusion);
+      const narrowing = parseConditionTarget(narrowingSegment(chainText));
       if (narrowing) {
         // 絞り込みは続きのページではなく、条件に合う候補を最初から出し直す。
         // 配送済みの一致候補を欠落させず、以降の続きでも条件を保持する。
@@ -803,18 +967,20 @@ export function buildBroadRecallContext(
         deliveredIds.clear();
       }
       const page = universe
-        .filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, chainSegments) && chainNarrowings.every((seg) => matchesNarrowing(t, seg)))
+        .filter((t) => !deliveredIds.has(t.candidateId) && !chainExclusions.some((target) => matchesConditionTarget(t, target)) && chainNarrowings.every((target) => matchesConditionTarget(t, target)))
         .slice(0, limit);
       for (const t of page) deliveredIds.add(t.candidateId);
     }
     // 除外条件は連鎖の中で累積する（「車以外」→「他にも」で車が戻らない）。
-    const segments = [...chainSegments, exclusionSegment(text)];
-    const currentNarrowing = narrowingSegment(text);
+    // 条件＋一覧操作（rephrase）は連鎖の起点が替わるため、旧条件は引き継がない。
+    const currentExclusion = parseConditionTarget(exclusionSegment(text));
+    const exclusions = currentExclusion ? [...chainExclusions, currentExclusion] : chainExclusions;
+    const currentNarrowing = parseConditionTarget(narrowingSegment(text));
     const narrowings = currentNarrowing ? [...chainNarrowings, currentNarrowing] : chainNarrowings;
     // 現在の発言が絞り込み条件なら、未配送の続きではなく条件に合う候補の先頭から渡す。
     if (currentNarrowing && overviewMode === "continuation") deliveredIds.clear();
     const deliveredInUniverse = [...deliveredIds].filter((id) => universeIds.has(id)).length;
-    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, segments) && narrowings.every((seg) => matchesNarrowing(t, seg)));
+    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !exclusions.some((target) => matchesConditionTarget(t, target)) && narrowings.every((target) => matchesConditionTarget(t, target)));
     topics = remaining.slice(0, limit);
     overview = {
       mode: overviewMode,

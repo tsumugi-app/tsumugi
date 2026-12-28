@@ -794,3 +794,112 @@ test("継続目的の切断：具体的な新しい対象の〜もの／〜こ�
     assert.ok(detectBroadOverviewMode(text, [head]), text);
   }
 });
+
+/** カテゴリ（仕事関係）と具体名（株式会社A）の両方を含むプール。 */
+function conditionPool(extraTopics = 0): MemoryObject[] {
+  seq = 0;
+  const pool = [
+    mem(["株式会社A"], "株式会社Aと契約の話をした", "2026-09-12T03:00:00.000Z"),
+    mem(["株式会社B"], "株式会社Bと契約の話をした", "2026-09-11T03:00:00.000Z"),
+    mem(["商談"], "会社で商談の調整をした", "2026-09-10T03:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+    mem(["コーヒー"], "コーヒーが好き", "2026-09-07T03:00:00.000Z"),
+  ];
+  for (let i = 0; i < extraTopics; i += 1) {
+    pool.push(mem([`話題${i}`], `話題${i}が好き`, "2026-08-01T03:00:00.000Z"));
+  }
+  return pool;
+}
+
+test("条件対象の共通判定：カテゴリ除外は姿勢信号の候補まで外れ、具体名の包含は名前の中の一般語で広がらない", () => {
+  const pool = conditionPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const names = (text: string, recent: string[] = [head]) =>
+    buildBroadRecallContext(pool, text, recent, { excludeConversationId: "NOW" })!.topics.map((t) => t.keyword);
+  // 前提：仕事の姿勢を持つ候補（商談・株式会社A/B）は通常の俯瞰に含まれる。
+  const first = buildBroadRecallContext(pool, head, [], { excludeConversationId: "NOW" })!;
+  assert.deepEqual(new Set(first.topics.map((t) => t.keyword)), new Set(["株式会社A", "株式会社B", "商談", "車", "ガンダム", "コーヒー"]));
+  assert.ok(first.topics.filter((t) => ["株式会社A", "株式会社B", "商談"].includes(t.keyword)).every((t) => t.stanceSignals.includes("work")));
+  // (1) カテゴリ除外：話題名に「仕事」を含まない商談・株式会社A/Bも、包含側と同じ
+  // カテゴリ判定で外れる（文字列一致だけの除外にしない）。
+  const excluded = buildBroadRecallContext(pool, "仕事関係は除いて一覧にして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(excluded.overview?.purpose, "rephrase");
+  assert.equal(excluded.overview?.presentedFrom, 1);
+  assert.deepEqual(new Set(excluded.topics.map((t) => t.keyword)), new Set(["車", "ガンダム", "コーヒー"]));
+  assert.equal(excluded.overview?.candidateCount, 3);
+  // カテゴリ包含は従来どおり広く拾う（除外と対称）。
+  assert.deepEqual(new Set(names("仕事関係だけ出して")), new Set(["株式会社A", "株式会社B", "商談"]));
+  assert.deepEqual(new Set(names("会社関係だけ一覧にして")), new Set(["株式会社A", "株式会社B", "商談"]));
+  // (2) 具体名の包含：「株式会社A」の中の「会社」から仕事カテゴリを推測せず、
+  // 株式会社B・商談を含めない。条件形・言い換え形のどちらでも同じ。
+  const onlyA = buildBroadRecallContext(pool, "株式会社Aだけ出して", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(onlyA.overview?.purpose, "condition");
+  assert.deepEqual(onlyA.topics.map((t) => t.keyword), ["株式会社A"]);
+  assert.deepEqual(onlyA.topics.map((t) => t.candidateId), ["keyword:株式会社a"], "候補IDは従来どおり");
+  assert.equal(onlyA.overview?.candidateCount, 1);
+  assert.equal(onlyA.overview?.hasMore, false);
+  assert.deepEqual(names("株式会社Aだけ一覧にして"), ["株式会社A"]);
+  // 具体名の除外も対称に、名前全体が当たる候補だけを外す。
+  assert.deepEqual(new Set(names("株式会社Aは除いて一覧にして")), new Set(["株式会社B", "商談", "車", "ガンダム", "コーヒー"]));
+  // 複数対象でもカテゴリと具体名を同じ判定で扱う。
+  assert.deepEqual(new Set(names("仕事関係と車は除いて一覧にして")), new Set(["ガンダム", "コーヒー"]));
+  assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
+  // 種別も包含・除外で同じ判定（このプールに人物話題は無い）。
+  assert.deepEqual(names("人物だけ出して"), []);
+  assert.deepEqual(names("人は除いて一覧にして"), names("キーワードだけ出して"));
+  // 検索分離は不変：記憶俯瞰の条件変更では検索を抑止する。
+  assert.equal(excluded.suppressWebSearch, true);
+  assert.equal(onlyA.suppressWebSearch, true);
+});
+
+test("条件対象の共通判定：同条件の継続では条件を保持し、条件変更では先頭から出し直す", () => {
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  // カテゴリ除外の同条件継続：続きのページにも仕事の姿勢の候補が戻らない。
+  const pool = conditionPool(25);
+  const excludedFirst = buildBroadRecallContext(pool, "仕事関係は除いて一覧にして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(excludedFirst.topics.length, 18);
+  assert.ok(excludedFirst.topics.every((t) => !t.stanceSignals.includes("work")), "先頭ページに仕事関係が無い");
+  assert.equal(excludedFirst.overview?.candidateCount, 28);
+  const excludedNext = buildBroadRecallContext(pool, "他にもあるでしょ", [head, "仕事関係は除いて一覧にして"], { excludeConversationId: "NOW" })!;
+  assert.equal(excludedNext.overview?.purpose, "expand");
+  assert.equal(excludedNext.overview?.presentedFrom, 19, "同条件の継続は続きを渡す");
+  assert.equal(excludedNext.topics.length, 10);
+  assert.ok(excludedNext.topics.every((t) => !t.stanceSignals.includes("work")), "続きでも仕事関係が戻らない");
+  const delivered = new Set(excludedFirst.topics.map((t) => t.candidateId));
+  assert.ok(excludedNext.topics.every((t) => !delivered.has(t.candidateId)), "同条件の継続で候補を繰り返さない");
+  // 具体名包含の同条件継続：続きで株式会社B・商談が紛れ込まない。
+  const small = conditionPool();
+  const onlyA = buildBroadRecallContext(small, "株式会社Aだけ出して", [head], { excludeConversationId: "NOW" })!;
+  const onlyANext = buildBroadRecallContext(small, "他にもあるでしょ", [head, "株式会社Aだけ出して"], { excludeConversationId: "NOW" })!;
+  assert.equal(onlyANext.overview?.purpose, "expand");
+  assert.deepEqual(onlyANext.topics, [], "具体名の条件を保持し、無関係な候補で埋めない");
+  assert.equal(onlyANext.overview?.candidateCount, 1);
+  assert.equal(onlyANext.overview?.hasMore, false);
+  assert.equal(onlyA.topics.length, 1);
+  // 条件変更：カテゴリ除外の後でも、具体名の絞り込み＋一覧は基準を替えて先頭から出し直す。
+  const changed = buildBroadRecallContext(small, "株式会社Aだけ一覧にして", [head, "仕事関係は除いて一覧にして"], { excludeConversationId: "NOW" })!;
+  assert.equal(changed.overview?.purpose, "rephrase");
+  assert.deepEqual(changed.topics.map((t) => t.keyword), ["株式会社A"]);
+  assert.equal(changed.overview?.presentedFrom, 1);
+  // 条件変更：具体名包含の後のカテゴリ除外＋一覧は、旧条件を引き継がず先頭から出し直す。
+  const changedBack = buildBroadRecallContext(small, "仕事関係は除いて一覧にして", [head, "株式会社Aだけ出して"], { excludeConversationId: "NOW" })!;
+  assert.equal(changedBack.overview?.purpose, "rephrase");
+  assert.deepEqual(new Set(changedBack.topics.map((t) => t.keyword)), new Set(["車", "ガンダム", "コーヒー"]));
+  assert.equal(changedBack.overview?.presentedFrom, 1);
+});
+
+test("条件対象の共通判定：俯瞰でない索引の下位化でもカテゴリと具体名を同じ判定で扱う", () => {
+  const pool = conditionPool();
+  const recent = ["なんかアイデア出して"];
+  // 具体名の除外は、その名前の候補だけを最下位に回す（株式会社B・商談は下位化しない）。
+  const onlyAOut = buildBroadRecallContext(pool, "株式会社A以外なんか無い？", recent, { excludeConversationId: "NOW" })!;
+  const aNames = onlyAOut.topics.map((t) => t.keyword);
+  assert.equal(aNames[aNames.length - 1], "株式会社A", `具体名だけが最下位: ${aNames}`);
+  assert.ok(aNames.indexOf("株式会社B") < aNames.length - 1 && aNames.indexOf("商談") < aNames.length - 1);
+  // カテゴリの除外は、仕事の姿勢を持つ候補をまとめて下位に回す。
+  const workOut = buildBroadRecallContext(pool, "仕事関係以外なんか無い？", recent, { excludeConversationId: "NOW" })!;
+  const workNames = workOut.topics.map((t) => t.keyword);
+  assert.deepEqual(new Set(workNames.slice(-3)), new Set(["株式会社A", "株式会社B", "商談"]), `仕事関係が下位: ${workNames}`);
+  assert.deepEqual(new Set(workNames.slice(0, 3)), new Set(["車", "ガンダム", "コーヒー"]));
+});
