@@ -299,7 +299,7 @@ export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, 
   };
 }
 
-/** ホームのルールボタン1件。頻度型で今日分を実施済みなら doneToday（薄く「今日済み」表示）。 */
+/** ホームのルールボタン1件。頻度型で今日分を実施済みなら doneToday（薄く表示）。 */
 export interface HomeRuleButton {
   rule: PreferenceRule;
   doneToday: boolean;

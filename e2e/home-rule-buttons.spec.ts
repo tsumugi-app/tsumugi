@@ -104,8 +104,8 @@ test("home rule buttons: with the premise question shown, two rules are visible 
   // iPhone Safari auto-zooms on focus when the input font is under 16px
   const questionFontSize = await questionInput.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   expect(questionFontSize).toBeGreaterThanOrEqual(16);
-  // fixed entry layout (owner decision 2026-12-28): 話す・書き留める on the top row,
-  // リアルタイム日記 below, whatever the screen width
+  // fixed entry layout on phone widths (owner decision 2026-12-28): 話す・書き留める
+  // on the top row, リアルタイム日記 below
   const talkBox = (await page.getByRole("button", { name: "話す", exact: true }).boundingBox())!;
   const noteBox = (await page.getByRole("button", { name: "書き留める", exact: true }).boundingBox())!;
   const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
@@ -139,7 +139,7 @@ test("home entries: same fixed layout at a wider phone width", async ({ page }) 
   expect(noteFontSize).toBeGreaterThanOrEqual(16);
 });
 
-test("home rule buttons: a daily rule done today stays, greyed with 今日済み, and can be pressed again", async ({ page }) => {
+test("home rule buttons: a daily rule done today stays, greyed without a label, and can be pressed again", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 640 });
   await page.clock.setFixedTime(new Date("2026-12-28T10:00:00+09:00"));
   await seed(page, 2, "2026-12-28");
@@ -148,13 +148,29 @@ test("home rule buttons: a daily rule done today stays, greyed with 今日済み
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const ruleButtons = page.getByTestId("preference-rule-buttons").getByRole("button");
-  // done today: still there (not vanished), marked, and pressable again
+  // done today: still there (not vanished), greyed only (no 今日済み label), pressable again
   await expect(ruleButtons).toHaveCount(2);
-  await expect(ruleButtons.nth(0)).toContainText("今日済み");
+  await expect(ruleButtons.nth(0)).not.toContainText("今日済み");
   await expect(ruleButtons.nth(0)).toHaveAttribute("data-done-today", "true");
   await expect(ruleButtons.nth(0)).toBeEnabled();
   const doneColor = await ruleButtons.nth(0).evaluate((el) => getComputedStyle(el).color);
   const plainColor = await ruleButtons.nth(1).evaluate((el) => getComputedStyle(el).color);
   expect(doneColor).not.toBe(plainColor);
   await expect(ruleButtons.nth(1)).not.toContainText("今日済み");
+});
+
+test("home entries: one row of three at PC width", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await seed(page, 0);
+  await fakeApi(page);
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  const talkBox = (await page.getByRole("button", { name: "話す", exact: true }).boundingBox())!;
+  const noteBox = (await page.getByRole("button", { name: "書き留める", exact: true }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(talkBox.y - diaryBox.y)).toBeLessThanOrEqual(2);
+  expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width - 2);
+  expect(diaryBox.x).toBeGreaterThan(noteBox.x + noteBox.width - 2);
 });
