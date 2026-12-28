@@ -1792,7 +1792,17 @@ async function updateHistoryIndex(root: FileSystemDirectoryHandle, update: Histo
     // retryケースを、月Index側の変化の有無とは無関係に検出するため。
     const monthAggregate = computeMonthAggregate(monthIndex);
     const meta = await readJSON<HistoryMeta>(tsumugiDir, "history-meta.json", emptyHistoryMeta(), "history meta read");
-    const metaChanged = !isMonthAggregateEqual(meta.months[month], monthAggregate);
+    // 総計だけがmonthsの合計と食い違う場合も直す（月の集計が正しいと、以前は
+    // metaを書かず総計の食い違いが残り続けた）。
+    const expectedTotals = Object.entries(meta.months).reduce(
+      (sum, [m, value]) => {
+        const aggregate = m === month ? monthAggregate : value;
+        return { memories: sum.memories + aggregate.memories, conversations: sum.conversations + aggregate.conversations };
+      },
+      meta.months[month] ? { memories: 0, conversations: 0 } : { memories: monthAggregate.memories, conversations: monthAggregate.conversations }
+    );
+    const metaChanged = !isMonthAggregateEqual(meta.months[month], monthAggregate) ||
+      meta.totalMemories !== expectedTotals.memories || meta.totalConversations !== expectedTotals.conversations;
 
     if (metaChanged) {
       meta.version = 1;
@@ -4545,7 +4555,14 @@ async function upsertVaultRegistryRecord(root: FileSystemDirectoryHandle, input:
   await withVaultRegistryLock(async () => {
     const shard = await readVaultRegistryShardForUpdate(root, bucket);
     shard.bucket = bucket;
+    const previousPath = shard.records[input.registryKey];
     shard.records[input.registryKey] = input.path;
+    // 場所が変わった場合、旧パスのentryを残すと孤児の管理情報になる。
+    // 同じshardの別keyが旧パスを指している場合は、そのentryなので残す。
+    if (previousPath && previousPath !== input.path &&
+      !Object.entries(shard.records).some(([key, path]) => key !== input.registryKey && path === previousPath)) {
+      delete shard.files[previousPath];
+    }
     shard.files[input.path] = {
       recordType: input.recordType,
       mtime: input.mtime,
@@ -9752,7 +9769,14 @@ export function historyIndexUpdateIsNoop(monthIndex: HistoryMonthIndex, meta: Hi
   if (!previous) return false;
   const next = computeUpdatedDayEntry(previous, update);
   if (!isDayIndexEqual(previous, next)) return false;
-  return isMonthAggregateEqual(meta.months[update.day.slice(0, 7)], computeMonthAggregate(monthIndex));
+  const month = update.day.slice(0, 7);
+  if (!isMonthAggregateEqual(meta.months[month], computeMonthAggregate(monthIndex))) return false;
+  // 総計だけがmonthsの合計と食い違う場合も、書き込みで直るためno-opではない
+  const totals = Object.values(meta.months).reduce(
+    (sum, value) => ({ memories: sum.memories + value.memories, conversations: sum.conversations + value.conversations }),
+    { memories: 0, conversations: 0 }
+  );
+  return meta.totalMemories === totals.memories && meta.totalConversations === totals.conversations;
 }
 
 export const vaultProjectionPrimitives = {

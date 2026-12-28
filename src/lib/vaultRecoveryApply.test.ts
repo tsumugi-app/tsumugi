@@ -385,7 +385,7 @@ test("F: equivalent-existingでMarkdown本文が一切再保存されない（�
   assert.ok(vault.writeCount > writesBefore); // 管理情報は書かれている
 });
 
-test("F2: equivalent-existingで既存metadataが矛盾していれば、不足とみなさず保留する（上書きしない）", async () => {
+test("F2: equivalent-existingで場所の記録（index）だけが古ければ、実ファイルに合わせて直す（本文は変えない）", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -393,9 +393,10 @@ test("F2: equivalent-existingで既存metadataが矛盾していれば、不足�
   vault.put(".tsumugi/index.json", JSON.stringify({ c1: "Conversations/other-path.md" }));
   db.conversations.set("c1", c);
   const result = await applyOnce(db, vault);
-  assert.equal(result.status, "nothing-to-do");
-  assert.equal(result.recovered, 0);
-  assert.equal(JSON.parse(vault.get(".tsumugi/index.json")!)["c1"], "Conversations/other-path.md");
+  assert.equal(result.status, "completed");
+  assert.equal(result.recovered, 1);
+  assert.equal(JSON.parse(vault.get(".tsumugi/index.json")!)["c1"], path);
+  assert.equal(vault.get(path), markdownMod.conversationToMarkdown(c), "Markdown本文には触れない");
 });
 
 // ===========================================================================
@@ -904,7 +905,7 @@ test("B1-R: page-kill後の再開時、同日の対象外行がbeforeから変�
   assert.ok(final.some((r) => r.id === "a1"), "対象自身の行は正常に追加されている");
 });
 
-test("H2-1: 月別aggregateは正しいがtotalConversations（総計）が矛盾している場合、recoveredにしない", async () => {
+test("H2-1: 月別aggregateは正しいがtotalConversations（総計）が食い違う場合、集計を直してrecoveredになる", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -920,11 +921,11 @@ test("H2-1: 月別aggregateは正しいがtotalConversations（総計）が矛�
   db.conversations.set("c1", c);
   vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: 0, conversations: 1 } }, totalMemories: 0, totalConversations: 999 }));
   const result = await applyOnce(db, vault);
-  assert.equal(result.recovered, 0, "月別は正しくても、総計の矛盾だけでrecovered禁止にする");
-  assert.equal(result.held, 1);
+  assert.equal(result.recovered, 1, "総計だけの食い違いは、月の集計から再計算して直す");
+  assert.equal(JSON.parse(vault.get(".tsumugi/history-meta.json")!).totalConversations, 1);
 });
 
-test("H2-1: 月別aggregateは正しいがtotalMemories（総計）が矛盾している場合、recoveredにしない", async () => {
+test("H2-1: 月別aggregateは正しいがtotalMemories（総計）が食い違う場合、集計を直してrecoveredになる", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -940,8 +941,8 @@ test("H2-1: 月別aggregateは正しいがtotalMemories（総計）が矛盾し�
   db.conversations.set("c1", c);
   vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: 0, conversations: 1 } }, totalMemories: 42, totalConversations: 1 }));
   const result = await applyOnce(db, vault);
-  assert.equal(result.recovered, 0, "totalMemoriesの矛盾だけでもrecovered禁止にする");
-  assert.equal(result.held, 1);
+  assert.equal(result.recovered, 1, "totalMemoriesだけの食い違いも再計算して直す");
+  assert.equal(JSON.parse(vault.get(".tsumugi/history-meta.json")!).totalMemories, 0);
 });
 
 test("H2-1: 月別aggregateだけが不足（総計フィールド自体が無い）場合は、安全に補ってrecoveredになる", async () => {
@@ -1325,7 +1326,7 @@ function memoryDayFixture(db: FakeDb, vault: FakeVault) {
   return { m1, dayPath, content, registryKey: `day:${day}` };
 }
 
-test("H2-2-recordType: Registry entryのrecordTypeだけが不一致な場合、recoveredとして扱わない", async () => {
+test("H2-2-recordType: contentHashが一致しrecordTypeだけが古い場合、実ファイルに合わせて直す", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -1337,10 +1338,11 @@ test("H2-2-recordType: Registry entryのrecordTypeだけが不一致な場合、
   }));
   db.conversations.set("c1", c);
   const result = await applyOnce(db, vault);
-  assert.equal(result.recovered, 0, "recordTypeだけの不一致でもrecovered禁止");
+  assert.equal(result.recovered, 1, "中身の証明（contentHash一致）があるrecordTypeの古さは直す");
+  assert.equal(JSON.parse(vault.get(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`)!).files[path].recordType, "conversation");
 });
 
-test("H2-2-mtime: Registry entryのmtimeだけが不一致な場合、recoveredとして扱わない", async () => {
+test("H2-2-mtime: contentHashが一致しmtimeだけが古い場合、実ファイルに合わせて直す", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -1352,7 +1354,8 @@ test("H2-2-mtime: Registry entryのmtimeだけが不一致な場合、recovered�
   }));
   db.conversations.set("c1", c);
   const result = await applyOnce(db, vault);
-  assert.equal(result.recovered, 0, "mtimeだけの不一致でもrecovered禁止");
+  assert.equal(result.recovered, 1, "中身の証明（contentHash一致）があるmtimeの古さは直す");
+  assert.equal(JSON.parse(vault.get(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`)!).files[path].mtime, vault.mtimeOf(path));
 });
 
 test("H2-2-A: equivalent-existing＋台帳未同期で、statが取得できmtimeが一致する場合は、通常どおりrecoveredになる（positive control）", async () => {
@@ -1522,9 +1525,9 @@ test("「関連：」導入前のmember hash（セクション無しの形）で
 });
 
 // ---------------------------------------------------------------------------
-// Registry stat drift（CRLF化・外部コピー/復元）: memory-dayでは、contentHashとmemberHashesで
-// 内容の同一性が証明できる場合に限り、size/mtimeのずれは矛盾ではなくRegistry更新で直す。
-// 証明が欠ける場合と、単一recordのファイルは、従来どおり矛盾として保留する。
+// Registry stat drift（CRLF化・外部コピー/復元）: contentHash一致（day-fileはさらに
+// memberHashes全件一致）で内容の同一性が証明できる場合に限り、size/mtimeのずれは
+// 矛盾ではなくRegistry更新で直す。証明が欠ける場合は従来どおり矛盾として保留する。
 // ---------------------------------------------------------------------------
 function driftDayFixture(db: FakeDb, vault: FakeVault, ids: string[]) {
   const members = ids.map((id) => memory(id));
@@ -1615,7 +1618,7 @@ test("stat drift: day-fileの内容自体が端末と違う場合は、従来ど
   assert.equal(plan.ops.length, 0);
 });
 
-test("stat drift: 単一record（Conversation）のCRLF化は対象外——memberHashesの証明が無いため従来どおり保留する", async () => {
+test("stat drift: 単一record（Conversation）のCRLF化も、contentHash一致を証明としてRegistry更新で直る", async () => {
   const db = new FakeDb(); const vault = new FakeVault();
   const c = conversation("c1");
   const path = "Conversations/moved.md";
@@ -1628,9 +1631,375 @@ test("stat drift: 単一record（Conversation）のCRLF化は対象外——memb
   }));
   db.conversations.set("c1", c);
   const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
-  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-size-differs"]]);
+  assert.equal(plan.heldCount, 0, "contentHash（LF正規化）が一致する単一recordのsizeのずれは保留しない");
+  assert.equal(plan.ops[0]?.steps.registry, "pending");
+  const result = await applyOnce(db, vault, {}, plan.confirmed);
+  assert.equal(result.recovered, 1);
+  assert.equal(JSON.parse(vault.get(`.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`)!).files[path].size, lf.replace(/\n/g, "\r\n").length);
+  assert.equal(vault.get(path), lf.replace(/\n/g, "\r\n"), "Markdown本文には触れない");
+});
+
+// ===========================================================================
+// 保存先警告 単位3：管理情報の食い違いを「直す」対象にする（段階A）
+// 中身の一致が証明できる食い違いだけを repair op の「必要」とし、証明が
+// 欠けるものは従来どおり保留する。直した後は再確認で clean になること、
+// Markdown本文に触れないことを理由ごとに確認する。
+// ===========================================================================
+
+/** 全管理情報が揃ったConversation（食い違いを1つだけ入れる土台）。 */
+function consistentConversation(db: FakeDb, vault: FakeVault) {
+  const c = conversation("c1");
+  const path = "Conversations/moved.md";
+  const content = markdownMod.conversationToMarkdown(c);
+  vault.put(path, content);
+  vault.put(".tsumugi/index.json", JSON.stringify({ c1: path, "other-id": "Conversations/other.md" }));
+  const month = T.slice(0, 7), day = T.slice(0, 10);
+  vault.put(`.tsumugi/history/${month}.json`, JSON.stringify({ version: 2, month, days: { [day]: { conversations: [{ id: "c1", mode: "diary", turnCount: 1 }], normalMemories: [], reflections: [] } } }));
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: 0, conversations: 1 } }, totalMemories: 0, totalConversations: 1 }));
+  const bucket = vaultMod.vaultRegistryBucketOf("c1");
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  vault.put(shardPath, JSON.stringify({
+    schemaVersion: 1, bucket, records: { c1: path },
+    files: { [path]: { recordType: "conversation", mtime: vault.mtimeOf(path), size: content.length, contentHash: vaultMod.hashVaultText(content), memberIds: ["c1"], status: "ok" } },
+  }));
+  db.conversations.set("c1", c);
+  db.ledger.set("conversation:c1", c.updatedAt);
+  return { c, path, content, bucket, shardPath, month, day };
+}
+
+/** 全管理情報が揃ったMemory day-file（memberHashes込み）。 */
+function consistentDay(db: FakeDb, vault: FakeVault, ids: string[] = ["m1"]) {
+  const f = driftDayFixture(db, vault, ids);
+  vault.put(f.dayPath, f.lfContent);
+  putDayRegistry(vault, f.registryKey, f.dayPath, {
+    recordType: "memory-day", mtime: vault.mtimeOf(f.dayPath), size: f.lfContent.length,
+    contentHash: vaultMod.hashVaultText(f.lfContent), memberIds: ids, memberHashes: f.memberHashes, status: "ok",
+  });
+  return f;
+}
+
+async function assertCleanAfter(db: FakeDb, vault: FakeVault) {
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual([plan.heldCount, plan.ops.length], [0, 0], "直した後の再確認で警告が消える（clean）");
+}
+
+test("単位3 ledger-differs: 保存した時刻の記録だけが古ければ直り、再確認でcleanになる", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  db.ledger.set("conversation:c1", "2026-09-19T09:00:00.000Z");
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.equal(plan.ops[0]?.steps.ledger, "pending");
+  const result = await applyOnce(db, vault, {}, plan.confirmed);
+  assert.equal(result.recovered, 1);
+  assert.equal(db.ledger.get("conversation:c1"), f.c.updatedAt);
+  assert.equal(vault.get(f.path), f.content);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 index-differs: 他のidの場所の記録は変えず、自分のidだけ実ファイルへ合わせる", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  vault.put(".tsumugi/index.json", JSON.stringify({ c1: "Conversations/other-path.md", "other-id": "Conversations/other.md" }));
   const result = await applyOnce(db, vault);
-  assert.equal(result.recovered, 0, "単一recordのstat driftは従来どおりrecovered禁止（H2-2-mtimeと同じ判断）");
+  assert.equal(result.recovered, 1);
+  const index = JSON.parse(vault.get(".tsumugi/index.json")!);
+  assert.equal(index["c1"], f.path);
+  assert.equal(index["other-id"], "Conversations/other.md", "対象外のidは変えない");
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-row-differs（会話）: 行の古さを直し、diaryDateを落とさない", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const c = conversation("c1", { realtimeDiary: { date: "2026-09-20" } });
+  db.conversations.set("c1", c);
+  vault.put(f.path, markdownMod.conversationToMarkdown(c));
+  const monthPath = `.tsumugi/history/${f.month}.json`;
+  const hist = JSON.parse(vault.get(monthPath)!);
+  hist.days[f.day].conversations[0] = { id: "c1", mode: "diary", turnCount: 99, diaryDate: "2026-09-20" };
+  vault.put(monthPath, JSON.stringify(hist));
+  // RegistryのcontentHash/size/mtimeも新しい本文に合わせる（証明のある状態にする）
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.files[f.path].contentHash = vaultMod.hashVaultText(vault.get(f.path)!);
+  shard.files[f.path].size = vault.get(f.path)!.length;
+  shard.files[f.path].mtime = vault.mtimeOf(f.path);
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1);
+  const row = JSON.parse(vault.get(monthPath)!).days[f.day].conversations[0];
+  assert.equal(row.turnCount, 1);
+  assert.equal(row.diaryDate, "2026-09-20", "行を書き直してもdiaryDateが残る");
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-row-differs（記録）: 種類・冒頭の古さを実ファイルに合わせて直す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  const hist = JSON.parse(vault.get(`.tsumugi/history/${T.slice(0, 7)}.json`)!);
+  hist.days[T.slice(0, 10)].normalMemories[0].types = ["idea"];
+  hist.days[T.slice(0, 10)].normalMemories[0].preview = "古い冒頭";
+  vault.put(`.tsumugi/history/${T.slice(0, 7)}.json`, JSON.stringify(hist));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1);
+  const row = JSON.parse(vault.get(`.tsumugi/history/${T.slice(0, 7)}.json`)!).days[T.slice(0, 10)].normalMemories[0];
+  assert.deepEqual(row.types, ["event"]);
+  assert.equal(row.preview, "要約");
+  assert.equal(vault.get(f.dayPath), f.lfContent, "Markdown本文には触れない");
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-extra-rows: 実メンバーに無い行だけを消し、他種別の行は残す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  const monthPath = `.tsumugi/history/${T.slice(0, 7)}.json`;
+  const hist = JSON.parse(vault.get(monthPath)!);
+  const dayEntry = hist.days[T.slice(0, 10)];
+  dayEntry.conversations = [{ id: "other-conv", mode: "diary", turnCount: 3 }];
+  dayEntry.normalMemories.push({ id: "ghost", types: ["event"], preview: "無い記録", createdAt: T, date: T });
+  vault.put(monthPath, JSON.stringify(hist));
+  const meta = JSON.parse(vault.get(".tsumugi/history-meta.json")!);
+  meta.months[T.slice(0, 7)] = { memories: 2, conversations: 1 };
+  meta.totalMemories = 2; meta.totalConversations = 1;
+  vault.put(".tsumugi/history-meta.json", JSON.stringify(meta));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+  const after = JSON.parse(vault.get(monthPath)!).days[T.slice(0, 10)];
+  assert.deepEqual(after.normalMemories.map((r: { id: string }) => r.id), ["m1"], "余分な行だけが消える");
+  assert.deepEqual(after.conversations, [{ id: "other-conv", mode: "diary", turnCount: 3 }], "同日の他種別の行は変えない（B1）");
+  assert.equal(vault.get(f.dayPath), f.lfContent);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-v1-day（会話）: 旧形式の日にidが無ければ足して直す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  vault.put(`.tsumugi/history/${f.month}.json`, JSON.stringify({ version: 1, month: f.month, days: { [f.day]: { conversationIds: [], normalMemoryCount: 0, reflectionIds: [], memoryCount: 0 } } }));
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [f.month]: { memories: 0, conversations: 0 } }, totalMemories: 0, totalConversations: 0 }));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1);
+  assert.deepEqual(JSON.parse(vault.get(`.tsumugi/history/${f.month}.json`)!).days[f.day].conversationIds, ["c1"]);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-v1-day（記録）: 旧形式の件数が実メンバーと違えば直す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  consistentDay(db, vault);
+  const month = T.slice(0, 7), day = T.slice(0, 10);
+  vault.put(`.tsumugi/history/${month}.json`, JSON.stringify({ version: 1, month, days: { [day]: { conversationIds: [], normalMemoryCount: 5, reflectionIds: [], memoryCount: 5 } } }));
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [month]: { memories: 5, conversations: 0 } }, totalMemories: 5, totalConversations: 0 }));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+  const entry = JSON.parse(vault.get(`.tsumugi/history/${month}.json`)!).days[day];
+  assert.equal(entry.normalMemoryCount, 1);
+  assert.equal(entry.memoryCount, 1);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 history-meta-month-mismatch: 月の集計を月ファイルから再計算して直す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  vault.put(".tsumugi/history-meta.json", JSON.stringify({ version: 1, updatedAt: T, months: { [f.month]: { memories: 9, conversations: 9 } }, totalMemories: 9, totalConversations: 9 }));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1);
+  const meta = JSON.parse(vault.get(".tsumugi/history-meta.json")!);
+  assert.deepEqual([meta.months[f.month], meta.totalMemories, meta.totalConversations], [{ memories: 0, conversations: 1 }, 0, 1]);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 registry-entry-differs: contentHash一致でstatus・memberIdsだけ古ければ直す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.files[f.path].status = "needs-resync";
+  shard.files[f.path].memberIds = ["c1", "extra-id"];
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1);
+  const entry = JSON.parse(vault.get(f.shardPath)!).files[f.path];
+  assert.equal(entry.status, "ok");
+  assert.deepEqual(entry.memberIds, ["c1"]);
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 registry-path-differs: 旧entryが中身を証明していれば場所を直し、旧entryを片付ける", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const oldPath = "Conversations/old-place.md";
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.records = { c1: oldPath };
+  shard.files = { [oldPath]: shard.files[f.path] };
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+  const after = JSON.parse(vault.get(f.shardPath)!);
+  assert.equal(after.records["c1"], f.path);
+  assert.equal(after.files[oldPath], undefined, "旧パスのentryが孤児として残らない");
+  assert.equal(after.files[f.path].status, "ok");
+  assert.equal(vault.get(f.path), f.content, "Markdown本文には触れない");
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 registry-path-differs: 旧パスを別keyも指している場合は旧entryを残す", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const oldPath = "Conversations/old-place.md";
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  // 同じshardに属する別key（shardの形の検証を通るもの）を探す
+  let otherKey = "other-key";
+  for (let i = 0; vaultMod.vaultRegistryBucketOf(otherKey) !== f.bucket; i++) otherKey = `other-key-${i}`;
+  shard.records = { c1: oldPath, [otherKey]: oldPath };
+  shard.files = { [oldPath]: shard.files[f.path] };
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+  const after = JSON.parse(vault.get(f.shardPath)!);
+  assert.equal(after.records["c1"], f.path);
+  assert.notEqual(after.files[oldPath], undefined, "別keyのentryは消さない");
+});
+
+test("単位3 負の対照: 旧entryが中身を証明できないpath-differsは保留し、何も変えない", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const oldPath = "Conversations/old-place.md";
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.records = { c1: oldPath };
+  shard.files = { [oldPath]: { ...shard.files[f.path], contentHash: "deliberately-wrong" } };
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const before = vault.get(f.shardPath);
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-path-differs"]]);
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+  assert.equal(vault.get(f.shardPath), before);
+});
+
+test("単位3 負の対照: member hashが一致しない場合は、直せる食い違いと同時でも保留し先に書かない", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  vault.put(".tsumugi/index.json", JSON.stringify({ m1: "Memories/other-place.md" }));
+  const bucket = vaultMod.vaultRegistryBucketOf(f.registryKey);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(vault.get(shardPath)!);
+  shard.files[f.dayPath].memberHashes = { m1: "deliberately-wrong" };
+  vault.put(shardPath, JSON.stringify(shard));
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["m1", "registry-member-hash-differs"]]);
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+  assert.equal(JSON.parse(vault.get(".tsumugi/index.json")!)["m1"], "Memories/other-place.md", "直せる方（index）だけ先に書かない");
+});
+
+test("単位3 負の対照: パスが別keyのものとして記録されている場合は所有を移さず保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.records = {};
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const before = vault.get(f.shardPath);
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.deepEqual(plan.held.map((h) => [h.recordId, h.reason]), [["c1", "registry-path-owned-by-other-key"]]);
+  assert.equal((await applyOnce(db, vault)).recovered, 0);
+  assert.equal(vault.get(f.shardPath), before);
+});
+
+test("単位3 負の対照: entry自体が無い（orphan-registry-key）は段階Cのまま保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  const shard = JSON.parse(vault.get(f.shardPath)!);
+  shard.files = {};
+  vault.put(f.shardPath, JSON.stringify(shard));
+  const before = vault.get(f.shardPath);
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+  assert.equal(result.held, 1);
+  assert.equal(vault.get(f.shardPath), before, "証明の無いentryを勝手に作らない");
+});
+
+test("単位3 負の対照: 複数memberで不足行と余分行が同時の場合は対象外のまま保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  consistentDay(db, vault, ["m1", "m2"]);
+  const monthPath = `.tsumugi/history/${T.slice(0, 7)}.json`;
+  const hist = JSON.parse(vault.get(monthPath)!);
+  const rows = hist.days[T.slice(0, 10)].normalMemories;
+  hist.days[T.slice(0, 10)].normalMemories = [rows[0], { id: "ghost", types: ["event"], preview: "無い記録", createdAt: T, date: T }];
+  vault.put(monthPath, JSON.stringify(hist));
+  const before = vault.get(monthPath);
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  assert.ok(plan.held.length > 0 && plan.held.every((h) => h.reason === "history-missing-for-multi-member-dayfile-out-of-scope-v1"), JSON.stringify(plan.held));
+  assert.equal((await applyOnce(db, vault)).recovered, 0);
+  assert.equal(vault.get(monthPath), before);
+});
+
+test("単位3 dayfile: 手書きの追記blockがあるday-fileでも管理情報を直せて、追記は残る", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  const withNote = `${f.lfContent}\n<!-- tsumugi:entry -->\n\n手で足したメモです。\n`;
+  vault.put(f.dayPath, withNote);
+  const bucket = vaultMod.vaultRegistryBucketOf(f.registryKey);
+  const shardPath = `.tsumugi/registry/${bucket.toString(16).padStart(2, "0")}.json`;
+  const shard = JSON.parse(vault.get(shardPath)!);
+  shard.files[f.dayPath].contentHash = vaultMod.hashVaultText(withNote);
+  shard.files[f.dayPath].size = withNote.length;
+  shard.files[f.dayPath].mtime = vault.mtimeOf(f.dayPath);
+  vault.put(shardPath, JSON.stringify(shard));
+  db.ledger.delete("memory:m1"); // 台帳だけ不足＝直す対象がある状態
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 1, JSON.stringify(result));
+  assert.equal(vault.get(f.dayPath), withNote, "手書きの追記を含む本文には触れない");
+  await assertCleanAfter(db, vault);
+});
+
+test("単位3 dayfile負の対照: tsumugi所有と分かる壊れたblockは従来どおり保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  const broken = `${f.lfContent}\n<!-- tsumugi:entry -->\n\n---\ntsumugi: true\nid: broken\n`;
+  vault.put(f.dayPath, broken);
+  db.ledger.delete("memory:m1");
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+  assert.equal(vault.get(f.dayPath), broken);
+});
+
+test("単位3 dayfile負の対照: 人物メモのblockが混ざるday-fileはmemberと誤認せず保留する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentDay(db, vault);
+  const person = "---\nid: person-1\ntsumugi: true\ntype: person\n---\n人物メモ\n";
+  vault.put(f.dayPath, `${f.lfContent}\n<!-- tsumugi:entry -->\n\n${person}`);
+  db.ledger.delete("memory:m1");
+  const result = await applyOnce(db, vault);
+  assert.equal(result.recovered, 0);
+});
+
+test("単位3 分類: 直せる食い違いはrepairable（metadata）として「直す」対象になる", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  consistentConversation(db, vault);
+  vault.put(".tsumugi/index.json", JSON.stringify({ c1: "Conversations/other-path.md", "other-id": "Conversations/other.md" }));
+  const plan = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  const consistencyMod = require("./vaultConsistency") as typeof import("./vaultConsistency");
+  const empty = { outbox: [], ledger: {} };
+  const report = consistencyMod.classifyConsistency(plan, empty, empty);
+  assert.deepEqual(report.groups, [{ category: "repairable", reason: "metadata", recordType: "conversation", count: 1 }]);
+  assert.deepEqual(report.repairTargets, [{ action: "apply", reason: "metadata", recordType: "conversation", recordId: "c1" }]);
+});
+
+test("単位3 失敗時: 途中で書き込みに失敗しても壊れず、もう一度「直す」で完了する", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const f = consistentConversation(db, vault);
+  vault.put(".tsumugi/index.json", JSON.stringify({ c1: "Conversations/other-path.md", "other-id": "Conversations/other.md" }));
+  const monthPath = `.tsumugi/history/${f.month}.json`;
+  const hist = JSON.parse(vault.get(monthPath)!);
+  hist.days[f.day].conversations[0].turnCount = 99;
+  vault.put(monthPath, JSON.stringify(hist));
+  const historyBefore = vault.get(monthPath);
+  // History月ファイルの書き込み直後にgarbageになる失敗を注入する
+  vault.corruptOnCommit.set(monthPath, "not json at all {{{");
+  const first = await applyOnce(db, vault);
+  assert.equal(first.recovered, 0, "確認できないものは直したことにしない");
+  assert.equal(vault.get(monthPath), historyBefore, "backupから元のHistoryへ復元されている");
+  assert.equal(vault.get(f.path), f.content, "Markdown本文は壊れていない");
+  const second = await applyOnce(db, vault);
+  assert.equal(second.recovered, 1, "もう一度「直す」で続きから完了する");
+  await assertCleanAfter(db, vault);
 });
 
 test("T16: Dry Run後に別の安全な記録が新しく増えても、確認済み集合に無い新規recordはApplyされない", async () => {
@@ -3209,9 +3578,9 @@ test("DryRun C: only the History row differs -> History wouldUpdate, expected ra
   const hp = `.tsumugi/history/${c.startedAt.slice(0, 7)}.json`; const hist = JSON.parse(vault.get(hp)!);
   hist.days[c.startedAt.slice(0, 10)].conversations[0].turnCount = 99; vault.put(hp, JSON.stringify(hist));
   const { raw, report, results, shadow } = await dryRun(db, vault);
-  assert.ok(raw.held.some((h) => h.recordId === id && h.reason === "history-row-differs"), "starts as history-row-differs");
+  assert.ok(raw.ops.some((op) => op.members.some((m) => m.id === id) && op.steps.history === "pending"), "starts as a repairable history-row difference (unit 3)");
   assert.deepEqual([results[0].markdown, results[0].history, results[0].verdict], ["noOp", "wouldUpdate", "update"]);
-  assert.equal(report.historyHeld.total, 1); assert.equal(report.historyPrediction.wouldBecomeCorrect, 1); assert.equal(report.historyPrediction.expectedRawHeldAfterBootstrap, 0);
+  assert.equal(report.historyHeld.total, 0); assert.equal(report.historyPrediction.wouldBecomeCorrect, 0); assert.equal(report.historyPrediction.expectedRawHeldAfterBootstrap, 0);
   assert.equal(report.historyPrediction.shadowFidelity, "ok");
   const before = filesOf(vault); vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "dry-run-identity" })); before.set(".tsumugi/vault-identity.json", vault.get(".tsumugi/vault-identity.json")!);
   assert.equal((await projMod.reconcileConversationOutboxEntry(env, await repairDb.putConversationWithOutbox(c, DRY_NOW))).status, "done");
@@ -3407,10 +3776,10 @@ test("End-to-end: sourceType-less Memory + wrong History row -> Projection passe
   vault.files.delete(".tsumugi/vault-identity.json"); db.ledger.set(`memory:${m.id}`, m.updatedAt);
   const hp = `.tsumugi/history/${m.date.slice(0, 7)}.json`; const hist = JSON.parse(vault.get(hp)!); hist.days[m.date.slice(0, 10)].normalMemories[0].types = ["idea"]; vault.put(hp, JSON.stringify(hist));
   const { raw, report, shadow } = await dryRun(db, vault);
-  assert.ok(raw.held.some((h) => h.recordId === m.id && h.reason === "history-row-differs"), "starts as history-row-differs");
+  assert.ok(raw.ops.some((op) => op.members.some((x) => x.id === m.id) && op.steps.history === "pending"), "starts as a repairable history-row difference (unit 3)");
   const post = report.postBootstrap; assert.ok(!("unavailable" in post));
   if (!("unavailable" in post)) assert.deepEqual([post.scanCompleted, post.issues, post.recoverableOps, post.held, post.vaultOnly, post.wouldBeClean], [true, 0, 0, 0, 0, true], "K: the post-bootstrap raw plan is fully clean");
-  assert.equal(report.historyPrediction.wouldBecomeCorrect, 1); assert.equal(report.historyPrediction.expectedRawHeldAfterBootstrap, 0); assert.equal(report.projection.history.wouldUpdate, 1);
+  assert.equal(report.historyPrediction.wouldBecomeCorrect, 0); assert.equal(report.historyPrediction.expectedRawHeldAfterBootstrap, 0); assert.equal(report.projection.history.wouldUpdate, 1);
   const before = filesOf(vault); vault.put(".tsumugi/vault-identity.json", JSON.stringify({ vaultId: "dry-run-identity" })); before.set(".tsumugi/vault-identity.json", vault.get(".tsumugi/vault-identity.json")!);
   assert.equal((await projMod.reconcileMemoryOutboxEntry(env, await repairDb.putMemoryObjectWithOutbox(m, "memory", DRY_NOW))).status, "done");
   expectShadowEqualsReal(shadow, vault, before);
@@ -3488,11 +3857,11 @@ test("a Memory saved normally (Outbox) with a time-of-day date is clean whether 
   // another time on the same day is a real difference (History shows a row by its timestamp's JST date: 18:42Z is the next day)
   const moved = JSON.parse(vault.get(hp)!); moved.days["2025-06-14"].normalMemories[0].date = "2025-06-14T18:42:10.000Z"; vault.put(hp, JSON.stringify(moved));
   const movedPlan = await applyMod.planRecoveryApply(makeEnv(db, vault));
-  assert.ok(movedPlan.held.some((h) => h.recordId === m.id && h.reason === "history-row-differs"), "only the canonical timestamp or its day-normalized form is accepted");
+  assert.ok(movedPlan.ops.some((op) => op.members.some((x) => x.id === m.id) && op.steps.history === "pending"), "only the canonical timestamp or its day-normalized form is accepted as-is; another time is a repairable row difference");
   // a row with a different day is still a genuine difference
   const hist = JSON.parse(vault.get(hp)!); hist.days["2025-06-14"].normalMemories[0].date = "2025-06-13T00:00:00.000Z"; vault.put(hp, JSON.stringify(hist));
   const tampered = await applyMod.planRecoveryApply(makeEnv(db, vault));
-  assert.ok(tampered.held.some((h) => h.recordId === m.id && h.reason === "history-row-differs"));
+  assert.ok(tampered.ops.some((op) => op.members.some((x) => x.id === m.id) && op.steps.history === "pending"), "a row with a different day is a repairable difference, not clean");
   assert.equal(consistency.classifyConsistency(tampered, progress, progress).state, "attention");
 });
 

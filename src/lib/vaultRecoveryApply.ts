@@ -6,8 +6,11 @@
  *   Vault全体の完全走査で証明できた記録。Conversation／Reflection／Sourceは1件1ファイルで新規作成。
  *   Memoryは「その日のday-fileが保存先に存在しない」場合だけ、その日のMemoryをまとめてday-fileを新規作成する。
  * - equivalent-existing：保存先に、IndexedDBと意味的に同値のMarkdownが1つだけ実在する記録。
- *   Markdown本文は絶対に再保存せず、「不足している」管理情報（index.json／History／Registry／同期台帳）
- *   だけを補う。既存の値が食い違っている場合は「不足」とみなして上書きせず、保留する。
+ *   Markdown本文は絶対に再保存せず、管理情報（index.json／History／Registry／同期台帳）だけを
+ *   実ファイル・端末の記録に合わせて補う・直す。直してよいのは中身の一致が証明できる食い違いだけ
+ *   （RegistryはcontentHash一致、day-fileはさらにmember hash全件一致が証明。設計§2.4段階A）。
+ *   証明が欠ける食い違い（contentHash・member hashの不一致、読めない・壊れた管理ファイル等）は
+ *   上書きせず保留する。実行は本人が「直す」を選んだときだけ（自動では直さない）。
  * 上記以外（conflict／memory-dayfile-merge-required／vault-only／unreadable・indeterminate、既存day-fileへの
  * member追加、壊れた本文の推測修復）は、元データを一切変更せず保留する。
  *
@@ -44,6 +47,7 @@ import {
   conversationToMarkdown,
   memoryObjectToMarkdown,
   memoryObjectToMarkdownWithoutRelatedLinks,
+  parseFrontmatter,
   serializeMemoryDayFile,
   sourceToMarkdown,
 } from "./markdown";
@@ -272,13 +276,31 @@ function parseDayFileStrict(text: string): MemoryObject[] | null {
   const members: MemoryObject[] = [];
   try {
     for (const block of blocks) {
+      // Tsumugi所有と分かる形（frontmatterの`tsumugi: true`）でないblockは、
+      // 走査（vaultRecovery.ts）と同じく「対象外」として読み飛ばす。手で足された
+      // 追記が区切りの後ろにあるday-fileでも、記録としては読めているのに
+      // dayfile-unparseableで保留になっていた。repairはMarkdown本文を一切
+      // 書かないため、追記はそのまま残る（通常の保存のday-file書き換えも
+      // 対象外の部分を1バイトも変えない：vaultRewriteSafety.ts）。
+      // ただし`tsumugi: true`を宣言しているのに読めないblock（frontmatterが
+      // 閉じていない等）は所有物の破損として、従来どおり全体を失敗にする。
+      const frontmatter = parseFrontmatter(block);
+      if (!frontmatter) {
+        if (block.startsWith("---") && /^tsumugi:\s*true\s*$/m.test(block.slice(0, 1024))) return null;
+        continue;
+      }
+      if (frontmatter.frontmatter.tsumugi !== true) continue;
+      // 人物メモ等の別種別のblockをday-fileのmemberと誤認しない（走査も
+      // 人物メモは記録として数えない）。混ざっている場合は従来どおり保留する。
+      if (frontmatter.frontmatter.type === "person") return null;
       const parsed = parseRecoveryMemoryMarkdown(block);
-      if (!parsed) return null;
+      if (!parsed || isReflectionSummary(parsed)) return null;
       members.push(parsed);
     }
   } catch {
     return null;
   }
+  if (members.length === 0) return null;
   return new Set(members.map((m) => m.id)).size === members.length ? members : null;
 }
 
@@ -333,7 +355,13 @@ async function inspectIndex(env: RecoveryApplyEnv, op: RecoveryJournalOp): Promi
   for (const entry of op.expected.indexEntries) {
     const value = read.value[entry.id];
     if (value === undefined) needed = true;
-    else if (value !== entry.path) return conflict("index-differs");
+    // repairでは、実ファイルが端末の記録と意味的に同値であることが証明済み
+    // （equivalent-existing）なので、場所の記録の古さとして実ファイルへ合わせる。
+    // createでは従来どおり矛盾（対象パスに別の記録の痕跡がある可能性を消さない）。
+    else if (value !== entry.path) {
+      if (op.kind !== "repair") return conflict("index-differs");
+      needed = true;
+    }
   }
   return needed ? NEEDED : SATISFIED;
 }
@@ -379,9 +407,12 @@ async function memoryHistoryRowMatches(env: RecoveryApplyEnv, row: unknown, memb
  *   実際の書き込みは`updateHistoryIndex`が`months`全体から絶対値として再計算するため、既存の他の
  *   月・既存の総計を壊さない）。
  * - `months[month]`はあるが値が違う、または総計フィールドはあるが`months`全体の合計と食い違う
- *   → conflict（矛盾）。既存値を「不足」とみなして勝手に上書きしない。
+ *   → repair（実ファイルと端末の記録の一致が証明済み）では、月ファイルから再計算した
+ *   絶対値で直す「必要」とする（集計は月ファイルから導かれる値であり、実ファイルに
+ *   合わせることが正しい。設計§3.3）。createでは従来どおりconflict（矛盾）として保留する。
+ *   どちらでも、meta自体が読めない・壊れている場合はconflictのまま（証明できない）。
  */
-async function inspectHistoryMeta(env: RecoveryApplyEnv, month: string, monthIndex: Obj): Promise<StepVerdict> {
+async function inspectHistoryMeta(env: RecoveryApplyEnv, op: RecoveryJournalOp, month: string, monthIndex: Obj): Promise<StepVerdict> {
   const read = await readJsonAt(env.root, HISTORY_META_PATH, env.planReads);
   if (read.state === "error") return conflict("history-meta-unreadable");
   if (read.state === "absent") return NEEDED;
@@ -394,11 +425,10 @@ async function inspectHistoryMeta(env: RecoveryApplyEnv, month: string, monthInd
   } else if (!isObj(recorded) || typeof recorded.memories !== "number" || typeof recorded.conversations !== "number") {
     return conflict("history-meta-malformed");
   } else {
-    // Codexレビュー再指摘H2-1：以前は月別aggregateが既存値と食い違う場合もNEEDED（＝安全に上書き）
-    // として扱っていたが、「存在するが矛盾」を「不足」と同じに扱わないという方針に合わせ、
-    // 既存値がある以上は矛盾として保留する（上書きしない）。
     const expectedMonth = computeMonthAggregate(monthIndex as unknown as HistoryMonthIndex);
-    monthVerdict = recorded.memories === expectedMonth.memories && recorded.conversations === expectedMonth.conversations ? SATISFIED : conflict("history-meta-month-mismatch");
+    monthVerdict = recorded.memories === expectedMonth.memories && recorded.conversations === expectedMonth.conversations
+      ? SATISFIED
+      : op.kind === "repair" ? NEEDED : conflict("history-meta-month-mismatch");
   }
   if (monthVerdict.state === "conflict") return monthVerdict;
   // ファイル全体の総計：`months`に現に存在する全月から合計し直したものと突き合わせる（vault.ts側の
@@ -417,7 +447,7 @@ async function inspectHistoryMeta(env: RecoveryApplyEnv, month: string, monthInd
   if (totalMemories === undefined && totalConversations === undefined) return NEEDED; // 総計フィールド自体が丸ごと不足＝安全に補える
   if (typeof totalMemories !== "number" || typeof totalConversations !== "number") return conflict("history-meta-malformed");
   if (totalMemories !== expectedTotalMemories || totalConversations !== expectedTotalConversations) {
-    return conflict("history-meta-total-mismatch");
+    return op.kind === "repair" ? NEEDED : conflict("history-meta-total-mismatch");
   }
   return monthVerdict;
 }
@@ -445,9 +475,11 @@ async function inspectHistory(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx:
     }
     return NEEDED;
   }
+  // 行と集計の両方を見る：直せる食い違い（needed）と直せない食い違い（conflict）が
+  // 同時にあれば、直せない方を理由に保留する（直せる方だけ先に書いてしまわない）。
   const rowsVerdict = await inspectHistoryRows(env, op, ctx, h, read.value);
+  const metaVerdict = await inspectHistoryMeta(env, op, h.day.slice(0, 7), read.value);
   if (rowsVerdict.state === "conflict") return rowsVerdict;
-  const metaVerdict = await inspectHistoryMeta(env, h.day.slice(0, 7), read.value);
   if (metaVerdict.state === "conflict") return metaVerdict;
   return rowsVerdict.state === "needed" || metaVerdict.state === "needed" ? NEEDED : SATISFIED;
 }
@@ -466,38 +498,43 @@ async function inspectHistoryRows(env: RecoveryApplyEnv, op: RecoveryJournalOp, 
   const v2 = Array.isArray(entry.conversations);
   const list = (key: string): unknown[] | null => (Array.isArray(entry[key]) ? (entry[key] as unknown[]) : null);
   const member = op.members[0];
+  // repairでは実ファイルと端末の記録の一致が証明済みなので、履歴行の古さ・
+  // 余分・旧形式は実ファイルに合わせて直す「必要」とする（設計§3.3）。
+  // createでは従来どおり矛盾として保留する。
+  const differs = (detail: string): StepVerdict => (op.kind === "repair" ? NEEDED : conflict(detail));
   if (op.recordType === "conversation") {
     const c = ctx.records[0] as Conversation;
-    if (!v2) return Array.isArray(entry.conversationIds) && entry.conversationIds.includes(member.id) ? SATISFIED : conflict("history-v1-day");
+    if (!v2) return Array.isArray(entry.conversationIds) && entry.conversationIds.includes(member.id) ? SATISFIED : differs("history-v1-day");
     const row = list("conversations")?.find((r) => isObj(r) && r.id === member.id);
     if (!row) return NEEDED;
-    return rowEquals(row, { id: c.id, mode: conversationEntryTypeOf(c), turnCount: c.turns.length }) ? SATISFIED : conflict("history-row-differs");
+    return rowEquals(row, { id: c.id, mode: conversationEntryTypeOf(c), turnCount: c.turns.length }) ? SATISFIED : differs("history-row-differs");
   }
   if (op.recordType === "reflection") {
     const m = ctx.records[0] as MemoryObject;
-    if (!v2) return Array.isArray(entry.reflectionIds) && entry.reflectionIds.includes(member.id) ? SATISFIED : conflict("history-v1-day");
+    if (!v2) return Array.isArray(entry.reflectionIds) && entry.reflectionIds.includes(member.id) ? SATISFIED : differs("history-v1-day");
     const row = list("reflections")?.find((r) => isObj(r) && r.id === member.id);
     if (!row) return NEEDED;
-    return rowEquals(row, { id: m.id, preview: truncateHistoryPreview(m.summary), createdAt: m.createdAt }) ? SATISFIED : conflict("history-row-differs");
+    return rowEquals(row, { id: m.id, preview: truncateHistoryPreview(m.summary), createdAt: m.createdAt }) ? SATISFIED : differs("history-row-differs");
   }
   // memory（day-file単位）
   const members = ctx.fileMembers ?? [];
-  if (!v2) return Number(entry.normalMemoryCount) === members.length ? SATISFIED : conflict("history-v1-day");
+  if (!v2) return Number(entry.normalMemoryCount) === members.length ? SATISFIED : differs("history-v1-day");
   const rows = list("normalMemories") ?? [];
   const expectedIds = members.map((m) => m.id);
-  if (rows.some((r) => !isObj(r) || typeof r.id !== "string" || !expectedIds.includes(r.id))) return conflict("history-extra-rows");
   const missing = members.filter((m) => !rows.some((r) => isObj(r) && r.id === m.id));
+  // Codexレビュー再指摘M3：既存の複数member day-fileで対象行が不足している場合は、
+  // 余分な行・行の食い違いと同時でも対象外として保留する（不足分まで一緒に
+  // 補う形でこのガードを迂回しない）。
+  if (missing.length > 0 && isOutOfScopeMultiMemberRepair(op, ctx)) return conflict("history-missing-for-multi-member-dayfile-out-of-scope-v1");
+  if (rows.some((r) => !isObj(r) || typeof r.id !== "string" || !expectedIds.includes(r.id))) return differs("history-extra-rows");
   for (const m of members) {
     const row = rows.find((r) => isObj(r) && r.id === m.id);
-    if (row && !(await memoryHistoryRowMatches(env, row, m))) return conflict("history-row-differs");
+    if (row && !(await memoryHistoryRowMatches(env, row, m))) return differs("history-row-differs");
   }
   if (missing.length === 0) return SATISFIED;
-  // Codexレビュー再指摘M3：既存の複数member day-file自体は、対象行の一部だけが不足している場合でも
-  // Phase 2初期版では自動修復対象外として保留する（この記録自身の行だけが不足している場合も含む）。
-  if (isOutOfScopeMultiMemberRepair(op, ctx)) return conflict("history-missing-for-multi-member-dayfile-out-of-scope-v1");
   // 補ってよいのは、この記録（op.members）自身の行だけ。他のmemberの行まで一緒に補う必要があるなら保留する。
   const opIds = new Set(op.members.map((x) => x.id));
-  return missing.every((m) => opIds.has(m.id)) ? NEEDED : conflict("history-incomplete-day");
+  return missing.every((m) => opIds.has(m.id)) ? NEEDED : differs("history-incomplete-day");
 }
 
 /** `op.path`が指す実ファイルの現在のmtime/size。読めなければnull。 */
@@ -530,46 +567,66 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
   const records = read.value.records;
   const files = read.value.files;
   if (!isObj(records) || !isObj(files)) return conflict("registry-malformed");
+  const expectation = registryExpectation(op, ctx);
+  // member hashの証明（memory-dayのみ）：期待するmember hash全件が、記録済みの値
+  // （「関連：」導入前の旧形式hashを含む）と一致するか。証明が欠ける場合は
+  // 段階Cとして保留する（設計§6判断点3：意味的一致だけで広げない）。
+  const memberHashConflictOf = (entry: Obj): string | null => {
+    if (expectation.recordType !== "memory-day") return null;
+    if (!isObj(entry.memberHashes)) return "registry-memberhashes-missing";
+    const expectedHashes = expectation.memberHashes ?? {};
+    const membersById = new Map((ctx.fileMembers ?? []).map((m) => [m.id, m]));
+    for (const id of Object.keys(expectedHashes)) {
+      const stored = (entry.memberHashes as Obj)[id];
+      const member = membersById.get(id);
+      const legacyHash = member ? hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member)) : null;
+      if (stored !== expectedHashes[id] && stored !== legacyHash) return "registry-member-hash-differs";
+    }
+    return null;
+  };
   const path = records[exp.key];
   if (path === undefined) return files[exp.path] === undefined ? NEEDED : conflict("registry-path-owned-by-other-key");
-  if (path !== exp.path) return conflict("registry-path-differs");
+  if (path !== exp.path) {
+    // 場所の記録だけが古い場合：旧パスのentryが今の実ファイルの中身を証明して
+    // いる（contentHash一致、day-fileはmember hash全件一致）ときに限り、
+    // repairで場所の記録を実ファイルへ合わせる。旧entryが無い・証明が欠ける
+    // 場合は従来どおり保留する（所有の移転を推測しない）。
+    if (op.kind !== "repair" || typeof path !== "string") return conflict("registry-path-differs");
+    // 実ファイルのパスが同じshardの別keyのものとして記録されている場合は、
+    // その所有を奪わない。
+    if (Object.entries(records).some(([k, v]) => k !== exp.key && v === exp.path)) return conflict("registry-path-owned-by-other-key");
+    const oldEntry = files[path];
+    if (!isObj(oldEntry)) return conflict("registry-entry-missing");
+    if (oldEntry.contentHash !== exp.contentHash) return conflict("registry-path-differs");
+    const memberHashConflict = memberHashConflictOf(oldEntry);
+    if (memberHashConflict) return conflict(memberHashConflict);
+    const stat = await currentPathStat(env, op.path);
+    if (!stat) return conflict("registry-stat-unavailable");
+    return NEEDED;
+  }
   const entry = files[exp.path];
   if (!isObj(entry)) return conflict("registry-entry-missing");
+  // 中身の証明：contentHashが現在の実ファイル（LF正規化）のハッシュと一致すること。
+  // これが欠ける食い違いは段階Cとして保留する（新しいハッシュを「Tsumugiが書いた版」
+  // として記録し直さない）。証明がある場合、status・memberIds・recordType・
+  // size・mtimeのずれは管理情報の古さとして、repairで実ファイルへ合わせる
+  // （stat driftの前例を段階A全体へ広げた形。単一recordも、contentHash一致が
+  // 証明である点はday-fileと同じであり、意味的一致だけを証明にはしていない）。
+  if (entry.contentHash !== exp.contentHash) return conflict("registry-entry-differs");
   const memberIds = Array.isArray(entry.memberIds) ? (entry.memberIds as unknown[]).filter((x): x is string => typeof x === "string") : [];
-  if (entry.status !== "ok" || entry.contentHash !== exp.contentHash || !sameSet(memberIds, exp.memberIds)) return conflict("registry-entry-differs");
-  const expectation = registryExpectation(op, ctx);
-  if (entry.recordType !== expectation.recordType) return conflict("registry-recordtype-differs");
-  // memory-dayのstat driftの扱い：内容の同一性が (1) contentHash（現在のファイルのLF正規化
-  // ハッシュと一致＝上のentry-differs検査を通過）と (2) 期待するmember hash全件の一致、の
-  // 両方で証明できる場合に限り、size/mtimeのずれは「内容の矛盾」ではなく「管理情報（stat）
-  // の古さ」として、Registry stepを「必要」にし、実ファイルのstatでentryを更新する。CRLF化
-  // （生sizeが1行1byte増える）や外部コピー・復元（mtimeが変わる）では内容が同じでも生statが
-  // 必ずずれるため、矛盾として保留すると、内容が証明済みの記録まで「原因を特定できない」
-  // まま出口がなくなる。証明が欠ける場合は従来どおり矛盾として保留する（H2-2のfail-closed
-  // は弱めない）。単一recordのファイルにはmemberHashesの証明が無いため、この扱いは
-  // memory-dayだけに適用する（H2-2-mtimeの判断を維持する）。
-  let memberHashConflict: string | null = null;
-  if (expectation.recordType === "memory-day") {
-    if (!isObj(entry.memberHashes)) memberHashConflict = "registry-memberhashes-missing";
-    else {
-      const expectedHashes = expectation.memberHashes ?? {};
-      const membersById = new Map((ctx.fileMembers ?? []).map((m) => [m.id, m]));
-      for (const id of Object.keys(expectedHashes)) {
-        const stored = (entry.memberHashes as Obj)[id];
-        // 「関連：」表示セクション導入前に記録されたmember hash（セクション
-        // 無しの形）も同じ版として受け入れる（他の比較経路と同じ二形対応。
-        // 形式の版の違いだけでRecoveryが保留にならないように）。
-        const member = membersById.get(id);
-        const legacyHash = member ? hashVaultText(memoryObjectToMarkdownWithoutRelatedLinks(member)) : null;
-        if (stored !== expectedHashes[id] && stored !== legacyHash) { memberHashConflict = "registry-member-hash-differs"; break; }
-      }
-    }
+  const entryDiffers = entry.status !== "ok" || !sameSet(memberIds, exp.memberIds);
+  const recordTypeDiffers = entry.recordType !== expectation.recordType;
+  const memberHashConflict = memberHashConflictOf(entry);
+  const contentProven = memberHashConflict === null;
+  let needed = false;
+  if (entryDiffers || recordTypeDiffers) {
+    if (op.kind !== "repair") return conflict(entryDiffers ? "registry-entry-differs" : "registry-recordtype-differs");
+    needed = true;
   }
-  const contentProven = expectation.recordType === "memory-day" && memberHashConflict === null;
-  let statDrift = false;
   if (actualSize !== undefined && entry.size !== actualSize) {
-    if (!contentProven) return conflict("registry-size-differs");
-    statDrift = true;
+    // createでは、day-fileのstat drift（従来の前例）だけを「必要」とする。
+    if (!contentProven || (op.kind !== "repair" && expectation.recordType !== "memory-day")) return conflict("registry-size-differs");
+    needed = true;
   }
   // Codexレビュー残課題H2-2（mtimeを確認できなかった場合）対応：以前は`stat`が取得できない
   // （＝`currentPathStat`がnullを返した）場合、mtime確認そのものを黙って素通りしていた——
@@ -578,11 +635,11 @@ async function inspectRegistry(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx
   const stat = await currentPathStat(env, op.path);
   if (!stat) return conflict("registry-stat-unavailable");
   if (typeof entry.mtime === "number" && entry.mtime !== stat.mtime) {
-    if (!contentProven) return conflict("registry-mtime-differs");
-    statDrift = true;
+    if (!contentProven || (op.kind !== "repair" && expectation.recordType !== "memory-day")) return conflict("registry-mtime-differs");
+    needed = true;
   }
   if (memberHashConflict) return conflict(memberHashConflict);
-  return statDrift ? NEEDED : SATISFIED;
+  return needed ? NEEDED : SATISFIED;
 }
 
 async function inspectLedger(env: RecoveryApplyEnv, op: RecoveryJournalOp): Promise<StepVerdict> {
@@ -595,12 +652,10 @@ async function inspectLedger(env: RecoveryApplyEnv, op: RecoveryJournalOp): Prom
       return conflict("ledger-unreadable");
     }
     if (value === undefined) needed = true;
-    else if (value !== l.value) {
-      // 新規作成（create）では、この記録を今まさに保存先へ書いた結果として台帳を更新するのが正しい。
-      // 既存（repair）で台帳が食い違っているのは矛盾であり、不足とはみなさない。
-      if (op.kind === "repair") return conflict("ledger-differs");
-      needed = true;
-    }
+    // repairでは実ファイルと端末の記録の一致が証明済みなので、保存した時刻の
+    // 記録の古さとして端末の版へ合わせる（設計§3.3）。createでは従来どおり、
+    // 今まさに保存先へ書いた結果として台帳を更新する。
+    else if (value !== l.value) needed = true;
   }
   return needed ? NEEDED : SATISFIED;
 }
@@ -848,13 +903,20 @@ async function reconcileMetadataStep(env: RecoveryApplyEnv, op: RecoveryJournalO
 
 const jsonEqual = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-function checkIndexInvariant(allowedIds: string[]) {
+function checkIndexInvariant(op: RecoveryJournalOp) {
+  const expected = new Map(op.expected.indexEntries.map((e) => [e.id, e.path]));
   return (before: Map<string, Obj | null>, after: Map<string, Obj | null>): string | null => {
     const b = before.get(INDEX_PATH) ?? {};
     const a = after.get(INDEX_PATH);
     if (!a) return "index-missing-after-write";
-    for (const [k, v] of Object.entries(b)) if (a[k] !== v) return "index-entry-changed";
-    for (const k of Object.keys(a)) if (!(k in b) && !allowedIds.includes(k)) return "index-unexpected-entry";
+    for (const [k, v] of Object.entries(b)) {
+      if (a[k] === v) continue;
+      // repairで場所の記録を直す場合だけ、このop自身のidが期待パスへ変わることを許す。
+      // 他のidの変更・削除・期待と違う値への変更は従来どおり違反。
+      if (op.kind === "repair" && expected.get(k) === a[k]) continue;
+      return "index-entry-changed";
+    }
+    for (const k of Object.keys(a)) if (!(k in b) && !expected.has(k)) return "index-unexpected-entry";
     return null;
   };
 }
@@ -890,13 +952,21 @@ function checkHistoryInvariant(op: RecoveryJournalOp) {
       for (const key of ["conversations", "normalMemories", "reflections"] as const) {
         const beforeRows = (Array.isArray(bDay[key]) ? bDay[key] : []) as unknown[];
         const afterRows = (Array.isArray(aDay[key]) ? aDay[key] : []) as unknown[];
-        if (!beforeRows.every((row) => afterRows.some((r) => isObj(row) && isObj(r) && r.id === row.id && (key !== "normalMemories" || jsonEqual(r.types, row.types))))) return "history-row-lost";
+        const rowAllowed = allowed?.key === key ? allowed.ids : null;
+        // repairのday-fileで、実メンバーに無い余分な行（形の壊れた行を含む）だけは
+        // 消えてよい（履歴を実ファイルに合わせる。設計§3.3）。それ以外の行の
+        // 消失は従来どおり違反であり、他member・他種別の行の保護は弱めない。
+        const mayDropExtraRow = (row: unknown): boolean =>
+          op.kind === "repair" && op.recordType === "memory" && key === "normalMemories" &&
+          !(isObj(row) && typeof row.id === "string" && rowAllowed?.has(row.id));
+        if (!beforeRows.every((row) => mayDropExtraRow(row) || afterRows.some((r) => isObj(row) && isObj(r) && r.id === row.id &&
+          (key !== "normalMemories" || (typeof row.id === "string" && rowAllowed?.has(row.id)) || jsonEqual(r.types, row.types))))) return "history-row-lost";
         // Codexレビュー残課題B1：このopが変更を許可されていない行（同じ日の別record・別member）は、
         // idの存続だけでなく行全体がbeforeと同値であることを要求する（「存在している」だけでは不十分）。
-        const rowAllowed = allowed?.key === key ? allowed.ids : null;
         for (const row of beforeRows) {
           if (!isObj(row) || typeof row.id !== "string") continue;
           if (rowAllowed?.has(row.id)) continue; // このopが変更してよい行（対象自身）
+          if (mayDropExtraRow(row)) continue; // 上の余分な行だけ
           const afterRow = afterRows.find((r) => isObj(r) && r.id === row.id);
           if (!afterRow || !jsonEqual(afterRow, row)) return "history-row-changed";
         }
@@ -910,13 +980,25 @@ function checkHistoryInvariant(op: RecoveryJournalOp) {
   };
 }
 
-function checkShardInvariant(path: string, key: string, filePath: string) {
+function checkShardInvariant(op: RecoveryJournalOp) {
+  const reg = op.expected.registry!;
+  const path = shardPath(vaultRegistryBucketOf(reg.key));
   return (before: Map<string, Obj | null>, after: Map<string, Obj | null>): string | null => {
     const b = before.get(path), a = after.get(path);
     if (!a || !isObj(a.records) || !isObj(a.files)) return "registry-missing-after-write";
     const bRecords = (isObj(b?.records) ? b.records : {}) as Obj, bFiles = (isObj(b?.files) ? b.files : {}) as Obj;
-    for (const [k, v] of Object.entries(bRecords)) if (k !== key && a.records[k] !== v) return "registry-other-key-changed";
-    for (const [p, v] of Object.entries(bFiles)) if (p !== filePath && !jsonEqual(v, a.files[p])) return "registry-other-file-changed";
+    for (const [k, v] of Object.entries(bRecords)) if (k !== reg.key && a.records[k] !== v) return "registry-other-key-changed";
+    for (const [p, v] of Object.entries(bFiles)) {
+      if (p === reg.path || jsonEqual(v, a.files[p])) continue;
+      // repairで場所の記録を直す場合だけ、旧パスのentryが消えることを許す。
+      // 条件：beforeでこのkeyが旧パスを指し、afterで実ファイルのパスを指し、
+      // 旧パスを指す他のkeyがbeforeに無いこと。旧entryの書き換えや、
+      // 他のファイルのentryの消失・変更は従来どおり違反。
+      const oldPath = bRecords[reg.key];
+      if (op.kind === "repair" && p === oldPath && oldPath !== reg.path && a.records[reg.key] === reg.path &&
+        a.files[p] === undefined && !Object.entries(bRecords).some(([k, v2]) => k !== reg.key && v2 === p)) continue;
+      return "registry-other-file-changed";
+    }
     return null;
   };
 }
@@ -929,11 +1011,11 @@ function checkShardInvariant(path: string, key: string, filePath: string) {
  * （Codexレビュー指摘：成功経路と例外/resume経路で別々の安全基準を持たせない）。
  */
 function invariantCheckFor(op: RecoveryJournalOp, step: RecoveryStepName): (before: Map<string, Obj | null>, after: Map<string, Obj | null>) => string | null {
-  if (step === "index") return checkIndexInvariant(op.expected.indexEntries.map((e) => e.id));
+  if (step === "index") return checkIndexInvariant(op);
   if (step === "history") return op.expected.history ? checkHistoryInvariant(op) : () => null;
   if (step === "registry") {
     const reg = op.expected.registry;
-    return reg ? checkShardInvariant(shardPath(vaultRegistryBucketOf(reg.key)), reg.key, reg.path) : () => null;
+    return reg ? checkShardInvariant(op) : () => null;
   }
   return () => null;
 }
@@ -979,7 +1061,8 @@ async function execStep(env: RecoveryApplyEnv, journal: RecoveryJournal, op: Rec
       async () => {
         if (op.recordType === "conversation") {
           const c = ctx.records[0] as Conversation;
-          await env.runWrite(() => prim.updateHistoryIndex(env.root, { kind: "conversation", id: c.id, day: h.day, mode: conversationEntryTypeOf(c), turnCount: c.turns.length }));
+          // diaryDateも通常の保存と同じく渡す（行を書き直すときに落とさない）
+          await env.runWrite(() => prim.updateHistoryIndex(env.root, { kind: "conversation", id: c.id, day: h.day, mode: conversationEntryTypeOf(c), turnCount: c.turns.length, ...(c.realtimeDiary ? { diaryDate: c.realtimeDiary.date } : {}) }));
         } else if (op.recordType === "reflection") {
           const m = ctx.records[0] as MemoryObject;
           await env.runWrite(() => prim.updateHistoryIndex(env.root, { kind: "reflection", id: m.id, day: h.day, preview: truncateHistoryPreview(m.summary), createdAt: m.createdAt }));
@@ -1207,21 +1290,25 @@ export async function planRecoveryApply(env: RecoveryApplyEnv, confirmedIds: Set
 
 /** 実体を確認して、各stepを「必要（pending）」「不要（not-needed）」に設定する。矛盾があれば最初の理由を返す。 */
 async function inspectOp(env: RecoveryApplyEnv, op: RecoveryJournalOp, ctx: OpContext): Promise<{ conflict: string | null }> {
+  // 全stepを見る：直せる食い違い（pending）と直せない食い違い（conflict）が
+  // 同時にあれば、直せない方を理由に保留し、直せる方だけ先に書かない。
+  // 保留理由はstep順で最初のconflict（従来の優先順位を変えない）。
   let size: number | undefined;
+  let firstConflict: string | null = null;
   for (const step of STEP_ORDER) {
     if (step === "history" && !op.expected.history) { op.steps.history = "not-needed"; continue; }
     if (op.kind === "repair" && step === "markdown") {
       const v = await inspectMarkdown(env, op, ctx);
-      if (v.state === "conflict") return { conflict: v.detail };
-      size = v.size;
+      if (v.state === "conflict") firstConflict ??= v.detail;
+      else size = v.size;
       op.steps.markdown = "not-needed";
       continue;
     }
     const v = await inspectStep(env, op, ctx, step, size);
-    if (v.state === "conflict") return { conflict: v.detail };
+    if (v.state === "conflict") { firstConflict ??= v.detail; continue; }
     op.steps[step] = v.state === "satisfied" ? "not-needed" : "pending";
   }
-  return { conflict: null };
+  return { conflict: firstConflict };
 }
 
 // ---------------------------------------------------------------------------
@@ -1396,7 +1483,11 @@ async function verifyOps(env: RecoveryApplyEnv, journal: RecoveryJournal, before
               const r = classificationOf(plan, m.recordType, m.id);
               const ok = r && r.classification === "equivalent-existing" && r.vaultPaths.length === 1 && r.vaultPaths[0] === op.path && r.semanticEqual === true &&
                 r.indexedDBExists && r.registry.entryExists === true && r.registry.path === op.path && r.registry.status === "ok" &&
-                r.legacyIndexPath === op.path && r.syncState.matchesLocal === true && (op.recordType === "source" || r.historyIndexExists === true) &&
+                r.legacyIndexPath === op.path && r.syncState.matchesLocal === true &&
+                // v1形式の日のMemoryは行を持たず件数だけのため、走査がcleanな場合の
+                // historyIndexExists=nullは「v1の痕跡がある」ことを表す（件数自体は
+                // inspectStepのhistory確認で検証済み）。
+                (op.recordType === "source" || r.historyIndexExists === true || (op.recordType === "memory" && r.historyIndexExists === null)) &&
                 (op.recordType !== "memory" || (r.memoryDay?.memberExists === true && r.memoryDay.memberSemanticEqual === true));
               if (!ok) { failure = "verify-plan-not-equivalent"; break; }
             }
