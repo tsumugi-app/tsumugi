@@ -8,6 +8,7 @@ import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 const {
   decideAttentionRecordAction, buildAttentionRecordFileCandidates, buildTraceDeletionPlan,
   attentionChildMemoriesText, attentionDeleteErrorClearsInspection,
+  attentionDeviceRecordHash, attentionDeleteReviewUnchanged,
 } = require("./vaultAttentionRecord") as typeof import("./vaultAttentionRecord");
 const { AttentionFileError } = require("./vaultAttentionFile") as typeof import("./vaultAttentionFile");
 const { buildVaultRecoveryPlan } = require("./vaultRecovery") as typeof import("./vaultRecovery");
@@ -343,4 +344,50 @@ test("削除拒否後の再確認：確認材料が古くなったら捨て、�
   }
   // 分類できない失敗は安全側で捨て、再確認からやり直す
   assert.equal(attentionDeleteErrorClearsInspection(new Error("unknown")), true);
+});
+
+test("invalid-local 削除前の再検証：確認した版・確認材料が変わったら一致しない", () => {
+  // 端末記録の指紋：同じ記録は同じ、別タブで直ったり更新されたりしたら変わる
+  const confirmed = memory("m1");
+  assert.equal(attentionDeviceRecordHash(confirmed), attentionDeviceRecordHash({ ...confirmed }));
+  assert.notEqual(
+    attentionDeviceRecordHash(confirmed),
+    attentionDeviceRecordHash({ ...confirmed, content: "直った本文", updatedAt: "2026-09-24T13:00:00.000Z" }),
+    "更新された記録は確認した版と一致しない");
+  assert.notEqual(attentionDeviceRecordHash(confirmed), attentionDeviceRecordHash(undefined));
+
+  // 確認材料：対象・件数・止める理由・保存先の計画が変わったら古い確認では消さない
+  const plan = {
+    version: 1, vaultId: "v1", epoch: 1, ids: ["m1"],
+    tombstone: { v: 1, kind: "memory", id: "m1", deletedAt: T, vault: "unverified" },
+    edits: [{ path: "Memories/2026-09-24.md", before: "前", after: null }],
+  } as never;
+  const review = {
+    target: { kind: "memory", id: "m1" }, linkedMemories: 0, childMemories: 0,
+    plan, files: ["Memories/2026-09-24.md"], metadataFiles: 0, blocker: null,
+  } as never;
+  assert.equal(attentionDeleteReviewUnchanged(review, review), true);
+  // 削除時刻だけが違う計画は、実際に変えるものが同じなら変わっていない（samePlan と同じ判定）
+  const laterPlan = {
+    ...(plan as object),
+    tombstone: { v: 1, kind: "memory", id: "m1", deletedAt: "2026-09-24T13:00:00.000Z", vault: "unverified" },
+  } as never;
+  assert.equal(attentionDeleteReviewUnchanged(review, { ...(review as object), plan: laterPlan } as never), true);
+  assert.equal(
+    attentionDeleteReviewUnchanged(review, { ...(review as object), childMemories: 1 } as never), false,
+    "由来の記録の件数が変わったら再確認");
+  assert.equal(
+    attentionDeleteReviewUnchanged(review, { ...(review as object), blocker: "止める理由" } as never), false);
+  const changedPlan = {
+    ...(plan as object),
+    edits: [{ path: "Memories/2026-09-24.md", before: "変わった前", after: null }],
+  } as never;
+  assert.equal(
+    attentionDeleteReviewUnchanged(review, { ...(review as object), plan: changedPlan } as never), false,
+    "保存先の計画が変わったら再確認");
+  assert.equal(
+    attentionDeleteReviewUnchanged(review, { ...(review as object), plan: null } as never), false);
+  // 再検証で止まったときは、画面側が確認結果を捨てて再確認に戻る（出口が残る）
+  assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError("record-changed")), true);
+  assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError("issue-gone")), true);
 });

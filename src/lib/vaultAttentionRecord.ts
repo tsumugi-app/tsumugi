@@ -25,7 +25,7 @@ import {
   getAllConversations, getAllMemoryObjects, getAllSources, getConversation, getMemoryObject,
   getSource, readVaultSaveProgress,
 } from "./db";
-import { executeDelete, prepareDelete, type DeleteOutcome, type DeleteReview, type DeleteTarget } from "./deleteFlow";
+import { executeDelete, prepareDelete, samePlan, type DeleteOutcome, type DeleteReview, type DeleteTarget } from "./deleteFlow";
 import { MEMORY_ENTRY_SEPARATOR, parseFrontmatter } from "./markdown";
 import { isNoteSource } from "./noteSource";
 import { computeMonthAggregate, hashVaultText, type HistoryMonthIndex } from "./vault";
@@ -66,6 +66,8 @@ export interface AttentionRecordDeleteInspection {
   /** いま自動で直せる記録が他にあるか（削除後の「直す」の案内材料） */
   hadRepairTargets: boolean;
   deviceRecordExists: boolean;
+  /** invalid-local のみ：確認画面で見せた端末記録そのもののハッシュ（実行直前に版の一致を再検証する） */
+  deviceRecordHash?: string;
   /** invalid-local のみ：通常削除の確認材料 */
   deleteReview?: DeleteReview;
   /** invalid-local で通常削除が今できない理由 */
@@ -113,6 +115,33 @@ export function attentionDeleteErrorClearsInspection(error: unknown): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * 端末記録の版の指紋（純関数）。確認画面を作った時点の記録そのものをハッシュ化し、
+ * 実行直前にいまの記録と比べる。別タブで直ったり更新されたりしていれば一致しない。
+ */
+export function attentionDeviceRecordHash(record: unknown): string {
+  return hashVaultText(JSON.stringify(record) ?? "");
+}
+
+/**
+ * 通常削除の確認材料が、確認画面で見せたものと変わっていないか（純関数）。
+ * 対象・由来の記録の件数・止める理由・保存先の計画がどれか変わっていれば、
+ * 古い確認材料では消さず、再確認に戻す。
+ */
+export function attentionDeleteReviewUnchanged(confirmed: DeleteReview, current: DeleteReview): boolean {
+  const memoryCountOf = (r: DeleteReview) =>
+    (r as { memoryCount?: number | null }).memoryCount ?? null;
+  return JSON.stringify(confirmed.target) === JSON.stringify(current.target)
+    && confirmed.childMemories === current.childMemories
+    && confirmed.linkedMemories === current.linkedMemories
+    && confirmed.blocker === current.blocker
+    && memoryCountOf(confirmed) === memoryCountOf(current)
+    // 計画は削除時刻を含む tombstone ではなく、実際に変えるもの（samePlan）で比べる
+    && (confirmed.plan === null || current.plan === null
+      ? confirmed.plan === current.plan
+      : samePlan(confirmed.plan, current.plan));
 }
 
 const BACKUP_NOTE = "先に「バックアップを作成」で書き出しておくと安心です。";
@@ -396,12 +425,12 @@ async function readFileAt(
   } catch { return null; }
 }
 
-async function deviceRecordExistsOf(ref: AttentionDetailRef): Promise<boolean> {
-  if (ref.recordId === undefined) return false;
-  if (ref.recordType === "conversation") return !!(await getConversation(ref.recordId));
-  if (ref.recordType === "source") return !!(await getSource(ref.recordId));
-  if (ref.recordType === "file") return false;
-  return !!(await getMemoryObject(ref.recordId));
+async function deviceRecordOf(ref: AttentionDetailRef): Promise<unknown> {
+  if (ref.recordId === undefined) return undefined;
+  if (ref.recordType === "conversation") return getConversation(ref.recordId);
+  if (ref.recordType === "source") return getSource(ref.recordId);
+  if (ref.recordType === "file") return undefined;
+  return getMemoryObject(ref.recordId);
 }
 
 /**
@@ -416,7 +445,8 @@ export async function inspectAttentionRecordDelete(
   const finding = ref.recordId === undefined
     ? null
     : report.findings.find((f) => f.recordId === ref.recordId && f.reason === ref.reason) ?? null;
-  const deviceRecordExists = await deviceRecordExistsOf(ref);
+  const deviceRecord = await deviceRecordOf(ref);
+  const deviceRecordExists = deviceRecord !== undefined && deviceRecord !== null;
   const base: AttentionRecordDeleteInspection = {
     action: null,
     files: [],
@@ -464,6 +494,7 @@ export async function inspectAttentionRecordDelete(
     return {
       ...base,
       action: decision.action,
+      deviceRecordHash: attentionDeviceRecordHash(deviceRecord),
       deleteReview,
       ...(deleteReview.blocker ? { blocker: deleteReview.blocker } : {}),
     };
@@ -473,8 +504,10 @@ export async function inspectAttentionRecordDelete(
 }
 
 /**
- * 本人の明示確認のあとにだけ呼ぶこと。排他区間の中で対象がまだ同じ警告であることを
- * 再検証してから消す（端末記録の削除は通常削除経路の再検証に委ねる）。
+ * 本人の明示確認のあとにだけ呼ぶこと。対象がまだ同じ警告であることを
+ * 再検証してから消す。ファイル・痕跡は排他区間の中で、端末記録は削除を確定する直前に
+ * 警告が残っていること・確認した版と一致すること・確認材料が変わっていないことを確かめる
+ * （確認後に別タブで直ったり更新されたりした記録を、古い確認材料で消さない）。
  * 削除後の再確認・「直す」の実行は呼び出し側の流れ（ここではしない）。
  */
 export async function executeAttentionRecordDelete(
@@ -488,8 +521,30 @@ export async function executeAttentionRecordDelete(
   const recordId = ref.recordId;
 
   if (inspection.action === "delete-device-record") {
-    if (!inspection.deleteReview) fail("not-inspected");
-    const outcome = await executeDelete(inspection.deleteReview, { kind: "ready", root });
+    if (!inspection.deleteReview || !inspection.deviceRecordHash) fail("not-inspected");
+    // 端末削除を確定する前に再検証する：警告がまだ残っているか、確認した版と一致するか、
+    // 確認材料（件数・保存先の計画）が変わっていないか。変わっていたら何も消さずに止まる
+    // （record-changed / issue-gone は画面側で確認結果を捨てて再確認に戻る）。
+    const { report } = await checkVaultConsistency(root, () => false);
+    const finding = report.findings.find((f) => f.recordId === recordId && f.reason === ref.reason) ?? null;
+    let sourceIsNote: boolean | undefined;
+    if (finding?.reason === "invalid-local" && finding.recordType === "source") {
+      const source = await getSource(recordId);
+      sourceIsNote = !!source && isNoteSource(source);
+    }
+    if (decideAttentionRecordAction(finding, report.state, { sourceIsNote }).action !== "delete-device-record") {
+      fail("issue-gone");
+    }
+    const currentRecord = await deviceRecordOf(ref);
+    if (currentRecord === undefined || currentRecord === null
+      || attentionDeviceRecordHash(currentRecord) !== inspection.deviceRecordHash) {
+      fail("record-changed");
+    }
+    const confirmed = inspection.deleteReview;
+    const noteDeletedAt = (confirmed as { deletedAt?: string }).deletedAt;
+    const currentReview = await prepareDelete(confirmed.target, { kind: "ready", root }, noteDeletedAt);
+    if (!attentionDeleteReviewUnchanged(confirmed, currentReview)) fail("record-changed");
+    const outcome = await executeDelete(confirmed, { kind: "ready", root });
     return { targetIds: [recordId], outcome };
   }
 
