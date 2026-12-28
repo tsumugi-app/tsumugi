@@ -21,13 +21,17 @@ import { computeKeywordRanking, normalizeAnalyticsKeyword } from "./memoryAnalyt
 import { correctionIndexOf } from "./correction";
 import { jstDateOf } from "./dateModel";
 import { computePersonViews } from "./person";
+import {
+  aggregateKeywordComponents, computeStanceEvidence, emptyStanceEvidence, explicitInterestEvidence,
+  type AggregationBasis, type StanceEvidence,
+} from "./overviewAggregation";
 import type { MemoryObject } from "./types";
 
 export const BROAD_RECALL_INTENT = "broad-recall";
 export const BROAD_RECALL_MAX_TOPICS = 20;
 export const BROAD_OVERVIEW_DEFAULT_TOPICS = 18;
 /** 集計の候補プール（一般語除外は切り捨て前に行うため、実質の候補が痩せない）。 */
-const CANDIDATE_LIMIT = 80;
+const CANDIDATE_LIMIT = 500;
 const SUMMARY_MAX = 80;
 const KEYWORD_MAX = 60;
 /** 人物話題の下限枠（最大）。キーワード候補が多いときは2枠に抑え、継続話題を落とさない。 */
@@ -45,6 +49,12 @@ export interface BroadRecallTopic {
   keyword: string;
   /** 記録文面から決定的に読めた姿勢の手がかり。頻度・好き嫌いの確定事実ではない。 */
   stanceSignals: BroadStanceSignal[];
+  /** 単位2：分散キーワードを集約した候補の構成語（代表ラベル含む）。単一キーワード候補では未設定。概念名は作らない。 */
+  memberKeywords?: string[];
+  /** 単位2：姿勢ごとの明示的な手がかりがあった会話数。頻度とは別軸（頻度＝興味ではない）。 */
+  stanceEvidence?: StanceEvidence;
+  /** 単位2：集約の根拠（既存構造のみ）。単一候補では前提由来の場合だけ premise が付く。 */
+  aggregationBasis?: AggregationBasis[];
   /** "person" のとき人物話題。relationは表示しない（断定・contested時の表示を避ける）。 */
   kind?: "keyword" | "person";
   conversationCount: number;
@@ -345,6 +355,11 @@ function candidateId(kind: "keyword" | "person", keyword: string): string {
   return `${kind}:${normalizeAnalyticsKeyword(keyword)}`;
 }
 
+/** 集約候補のIDは構成語集合で決める（代表ラベルの選び方に依存させない）。 */
+function aggregatedCandidateId(memberKeywords: readonly string[]): string {
+  return `agg:${memberKeywords.map((k) => normalizeAnalyticsKeyword(k)).sort().join("|")}`;
+}
+
 export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
   text: string,
@@ -390,6 +405,34 @@ export function buildBroadRecallContext(
         : String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
     }
   }
+  // 単位2：姿勢証拠（文単位の帰属）と表示表記。頻度候補の切り捨てで明示的な好み・興味が
+  // 落ちないよう、証拠のあるキーワードは頻度順位によらず候補へ加える。
+  const eligibleMemories = memories.filter(eligible);
+  const stanceEvidenceByKey = computeStanceEvidence(eligibleMemories, GENERIC_TOPICS);
+  const surfaceByKey = new Map<string, string>();
+  {
+    const counts = new Map<string, Map<string, number>>();
+    for (const memory of eligibleMemories) {
+      for (const raw of memory.keywords ?? []) {
+        if (typeof raw !== "string") continue;
+        const key = normalizeAnalyticsKeyword(raw);
+        if (!key || GENERIC_TOPICS.has(key)) continue;
+        const perSurface = counts.get(key) ?? new Map<string, number>();
+        perSurface.set(raw.trim(), (perSurface.get(raw.trim()) ?? 0) + 1);
+        counts.set(key, perSurface);
+      }
+    }
+    for (const [key, perSurface] of counts) {
+      surfaceByKey.set(key, [...perSurface.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0]);
+    }
+  }
+  const evidenceFields = (key: string) => {
+    const entry = stanceEvidenceByKey.get(key);
+    return {
+      stanceEvidence: entry ? entry.evidence : emptyStanceEvidence(),
+      ...(entry?.premise ? { aggregationBasis: ["premise"] as AggregationBasis[] } : {}),
+    };
+  };
   const keywordCandidates = results
     .map((row): BroadRecallTopic => {
       const rep = representative.get(normalizeAnalyticsKeyword(row.keyword));
@@ -404,9 +447,37 @@ export function buildBroadRecallContext(
         lastDate: row.lastDate,
         representativeSummary: rep ? clip(rep.summary ?? "", SUMMARY_MAX) : "",
         representativeDate: rep && typeof rep.date === "string" ? jstDateOf(rep.date) : null,
+        ...evidenceFields(normalizeAnalyticsKeyword(row.keyword)),
       };
     })
     .filter((topic) => topic.keyword.length > 0);
+  // 頻度上位に入らなくても、明示的な姿勢証拠（好み・好奇心・目標）がある語は候補に残す。
+  // 低頻度でも本人が明示した関心を、頻度だけの言及より先に落とさないため。
+  {
+    const present = new Set(keywordCandidates.map((t) => normalizeAnalyticsKeyword(t.keyword)));
+    for (const [key, entry] of stanceEvidenceByKey) {
+      if (present.has(key) || explicitInterestEvidence(entry.evidence) === 0) continue;
+      const own = memoriesByKeyword.get(key) ?? [];
+      if (own.length === 0) continue;
+      const conversations = new Set(own.map((m) => (m.conversationId ? `c:${m.conversationId}` : `m:${m.id}`)));
+      const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
+      const rep = representative.get(key);
+      const surface = surfaceByKey.get(key) ?? key;
+      keywordCandidates.push({
+        candidateId: candidateId("keyword", surface),
+        keyword: clip(surface, KEYWORD_MAX),
+        kind: "keyword",
+        stanceSignals: stanceSignalsOf(own),
+        conversationCount: conversations.size,
+        memoryCount: own.length,
+        firstDate: days[0] ?? null,
+        lastDate: days[days.length - 1] ?? null,
+        representativeSummary: rep ? clip(rep.summary ?? "", SUMMARY_MAX) : "",
+        representativeDate: rep && typeof rep.date === "string" ? jstDateOf(rep.date) : null,
+        ...evidenceFields(key),
+      });
+    }
+  }
 
   // 人物話題：人物軸（personMentions）から。表示名・会話数・期間・代表要約だけを渡し、
   // relationや概念ラベル（恋愛等）は付けない。表記ゆれ（咲さん／さきさん）は統合しない。
@@ -439,11 +510,89 @@ export function buildBroadRecallContext(
 
   // キーワード側に人物と同名（敬称を除いて一致）がある場合は人物側に寄せて重複を消す。
   const personKeys = new Set(personCandidates.map((t) => personNameKey(t.keyword)));
-  const dedupedKeywords = keywordCandidates.filter((t) => !personKeys.has(personNameKey(t.keyword)));
+  const singletonKeywords = keywordCandidates.filter((t) => !personKeys.has(personNameKey(t.keyword)));
+
+  // 単位2：分散キーワードの集約。既存構造（topicId/link/共起/synthesis/premise）で結ばれた
+  // 成分を1候補にし、構成語は memberKeywords としてそのまま渡す（概念名は作らない）。
+  // 件数は記録・会話の和集合で数え、二重カウントしない。人物名の構成語は人物側へ寄せて外す。
+  const dedupedKeywords: BroadRecallTopic[] = (() => {
+    const components = aggregateKeywordComponents(eligibleMemories, GENERIC_TOPICS);
+    if (components.length === 0) return singletonKeywords;
+    const consumed = new Set<string>();
+    const aggregated: BroadRecallTopic[] = [];
+    for (const component of components) {
+      const memberKeys = component.memberKeys.filter((key) => !personKeys.has(personNameKey(surfaceByKey.get(key) ?? key)));
+      if (memberKeys.length < 2) continue;
+      const ownById = new Map<string, MemoryObject>();
+      for (const key of memberKeys) for (const m of memoriesByKeyword.get(key) ?? []) ownById.set(m.id, m);
+      const own = [...ownById.values()];
+      const conversations = new Set(own.map((m) => (m.conversationId ? `c:${m.conversationId}` : `m:${m.id}`)));
+      if (conversations.size < 2) continue;
+      // 代表ラベルは構成語の中で最も会話数の多い既存キーワード（同数は記録数→正規化key順で決定的）。
+      const memberStats = memberKeys.map((key) => {
+        const list = memoriesByKeyword.get(key) ?? [];
+        return {
+          key, surface: surfaceByKey.get(key) ?? key,
+          conversations: new Set(list.map((m) => (m.conversationId ? `c:${m.conversationId}` : `m:${m.id}`))).size,
+          memories: list.length,
+        };
+      }).sort((a, b) => b.conversations - a.conversations || b.memories - a.memories || a.key.localeCompare(b.key));
+      const memberKeywords = memberStats.map((m) => clip(m.surface, KEYWORD_MAX));
+      // 姿勢証拠は会話集合の和集合で数える（同じ会話が複数構成語に証拠を与えても1）。
+      const evidenceSets: Record<keyof StanceEvidence, Set<string>> = {
+        interest: new Set(), curiosity: new Set(), goal: new Set(), concern: new Set(), work: new Set(), negative: new Set(),
+      };
+      let premise = component.basis.includes("premise");
+      for (const key of memberKeys) {
+        const entry = stanceEvidenceByKey.get(key);
+        if (!entry) continue;
+        if (entry.premise) premise = true;
+        for (const stance of Object.keys(evidenceSets) as (keyof StanceEvidence)[]) {
+          for (const conv of entry.conversations[stance]) evidenceSets[stance].add(conv);
+        }
+      }
+      const basis = [...component.basis];
+      if (premise && !basis.includes("premise")) basis.push("premise");
+      const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
+      const evidencedKeys = new Set(memberKeys.filter((key) => {
+        const e = stanceEvidenceByKey.get(key)?.evidence;
+        return e !== undefined && explicitInterestEvidence(e) > 0;
+      }));
+      const repPool = effectiveOverviewMode === "interest" && evidencedKeys.size > 0
+        ? own.filter((m) => (m.keywords ?? []).some((k) => typeof k === "string" && evidencedKeys.has(normalizeAnalyticsKeyword(k))))
+        : own;
+      const rep = [...(repPool.length ? repPool : own)].sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
+      for (const key of memberKeys) consumed.add(key);
+      aggregated.push({
+        candidateId: aggregatedCandidateId(memberKeywords),
+        keyword: memberKeywords[0],
+        kind: "keyword",
+        stanceSignals: stanceSignalsOf(own),
+        memberKeywords,
+        stanceEvidence: {
+          interest: evidenceSets.interest.size, curiosity: evidenceSets.curiosity.size, goal: evidenceSets.goal.size,
+          concern: evidenceSets.concern.size, work: evidenceSets.work.size, negative: evidenceSets.negative.size,
+        },
+        aggregationBasis: basis,
+        conversationCount: conversations.size,
+        memoryCount: own.length,
+        firstDate: days[0] ?? null,
+        lastDate: days[days.length - 1] ?? null,
+        representativeSummary: rep ? clip(rep.summary ?? "", SUMMARY_MAX) : "",
+        representativeDate: rep && typeof rep.date === "string" ? jstDateOf(rep.date) : null,
+      });
+    }
+    if (aggregated.length === 0) return singletonKeywords;
+    const rest = singletonKeywords.filter((t) => !consumed.has(normalizeAnalyticsKeyword(t.keyword)));
+    return [...aggregated, ...rest].sort((a, b) =>
+      b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount ||
+      String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? "")) || a.candidateId.localeCompare(b.candidateId));
+  })();
 
   // 「X以外」で名指しされた話題は下位に回す（除外対象を索引の上位に出さない）。
   const segment = exclusionSegment(text);
-  const demoted = (t: BroadRecallTopic) => segment.length > 0 && segment.includes(t.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
+  const topicNames = (t: BroadRecallTopic) => [t.keyword, ...(t.memberKeywords ?? [])];
+  const demoted = (t: BroadRecallTopic) => segment.length > 0 && topicNames(t).some((name) => segment.includes(name.replace(/(さん|くん|ちゃん|様|氏)$/, "")));
   const byRank = (a: BroadRecallTopic, b: BroadRecallTopic) =>
     b.conversationCount - a.conversationCount || b.memoryCount - a.memoryCount || String(b.lastDate ?? "").localeCompare(String(a.lastDate ?? ""));
   // 最終並びでも除外対象の下位化を保つ（件数順の再ソートで「X以外」が上位に戻らない）。
@@ -493,9 +642,21 @@ export function buildBroadRecallContext(
   if (overviewMode) {
     // 候補集合と並び順は除外条件から独立に固定する。除外・配送済みは候補IDの集合で扱い、
     // offsetで数えない。除外条件が途中で増えても、並び替えによる欠落・重複を作らない。
-    const stanceWeight = (t: BroadRecallTopic) => t.stanceSignals.reduce((n, x) => n + (x === "interest" || x === "curiosity" || x === "goal" ? 3 : x === "concern" || x === "work" ? 1 : 0), 0);
+    // 興味・探索では頻度より明示証拠を先に見る：低頻度でも明示された好み・好奇心・目標が、
+    // 高頻度の言及・仕事・悩みより上。否定証拠だけの話題は言及のみより下。頻度は同順位の
+    // tie-breakに留める（ランキング要求のときだけ頻度が主指標）。
+    const explicitOf = (t: BroadRecallTopic) => t.stanceEvidence
+      ? explicitInterestEvidence(t.stanceEvidence)
+      : t.stanceSignals.some((x) => x === "interest" || x === "curiosity" || x === "goal") ? 1 : 0;
+    const negativeOf = (t: BroadRecallTopic) => t.stanceEvidence?.negative ?? 0;
+    const evidenceTier = (t: BroadRecallTopic) => {
+      const explicit = explicitOf(t); const negative = negativeOf(t);
+      return explicit > 0 && explicit >= negative ? 2 : explicit > 0 ? 1 : negative > 0 ? -1 : 0;
+    };
+    const byEvidence = (a: BroadRecallTopic, b: BroadRecallTopic) =>
+      evidenceTier(b) - evidenceTier(a) || explicitOf(b) - explicitOf(a) || negativeOf(a) - negativeOf(b) || byRank(a, b);
     const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) =>
-      effectiveOverviewMode === "interest" ? stanceWeight(b) - stanceWeight(a) || byRank(a, b) : byRank(a, b)
+      effectiveOverviewMode === "interest" || effectiveOverviewMode === "exploration" ? byEvidence(a, b) : byRank(a, b)
     );
     // 初回の人物枠保証も含めた候補順を固定する。
     const firstPage = ranked.slice(0, limit);
@@ -530,7 +691,7 @@ export function buildBroadRecallContext(
       if (!chainTexts.length || detectBroadOverviewMode(chainTexts[0], []) === "continuation") chainTexts.length = 0;
     }
     const excludedBy = (topic: BroadRecallTopic, segments: readonly string[]) =>
-      segments.some((seg) => seg.length > 0 && seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "")));
+      segments.some((seg) => seg.length > 0 && topicNames(topic).some((name) => seg.includes(name.replace(/(さん|くん|ちゃん|様|氏)$/, ""))));
     const deliveredIds = new Set<string>();
     const chainSegments: string[] = [];
     for (const chainText of chainTexts) {
@@ -602,8 +763,22 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     const kind = row.kind === "person" ? "person" : "keyword";
     const allowedStance = new Set(["interest", "curiosity", "goal", "concern", "work", "mention"]);
     const stanceSignals = Array.isArray(row.stanceSignals) ? row.stanceSignals.filter((x): x is BroadStanceSignal => typeof x === "string" && allowedStance.has(x)) : [];
+    const memberKeywords = kind === "keyword" && Array.isArray(row.memberKeywords)
+      ? [...new Set(row.memberKeywords.filter((x): x is string => typeof x === "string").map((x) => clip(x, KEYWORD_MAX)).filter(Boolean))].slice(0, 8)
+      : [];
+    const rawEvidence = typeof row.stanceEvidence === "object" && row.stanceEvidence !== null && !Array.isArray(row.stanceEvidence)
+      ? row.stanceEvidence as Record<string, unknown> : null;
+    const stanceEvidence: StanceEvidence | undefined = rawEvidence ? {
+      interest: asCount(rawEvidence.interest) ?? 0, curiosity: asCount(rawEvidence.curiosity) ?? 0,
+      goal: asCount(rawEvidence.goal) ?? 0, concern: asCount(rawEvidence.concern) ?? 0,
+      work: asCount(rawEvidence.work) ?? 0, negative: asCount(rawEvidence.negative) ?? 0,
+    } : undefined;
+    const allowedBasis = new Set(["topicId", "link", "cooccurrence", "synthesis", "premise"]);
+    const aggregationBasis = Array.isArray(row.aggregationBasis)
+      ? [...new Set(row.aggregationBasis.filter((x): x is AggregationBasis => typeof x === "string" && allowedBasis.has(x)))]
+      : [];
     topics.push({
-      candidateId: candidateId(kind, keyword),
+      candidateId: memberKeywords.length >= 2 ? aggregatedCandidateId(memberKeywords) : candidateId(kind, keyword),
       keyword,
       kind,
       stanceSignals: stanceSignals.length ? [...new Set(stanceSignals)] : ["mention"],
@@ -613,6 +788,9 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
       lastDate: asDate(row.lastDate),
       representativeSummary: typeof row.representativeSummary === "string" ? clip(row.representativeSummary, SUMMARY_MAX) : "",
       representativeDate: asDate(row.representativeDate),
+      ...(memberKeywords.length >= 2 ? { memberKeywords } : {}),
+      ...(stanceEvidence ? { stanceEvidence } : {}),
+      ...(aggregationBasis.length ? { aggregationBasis } : {}),
     });
     if (topics.length >= BROAD_RECALL_MAX_TOPICS) break;
   }

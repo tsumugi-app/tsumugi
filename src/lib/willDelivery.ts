@@ -806,6 +806,8 @@ export function finalCheckBroadRecall(
   if (!context || !plan.hasActiveWill) return context;
   const topics = context.topics.filter(
     (t) => !topicTextBlocked(t.keyword, plan) && !blockedText(t.keyword, plan) && !blockedText(t.representativeSummary, plan)
+      // 集約候補の構成語も遮断対象なら候補ごと落とす（構成語経由の漏れを作らない）。
+      && !(t.memberKeywords ?? []).some((name) => topicTextBlocked(name, plan) || blockedText(name, plan))
   );
   if (topics.length === context.topics.length) return context;
   const removed = context.topics.length - topics.length;
