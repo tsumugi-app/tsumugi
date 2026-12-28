@@ -195,6 +195,8 @@ export interface AssembledChatContext {
   deliveryTurns?: ConversationTurn[];
   /** 希望ルールが発火・形成・ボタン発動したターンだけ：/api/chat へ渡す1行（無ければキー自体が無い） */
   preferenceRuleLines?: string[];
+  /** ボタン発動（継続含む）ターンだけ：/api/chat が検索可能状態を用意するための印（無ければキー自体が無い） */
+  preferenceRuleActivated?: boolean;
   /** ルール発火ターンだけ：直近の同種報告（ruleHistory.ts。無ければキー自体が無い） */
   preferenceRuleHistory?: RuleHistoryContext;
   /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
@@ -384,6 +386,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   const lines: string[] = [];
   let candidate: PreferenceRuleCandidate | undefined;
   let activatedDailyId: string | undefined;
+  let ruleActivated = false;
   const activated = input.activatedPreferenceRuleId
     ? rulesState.rules.find(
         (r) => r.id === input.activatedPreferenceRuleId && r.status === "active" && r.enabled && !ruleBlockedByWill(r, records)
@@ -392,6 +395,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   let firedRule: typeof activated;
   if (activated) {
     firedRule = activated;
+    ruleActivated = true;
     lines.push(preferenceRuleDeliveryLine(activated, "activated"));
     if (activated.kind === "daily") activatedDailyId = activated.id;
   } else {
@@ -430,6 +434,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         const continuing = continuingRuleFromTurns(previousUserTexts, rulesState.rules, records);
         if (continuing) {
           firedRule = continuing;
+          ruleActivated = true;
           lines.push(preferenceRuleDeliveryLine(continuing, "activated"));
           if (continuing.kind === "daily") activatedDailyId = continuing.id;
         }
@@ -470,6 +475,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   return withHomeQuestion({
     ...assembled,
     ...(lines.length > 0 ? { preferenceRuleLines: lines } : {}),
+    ...(ruleActivated ? { preferenceRuleActivated: true } : {}),
     ...(preferenceRuleHistory ? { preferenceRuleHistory } : {}),
     ...(firedRule ? { preferenceRuleFiredId: firedRule.id } : {}),
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
@@ -1246,6 +1252,7 @@ export function chatContextRequestFields(ctx: AssembledChatContext, opts: { gene
     ...(ctx.memoryTimelineContext.length > 0 ? { memoryTimeline: ctx.memoryTimelineContext } : {}),
     ...(ctx.personGraphContext.length > 0 ? { personContext: ctx.personGraphContext } : {}),
     ...(ctx.preferenceRuleLines && ctx.preferenceRuleLines.length > 0 ? { preferenceRules: ctx.preferenceRuleLines } : {}),
+    ...(ctx.preferenceRuleActivated ? { preferenceRuleActivated: true } : {}),
     ...(ctx.preferenceRuleHistory ? { preferenceRuleHistory: ctx.preferenceRuleHistory } : {}),
     ...(ctx.homeQuestionId ? { homeQuestion: ctx.homeQuestionId } : {}),
     ...(opts.generationId ? { debugGenerationId: opts.generationId } : {}),

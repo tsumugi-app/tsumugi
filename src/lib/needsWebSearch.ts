@@ -644,6 +644,11 @@ export function detectLinkFailureReport(text: string, priorAiContent: string | n
  *
  * - detector：この発言自体が現在情報を求めている（needsWebSearch）。
  * - link-failure：直前AIターンのURLへの失敗報告。再確認の手段を用意する。
+ * - rule-activation：ホームのルールボタンで発動したターン（継続ターン含む）。
+ *   発動文は定型文で、ルールの指示文（天気・遅延など現在情報が要る内容）は
+ *   検索判定の入力に入らないため、発言の表層だけでは検索が付かない
+ *   （オーナー報告 2026-12-28）。指示文の中身によらず検索可能状態を用意し、
+ *   使うかどうかはモデル判断に任せる（強い検索指示は付けない）。
  * - continuity：直前AIターンが検索可能状態で、この発言が同じ話題の追撃・
  *   条件変更・追加質問の形をしている。検索話題の追撃ターンで手段が消える
  *   問題（カフェ件の再送、SUV件の条件変更）への対処。状態は保存せず、
@@ -664,7 +669,7 @@ export interface SearchPriorTurn {
   webSearchRequested?: boolean;
 }
 
-export type SearchStateReason = "detector" | "link-failure" | "continuity" | "none";
+export type SearchStateReason = "detector" | "link-failure" | "continuity" | "rule-activation" | "none";
 
 export interface SearchStateDecision {
   searchable: boolean;
@@ -725,7 +730,8 @@ function looksLikeFollowup(text: string): boolean {
  */
 export function decideSearchState(
   latestUserMessage: string,
-  priorTurns: readonly SearchPriorTurn[]
+  priorTurns: readonly SearchPriorTurn[],
+  opts?: { preferenceRuleActivated?: boolean }
 ): SearchStateDecision {
   const hasPriorConversationContext = priorTurns.length > 0;
   if (needsWebSearch(latestUserMessage, hasPriorConversationContext)) {
@@ -739,6 +745,10 @@ export function decideSearchState(
 
   if (priorAiTurn?.webSearchRequested === true && looksLikeFollowup(latestUserMessage)) {
     return { searchable: true, reason: "continuity" };
+  }
+
+  if (opts?.preferenceRuleActivated === true) {
+    return { searchable: true, reason: "rule-activation" };
   }
 
   return { searchable: false, reason: "none" };

@@ -182,3 +182,16 @@ test("continuity chain persists through follow-ups and releases after a non-sear
     [true, true, false, false]
   );
 });
+
+test("ルール発動ターン：定型の発動文でも検索可能状態を用意する（強い指示は付けない）", () => {
+  const activation = "「その日に雨が降るか」のルールでお願いします";
+  // 発動文だけでは検索判定に当たらない（現行の不具合の形）
+  assert.equal(decideSearchState(activation, []).searchable, false);
+  // ルール発動ターンであることが渡れば、指示文の中身によらず検索可能状態になる
+  const decision = decideSearchState(activation, [], { preferenceRuleActivated: true });
+  assert.equal(decision.searchable, true);
+  assert.equal(decision.reason, "rule-activation");
+  // 発動でないターンは従来どおり
+  assert.equal(decideSearchState(activation, [], { preferenceRuleActivated: false }).searchable, false);
+  assert.equal(decideSearchState("今日は疲れた", [], {}).searchable, false);
+});

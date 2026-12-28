@@ -124,7 +124,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
+import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -868,8 +868,8 @@ export default function ChatScreen() {
   /** ホームのパーソナル質問（前提に未充足の項目を時々聞く）。出さない日はnullで、ホームは従来通り。 */
   const [homeQuestion, setHomeQuestion] = useState<HomePersonalQuestion | null>(null);
   const [homeQuestionInput, setHomeQuestionInput] = useState("");
-  /** ホームの3ボタンの下に並べる希望ルールのボタン（有効・オン、頻度型は今日分が未実施のもの）。 */
-  const [homeRules, setHomeRules] = useState<PreferenceRule[]>([]);
+  /** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは「今日済み」で薄く残す）。 */
+  const [homeRules, setHomeRules] = useState<HomeRuleButton[]>([]);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
    * 実際に使うprovider。既定はGemini（既存動作の完全維持のため）。Capture/Connect/
@@ -2275,7 +2275,7 @@ export default function ChatScreen() {
 
   /**
    * 開きっぱなしで午前4時の日付境界を跨いだら、ホームのルールボタンを読み直す
-   * （実施済みの頻度型が翌日分として戻る）。日付が変わったときだけ読み込むため、
+   * （実施済みの頻度型が翌日分として通常表示に戻る）。日付が変わったときだけ読み込むため、
    * 1分ごとの確認と画面へ戻ったときの確認で足りる。初回読み込み前は何もしない。
    */
   useEffect(() => {
@@ -6695,14 +6695,21 @@ export default function ChatScreen() {
             </div>
             {homeRules.length > 0 && (
               <div className="flex shrink-0 flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
-                {homeRules.map((rule) => (
+                {homeRules.map(({ rule, doneToday }) => (
                   <button
                     key={rule.id}
                     onClick={() => handlePreferenceRuleButton(rule)}
                     disabled={busy || isVaultSwitching || crossTabStale}
-                    className="rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                    data-done-today={doneToday || undefined}
+                    aria-label={doneToday ? `${rule.title}（今日済み）` : undefined}
+                    className={
+                      doneToday
+                        ? "rounded-full border border-stone-200/70 px-4 py-2 text-sm text-stone-400 transition hover:border-stone-400 hover:bg-stone-100 hover:text-stone-600 disabled:opacity-50 dark:border-stone-800/70 dark:text-stone-500 dark:hover:border-stone-500 dark:hover:bg-stone-900 dark:hover:text-stone-300"
+                        : "rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                    }
                   >
                     {rule.title}
+                    {doneToday && <span className="ml-2 text-xs">今日済み</span>}
                   </button>
                 ))}
               </div>

@@ -32,14 +32,14 @@ export type WebSearchExecution = "executed" | "not-executed" | "unknown";
  * 後から区別するための状態列挙。保持するのは列挙値・真偽・件数だけであり、会話本文・
  * 個人情報・検索クエリは新たに永続化しない。外部送信経路は無い（端末内の会話データへの
  * additive保持のみ、Markdownには書かず、会話削除と一緒に消える）。
- * - scope: 検索可能状態の理由（detector/link-failure/continuity）か対象外（none）か。
+ * - scope: 検索可能状態の理由（detector/link-failure/continuity/rule-activation）か対象外（none）か。
  * - toolAttached: providerリクエストへ検索ツールが実際に付与されたか。
  * - outcome: 実行された検索の成功・失敗（観測できない場合はunknown）。
  * - resultsObtained: 検索結果が取得できたか。出典（annotation）かsources件数が観測
  *   できた場合だけtrue、sourcesが明示的に0件の場合だけfalse、それ以外はunknown
  *   （sources全件は取得していないため、出典が無いことは結果が無かった証明にならない）。
  */
-export type WebSearchScope = "detector" | "link-failure" | "continuity" | "none" | "unknown";
+export type WebSearchScope = "detector" | "link-failure" | "continuity" | "rule-activation" | "none" | "unknown";
 export type WebSearchOutcome = "succeeded" | "failed" | "unknown";
 export type WebSearchResultsObtained = boolean | "unknown";
 
@@ -117,7 +117,7 @@ export function sanitizeWebSearchActivity(value: unknown): WebSearchActivity | u
   }
   const activity: WebSearchActivity = { execution, executionCount, citations };
   const scope = value.scope;
-  if (scope === "detector" || scope === "link-failure" || scope === "continuity" || scope === "none" || scope === "unknown") {
+  if (scope === "detector" || scope === "link-failure" || scope === "continuity" || scope === "rule-activation" || scope === "none" || scope === "unknown") {
     activity.scope = scope;
   }
   if (typeof value.toolAttached === "boolean") activity.toolAttached = value.toolAttached;

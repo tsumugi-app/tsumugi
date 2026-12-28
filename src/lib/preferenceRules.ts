@@ -299,9 +299,23 @@ export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, 
   };
 }
 
-/** ホームのボタンに出すルール（有効・オン。頻度型は今日分が未実施のときだけ）。 */
-export function homeRuleButtons(state: PreferenceRulesState, today: string): PreferenceRule[] {
-  return activeRules(state).filter((r) => r.enabled && (r.kind === "scene" || r.lastDoneDate !== today));
+/** ホームのルールボタン1件。頻度型で今日分を実施済みなら doneToday（薄く「今日済み」表示）。 */
+export interface HomeRuleButton {
+  rule: PreferenceRule;
+  doneToday: boolean;
+}
+
+/**
+ * ホームのボタンに出すルール（有効・オン）。
+ * 頻度型も実施後に消さない（オーナー決定 2026-12-28）：消えると使う人に理由が
+ * 分からず、天気のように同日に何度も確認したいルールも再起動できない。
+ * 実施済みは doneToday として薄く示し、押せば再起動できる。翌日（午前4時
+ * 境界を過ぎた日）には通常表示に戻る。
+ */
+export function homeRuleButtons(state: PreferenceRulesState, today: string): HomeRuleButton[] {
+  return activeRules(state)
+    .filter((r) => r.enabled)
+    .map((rule) => ({ rule, doneToday: rule.kind === "daily" && rule.lastDoneDate === today }));
 }
 
 /**
@@ -324,7 +338,7 @@ export function retryActivatedPreferenceRuleId(
 /**
  * ホームのルールボタンは日付（午前4時区切り）に依存するため、最後に読み込んだ
  * 日付と今日が違えば読み直す。開きっぱなしで日付境界を跨いでも、実施済みの
- * 頻度型ボタンが翌日分として戻るようにするため。
+ * 頻度型ボタンが翌日分として通常表示に戻るようにするため。
  */
 export function homeRulesDateChanged(lastRefreshedDate: string | null, today: string): boolean {
   return lastRefreshedDate !== null && lastRefreshedDate !== today;
