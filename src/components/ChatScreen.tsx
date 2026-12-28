@@ -6500,7 +6500,7 @@ export default function ChatScreen() {
           </button>
         </header>
       )}
-      <main className={`mx-auto flex w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? "pt-8" : "pt-2 sm:pt-0"}`}>
+      <main className={`mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? (homeQuestion ? "pt-4" : "pt-8") : "pt-2 sm:pt-0"}`}>
         {/*
           ロゴ（header）とneeds-permissionカードは、以前はroot直下・main（スクロール
           コンテナ）の外にあり、会話をスクロールしても画面上部に残り続けていた。
@@ -6574,7 +6574,7 @@ export default function ChatScreen() {
         )}
 
         {showEntryScreen ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-8 text-center">
+          <div className={`flex flex-1 flex-col items-center justify-center text-center ${homeQuestion ? "gap-5" : "gap-8"}`}>
             {interruptedConversation && (
               <div className="flex flex-col items-center gap-3 rounded-xl bg-amber-50/60 px-4 py-3 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
                 <p>前回の応答が途中で止まっています。届いた部分は残っています。</p>
@@ -6621,7 +6621,7 @@ export default function ChatScreen() {
               );
             })()}
             {homeQuestion && (
-              <div className="flex w-full flex-col items-center gap-3 border-b border-black/5 pb-8 dark:border-white/10">
+              <div className="flex w-full shrink-0 flex-col items-center gap-3 border-b border-black/5 pb-4 dark:border-white/10">
                 <p className="whitespace-pre-wrap text-base text-stone-600 dark:text-stone-300">
                   {homeQuestion.question}
                 </p>
@@ -6639,7 +6639,7 @@ export default function ChatScreen() {
                     value={homeQuestionInput}
                     onChange={(event) => setHomeQuestionInput(event.target.value)}
                     placeholder="ここに入力してください"
-                    className="max-h-64 min-h-24 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-sm outline-none placeholder:text-stone-400"
+                    className="max-h-64 min-h-12 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-sm outline-none placeholder:text-stone-400"
                   />
                   <button
                     onClick={() => void handleHomeQuestionSend()}
@@ -6661,38 +6661,40 @@ export default function ChatScreen() {
               Conversationを作り直し、persona・entryTypeを確定時点の値で直接渡す
               （placeholder Conversationを使い続ける旧バグの再発防止）。
             */}
-            <div className="flex flex-wrap justify-center gap-3">
-              <button
-                onClick={() => {
-                  const fresh = createConversation("analyst", "conversation");
-                  setConversation(fresh);
-                  latestConversationRef.current = fresh;
-                  setPersona("analyst");
-                  setEntryType("conversation");
-                  setEntryConfirmed(true);
-                }}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
-              >
-                話す
-              </button>
+            {/* 入口の並びは固定（オーナー決定 2026-12-28）：上段「話す」「書き留める」、下段「リアルタイム日記」。
+                flex-wrapだと画面幅で並びが変わり、iPhoneとAndroidで見え方が違ったため、行を分けて固定する。 */}
+            <div className="flex shrink-0 flex-col items-center gap-3" data-testid="home-entries">
+              <div className="flex justify-center gap-3">
+                <button
+                  onClick={() => {
+                    const fresh = createConversation("analyst", "conversation");
+                    setConversation(fresh);
+                    latestConversationRef.current = fresh;
+                    setPersona("analyst");
+                    setEntryType("conversation");
+                    setEntryConfirmed(true);
+                  }}
+                  className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                >
+                  話す
+                </button>
+                <button
+                  onClick={() => setNoteOpen(true)}
+                  className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                >
+                  書き留める
+                </button>
+              </div>
               <button
                 onClick={() => void handleOpenRealtimeDiary()}
                 disabled={isVaultSwitching || crossTabStale}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
               >
                 {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
               </button>
-              {/* 入り口再編・単位2「書き留める」。単位1（話す統合）との統合後は
-                  「書き留める／話す／リアルタイム日記」の3入口になる。ここでは既存入口に加える形。 */}
-              <button
-                onClick={() => setNoteOpen(true)}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
-              >
-                書き留める
-              </button>
             </div>
             {homeRules.length > 0 && (
-              <div className="flex flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
+              <div className="flex shrink-0 flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
                 {homeRules.map((rule) => (
                   <button
                     key={rule.id}
