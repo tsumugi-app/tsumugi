@@ -6,6 +6,7 @@ import type { VaultBackend } from "@/lib/vault";
 import { inspectAttentionDetail, type AttentionDetail } from "@/lib/vaultAttentionDetail";
 import { AttentionFileError, resettleHeldAfterAttentionDeletion } from "@/lib/vaultAttentionFile";
 import {
+  attentionChildMemoriesText, attentionDeleteErrorClearsInspection,
   executeAttentionRecordDelete, inspectAttentionRecordDelete,
   type AttentionRecordDeleteInspection, type AttentionRecordFileCandidate,
 } from "@/lib/vaultAttentionRecord";
@@ -148,6 +149,9 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
           : `${done}残りの表示は、もう一度確認してください。`);
       onChanged();
     } catch (error) {
+      // 確認材料が古くなった拒否では古い確認結果を捨て、「この警告を消す方法を見る」から
+      // 再確認できるようにする（古い内容のまま繰り返し失敗して出口がなくなるのを防ぐ）
+      if (attentionDeleteErrorClearsInspection(error)) { setInspection(null); setConfirming(null); }
       setDeleteMessage(errorText(error));
     } finally { setBusy(false); }
   }
@@ -276,7 +280,7 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
                 ? <span data-testid="vault-attention-record-delete-blocker" className="text-stone-500 dark:text-stone-400">{blocker}</span>
                 : <>
                     <span>この記録を端末と保存先から消すことができます。保存先のコピーも一緒に消えます。消すと戻せません。</span>
-                    {review && review.childMemories > 0 && <span>由来の記録{review.childMemories}件も一緒に消えます。</span>}
+                    {review && attentionChildMemoriesText(review) && <span>{attentionChildMemoriesText(review)}</span>}
                     {review && review.linkedMemories > 0 && <span>つながっている記録が{review.linkedMemories}件あります。</span>}
                     {review && review.files.length > 0 && (
                       <span className="break-all text-stone-500 dark:text-stone-400">消えるファイル：{review.files.join("、")}</span>
@@ -293,7 +297,7 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
                         key="device-record"
                         lines={<>
                           <span>この記録を端末と保存先から消します。保存先のコピーも一緒に消えます。消すと戻せません。</span>
-                          {review && review.childMemories > 0 && <span>由来の記録{review.childMemories}件も一緒に消えます。</span>}
+                          {review && attentionChildMemoriesText(review) && <span>{attentionChildMemoriesText(review)}</span>}
                           {review && review.linkedMemories > 0 && <span>つながっている記録が{review.linkedMemories}件あります。</span>}
                           {review && review.files.length > 0 && (
                             <span className="break-all">消えるファイル：{review.files.join("、")}</span>

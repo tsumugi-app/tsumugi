@@ -74,6 +74,47 @@ export interface AttentionRecordDeleteInspection {
 
 const fail: (code: string) => never = (code) => { throw new AttentionFileError(code); };
 
+/**
+ * invalid-local 削除の確認文で、由来の記録がどうなるかを実際の削除範囲どおりに言う（純関数）。
+ * 会話は withMemories: false で消すため、由来の記録は消えずに残る（警告の対象でない記録まで
+ * 消す範囲拡大はしない）。メモは由来の記録も一緒に消える（件数は保存先だけにある分を含む
+ * 合計が分かる場合だけ出し、分からない場合は件数を出さない）。
+ */
+export function attentionChildMemoriesText(
+  review: Pick<DeleteReview, "target" | "childMemories"> & { memoryCount?: number | null },
+): string | null {
+  const { target, childMemories } = review;
+  if (target.kind === "note") {
+    const total = review.memoryCount === undefined ? childMemories : review.memoryCount;
+    if (total === null) return childMemories > 0 ? "由来の記録も一緒に消えます。" : null;
+    return total > 0 ? `由来の記録${total}件も一緒に消えます。` : null;
+  }
+  if (childMemories <= 0) return null;
+  if (target.kind === "conversation" && target.withMemories) {
+    return `この会話から作られた記録${childMemories}件も一緒に消えます。`;
+  }
+  if (target.kind === "conversation") {
+    return `この会話から作られた記録${childMemories}件は消えずに、端末と保存先に残ります。`;
+  }
+  return `由来の記録${childMemories}件は、この操作では消えません。`;
+}
+
+/**
+ * 削除が拒否されたとき、古い確認結果（inspection）を捨てて再確認に戻すべきか（純関数）。
+ * 内容が変わった・警告自体が変わった等、確認材料が古くなった拒否では捨てる
+ * （古いハッシュのまま繰り返し失敗して出口がなくなるのを防ぐ）。
+ * 保存途中・許可待ちのような一時的な拒否では残し、そのまま再試行できるようにする。
+ * 分類できない失敗は安全側で捨てる（再確認からやり直す）。
+ */
+export function attentionDeleteErrorClearsInspection(error: unknown): boolean {
+  const code = error instanceof AttentionFileError ? error.code : "";
+  if (code === "save-in-progress" || code === "busy" || code === "locked"
+    || code === "permission-required" || code === "detached-write-in-flight" || code === "recovery-pending") {
+    return false;
+  }
+  return true;
+}
+
 const BACKUP_NOTE = "先に「バックアップを作成」で書き出しておくと安心です。";
 
 /** 対象判定の結果（純関数 decideAttentionRecordAction の戻り）。 */

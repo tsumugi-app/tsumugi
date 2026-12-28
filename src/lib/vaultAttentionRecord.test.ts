@@ -5,8 +5,11 @@ import assert from "node:assert/strict";
 import type { MemoryObject } from "./types";
 import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 
-const { decideAttentionRecordAction, buildAttentionRecordFileCandidates, buildTraceDeletionPlan } =
-  require("./vaultAttentionRecord") as typeof import("./vaultAttentionRecord");
+const {
+  decideAttentionRecordAction, buildAttentionRecordFileCandidates, buildTraceDeletionPlan,
+  attentionChildMemoriesText, attentionDeleteErrorClearsInspection,
+} = require("./vaultAttentionRecord") as typeof import("./vaultAttentionRecord");
+const { AttentionFileError } = require("./vaultAttentionFile") as typeof import("./vaultAttentionFile");
 const { buildVaultRecoveryPlan } = require("./vaultRecovery") as typeof import("./vaultRecovery");
 const { classifyConsistency } = require("./vaultConsistency") as typeof import("./vaultConsistency");
 const { memoryObjectToMarkdown } = require("./markdown") as typeof import("./markdown");
@@ -301,4 +304,43 @@ test("痕跡後始末の適用後：trace が消え local-only（repairable）�
   assert.ok(!after.findings.some((f) => f.reason === "trace-without-file"), "trace が消える");
   assert.ok(after.findings.some((f) => f.category === "repairable" && f.reason === "local-only"),
     JSON.stringify(after.groups));
+});
+
+test("由来の記録の確認文：実際の削除範囲どおりに言う", () => {
+  // invalid-local の会話は withMemories: false で消すため、由来の記録は残る（「一緒に消える」と言わない）
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "conversation", id: "c1", withMemories: false }, childMemories: 3 }),
+    "この会話から作られた記録3件は消えずに、端末と保存先に残ります。");
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "conversation", id: "c1", withMemories: false }, childMemories: 0 }),
+    null);
+  // メモは由来の記録も一緒に消える。件数は保存先だけにある分を含む合計、分からなければ件数を出さない
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "note", id: "n1" }, childMemories: 2, memoryCount: 5 }),
+    "由来の記録5件も一緒に消えます。");
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "note", id: "n1" }, childMemories: 2, memoryCount: null }),
+    "由来の記録も一緒に消えます。");
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "note", id: "n1" }, childMemories: 0, memoryCount: 0 }),
+    null);
+  // 記録単体では由来の記録の文は出さない
+  assert.equal(
+    attentionChildMemoriesText({ target: { kind: "memory", id: "m1" }, childMemories: 0 }),
+    null);
+});
+
+test("削除拒否後の再確認：確認材料が古くなったら捨て、一時的な拒否では残す", () => {
+  // 内容が変わった・警告が変わった等の拒否では古い確認結果を捨て、再確認ボタンを戻す
+  for (const code of ["content-changed:Memories/a.md", "record-changed", "changed", "issue-gone",
+    "not-inspected", "file-not-selected", "target-missing", "not-deletable", "blocked"]) {
+    assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError(code)), true, code);
+  }
+  // 保存途中・許可待ちは一時的なので確認結果を残し、そのまま再試行できる
+  for (const code of ["save-in-progress", "busy", "locked", "permission-required",
+    "detached-write-in-flight", "recovery-pending"]) {
+    assert.equal(attentionDeleteErrorClearsInspection(new AttentionFileError(code)), false, code);
+  }
+  // 分類できない失敗は安全側で捨て、再確認からやり直す
+  assert.equal(attentionDeleteErrorClearsInspection(new Error("unknown")), true);
 });
