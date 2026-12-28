@@ -37,6 +37,16 @@ const PERSON_SLOTS_MAX = 3;
 const GENERIC_TOPICS = new Set(["週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り"]);
 
 export type BroadOverviewMode = "interest" | "topics" | "ranking" | "exploration" | "continuation";
+/**
+ * 俯瞰の連鎖の中での次の発言の目的。話題名ではなく発言の形で分ける。
+ * - expand：もっと／全部／他にもと、提示範囲の拡大を求める（続きの候補を渡す）
+ * - rephrase：基準を言い換えて出し直しを求める（最初から渡し直す。目的変更の独立要求も含む）
+ * - condition：除外・絞り込み条件を足す（条件を累積し、続きの候補を渡す）
+ * - insufficiency：前回の提示が少ない・漏れているという不足の指摘（続きの候補を渡す）
+ * - new-topic：新しい話題への移行（連鎖を切る）
+ * - external：現在情報・外部検索の要求（連鎖を切り、検索を抑止しない）
+ */
+export type BroadOverviewContinuationPurpose = "expand" | "rephrase" | "condition" | "insufficiency" | "new-topic" | "external";
 export type BroadStanceSignal = "interest" | "curiosity" | "goal" | "concern" | "work" | "mention";
 export interface BroadRecallTopic {
   /** 会話内の一時的な作業集合で使う候補ID（恒久保存しない）。 */
@@ -69,6 +79,8 @@ export interface BroadRecallContext {
   /** 全体俯瞰場面だけ。母集団は保存済みMemoryの範囲であり、本人の全発言ではない。 */
   overview?: {
     mode: BroadOverviewMode;
+    /** 連鎖の中での目的（初回の独立要求では無い）。new-topic/externalでは材料自体を付けない。 */
+    purpose?: Exclude<BroadOverviewContinuationPurpose, "new-topic" | "external">;
     candidateCount: number;
     presentedFrom: number;
     presentedTo: number;
@@ -184,44 +196,106 @@ function isPeriodLimitedOverviewRequest(t: string): boolean {
 }
 /** 現在の外部情報が必要らしいか。記憶俯瞰の継続とは独立に判定する。 */
 function needsCurrentExternalInfo(t: string): boolean {
-  return CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t);
+  return CURRENT_INFO.test(t) || /流行|トレンド|話題の|ニュース|速報/.test(t);
 }
+/**
+ * 訂正・言い直しの談話標識（「いや、」「違う、」等）。これ自体は目的を決めない。
+ * 後ろの発言の形（拡大・言い換え・条件・不足・新しい話題）で目的を分けるため、
+ * 判定前に取り除く。「違う、夕飯どうしよう」は標識があっても新しい話題のまま。
+ */
+const CORRECTION_PREFIX = /^(?:いや|違う|ちがう|そうじゃなくて|そうじゃなく|そうではなくて|そうではなく|じゃなくて|ではなくて|ううん|いえ)[、,・\s]*/;
+function stripCorrectionPrefix(t: string): string {
+  let s = t;
+  while (CORRECTION_PREFIX.test(s)) s = s.replace(CORRECTION_PREFIX, "");
+  return s;
+}
+
 /**
  * 主語を持たない「広げ」要求か（「他にもあるでしょ」「他に話題に出したものは？」
- * 「車以外で他にもあるでしょ」）。「他に夕飯のアイデアある？」のように新しい主語を
- * 含む発言は、直前が俯瞰でもその続きではなく新しい話題として扱う。
+ * 「車以外で他にもあるでしょ」「もっと全部出して」）。「他に夕飯のアイデアある？」のように
+ * 新しい主語を含む発言は、直前が俯瞰でもその続きではなく新しい話題として扱う。
  * 除外形（X以外…）では、除外対象の名指し自体は新しい主語とはみなさない。
+ * 拡大の量だけを言う形（もっと／全部／残り／続き＋出して等）も主語なしの広げに含める。
+ * 「もっと面白いアイデア出して」のような修飾付きの新しい対象は含めない。
  */
 const BARE_EXPAND_TAIL = /^(?:で|は|にも)?(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)?(?:は|も|で)?(?:なんか|何か)?(?:アイデア|ネタ|テーマ|話題|候補|もの|こと)?(?:は|も|を)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/;
+const EXPAND_ALL_FORM = /^(?:(?:もっと|全部|全て|すべて|残り|続き)(?:も|を|は)?(?:全部|全て|すべて)?(?:も|を|は)?(?:出して|教えて|見せて|一覧にして|並べて|見たい|ほしい|欲しい|ください|ちょうだい)?|(?:他にも?|ほかにも?)(?:全部|全て|すべて)(?:を|は|も)?(?:出して|教えて|見せて|一覧にして|並べて))(?:よ|ね)?[？?。！!]*$/;
 function isBareExpandRequest(t: string): boolean {
-  if (!EXPAND_REQUEST.test(t)) return false;
-  const exclusionIdx = t.indexOf("以外");
-  if (exclusionIdx > 0) return BARE_EXPAND_TAIL.test(t.slice(exclusionIdx + 2));
-  return /^(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)(?:は|も|で)?(?:(?:今まで|これまで|過去に?)?(?:話した|出た|出した|出てきた)?(?:話題|テーマ|興味|関心|キーワード|もの|こと|候補|ネタ|アイデア)?(?:は|も|で|を|に)?(?:出した|出た|話した|出てきた)?(?:もの|こと)?(?:は|も)?)?(?:なんか|何か)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(t);
+  const s = stripCorrectionPrefix(t);
+  if (EXPAND_ALL_FORM.test(s)) return true;
+  if (!EXPAND_REQUEST.test(s)) return false;
+  const exclusionIdx = s.indexOf("以外");
+  if (exclusionIdx > 0) return BARE_EXPAND_TAIL.test(s.slice(exclusionIdx + 2));
+  return /^(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)(?:は|も|で)?(?:(?:今まで|これまで|過去に?)?(?:話した|出た|出した|出てきた)?(?:話題|テーマ|興味|関心|キーワード|もの|こと|候補|ネタ|アイデア)?(?:は|も|で|を|に)?(?:出した|出た|話した|出てきた)?(?:もの|こと)?(?:は|も)?)?(?:なんか|何か)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s);
 }
 
 /**
- * 直前のユーザー発言から俯瞰の連鎖が途切れずに続いているか。
- * 連鎖は「独立した俯瞰要求 → 主語なしの広げ要求*」の形だけ。間に通常の発言
- * （話題変更）が入れば連鎖は切れ、過去の俯瞰要求を拾って続きにしない。
+ * 前回の提示への不足の指摘か（「少ない」「それだけじゃないでしょ」「まだあるでしょ」）。
+ * 提示そのものへの評価を主語なし（または候補・一覧等の提示物を主語に）で言う形だけ。
+ * 「夕飯の候補が少ない」のように新しい対象の不足を言う発言は含めない。
+ * 明示的な拡大要求（「もっと全部出して」）は expand 側で扱い、ここには入れない。
  */
-function hasOverviewChain(recentUserTexts: readonly string[]): boolean {
-  let i = recentUserTexts.length - 1;
-  while (i >= 0 && isBareExpandRequest(normalizeText(recentUserTexts[i]))) i -= 1;
-  if (i < 0) return false;
-  const head = detectBroadOverviewMode(recentUserTexts[i], []);
-  return head !== null && head !== "continuation";
+const INSUFFICIENCY_FORM = /^(?:候補|一覧|リスト|話題|数|量)?(?:が|は)?(?:全然|まだ|ちょっと|少し)?(?:少ない|少なすぎる|足りない|物足りない|それだけ(?:じゃ|では)ない|それだけ|全部(?:じゃ|では)ない|全部出てない|出てない|まだ(?:ある|残って(?:る|いる)|出てない)|もっとある(?:はず|と思う)?|他にもあるはず|漏れて(?:る|いる)|抜けて(?:る|いる)|欠けて(?:る|いる)|一部だけ|一部しか(?:出て)?ない|狭すぎる|偏って(?:る|いる))(?:でしょ|はず|と思う|よ|ね|じゃん)?(?:[、,](?:もっと|全部|他にも?|残りも?)?(?:出して|教えて|見せて))?[？?。！!]*$/;
+
+/**
+ * 除外・絞り込み条件を足す形か（「車以外で他にも」「仕事関係は除いて」「仕事関係だけ出して」）。
+ * 条件の対象名そのものは話題トリガーにせず、条件の形だけを見る。
+ * 条件＋一覧操作（「車以外で一覧にして」）は出し直しなので rephrase 側で扱う。
+ */
+function isConditionForm(s: string): boolean {
+  if (/^[^。？?！!]{1,30}?(?:以外|は除いて|を除いて|は抜いて|を抜いて|はなしで|なしで|はいらない|は要らない|だけじゃなくて?|だけではなくて?)(?:で|に|は)?(?:なんか|何か)?(?:他にも?|ほかにも?|もっと|全部|残りも?)?(?:ある|ない|無い|無かった|なかった|出して|教えて|見せて|見たい|ほしい|欲しい)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s)) return true;
+  if (/^[^。？?！!]{1,30}?(?:に絞って|だけに絞って|に限定して|関係だけ|のものだけ|のことだけ|だけ)(?:で|に)?(?:他にも?|もっと|全部)?(?:ある|ない|出して|教えて|見せて|見たい)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(s)) return true;
+  return false;
 }
 
-export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
-  const t = normalizeText(text);
+/**
+ * 言い換えの基準として読める名詞句か。特定の話題名ではなく、過去の自分の状態を
+ * 表す抽象的な名詞句（〜こと／〜もの／話題／テーマ／キーワード等）の形で判定する。
+ * 対象限定の一般一覧（「Pythonのキーワード」「夕飯の候補」）は基準にしない。
+ * 個人・記憶範囲は俯瞰の連鎖が供給するため、連鎖の外ではこの形だけでは発火しない。
+ */
+function isAbstractCriterion(raw: string, wholeText: string): boolean {
+  const x = raw.replace(/(?:を|は|も|って)$/, "").trim();
+  if (!x || x.length > 40) return false;
+  if (isSubjectLimitedListRequest(wholeText)) return false;
+  if (/(?:こと|もの|やつ|話題|テーマ|キーワード|関心事|興味|関心)$/.test(x)) return true;
+  // 「引っかかったの」のような過去状態の名詞化
+  if (/(?:た|だ)の$/.test(x)) return true;
+  return false;
+}
+
+/**
+ * 基準を言い換えて出し直しを求める形か（「違う、気になったことを一覧にして」）。
+ * 一覧・整理・ランキング等の操作を抽象的な基準名詞句に適用する形、条件＋一覧操作、
+ * 基準だけの訂正（「違う、気になったことだよ」）を含む。
+ */
+function isRephraseForm(t: string): boolean {
+  const s = stripCorrectionPrefix(t);
+  const corrected = s !== t;
+  // 条件＋一覧操作は、条件を適用して最初から出し直す要求として扱う。
+  if (/(?:以外|は除いて|を除いて|は抜いて|を抜いて|なしで|だけ|に絞って|に限定して)[^。？?！!]*?(?:一覧|リスト|並べて|整理して|まとめて|ランキング)/.test(s) && !isSubjectLimitedListRequest(t)) return true;
+  const criterionOf = (re: RegExp): string | null => {
+    const m = s.match(re);
+    return m && isAbstractCriterion(m[1], t) ? m[1] : null;
+  };
+  if (criterionOf(/^(.+?)(?:を|は|も)?(?:一覧|リスト)(?:に|で)?(?:して|出して|見せて|ほしい|欲しい|ください|ちょうだい)?[？?。！!]*$/)) return true;
+  if (criterionOf(/^(.+?)を(?:ランキング(?:に)?して|多い順に(?:並べて|して)|並べて|整理して|まとめて|振り返って)[？?。！!]*$/)) return true;
+  if (criterionOf(/^(.+?)(?:を|は|も)?全部(?:出して|教えて|見せて)[？?。！!]*$/)) return true;
+  if (criterionOf(/^(.+?)(?:って|は)(?:どんな(?:もの|こと|の)?|何)(?:が|も)?(?:ある|あった)[？?。！!]*$/)) return true;
+  // 基準だけの訂正（操作は直前の俯瞰要求から引き継ぐ）
+  const tail = s.split(/(?:じゃなくて|ではなくて)/).pop() ?? s;
+  if ((corrected || tail !== s) && isAbstractCriterion(tail.replace(/(?:だよ|です|なんだよ|だって)[？?。！!]*$/, ""), t)) return true;
+  return false;
+}
+
+/** 連鎖に依存しない独立した俯瞰要求の mode（継続形は含めない）。 */
+function standaloneOverviewMode(t: string): Exclude<BroadOverviewMode, "continuation"> | null {
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
   if (isPeriodLimitedOverviewRequest(t)) return null;
   // 現在情報の必要性は俯瞰状態の継続より先に判定する。「他に最新のニュースはある？」を
   // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
   // （その場合の検索抑止解除は buildBroadRecallContext 側で行う）。
   if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return null;
-  if (isBareExpandRequest(t) && hasOverviewChain(recentUserTexts)) return "continuation";
   if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
   // 一覧・ランキングという操作形だけでは俯瞰にしない。個人・記憶範囲の明示か、
   // 一人称が含意される興味表現が必要。対象限定の一般一覧（Pythonのキーワード等）は
@@ -232,6 +306,91 @@ export function detectBroadOverviewMode(text: string, recentUserTexts: readonly 
   if (/興味|好きなもの|好きなこと/.test(t)) return "interest";
   if (/探し|考え|テーマ|アイデア|ネタ/.test(t) && !/一覧/.test(t)) return "exploration";
   return "topics";
+}
+
+/**
+ * 俯瞰の連鎖が続いている前提で、発言の目的を形から分ける。
+ * 判定順序：外部／期間範囲の変更 → 独立した俯瞰要求の言い直し → 不足 → 言い換え → 条件 → 拡大。
+ * どれにも当たらなければ新しい話題として連鎖を切る。
+ */
+function classifyContinuationForm(t: string): BroadOverviewContinuationPurpose {
+  if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t)) return "new-topic";
+  if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return "external";
+  if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return "external";
+  // 期間限定への範囲変更は全期間集計では答えられないため、俯瞰の続きにしない。
+  // 言い換え・条件・拡大の形に期間が付いた場合も、全期間の結果で代用しない。
+  const s0 = stripCorrectionPrefix(t);
+  if (PERIOD_LIMITED_OVERVIEW.test(t) && !/(?:全期間|今まで全部)/.test(t) &&
+    (/(?:一覧|ランキング|整理|並べ|だけ|以外|除いて|絞って|気になった|興味|関心|話題|テーマ|キーワード)/.test(t) ||
+      isRephraseForm(t) || isConditionForm(s0) || isBareExpandRequest(t) || INSUFFICIENCY_FORM.test(s0))) return "new-topic";
+  // 独立した俯瞰要求の言い直し（目的変更を含む）は、最初から出し直す言い換えとして扱う。
+  // 記憶俯瞰と現在情報の混合要求もここに入る（検索抑止の解除は build 側）。
+  if (standaloneOverviewMode(t)) return "rephrase";
+  const s = stripCorrectionPrefix(t);
+  if (INSUFFICIENCY_FORM.test(s)) return "insufficiency";
+  if (isRephraseForm(t)) return "rephrase";
+  if (isConditionForm(s)) return "condition";
+  if (isBareExpandRequest(t)) return "expand";
+  return "new-topic";
+}
+
+interface OverviewChainState {
+  active: boolean;
+  /** 連鎖の起点（言い換えで更新される）の mode。継続形では変わらない。 */
+  mode: Exclude<BroadOverviewMode, "continuation"> | null;
+}
+
+/**
+ * 直前のユーザー発言列から俯瞰の連鎖状態を再構成する。
+ * 連鎖は「独立した俯瞰要求 → 拡大／不足／条件／言い換え*」の形だけ。
+ * 間に新しい話題・外部要求が入れば連鎖は切れ、過去の俯瞰要求を拾って続きにしない。
+ * 言い換えは新しい起点になり、以降の続きは言い換え後の提示を基準に数える。
+ */
+function overviewChainState(recentUserTexts: readonly string[]): OverviewChainState {
+  let state: OverviewChainState = { active: false, mode: null };
+  for (const text of recentUserTexts) {
+    const t = normalizeText(text);
+    if (!t) continue;
+    if (state.active) {
+      const purpose = classifyContinuationForm(t);
+      if (purpose === "expand" || purpose === "condition" || purpose === "insufficiency") continue;
+      if (purpose === "rephrase") {
+        state = { active: true, mode: standaloneOverviewMode(t) ?? state.mode ?? "topics" };
+        continue;
+      }
+      state = { active: false, mode: null };
+      continue;
+    }
+    const mode = standaloneOverviewMode(t);
+    if (mode) state = { active: true, mode };
+  }
+  return state;
+}
+
+/**
+ * 俯瞰の連鎖の中での発言の目的を返す。連鎖が無い（初回・話題変更後）場合は null。
+ * new-topic / external は連鎖を切る目的であり、俯瞰材料は付けない。
+ */
+export function classifyBroadOverviewContinuation(text: string, recentUserTexts: readonly string[] = []): BroadOverviewContinuationPurpose | null {
+  const t = normalizeText(text);
+  if (!t) return null;
+  if (!overviewChainState(recentUserTexts).active) return null;
+  return classifyContinuationForm(t);
+}
+
+export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
+  const t = normalizeText(text);
+  if (!t) return null;
+  const chain = overviewChainState(recentUserTexts);
+  if (chain.active) {
+    const purpose = classifyContinuationForm(t);
+    if (purpose === "expand" || purpose === "condition" || purpose === "insufficiency") return "continuation";
+    // 言い換えは基準を替えて最初から出し直す。明示された mode があればそれを、
+    // 無ければ連鎖の目的（例：興味）を引き継ぐ（「気になったこと」は興味の言い換え）。
+    if (purpose === "rephrase") return standaloneOverviewMode(t) ?? chain.mode ?? "topics";
+    return null;
+  }
+  return standaloneOverviewMode(t);
 }
 
 export function detectBroadRecallKind(text: string, recentUserTexts: readonly string[] = []): BroadRecallKind | null {
@@ -272,14 +431,21 @@ export function detectBroadRecallRequest(text: string, recentUserTexts: readonly
 }
 
 /**
- * 「車とガンダム以外」のように、発言中で除外対象として名指しされた語の集合。
- * 索引側では該当話題を下位に回す（枠が余れば入る）。対象は索引候補との照合で決まるため、
- * ここでは「以外」の前部分の文字列だけを返す。
+ * 「車とガンダム以外」「仕事関係は除いて」のように、発言中で除外対象として
+ * 名指しされた語の集合。索引側では該当話題を下位に回す／俯瞰では候補から外す。
+ * 対象は索引候補との照合で決まるため、ここでは除外の形の前部分の文字列だけを返す。
+ * 「興味じゃなくて気になったこと」のような基準の言い換えは除外にしない
+ * （「だけじゃなく」形だけを除外として読む）。
  */
+const EXCLUSION_MARKERS = ["以外", "は除いて", "を除いて", "は抜いて", "を抜いて", "はなしで", "なしで", "はいらない", "は要らない", "だけじゃなく", "だけではなく"];
 function exclusionSegment(text: string): string {
-  const t = normalizeText(text);
-  const idx = t.indexOf("以外");
-  return idx > 0 ? t.slice(0, idx) : "";
+  const t = stripCorrectionPrefix(normalizeText(text));
+  let best = -1;
+  for (const marker of EXCLUSION_MARKERS) {
+    const idx = t.indexOf(marker);
+    if (idx > 0 && (best < 0 || idx < best)) best = idx;
+  }
+  return best > 0 ? t.slice(0, best) : "";
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +520,9 @@ export function buildBroadRecallContext(
   const kind = detectBroadRecallKind(text, recentUserTexts);
   if (kind === null) return null;
   const overviewMode = detectBroadOverviewMode(text, recentUserTexts);
-  const priorOverviewMode = [...recentUserTexts].reverse().map((x, i, arr) => detectBroadOverviewMode(x, arr.slice(i + 1).reverse())).find((x) => x && x !== "continuation") ?? null;
+  const continuationPurpose = overviewMode ? classifyBroadOverviewContinuation(text, recentUserTexts) : null;
+  const overviewPurpose = continuationPurpose && continuationPurpose !== "new-topic" && continuationPurpose !== "external" ? continuationPurpose : undefined;
+  const priorOverviewMode = overviewChainState(recentUserTexts).mode;
   const effectiveOverviewMode = overviewMode === "continuation" ? priorOverviewMode : overviewMode;
   const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
@@ -530,7 +698,13 @@ export function buildBroadRecallContext(
       if (!chainTexts.length || detectBroadOverviewMode(chainTexts[0], []) === "continuation") chainTexts.length = 0;
     }
     const excludedBy = (topic: BroadRecallTopic, segments: readonly string[]) =>
-      segments.some((seg) => seg.length > 0 && seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "")));
+      segments.some((seg) => {
+        if (!seg) return false;
+        // 種別そのものの除外（「人物は除いて」「キーワードは除いて」）は候補の種別で外す。
+        if (topic.kind === "person" && /(?:^|と|や|、)(?:人物|人)$/.test(seg.trim())) return true;
+        if (topic.kind !== "person" && /(?:^|と|や|、)キーワード$/.test(seg.trim())) return true;
+        return seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, ""));
+      });
     const deliveredIds = new Set<string>();
     const chainSegments: string[] = [];
     for (const chainText of chainTexts) {
@@ -547,6 +721,7 @@ export function buildBroadRecallContext(
     topics = remaining.slice(0, limit);
     overview = {
       mode: overviewMode,
+      ...(overviewPurpose ? { purpose: overviewPurpose } : {}),
       // 候補総数は「配送済み＋まだ渡せる候補」。除外された未配送候補は数えない。
       candidateCount: deliveredInUniverse + remaining.length,
       presentedFrom: topics.length ? deliveredInUniverse + 1 : 0,
@@ -618,9 +793,13 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
   }
   const rawOverview = typeof r.overview === "object" && r.overview !== null && !Array.isArray(r.overview) ? r.overview as Record<string, unknown> : null;
   const modes = new Set(["interest", "topics", "ranking", "exploration", "continuation"]);
+  const purposes = new Set(["expand", "rephrase", "condition", "insufficiency"]);
   const overview = rawOverview && typeof rawOverview.mode === "string" && modes.has(rawOverview.mode)
     ? {
         mode: rawOverview.mode as BroadOverviewMode,
+        ...(typeof rawOverview.purpose === "string" && purposes.has(rawOverview.purpose)
+          ? { purpose: rawOverview.purpose as Exclude<BroadOverviewContinuationPurpose, "new-topic" | "external"> }
+          : {}),
         candidateCount: asCount(rawOverview.candidateCount) ?? topics.length,
         presentedFrom: asCount(rawOverview.presentedFrom) ?? (topics.length ? 1 : 0),
         presentedTo: asCount(rawOverview.presentedTo) ?? topics.length,

@@ -5,7 +5,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildBroadRecallContext, detectBroadOverviewMode, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
+import { buildBroadRecallContext, classifyBroadOverviewContinuation, detectBroadOverviewMode, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
 import { isReflectiveQuery, selectConversationDirectMatches } from "./retrieval";
 import { isRecallQuestion, recallTopicOf } from "./recallQuestion";
 import { explicitSearchMemoryBlocked, finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
@@ -566,4 +566,168 @@ test("全体俯瞰：対象限定の一般一覧を記憶俯瞰にせず検索�
   assert.equal(detectBroadOverviewMode("今までの車の話題を一覧にして"), "topics");
   assert.equal(detectBroadOverviewMode("興味を持ったことを一覧にして"), "interest");
   assert.equal(detectBroadOverviewMode("今までのキーワードランキングを教えて"), "ranking");
+});
+
+/** 俯瞰の続き（複数ページ）を検証できる候補数の多いプール。 */
+function overviewPool(topicCount = 70): MemoryObject[] {
+  seq = 0;
+  const pool = [
+    mem(["車"], "車が好きで乗りたい", "2026-09-10T03:00:00.000Z"),
+    mem(["仕事"], "仕事の調整をした", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+  ];
+  for (let i = 0; i < topicCount; i += 1) {
+    pool.push(mem([`話題${i}`], `話題${i}の記録`, `2026-08-${String((i % 28) + 1).padStart(2, "0")}T03:00:00.000Z`));
+  }
+  return pool;
+}
+
+test("継続目的：興味一覧→「いや、もっと全部出して」→「違う、気になったことを一覧にして」で俯瞰が維持される", () => {
+  const pool = overviewPool();
+  const turns = [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "いや、もっと全部出して",
+    "違う、気になったことを一覧にして",
+    "他にもあるでしょ",
+  ];
+  const contexts = turns.map((text, i) => buildBroadRecallContext(pool, text, turns.slice(0, i), { excludeConversationId: "NOW" })!);
+  // 初回は独立した興味俯瞰、2ターン目は拡大（続きの候補）、3ターン目は言い換え（最初から出し直し）。
+  assert.equal(contexts[0].overview?.mode, "interest");
+  assert.equal(contexts[0].overview?.purpose, undefined);
+  assert.equal(classifyBroadOverviewContinuation(turns[1], turns.slice(0, 1)), "expand");
+  assert.equal(contexts[1].overview?.mode, "continuation");
+  assert.equal(contexts[1].overview?.purpose, "expand");
+  assert.equal(classifyBroadOverviewContinuation(turns[2], turns.slice(0, 2)), "rephrase");
+  assert.equal(contexts[2].overview?.mode, "interest", "言い換えは連鎖の目的（興味）を引き継ぐ");
+  assert.equal(contexts[2].overview?.purpose, "rephrase");
+  for (const ctx of contexts) {
+    assert.ok(ctx.overview, "全ターンで俯瞰材料が付く");
+    assert.equal(ctx.suppressWebSearch, true, "記憶俯瞰の継続では検索を抑止する");
+  }
+  const ids = contexts.map((ctx) => new Set(ctx.topics.map((t) => t.candidateId)));
+  assert.equal(contexts[0].overview?.presentedFrom, 1);
+  assert.equal(contexts[1].overview?.presentedFrom, 19, "拡大は続きの候補を渡す");
+  assert.ok(contexts[1].topics.every((t) => !ids[0].has(t.candidateId)), "拡大で配送済み候補を繰り返さない");
+  assert.equal(contexts[2].overview?.presentedFrom, 1, "言い換えは最初から出し直す");
+  assert.deepEqual([...ids[2]].sort(), [...ids[0]].sort(), "言い換えで先頭候補が欠落しない");
+  // 言い換え後の続きは、言い換え後の提示を基準に数える（3ページ目に飛ばない）。
+  assert.equal(contexts[3].overview?.purpose, "expand");
+  assert.equal(contexts[3].overview?.presentedFrom, 19);
+  assert.ok(contexts[3].topics.every((t) => !ids[2].has(t.candidateId)), "言い換え後の続きで配送済みを繰り返さない");
+  // 目的は sanitize を通っても保持され、不正な目的は落とされる。
+  assert.equal(sanitizeBroadRecallContext(JSON.parse(JSON.stringify(contexts[1])))?.overview?.purpose, "expand");
+  assert.equal(sanitizeBroadRecallContext(JSON.parse(JSON.stringify(contexts[2])))?.overview?.purpose, "rephrase");
+  const invalid = JSON.parse(JSON.stringify(contexts[1]));
+  invalid.overview.purpose = "new-topic";
+  assert.equal(sanitizeBroadRecallContext(invalid)?.overview?.purpose, undefined);
+});
+
+test("継続目的の分類：拡大・不足・条件・言い換えを形で分け、連鎖の外では発火しない", () => {
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const cases: [string, string][] = [
+    ["もっと全部出して", "expand"],
+    ["全部出して", "expand"],
+    ["残りも出して", "expand"],
+    ["いや、他にもあるでしょ", "expand"],
+    ["少ない", "insufficiency"],
+    ["それだけじゃないでしょ", "insufficiency"],
+    ["まだあるでしょ", "insufficiency"],
+    ["少ない、もっと出して", "insufficiency"],
+    ["車以外で他にもあるでしょ", "condition"],
+    ["仕事関係は除いて他にもあるでしょ", "condition"],
+    ["人物は除いて他にもあるでしょ", "condition"],
+    ["仕事関係だけ出して", "condition"],
+    ["違う、気になったことを一覧にして", "rephrase"],
+    ["引っかかったもの一覧にして", "rephrase"],
+    ["心に残った話題を一覧にして", "rephrase"],
+    ["キーワードを一覧にして", "rephrase"],
+    ["違う、車以外で一覧にして", "rephrase"],
+    ["今までの話題をランキングにして", "rephrase"],
+  ];
+  for (const [text, purpose] of cases) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), purpose, text);
+    assert.ok(detectBroadOverviewMode(text, [head]), `俯瞰が維持される: ${text}`);
+    assert.equal(detectBroadRecallKind(text, [head]), "memory", text);
+  }
+  // 同じ形でも連鎖が無ければ俯瞰にしない（個人・記憶範囲は連鎖が供給する）。
+  for (const text of ["もっと全部出して", "少ない", "気になったことを一覧にして", "キーワードを一覧にして", "車は除いて"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, []), null, text);
+    assert.equal(detectBroadOverviewMode(text, []), null, text);
+    assert.equal(buildBroadRecallContext(overviewPool(), text, [], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 訂正標識付きの主語なし拡大は、創作の連鎖でも続きとして読める。
+  assert.equal(detectBroadRecallKind("いや、もっと全部出して", ["なんかアイデア出して"]), "creative");
+  assert.equal(detectBroadRecallKind("もっと全部出して", []), null);
+  // 言い換えで明示された mode は引き継ぎより優先する。
+  assert.equal(detectBroadOverviewMode("今までの話題をランキングにして", [head]), "ranking");
+  assert.equal(detectBroadOverviewMode("違う、気になったことを一覧にして", ["今までのキーワードランキングを教えて"]), "ranking", "明示が無い言い換えは連鎖の mode を引き継ぐ");
+});
+
+test("継続目的の配送：不足→条件→拡大でページが進み、除外条件が累積する", () => {
+  const pool = overviewPool();
+  const turns = [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "少ない",
+    "車以外で他にもあるでしょ",
+    "もっと全部出して",
+  ];
+  const contexts = turns.map((text, i) => buildBroadRecallContext(pool, text, turns.slice(0, i), { excludeConversationId: "NOW" })!);
+  assert.deepEqual(contexts.map((ctx) => ctx.overview?.purpose), [undefined, "insufficiency", "condition", "expand"]);
+  assert.deepEqual(contexts.map((ctx) => ctx.overview?.presentedFrom), [1, 19, 37, 55]);
+  const seen = new Set<string>();
+  for (const ctx of contexts) {
+    for (const topic of ctx.topics) {
+      assert.ok(!seen.has(topic.candidateId), `候補を繰り返さない: ${topic.keyword}`);
+      seen.add(topic.candidateId);
+    }
+  }
+  assert.ok(contexts[0].topics.some((t) => t.keyword === "車"), "前提：車は先頭ページにある");
+  assert.ok(contexts[2].topics.every((t) => t.keyword !== "車"), "条件で除外対象を出さない");
+  assert.ok(contexts[3].topics.every((t) => t.keyword !== "車"), "除外条件が次の拡大でも維持される");
+  // 条件＋一覧操作は最初から出し直し、条件を適用する。
+  const revised = buildBroadRecallContext(pool, "違う、仕事関係は除いて一覧にして", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.equal(revised.overview?.purpose, "rephrase");
+  assert.equal(revised.overview?.presentedFrom, 1);
+  assert.ok(revised.topics.every((t) => t.keyword !== "仕事"), "出し直しでも除外条件を適用する");
+  assert.ok(revised.topics.some((t) => t.keyword === "車"), "除外していない先頭候補は残る");
+  // 種別そのものの除外（人物）は、続きの候補から人物話題を外す。
+  seq = 0;
+  const personPool: MemoryObject[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j < 3; j += 1) personPool.push(personMem(`人物${i}さん`, ["日常"], `人物${i}さんと仕事の調整をした${j}`, "2026-09-01T03:00:00.000Z"));
+  }
+  for (let i = 0; i < 50; i += 1) personPool.push(mem([`話題${i}`], i < 25 ? `話題${i}が好き` : `話題${i}の記録`, "2026-08-01T03:00:00.000Z"));
+  const plainNext = buildBroadRecallContext(personPool, "他にもあるでしょ", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.ok(plainNext.topics.some((t) => t.kind === "person"), "前提：通常の続きには人物話題が残る");
+  const noPersons = buildBroadRecallContext(personPool, "人物は除いて他にもあるでしょ", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.equal(noPersons.overview?.purpose, "condition");
+  assert.ok(noPersons.topics.every((t) => t.kind !== "person"), "人物除外で人物話題を出さない");
+  assert.equal(noPersons.topics.length, 18, "除外で空いた枠を次候補で埋める");
+});
+
+test("継続目的の切断：新しい話題・外部要求・期間変更で連鎖を切り、検索を抑止しない", () => {
+  const pool = overviewPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  for (const text of ["他に夕飯のアイデアある？", "もっと面白いアイデア出して", "今日は疲れた", "違う、夕飯の候補を一覧にして", "Pythonのキーワード一覧にして", "もう一覧はやめて"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "new-topic", text);
+    assert.equal(detectBroadOverviewMode(text, [head]), null, text);
+  }
+  assert.equal(detectBroadRecallKind("もっと面白いアイデア出して", [head]), "creative", "新しい創作要求は俯瞰の続きにせず創作入口として扱う");
+  for (const text of ["他に最新のニュースはある？", "Webで調べて", "車の最新価格を教えて", "流行りの話題を一覧にして", "ニュースを一覧にして"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "external", text);
+    assert.equal(detectBroadOverviewMode(text, [head]), null, text);
+    assert.equal(buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" }), null, `外部要求で俯瞰材料を付けず検索を抑止しない: ${text}`);
+  }
+  // 期間限定への範囲変更は全期間集計の続きにしない。
+  for (const text of ["違う、去年の気になったことを一覧にして", "最近気になったことを一覧にして", "今日の分ももっと全部出して"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "new-topic", text);
+    assert.equal(buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 話題変更を挟んだ後の拡大要求は、過去の俯瞰の続きにしない。
+  assert.equal(classifyBroadOverviewContinuation("他にもあるでしょ", [head, "今日は疲れた"]), null);
+  assert.equal(detectBroadOverviewMode("いや、もっと全部出して", [head, "他に最新のニュースはある？"]), null);
+  // 記憶俯瞰と現在情報の混合要求は俯瞰を維持しつつ検索を抑止しない。
+  const mixed = buildBroadRecallContext(pool, "今までの興味を一覧にして、最新のニュースも教えて", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(mixed.overview?.purpose, "rephrase");
+  assert.equal(mixed.suppressWebSearch, false);
 });
