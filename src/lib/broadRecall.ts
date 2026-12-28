@@ -680,6 +680,9 @@ function parseConditionComponent(raw: string): ConditionTarget | null {
   return categoryTargetOf(core) ?? { kind: "specific", name: core };
 }
 
+/** 敬称（「あやかさん」の「さん」等）。名前の実質長には数えない。 */
+const HONORIFIC_SUFFIX = /(?:さん|くん|ちゃん|様|氏)$/;
+
 /**
  * 複数対象の並びを分ける。「車とガンダム」「仕事関係と車」「好きなものや気になること」。
  * 「こと」の内部の「と」（好きなこと）や、名前内部の短い「と／や」（さとみ／あやか）は
@@ -696,7 +699,12 @@ function splitConditionComponents(segment: string): string[] {
     if (!left || !right) continue;
     if (sep === "と" || sep === "や") {
       if (left.endsWith("こ")) continue;
-      if (left.length < 2 && right.length < 3) continue;
+      // 次の構成要素（次の区切りまで）の実質長で測る。敬称は名前の長さに数えないため、
+      // 「あやかさん」は「あ」＋「かさん」（敬称を除くと1字）として名前内部と読む。
+      // 後続に別対象があっても（「あやかさんと車」）長さが膨らまない。
+      const next = right.split(/[、,・とや]/)[0] ?? "";
+      const nextBareLength = next.replace(HONORIFIC_SUFFIX, "").length;
+      if (left.length < 2 && nextBareLength > 0 && nextBareLength < 3) continue;
     }
     parts.push(left);
     start = i + 1;
@@ -748,8 +756,8 @@ function matchesConditionTarget(topic: BroadRecallTopic, target: ConditionTarget
     case "specific": {
       // 具体名は名前全体だけで当てる。姿勢信号・名前の中の一般語では当てない。
       const name = target.name;
-      const bareName = name.replace(/(さん|くん|ちゃん|様|氏)$/, "");
-      const bareKeyword = topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "");
+      const bareName = name.replace(HONORIFIC_SUFFIX, "");
+      const bareKeyword = topic.keyword.replace(HONORIFIC_SUFFIX, "");
       if (bareKeyword && (bareKeyword === bareName || topic.keyword.startsWith(name))) return true;
       // 「仕事の調整」の構成要素（仕事／調整）のような、区切られた話題名は当てる。
       // 「株式会社A」の中の「会社」「株式会社」「A」は区切られていないため当てない。

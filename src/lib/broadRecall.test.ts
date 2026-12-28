@@ -903,3 +903,26 @@ test("条件対象の共通判定：俯瞰でない索引の下位化でもカ�
   assert.deepEqual(new Set(workNames.slice(-3)), new Set(["株式会社A", "株式会社B", "商談"]), `仕事関係が下位: ${workNames}`);
   assert.deepEqual(new Set(workNames.slice(0, 3)), new Set(["車", "ガンダム", "コーヒー"]));
 });
+
+test("条件対象の分割：敬称付き短名の内部の「と／や」を並びの区切りにしない", () => {
+  seq = 0;
+  const pool = [
+    mem(["あやかさん"], "あやかさんと話した", "2026-09-12T03:00:00.000Z"),
+    mem(["あきさん"], "あきさんと話した", "2026-09-11T03:00:00.000Z"),
+    mem(["さとみさん"], "さとみさんと話した", "2026-09-10T03:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+  ];
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const names = (text: string) =>
+    buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" })!.topics.map((t) => t.keyword);
+  // 「あやかさん」を「あ」と「かさん」に割ると、先頭一致で「あきさん」まで含んでしまう。
+  assert.deepEqual(names("あやかさんだけ出して"), ["あやかさん"]);
+  assert.deepEqual(names("さとみさんだけ出して"), ["さとみさん"]);
+  // 除外でも同じ分割判定で、「あやかさん」だけを外し「あきさん」は残す。
+  assert.deepEqual(new Set(names("あやかさんは除いて一覧にして")), new Set(["あきさん", "さとみさん", "車", "ガンダム"]));
+  // 本物の複数対象は従来どおり分ける（敬称付き同士・敬称付きと話題名・話題名同士）。
+  assert.deepEqual(new Set(names("あやかさんとあきさんだけ出して")), new Set(["あやかさん", "あきさん"]));
+  assert.deepEqual(new Set(names("あやかさんと車だけ出して")), new Set(["あやかさん", "車"]));
+  assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
+});
