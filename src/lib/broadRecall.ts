@@ -724,6 +724,8 @@ function splitConditionComponents(segment: string): string[] {
       // 次の構成要素（次の区切りまで）の実質長で測る。敬称は名前の長さに数えないため、
       // 「あやかさん」は「あ」＋「かさん」（敬称を除くと1字）として名前内部と読む。
       // 後続に別対象があっても（「あやかさんと車」）長さが膨らまない。
+      // 次要素が敬称だけ（ゆうとさん→「ゆう」＋「さん」）になる分割は名前内部。
+      if (/^(?:さん|くん|ちゃん|様|氏)(?=$|[、,・とや])/.test(right)) continue;
       const next = right.split(/[、,・とや]/)[0] ?? "";
       const nextBareLength = next.replace(HONORIFIC_SUFFIX, "").length;
       // 保護するのは敬称を除いた次要素が1字のときだけ（あやかさん／さとみさん）。
