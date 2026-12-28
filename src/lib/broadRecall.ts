@@ -24,9 +24,10 @@ import { computePersonViews } from "./person";
 import type { MemoryObject } from "./types";
 
 export const BROAD_RECALL_INTENT = "broad-recall";
-export const BROAD_RECALL_MAX_TOPICS = 10;
+export const BROAD_RECALL_MAX_TOPICS = 20;
+export const BROAD_OVERVIEW_DEFAULT_TOPICS = 18;
 /** 集計の候補プール（一般語除外は切り捨て前に行うため、実質の候補が痩せない）。 */
-const CANDIDATE_LIMIT = 20;
+const CANDIDATE_LIMIT = 80;
 const SUMMARY_MAX = 80;
 const KEYWORD_MAX = 60;
 /** 人物話題の下限枠（最大）。キーワード候補が多いときは2枠に抑え、継続話題を落とさない。 */
@@ -35,9 +36,15 @@ const PERSON_SLOTS_MAX = 3;
 /** WHEN/HOWを表す語（memorySynthesis.ts の GENERIC_THEMES と同じ集合）。話題の索引には載せない。 */
 const GENERIC_TOPICS = new Set(["週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り"]);
 
+export type BroadOverviewMode = "interest" | "topics" | "ranking" | "exploration" | "continuation";
+export type BroadStanceSignal = "interest" | "curiosity" | "goal" | "concern" | "work" | "mention";
 export interface BroadRecallTopic {
+  /** 会話内の一時的な作業集合で使う候補ID（恒久保存しない）。 */
+  candidateId: string;
   /** キーワード話題はキーワード、人物話題は表示名（displayName）。概念ラベル（恋愛等）は付けない。 */
   keyword: string;
+  /** 記録文面から決定的に読めた姿勢の手がかり。頻度・好き嫌いの確定事実ではない。 */
+  stanceSignals: BroadStanceSignal[];
   /** "person" のとき人物話題。relationは表示しない（断定・contested時の表示を避ける）。 */
   kind?: "keyword" | "person";
   conversationCount: number;
@@ -59,6 +66,15 @@ export interface BroadRecallContext {
    * 旧payload（フィールド無し）は従来どおり抑止する。
    */
   suppressWebSearch?: boolean;
+  /** 全体俯瞰場面だけ。母集団は保存済みMemoryの範囲であり、本人の全発言ではない。 */
+  overview?: {
+    mode: BroadOverviewMode;
+    candidateCount: number;
+    presentedFrom: number;
+    presentedTo: number;
+    hasMore: boolean;
+    period: { firstDate: string | null; lastDate: string | null };
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -78,6 +94,11 @@ const CREATIVE_ENTRY = /ネタ|テーマ|話題|アイデア|題材/;
  * オーナー判断（2026-12-20）で単独でも発火する。単なる言及（「アイデアが浮かんだ」）は拾わない。
  */
 const CREATIVE_REQUEST = /(?:アイデア|ネタ|テーマ|話題|題材)[^。！!]*(?:出して|ください|ほしい|欲しい|ちょうだい|考えて|提案|ありそう|ある[？?かな]|ない[？?かな]|無かった|なかった|なりそう|探して|選んで)/;
+/**
+ * 明示的な創作の生産要求（「もっと面白いアイデア出して」等）。広げ要求の早期除外より
+ * 優先し、創作入口として扱う。「他に夕飯のアイデアある？」のような有無の問いとは分ける。
+ */
+const EXPLICIT_CREATIVE_REQUEST = /(?:アイデア|ネタ|テーマ|話題|題材)[^。！!]*(?:出して|考えて|提案して|提案ください)/;
 /** 「X以外／他には」型の広げ要求（直近に創作・想起の文脈があるときだけ再発火） */
 const EXPAND_REQUEST = /(?:以外|他に|ほか|別の|もっと)[^。！!]*(?:ない|無|ある|ほしい|欲しい|出して|考えて|？|\?|かな|っけ)/;
 /** 否定・中止（「過去の話はやめて」等は広域想起にしない） */
@@ -131,12 +152,100 @@ function isExplicitMemoryExploration(t: string): boolean {
  *   「X以外／他には」型の広げ要求。索引は渡すがWeb検索は抑止しない。
  * 明示外部検索要求・対象限定の現在情報要求・否定では発火しない。
  */
+const OVERVIEW_TARGET = /興味|関心|好きなもの|好きなこと|話題|テーマ|キーワード|考えてきたこと|大切にしてきたこと/;
+const OVERVIEW_OPERATION = /一覧|ランキング|多い順|順位|並べ|振り返|整理|どんな|何がある|他に|ほか|以外|もっと|できる[？?]|見たい|教えて|出して/;
+const OVERVIEW_SCOPE = /今まで|これまで|過去|自分|私|俺|全体|蓄積/;
+/**
+ * 主語が省略されても一人称が含意される興味表現（「興味を持ったこと一覧にして」等）。
+ * 「Pythonのキーワード一覧」のような対象限定の一般一覧とは分ける。
+ */
+const IMPLIED_PERSONAL_INTEREST = /(?:興味|関心)を?持っ|(?:興味|関心)があること/;
+/**
+ * 対象を限定する修飾（「Pythonのキーワード」「英会話で使える話題」「車に関する話題」）。
+ * 個人の記憶全体ではなく、特定対象についての一般的な一覧・説明を求める形。
+ * 記憶範囲が明示された混合形（「今までの車の話題を一覧に」等）は俯瞰のままにする。
+ */
+const SUBJECT_LIMITED_TARGET = /[^。？?！!、,]+(?:の|に関する|についての|で使える|で使われている|で使う)(?:キーワード|話題|テーマ)/;
+function isSubjectLimitedListRequest(t: string): boolean {
+  if (!SUBJECT_LIMITED_TARGET.test(t)) return false;
+  // 記憶全体を材料にすることが明示されていれば、対象名が混ざっても俯瞰として扱う。
+  if (/(?:今まで|これまで|過去|蓄積|記憶|記録|会話|話してきた|話した)/.test(t)) return false;
+  return true;
+}
+const EXPLICIT_PERSONAL_SCOPE = /(?:今まで|これまで|過去|蓄積|保存済み|記憶の中|記録の中|自分の記憶|私の記憶)/;
+/**
+ * 期間限定の俯瞰要求（「去年のキーワードランキング」等）。単位1は全期間集計だけを
+ * 扱うため、未対応の期間限定要求を新しい俯瞰経路へ入れない。全期間の結果を指定期間の
+ * 結果として返さず、従来の時間軸・検索・想起経路に委ねる。
+ */
+const PERIOD_LIMITED_OVERVIEW = /(?:去年|昨年|一昨年|今年|先月|今月|先週|今週|昨日|今日|最近|直近|上半期|下半期|(?:過去|この|ここ)\s*(?:\d+|[一二三四五六七八九十]+)\s*(?:年|か月|ヶ月|カ月|週間|日)|(?:\d{4})\s*年|(?:\d{1,2})\s*月)/;
+function isPeriodLimitedOverviewRequest(t: string): boolean {
+  return PERIOD_LIMITED_OVERVIEW.test(t) && OVERVIEW_TARGET.test(t) && OVERVIEW_OPERATION.test(t);
+}
+/** 現在の外部情報が必要らしいか。記憶俯瞰の継続とは独立に判定する。 */
+function needsCurrentExternalInfo(t: string): boolean {
+  return CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t);
+}
+/**
+ * 主語を持たない「広げ」要求か（「他にもあるでしょ」「他に話題に出したものは？」
+ * 「車以外で他にもあるでしょ」）。「他に夕飯のアイデアある？」のように新しい主語を
+ * 含む発言は、直前が俯瞰でもその続きではなく新しい話題として扱う。
+ * 除外形（X以外…）では、除外対象の名指し自体は新しい主語とはみなさない。
+ */
+const BARE_EXPAND_TAIL = /^(?:で|は|にも)?(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)?(?:は|も|で)?(?:なんか|何か)?(?:アイデア|ネタ|テーマ|話題|候補|もの|こと)?(?:は|も|を)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/;
+function isBareExpandRequest(t: string): boolean {
+  if (!EXPAND_REQUEST.test(t)) return false;
+  const exclusionIdx = t.indexOf("以外");
+  if (exclusionIdx > 0) return BARE_EXPAND_TAIL.test(t.slice(exclusionIdx + 2));
+  return /^(?:他に(?:も)?|ほか(?:に(?:も)?)?|もっと|別(?:の|に)?)(?:は|も|で)?(?:(?:今まで|これまで|過去に?)?(?:話した|出た|出した|出てきた)?(?:話題|テーマ|興味|関心|キーワード|もの|こと|候補|ネタ|アイデア)?(?:は|も|で|を|に)?(?:出した|出た|話した|出てきた)?(?:もの|こと)?(?:は|も)?)?(?:なんか|何か)?(?:ある|ない|無い|無かった|なかった|ほしい|欲しい|出して|教えて|見たい|考えて|ちょうだい|ください)?(?:でしょ|かな|っけ|か)?[？?。！!]*$/.test(t);
+}
+
+/**
+ * 直前のユーザー発言から俯瞰の連鎖が途切れずに続いているか。
+ * 連鎖は「独立した俯瞰要求 → 主語なしの広げ要求*」の形だけ。間に通常の発言
+ * （話題変更）が入れば連鎖は切れ、過去の俯瞰要求を拾って続きにしない。
+ */
+function hasOverviewChain(recentUserTexts: readonly string[]): boolean {
+  let i = recentUserTexts.length - 1;
+  while (i >= 0 && isBareExpandRequest(normalizeText(recentUserTexts[i]))) i -= 1;
+  if (i < 0) return false;
+  const head = detectBroadOverviewMode(recentUserTexts[i], []);
+  return head !== null && head !== "continuation";
+}
+
+export function detectBroadOverviewMode(text: string, recentUserTexts: readonly string[] = []): BroadOverviewMode | null {
+  const t = normalizeText(text);
+  if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  if (isPeriodLimitedOverviewRequest(t)) return null;
+  // 現在情報の必要性は俯瞰状態の継続より先に判定する。「他に最新のニュースはある？」を
+  // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
+  // （その場合の検索抑止解除は buildBroadRecallContext 側で行う）。
+  if (needsCurrentExternalInfo(t) && !EXPLICIT_PERSONAL_SCOPE.test(t)) return null;
+  if (isBareExpandRequest(t) && hasOverviewChain(recentUserTexts)) return "continuation";
+  if (!OVERVIEW_TARGET.test(t) || !OVERVIEW_OPERATION.test(t)) return null;
+  // 一覧・ランキングという操作形だけでは俯瞰にしない。個人・記憶範囲の明示か、
+  // 一人称が含意される興味表現が必要。対象限定の一般一覧（Pythonのキーワード等）は
+  // 通常会話・Web検索側に委ね、無関係な保存済みMemoryで答えさせない。
+  if (isSubjectLimitedListRequest(t)) return null;
+  if (!OVERVIEW_SCOPE.test(t) && !IMPLIED_PERSONAL_INTEREST.test(t)) return null;
+  if (/ランキング|多い順|順位/.test(t)) return "ranking";
+  if (/興味|好きなもの|好きなこと/.test(t)) return "interest";
+  if (/探し|考え|テーマ|アイデア|ネタ/.test(t) && !/一覧/.test(t)) return "exploration";
+  return "topics";
+}
+
 export function detectBroadRecallKind(text: string, recentUserTexts: readonly string[] = []): BroadRecallKind | null {
   const t = normalizeText(text);
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t)) return null;
   if (EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  // 期間限定俯瞰は全期間索引を付けず、従来経路に委ねる（検索抑止もしない）。
+  if (isPeriodLimitedOverviewRequest(t)) return null;
   // 明示的な記憶内探索は現在情報の語が混ざっても記憶内探索として扱い、検索を抑止する。
+  if (detectBroadOverviewMode(t, recentUserTexts)) return "memory";
   if (isExplicitMemoryExploration(t)) return "memory";
+  // 新しい主語を含む広げ要求（「他に夕飯のアイデアある？」）は、今の話題の代替案を
+  // 求める発言であり、記憶全体の俯瞰・創作入口ではない。索引を付けない。
+  if (EXPAND_REQUEST.test(t) && !isBareExpandRequest(t) && !EXPLICIT_CREATIVE_REQUEST.test(t)) return null;
   if (CURRENT_INFO.test(t) || /流行|トレンド|話題の/.test(t)) {
     // 「流行りのネタ出して」等は索引を渡しつつWeb検索も併用する（抑止しない）。
     // 創作要求の形でない現在情報要求（対象限定）は広域想起にしない。
@@ -147,9 +256,13 @@ export function detectBroadRecallKind(text: string, recentUserTexts: readonly st
   // 創作入口＋直近の過去全体言及は記憶内探索として扱う（従来の発火形）。
   if (CREATIVE_ENTRY.test(t) && SEARCH_OR_CREATE.test(t) && PAST_SCOPE.test(recent) && PAST_MATERIAL.test(recent)) return "memory";
   if (CREATIVE_REQUEST.test(t)) return "creative";
-  if (EXPAND_REQUEST.test(t) && recent) {
-    if (isExplicitMemoryExploration(recent)) return "memory";
-    if (CREATIVE_ENTRY.test(recent) || CREATIVE_REQUEST.test(recent)) return "creative";
+  // 広げ要求の再発火も、主語なしの形で直前のユーザー発言が創作・想起文脈のときだけ。
+  // 話題変更を挟んだ過去の文脈や、新しい主語を含む発言（「他に夕飯のアイデアある？」）で
+  // 索引を付け直して検索を抑止しない。
+  const previous = recentUserTexts.length ? normalizeText(recentUserTexts[recentUserTexts.length - 1]) : "";
+  if (isBareExpandRequest(t) && previous) {
+    if (isExplicitMemoryExploration(previous)) return "memory";
+    if (CREATIVE_ENTRY.test(previous) || CREATIVE_REQUEST.test(previous)) return "creative";
   }
   return null;
 }
@@ -195,6 +308,43 @@ function personNameKey(name: string): string {
  * キーワード話題で埋める。キーワード側は件数順を基本に、最後の1枠だけ期間の古い話題を
  * 混ぜる（件数順の継続話題を落とさず、直近話題だけにも寄らない）。
  */
+const STANCE_PATTERNS: [BroadStanceSignal, RegExp][] = [
+  ["interest", /好き|大好き|楽し|嬉し|欲しい|乗りたい|食べたい|行きたい|気に入/],
+  ["curiosity", /気になる|知りたい|調べ|興味|面白|やってみたい|試してみたい/],
+  ["goal", /目標|目指|将来|いつか|なりたい|できるよう|続けたい|再開したい/],
+  ["concern", /悩|不安|心配|迷|困|しんど|つら|距離を考え|気持ちを整理/],
+  ["work", /仕事|職場|会社|同僚|プレゼン|業務|調整/],
+];
+/**
+ * 姿勢語の否定形（「興味がない」「好きではない」「乗りたくない」等）。
+ * 部分一致のまま信号にしないため、照合前に否定された句だけを取り除く。
+ * 同じ記録に肯定と否定が混ざる場合は、肯定側の信号は残る。
+ */
+const NEGATED_STANCE: RegExp[] = [
+  /(?:興味|関心)(?:が|は|も)?(?:ない|ありません|無い|持てない|持てません|湧かない|湧きません)/g,
+  /(?:好き|大好き)(?:では|じゃ|で)?(?:ない|ありません|無い)/g,
+  /(?:好き|大好き)になれ(?:ない|ません)/g,
+  /(?:楽し|嬉し|面白|しんど|つら)(?:く|め)?(?:ない|ありません|無い)/g,
+  /(?:気になら|気に入ら)(?:ない|ありません)/g,
+  /(?:気に入っ|悩ん|迷っ|困っ|目指し)て(?:い)?(?:ない|ません)/g,
+  /(?:不安|心配)(?:では|じゃ)?(?:ない|ありません|無い)/g,
+  // 「〜たい」の否定は語尾だけを落とす（肯定の「〜たい」が同じ文にあっても消さない）。
+  /たく(?:ない|ありません)/g,
+  /欲しく(?:ない|ありません)/g,
+];
+function stanceSignalsOf(memories: readonly MemoryObject[]): BroadStanceSignal[] {
+  let text = memories.map((m) => `${m.summary ?? ""} ${m.content ?? ""}`).join(" ");
+  for (const re of NEGATED_STANCE) text = text.replace(re, " ");
+  const signals = STANCE_PATTERNS.filter(([, re]) => re.test(text)).map(([k]) => k);
+  return signals.length ? signals : ["mention"];
+}
+function candidateId(kind: "keyword" | "person", keyword: string): string {
+  // 候補IDは表記そのもので分ける。敬称の有無（リュウ／リュウさん）だけで異なる候補を
+  // 同一IDにすると、作業集合で片方が配送済み扱いになり欠落する。人物とキーワードの
+  // 重複寄せは personNameKey 側の別判定で行い、IDでは推測統合しない。
+  return `${kind}:${normalizeAnalyticsKeyword(keyword)}`;
+}
+
 export function buildBroadRecallContext(
   memories: readonly MemoryObject[],
   text: string,
@@ -203,9 +353,12 @@ export function buildBroadRecallContext(
 ): BroadRecallContext | null {
   const kind = detectBroadRecallKind(text, recentUserTexts);
   if (kind === null) return null;
-  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? BROAD_RECALL_MAX_TOPICS)));
+  const overviewMode = detectBroadOverviewMode(text, recentUserTexts);
+  const priorOverviewMode = [...recentUserTexts].reverse().map((x, i, arr) => detectBroadOverviewMode(x, arr.slice(i + 1).reverse())).find((x) => x && x !== "continuation") ?? null;
+  const effectiveOverviewMode = overviewMode === "continuation" ? priorOverviewMode : overviewMode;
+  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
-    limit: CANDIDATE_LIMIT,
+    internalCandidateLimit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
     // 一般語除外は切り捨て前に行う（候補枠を一般語に消費させない）
     excludeKeywords: GENERIC_TOPICS,
@@ -221,22 +374,30 @@ export function buildBroadRecallContext(
     !(options.excludeRepresentative?.(memory) ?? false) &&
     !(options.excludeConversationId !== undefined && memory.conversationId === options.excludeConversationId);
   const representative = new Map<string, MemoryObject>();
+  const memoriesByKeyword = new Map<string, MemoryObject[]>();
   for (const memory of memories) {
     if (!eligible(memory)) continue;
     for (const raw of memory.keywords ?? []) {
       if (typeof raw !== "string") continue;
       const key = normalizeAnalyticsKeyword(raw);
       if (!key) continue;
+      const list = memoriesByKeyword.get(key) ?? [];
+      list.push(memory); memoriesByKeyword.set(key, list);
       const prev = representative.get(key);
-      if (!prev || String(memory.date ?? "") > String(prev.date ?? "")) representative.set(key, memory);
+      const stanceRank = (m: MemoryObject) => stanceSignalsOf([m]).some((x) => x === "interest" || x === "curiosity" || x === "goal") ? 1 : 0;
+      if (!prev || (effectiveOverviewMode === "interest"
+        ? stanceRank(memory) > stanceRank(prev) || (stanceRank(memory) === stanceRank(prev) && String(memory.date ?? "") > String(prev.date ?? ""))
+        : String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
     }
   }
   const keywordCandidates = results
     .map((row): BroadRecallTopic => {
       const rep = representative.get(normalizeAnalyticsKeyword(row.keyword));
       return {
+        candidateId: candidateId("keyword", row.keyword),
         keyword: clip(row.keyword, KEYWORD_MAX),
         kind: "keyword",
+        stanceSignals: stanceSignalsOf(memoriesByKeyword.get(normalizeAnalyticsKeyword(row.keyword)) ?? []),
         conversationCount: row.conversationCount,
         memoryCount: row.memoryCount,
         firstDate: row.firstDate,
@@ -261,8 +422,10 @@ export function buildBroadRecallContext(
       const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
       const rep = own.filter(eligible).sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
       return {
+        candidateId: candidateId("person", view.displayName),
         keyword: clip(view.displayName, KEYWORD_MAX),
         kind: "person",
+        stanceSignals: stanceSignalsOf(own.filter(eligible)),
         conversationCount: conversations.size,
         memoryCount: own.length,
         firstDate: days[0] ?? null,
@@ -326,11 +489,80 @@ export function buildBroadRecallContext(
     topics = [...topics, ...fillers.slice(0, limit - topics.length)];
   }
   topics = topics.sort(byRankDemoted).slice(0, limit);
+  let overview: BroadRecallContext["overview"];
+  if (overviewMode) {
+    // 候補集合と並び順は除外条件から独立に固定する。除外・配送済みは候補IDの集合で扱い、
+    // offsetで数えない。除外条件が途中で増えても、並び替えによる欠落・重複を作らない。
+    const stanceWeight = (t: BroadRecallTopic) => t.stanceSignals.reduce((n, x) => n + (x === "interest" || x === "curiosity" || x === "goal" ? 3 : x === "concern" || x === "work" ? 1 : 0), 0);
+    const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) =>
+      effectiveOverviewMode === "interest" ? stanceWeight(b) - stanceWeight(a) || byRank(a, b) : byRank(a, b)
+    );
+    // 初回の人物枠保証も含めた候補順を固定する。
+    const firstPage = ranked.slice(0, limit);
+    const topPersons = personCandidates.slice(0, PERSON_SLOTS_MAX);
+    let replaceAt = firstPage.length - 1;
+    for (const person of topPersons) {
+      if (firstPage.some((t) => t.candidateId === person.candidateId)) continue;
+      if (firstPage.length < limit) { firstPage.push(person); continue; }
+      while (replaceAt >= 0 && topPersons.some((t) => t.candidateId === firstPage[replaceAt].candidateId)) replaceAt -= 1;
+      if (replaceAt < 0) break;
+      firstPage[replaceAt] = person;
+      replaceAt -= 1;
+    }
+    const firstIds = new Set(firstPage.map((t) => t.candidateId));
+    const universe = [...firstPage, ...ranked.filter((t) => !firstIds.has(t.candidateId))];
+    const universeIds = new Set(universe.map((t) => t.candidateId));
+
+    // 続きの作業集合は、直近の独立した俯瞰要求から始まる連鎖だけから再構成する。
+    // 新しい俯瞰要求（目的・期間の変更を含む）は連鎖をリセットする。
+    // ここで数えるのは「会話AIへ配送した候補」であり、回答に実際に提示された候補ではない。
+    // 実際の提示はこの層では把握できないため、配送済みとして扱う限界を明示する。
+    const chainTexts: string[] = [];
+    if (overviewMode === "continuation") {
+      for (let i = recentUserTexts.length - 1; i >= 0; i -= 1) {
+        const mode = detectBroadOverviewMode(recentUserTexts[i], recentUserTexts.slice(0, i));
+        // 間に通常の発言（話題変更）が入れば連鎖は切れる。過去の俯瞰要求まで遡らない。
+        if (!mode) break;
+        chainTexts.unshift(recentUserTexts[i]);
+        if (mode !== "continuation") break;
+      }
+      // 起点の独立要求が見つからない連鎖は、配送済みを推測しない。
+      if (!chainTexts.length || detectBroadOverviewMode(chainTexts[0], []) === "continuation") chainTexts.length = 0;
+    }
+    const excludedBy = (topic: BroadRecallTopic, segments: readonly string[]) =>
+      segments.some((seg) => seg.length > 0 && seg.includes(topic.keyword.replace(/(さん|くん|ちゃん|様|氏)$/, "")));
+    const deliveredIds = new Set<string>();
+    const chainSegments: string[] = [];
+    for (const chainText of chainTexts) {
+      chainSegments.push(exclusionSegment(chainText));
+      const page = universe
+        .filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, chainSegments))
+        .slice(0, limit);
+      for (const t of page) deliveredIds.add(t.candidateId);
+    }
+    // 除外条件は連鎖の中で累積する（「車以外」→「他にも」で車が戻らない）。
+    const segments = [...chainSegments, exclusionSegment(text)];
+    const deliveredInUniverse = [...deliveredIds].filter((id) => universeIds.has(id)).length;
+    const remaining = universe.filter((t) => !deliveredIds.has(t.candidateId) && !excludedBy(t, segments));
+    topics = remaining.slice(0, limit);
+    overview = {
+      mode: overviewMode,
+      // 候補総数は「配送済み＋まだ渡せる候補」。除外された未配送候補は数えない。
+      candidateCount: deliveredInUniverse + remaining.length,
+      presentedFrom: topics.length ? deliveredInUniverse + 1 : 0,
+      presentedTo: deliveredInUniverse + topics.length,
+      hasMore: remaining.length > topics.length,
+      period: { firstDate: scope.firstDate, lastDate: scope.lastDate },
+    };
+  }
   return {
     intent: BROAD_RECALL_INTENT,
     topics,
     scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount },
-    suppressWebSearch: kind === "memory",
+    // 記憶俯瞰と現在情報が混ざる要求では、俯瞰材料を渡しつつ検索は抑止しない。
+    // 検索の要否と個人情報の外部送信可否は、既存の検索実行制御側の判断に残す。
+    suppressWebSearch: kind === "memory" && !(overviewMode && needsCurrentExternalInfo(normalizeText(text))),
+    ...(overview ? { overview } : {}),
   };
 }
 
@@ -367,9 +599,14 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     const rowConversations = asCount(row.conversationCount);
     const rowMemories = asCount(row.memoryCount);
     if (rowConversations === null || rowMemories === null || rowConversations > rowMemories) continue;
+    const kind = row.kind === "person" ? "person" : "keyword";
+    const allowedStance = new Set(["interest", "curiosity", "goal", "concern", "work", "mention"]);
+    const stanceSignals = Array.isArray(row.stanceSignals) ? row.stanceSignals.filter((x): x is BroadStanceSignal => typeof x === "string" && allowedStance.has(x)) : [];
     topics.push({
+      candidateId: candidateId(kind, keyword),
       keyword,
-      kind: row.kind === "person" ? "person" : "keyword",
+      kind,
+      stanceSignals: stanceSignals.length ? [...new Set(stanceSignals)] : ["mention"],
       conversationCount: rowConversations,
       memoryCount: rowMemories,
       firstDate: asDate(row.firstDate),
@@ -379,10 +616,26 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     });
     if (topics.length >= BROAD_RECALL_MAX_TOPICS) break;
   }
+  const rawOverview = typeof r.overview === "object" && r.overview !== null && !Array.isArray(r.overview) ? r.overview as Record<string, unknown> : null;
+  const modes = new Set(["interest", "topics", "ranking", "exploration", "continuation"]);
+  const overview = rawOverview && typeof rawOverview.mode === "string" && modes.has(rawOverview.mode)
+    ? {
+        mode: rawOverview.mode as BroadOverviewMode,
+        candidateCount: asCount(rawOverview.candidateCount) ?? topics.length,
+        presentedFrom: asCount(rawOverview.presentedFrom) ?? (topics.length ? 1 : 0),
+        presentedTo: asCount(rawOverview.presentedTo) ?? topics.length,
+        hasMore: rawOverview.hasMore === true,
+        period: {
+          firstDate: typeof rawOverview.period === "object" && rawOverview.period !== null ? asDate((rawOverview.period as Record<string, unknown>).firstDate) : null,
+          lastDate: typeof rawOverview.period === "object" && rawOverview.period !== null ? asDate((rawOverview.period as Record<string, unknown>).lastDate) : null,
+        },
+      }
+    : undefined;
   return {
     intent: BROAD_RECALL_INTENT,
     topics,
     scope: { memoryCount, conversationCount },
+    ...(overview ? { overview } : {}),
     // 明示的にfalseのときだけ検索を許可する（旧payload・不正値は従来どおり抑止側）。
     suppressWebSearch: r.suppressWebSearch !== false,
   };

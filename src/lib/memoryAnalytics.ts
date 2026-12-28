@@ -90,9 +90,12 @@ interface Accumulator {
  */
 export function computeKeywordRanking(
   memories: readonly MemoryObject[],
-  options: { limit?: number; excludeConversationId?: string; excludeKeywords?: ReadonlySet<string> } = {}
+  options: { limit?: number; excludeConversationId?: string; excludeKeywords?: ReadonlySet<string>; internalCandidateLimit?: number } = {}
 ): { results: MemoryAnalyticsRow[]; scope: MemoryAnalyticsScope } {
-  const limit = clampLimit(options.limit ?? MEMORY_ANALYTICS_DEFAULT_LIMIT);
+  // 公開Analytics応答は20件まで。全体俯瞰の候補収集だけ、内部候補として上限を広げる。
+  const limit = options.internalCandidateLimit === undefined
+    ? clampLimit(options.limit ?? MEMORY_ANALYTICS_DEFAULT_LIMIT)
+    : Math.min(500, Math.max(1, Math.floor(options.internalCandidateLimit)));
   let excludedReflectionCount = 0;
   const considered: MemoryObject[] = [];
   for (const memory of memories) {
