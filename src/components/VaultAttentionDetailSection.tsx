@@ -213,24 +213,27 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
       </div>
       {message && <span role="status" className="text-amber-700 dark:text-amber-400">{message}</span>}
       {open && !detail && !message && <span>読み込んでいます…</span>}
-      {open && detail && (
+      {/* 詳細の読み取りに失敗しても、消す方法の確認には進めるようにする。
+          壊れた記録こそ削除の対象なので、表示の失敗で出口を塞がない。 */}
+      {open && (detail || message) && (
         <div className="flex flex-col gap-2">
           <span>{attentionDetailExplanation(target)}</span>
-          {target.recordType !== "file" && (
+          {!detail && <span className="text-stone-500 dark:text-stone-400">この記録の内容は表示できませんでした。消すかどうかは、下の確認で範囲を見てから選べます。</span>}
+          {detail && target.recordType !== "file" && (
             detail.deviceMissing
               ? <span className="text-stone-500 dark:text-stone-400">この端末には、この記録がありません。</span>
               : detail.deviceExcerpt
                 ? <div className="flex flex-col gap-0.5"><span className="text-stone-500 dark:text-stone-400">この端末の記録の冒頭</span><p className={pre}>{detail.deviceExcerpt}</p></div>
                 : <span className="text-stone-500 dark:text-stone-400">この端末の記録に、表示できる本文がありません。</span>
           )}
-          {detail.vaultMissing
+          {detail && (detail.vaultMissing
             ? <span className="text-stone-500 dark:text-stone-400">保存先に、この記録のファイルが見つかりません。</span>
             : detail.vaultUnreadable
               ? <span className="text-stone-500 dark:text-stone-400">保存先のファイルを読み取れませんでした。</span>
               : detail.vaultExcerpt
                 ? <div className="flex flex-col gap-0.5"><span className="text-stone-500 dark:text-stone-400">保存先のファイルの冒頭</span><p className={pre}>{detail.vaultExcerpt}</p></div>
-                : <span className="text-stone-500 dark:text-stone-400">保存先のファイルに、表示できる本文がありません。</span>}
-          {detail.vaultPath && <span className="text-[11px] text-stone-400 dark:text-stone-500">保存先の場所：{detail.vaultPath}</span>}
+                : <span className="text-stone-500 dark:text-stone-400">保存先のファイルに、表示できる本文がありません。</span>)}
+          {detail?.vaultPath && <span className="text-[11px] text-stone-400 dark:text-stone-500">保存先の場所：{detail.vaultPath}</span>}
 
           {!inspection && (
             <div className="flex flex-wrap gap-2">
@@ -303,7 +306,9 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
                             <span className="break-all">消えるファイル：{review.files.join("、")}</span>
                           )}
                         </>}
-                        checkLabel="内容を確認しました。この記録を端末と保存先から消します。"
+                        checkLabel={detail?.deviceExcerpt || detail?.vaultExcerpt
+                          ? "内容を確認しました。この記録を端末と保存先から消します。"
+                          : "内容は表示できませんでしたが、消える範囲を確認しました。この記録を端末と保存先から消します。"}
                         deleteLabel="この記録を端末と保存先から消す"
                         busy={busy} disabled={disabled}
                         onDelete={() => void remove()}

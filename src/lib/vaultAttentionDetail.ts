@@ -33,20 +33,26 @@ const excerpt = (text: string): string | null => {
   return trimmed.length > ATTENTION_DETAIL_EXCERPT_LIMIT ? `${trimmed.slice(0, ATTENTION_DETAIL_EXCERPT_LIMIT)}…` : trimmed;
 };
 
-/** 端末の記録から冒頭の抜粋を作る（純粋関数）。削除マーカーは本文を出さない。 */
+const textOf = (value: unknown): string => typeof value === "string" ? value : "";
+
+/** 端末の記録から冒頭の抜粋を作る（純粋関数）。削除マーカーは本文を出さない。
+ *  invalid-local の記録はフィールドが欠けている・型が違うことがある（まさにこの表示の対象）。
+ *  壊れた部分は「表示できる本文が無い」として扱い、例外で詳細ごと開けなくしない。 */
 export function deviceExcerptOf(recordType: string, record: Conversation | MemoryObject | Source): string | null {
+  if (!record || typeof record !== "object") return null;
   if (recordType === "conversation") {
     const c = record as Conversation;
-    const firstUser = c.turns.find((t) => t.role === "user" && t.content.trim());
-    return excerpt([c.title ?? "", firstUser?.content ?? ""].filter(Boolean).join(" "));
+    const turns = Array.isArray(c.turns) ? c.turns : [];
+    const firstUser = turns.find((t) => t && typeof t === "object" && t.role === "user" && textOf(t.content).trim());
+    return excerpt([textOf(c.title), textOf(firstUser?.content)].filter(Boolean).join(" "));
   }
   if (recordType === "source") {
     const s = record as Source;
-    if (isNoteDeletionMarker(s)) return null;
-    return excerpt([s.title, s.content].filter(Boolean).join(" "));
+    try { if (isNoteDeletionMarker(s)) return null; } catch { /* 壊れた詳細はマーカーとして扱わない */ }
+    return excerpt([textOf(s.title), textOf(s.content)].filter(Boolean).join(" "));
   }
   const m = record as MemoryObject;
-  return excerpt(m.summary || m.content);
+  return excerpt(textOf(m.summary) || textOf(m.content));
 }
 
 /** Markdownファイルの本文の冒頭（frontmatterと見出し行を除く。純粋関数）。
@@ -85,16 +91,27 @@ const readDeviceDefault: AttentionDetailDeviceReader = async (ref) => {
   return { recordType: isReflectionSummary(record) ? "reflection" : "memory", record };
 };
 
-const dateOf = (recordType: string, record: Conversation | MemoryObject | Source): string =>
-  (recordType === "conversation" ? (record as Conversation).startedAt
+/** 日付が文字列でない壊れた記録では、日付を推測せず null（参照の日付へ落とす）。 */
+const dateOf = (recordType: string, record: Conversation | MemoryObject | Source): string | null => {
+  const value = recordType === "conversation" ? (record as Conversation).startedAt
     : recordType === "source" ? record.createdAt
-    : (record as MemoryObject).date).slice(0, 10);
+    : (record as MemoryObject).date;
+  return typeof value === "string" && value ? value.slice(0, 10) : null;
+};
 
-function defaultPathOf(recordType: string, record: Conversation | MemoryObject | Source): string {
-  if (recordType === "conversation") return `Conversations/${fileNameFor(record.id, (record as Conversation).startedAt)}`;
-  if (recordType === "source") return `Sources/${fileNameFor(record.id, record.createdAt)}`;
-  if (recordType === "reflection") return `Memories/${fileNameFor(record.id, (record as MemoryObject).date)}`;
-  return `Memories/${dayFileNameFor((record as MemoryObject).date)}`;
+/** 既定の場所を決められない壊れた記録（日付・idが文字列でない）では null。場所を推測しない。 */
+function defaultPathOf(recordType: string, record: Conversation | MemoryObject | Source): string | null {
+  if (typeof record.id !== "string" || !record.id) return null;
+  if (recordType === "conversation") {
+    const startedAt = (record as Conversation).startedAt;
+    return typeof startedAt === "string" && startedAt ? `Conversations/${fileNameFor(record.id, startedAt)}` : null;
+  }
+  if (recordType === "source") {
+    return typeof record.createdAt === "string" && record.createdAt ? `Sources/${fileNameFor(record.id, record.createdAt)}` : null;
+  }
+  const date = (record as MemoryObject).date;
+  if (typeof date !== "string" || !date) return null;
+  return recordType === "reflection" ? `Memories/${fileNameFor(record.id, date)}` : `Memories/${dayFileNameFor(date)}`;
 }
 
 async function readVaultFile(root: FileSystemDirectoryHandle, path: string): Promise<string | null | "unreadable"> {
@@ -121,20 +138,27 @@ export async function inspectAttentionDetail(
   readDevice: AttentionDetailDeviceReader = readDeviceDefault,
 ): Promise<AttentionDetail> {
   const found = ref.recordType === "file" ? null : await readDevice(ref);
-  const date = found ? dateOf(found.recordType, found.record) : ref.date?.slice(0, 10) ?? null;
+  const date = (found ? dateOf(found.recordType, found.record) : null) ?? ref.date?.slice(0, 10) ?? null;
   const deviceExcerpt = found ? deviceExcerptOf(found.recordType, found.record) : null;
 
   // 走査で実際に見つかった場所（paths / path）は、端末に記録が無くてもそのまま読む。
   // 無い場合だけ、状態の記録→既定の場所の順に端末記録から場所を決める。
+  // 壊れた記録で場所を決められない場合は候補なし（保存先は「見つかりません」として正直に出す）。
   let candidates: string[] = ref.paths?.length ? [...ref.paths] : ref.path ? [ref.path] : [];
   if (candidates.length === 0 && found) {
-    const key = found.recordType === "memory" ? dayFileRegistryKey((found.record as MemoryObject).date.slice(0, 10)) : found.record.id;
+    const memoryDate = (found.record as MemoryObject).date;
+    const key = found.recordType === "memory"
+      ? (typeof memoryDate === "string" && memoryDate ? dayFileRegistryKey(memoryDate.slice(0, 10)) : null)
+      : (typeof found.record.id === "string" && found.record.id ? found.record.id : null);
     let registryPath: string | null = null;
-    try {
-      const shard = await readVaultRegistryShard(root, vaultRegistryBucketOf(key));
-      registryPath = shard.records[key] ?? null;
-    } catch { registryPath = null; }
-    candidates = [registryPath ?? defaultPathOf(found.recordType, found.record)];
+    if (key) {
+      try {
+        const shard = await readVaultRegistryShard(root, vaultRegistryBucketOf(key));
+        registryPath = shard.records[key] ?? null;
+      } catch { registryPath = null; }
+    }
+    const fallback = registryPath ?? defaultPathOf(found.recordType, found.record);
+    candidates = fallback ? [fallback] : [];
   }
   let vaultPath: string | null = candidates[0] ?? null;
   let vaultExcerpt: string | null = null;
