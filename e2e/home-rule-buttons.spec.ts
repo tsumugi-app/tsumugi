@@ -174,3 +174,17 @@ test("home entries: one row of three at PC width", async ({ page }) => {
   expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width - 2);
   expect(diaryBox.x).toBeGreaterThan(noteBox.x + noteBox.width - 2);
 });
+
+test("rule cards: a quote that only repeats the instruction is not shown again", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await seed(page, 2);
+  await fakeApi(page);
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  await page.getByTestId("home-menu-button").click();
+  await expect(page.getByText("希望ルール", { exact: true })).toBeVisible();
+  await expect(page.getByText("架空のルール1番目の指示")).toBeVisible();
+  // the seeded quote is the instruction plus ルール化して: no second copy on the card
+  await expect(page.getByText(/根拠：/)).toHaveCount(0);
+});

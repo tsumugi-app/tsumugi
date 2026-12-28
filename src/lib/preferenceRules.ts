@@ -344,6 +344,30 @@ export function homeRulesDateChanged(lastRefreshedDate: string | null, today: st
   return lastRefreshedDate !== null && lastRefreshedDate !== today;
 }
 
+/** 根拠発言にだけあっても情報にならない、形成表現・頻度表現の内容語。 */
+const QUOTE_NON_INFO_TERMS = new Set([
+  "ルール化", "ルール", "化", "毎朝", "毎日", "毎晩", "毎週", "毎回", "次", "今後", "一日一回",
+]);
+
+/**
+ * ルールカードで根拠発言（quote）を出す価値があるか。
+ * 指示文は根拠発言から「ルール化して」「毎朝」等の形成・頻度表現を除いて
+ * 作るため、そのまま並べるとほぼ同じ文が2回出る（オーナー指摘 2026-12-28）。
+ * 根拠にだけある内容語（漢字・カタカナ・英数字の連なり）が形成・頻度表現
+ * 以外に残るときだけ、固有の情報として出す。保存・発動には影響しない表示判定。
+ */
+export function preferenceRuleQuoteAddsInfo(
+  rule: Pick<PreferenceRule, "instruction" | "quote">
+): boolean {
+  const quote = rule.quote.trim();
+  if (!quote) return false;
+  const instructionKey = normalizeKey(rule.instruction);
+  const terms = quote.match(/[一-龯々]+|[ァ-ヶー]+|[A-Za-z0-9]+/g) ?? [];
+  return terms.some(
+    (term) => !QUOTE_NON_INFO_TERMS.has(term) && !instructionKey.includes(normalizeKey(term))
+  );
+}
+
 // ---------------------------------------------------------------------------
 // 意思制御との関係・配信選定
 // ---------------------------------------------------------------------------
