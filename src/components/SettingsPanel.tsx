@@ -1215,7 +1215,7 @@ export default function SettingsPanel({
                 <VaultAttentionFileSection root={vaultHandle} backend={vaultBackend} disabled={vaultActionsDisabled || recoveryUserView.checking} onChanged={onAttentionFileDeleted ?? onRecheckRecovery} />
               )}
               {recoveryUserView.kind === "attention" && recoveryUserView.detailRefs.length > 0 && (
-                <VaultAttentionDetailSection root={vaultHandle} refs={recoveryUserView.detailRefs} disabled={vaultActionsDisabled || recoveryUserView.checking} />
+                <VaultAttentionDetailSection root={vaultHandle} backend={vaultBackend} refs={recoveryUserView.detailRefs} disabled={vaultActionsDisabled || recoveryUserView.checking} onChanged={onAttentionFileDeleted ?? onRecheckRecovery} />
               )}
               {recoveryUserView.kind === "attention" && recoveryUserView.canRepair && vaultBackend === "opfs" && (
                 <span className="text-[11px] text-amber-700 dark:text-amber-400">{OPFS_REPAIR_NOTE}</span>

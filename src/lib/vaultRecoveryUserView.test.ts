@@ -6,7 +6,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { attentionSections, deriveRecoveryUserView, MULTIPLE_COPIES_ACTION_TEXT, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
+import { attentionDetailExplanation, attentionSections, CATEGORY_TEXT, DELETE_EXIT_ACTION_TEXT, deriveRecoveryUserView, MULTIPLE_COPIES_ACTION_TEXT, NO_EXIT_YET_ACTION_TEXT, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON, UNREADABLE_FILE_ACTION_TEXT } from "./vaultRecoveryUserView";
+import { NEXT_ACTION_TEXT } from "./vaultAutoRepair";
 import type { ConsistencyCategory, ConsistencyReport, ConsistencyState } from "./vaultConsistency";
 
 const report = (state: ConsistencyState, counts: Partial<Record<ConsistencyCategory, number>> = {}, repairableIds: string[] = []): ConsistencyReport => {
@@ -108,11 +109,60 @@ test("「もう一度確認する」は、前回の確認が終わっていれ�
   assert.ok(start.includes("recoveryCheckInFlightRef.current = generation;") && /finally \{\s+if \(recoveryCheckInFlightRef\.current === generation\) recoveryCheckInFlightRef\.current = null;/.test(start), "the in-flight mark is always cleared");
 });
 
-test("同じ記録が複数のファイルにある場合：「内容を見る」で確認できることと、消す選択はまだ無いことを案内する。選べる記録が混ざれば両方を案内する", () => {
+test("同じ記録が複数のファイルにある場合：「内容を見る」で確認でき、余分なものを選んで消せることを案内する。選べる記録が混ざれば両方を案内する", () => {
   const withGroups = (reasons: ("multiple-copies" | "different-content")[]) => attentionSections({ ...report("attention", { needsChoice: reasons.length }), groups: reasons.map((reason) => ({ category: "needsChoice" as const, reason, recordType: "memory" as const, count: 1 })) });
   assert.equal(withGroups(["multiple-copies"])[0].action, MULTIPLE_COPIES_ACTION_TEXT);
   assert.ok(withGroups(["multiple-copies"])[0].action?.includes("「内容を見る」で、どの記録か確認できます"));
-  assert.ok(withGroups(["multiple-copies"])[0].action?.includes("画面から余分なものを選んで消すことはできません"));
+  assert.ok(withGroups(["multiple-copies"])[0].action?.includes("余分なものを選んで消すこともできます"));
+  assert.ok(!withGroups(["multiple-copies"])[0].action?.includes("消すことはできません"));
   assert.ok(withGroups(["multiple-copies", "different-content"])[0].action?.includes("内容を見る"));
   assert.equal(withGroups(["different-content"])[0].action, undefined);
+});
+
+test("単位4：repairLaterは消す出口がある理由（registry-mismatch/file-shape）と無い理由（management-unreadable/save-held/place-unknown）を分けて案内する", () => {
+  const withReasons = (reasons: string[]) => attentionSections({ ...report("attention", { repairLater: reasons.length }), groups: reasons.map((reason) => ({ category: "repairLater" as const, reason: reason as never, recordType: "memory" as const, count: 1 })) })[0].action;
+  assert.equal(withReasons(["registry-mismatch"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["file-shape"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["registry-mismatch", "file-shape"]), DELETE_EXIT_ACTION_TEXT);
+  for (const reason of ["management-unreadable", "save-held", "place-unknown"]) assert.equal(withReasons([reason]), NO_EXIT_YET_ACTION_TEXT, reason);
+  assert.equal(withReasons(["management-unreadable", "save-held", "place-unknown"]), NO_EXIT_YET_ACTION_TEXT);
+  const mixed = withReasons(["registry-mismatch", "save-held"]) ?? "";
+  assert.ok(mixed.includes(DELETE_EXIT_ACTION_TEXT) && mixed.includes(`それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`), mixed);
+});
+
+test("単位4：unknownは消す出口（trace-without-file/invalid-local）・ファイル削除（unreadable-file）・出口なしを混在でも分けて案内する", () => {
+  const withReasons = (reasons: string[]) => attentionSections({ ...report("attention", { unknown: reasons.length }), groups: reasons.map((reason) => ({ category: "unknown" as const, reason: reason as never, recordType: "memory" as const, count: 1 })) })[0].action;
+  assert.equal(withReasons(["trace-without-file"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["invalid-local"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["trace-without-file", "invalid-local"]), DELETE_EXIT_ACTION_TEXT);
+  assert.equal(withReasons(["unreadable-file"]), UNREADABLE_FILE_ACTION_TEXT);
+  assert.equal(withReasons(["record-file-missing"]), NO_EXIT_YET_ACTION_TEXT);
+  assert.equal(withReasons(["unreadable-file", "record-file-unreadable"]), `${UNREADABLE_FILE_ACTION_TEXT} それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`);
+  const fileAndTrace = withReasons(["unreadable-file", "trace-without-file"]) ?? "";
+  assert.ok(fileAndTrace.includes(UNREADABLE_FILE_ACTION_TEXT) && fileAndTrace.includes(DELETE_EXIT_ACTION_TEXT) && !fileAndTrace.includes(NO_EXIT_YET_ACTION_TEXT), fileAndTrace);
+  const traceAndNoExit = withReasons(["trace-without-file", "record-file-missing"]) ?? "";
+  assert.ok(traceAndNoExit.includes(DELETE_EXIT_ACTION_TEXT) && traceAndNoExit.includes(`それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}`), traceAndNoExit);
+  const all = withReasons(["unreadable-file", "invalid-local", "other"]) ?? "";
+  assert.ok(all.includes(UNREADABLE_FILE_ACTION_TEXT) && all.includes(DELETE_EXIT_ACTION_TEXT) && all.includes(NO_EXIT_YET_ACTION_TEXT), all);
+});
+
+test("単位4：詳細の説明は消す出口があるものだけ「この警告を消す方法を見る」を案内し、無いものは従来どおり", () => {
+  const explain = (reason: string, heldReason?: string) => attentionDetailExplanation({ category: "repairLater", reason: reason as never, recordType: "memory", ...(heldReason ? { heldReason } : {}) });
+  for (const reason of ["registry-mismatch", "file-shape", "trace-without-file", "invalid-local", "multiple-copies"]) {
+    assert.match(explain(reason), /「この警告を消す方法を見る」で、.*消せるかどうか確認できます/, reason);
+    assert.doesNotMatch(explain(reason), /消すことはできません/, reason);
+  }
+  assert.match(explain("registry-mismatch", "ledger-differs"), /消せるかどうか確認できます/);
+  for (const reason of ["management-unreadable", "save-held", "place-unknown", "record-file-unreadable", "record-file-missing"]) {
+    assert.doesNotMatch(explain(reason), /この警告を消す方法を見る/, reason);
+  }
+});
+
+test("単位4：分類の注記と次の操作は、消せるものと消せないものが混ざる前提で「内容を見る」確認を案内する", () => {
+  for (const category of ["repairLater", "unknown"] as const) {
+    assert.match(CATEGORY_TEXT[category].note, /消す選択肢があるものは、「内容を見る」で確認できます/);
+    assert.match(NEXT_ACTION_TEXT[category], /「内容を見る」で、どの記録か、消せるかどうか確認できます/);
+    assert.doesNotMatch(NEXT_ACTION_TEXT[category], /直したり消したりすることはできません/);
+  }
+  assert.match(CATEGORY_TEXT.repairLater.note, /今のバージョンでは自動で直せません/);
 });

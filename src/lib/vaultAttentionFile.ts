@@ -271,8 +271,9 @@ export function buildAttentionFileDeletionPlan(
   return { targetPath, exclusiveIds: [...exclusiveIds].sort(), targetIds: [...targetIds].sort(), edits };
 }
 
-/** 関連ファイル一式を読む（Markdown と管理ファイル。修復用バックアップ等の保管物は対象外）。 */
-async function inventory(root: FileSystemDirectoryHandle): Promise<Map<string, string>> {
+/** 関連ファイル一式を読む（Markdown と管理ファイル。修復用バックアップ等の保管物は対象外）。
+ *  単位4（vaultAttentionRecord）も同じ一式・同じ適用手順を使うため export する。 */
+export async function inventory(root: FileSystemDirectoryHandle): Promise<Map<string, string>> {
   const files = new Map<string, string>();
   const relevant = (p: string) =>
     (p.endsWith(".md") && !p.split("/").some((seg) => seg.startsWith("."))) ||
@@ -356,7 +357,8 @@ export async function inspectAttentionFiles(root: FileSystemDirectoryHandle, bac
   return { report, candidates };
 }
 
-async function applyEdits(root: FileSystemDirectoryHandle, edits: AttentionFileEdit[]): Promise<void> {
+/** 計画の編集を、現在内容の照合つきで順に適用する（単位4も同じ手順を使うため export）。 */
+export async function applyEdits(root: FileSystemDirectoryHandle, edits: AttentionFileEdit[]): Promise<void> {
   // まず全件の現在内容が計画どおりか確かめる（1件でもずれていたら何も書かない）
   for (const e of edits) {
     const current = (await readFileAt(root, e.path))?.text ?? null;
@@ -387,6 +389,9 @@ export async function deleteAttentionFile(
   candidate: Pick<AttentionFileCandidate, "path" | "status" | "error" | "contentHash">,
 ): Promise<{ exclusiveIds: string[]; targetIds: string[] }> {
   if (!candidate.contentHash) fail("not-inspected");
+  // 深すぎるフォルダ・同名ファイルの重なりは、どのファイルか特定できないため
+  // ここでも拒否する（表示側の判定だけに頼らない）。
+  if (candidate.error === "depth-limit" || candidate.error === "duplicate-path") fail(candidate.error);
   return withVaultFileDeletionLock(root, async () => {
     const progress = await readVaultSaveProgress();
     if (progress.outbox.some((e) => e.status === "pending")) fail("save-in-progress");

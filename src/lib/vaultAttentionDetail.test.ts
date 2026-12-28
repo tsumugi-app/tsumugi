@@ -1,7 +1,7 @@
 /** 保存先警告の1件ごとの特定表示（vaultAttentionDetail）の単体テスト。架空データのみ。 */
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { MemoryObject, Source } from "./types";
+import type { Conversation, MemoryObject, Source } from "./types";
 import { deviceExcerptOf, inspectAttentionDetail, vaultExcerptOf, ATTENTION_DETAIL_EXCERPT_LIMIT } from "./vaultAttentionDetail";
 import type { AttentionDetailRef } from "./vaultRecoveryUserView";
 
@@ -134,4 +134,33 @@ test("単位2修正：複数記録のday-fileでは2件目以降のfrontmatter�
   assert.match(excerpt, /1件目の本文です。/);
   assert.match(excerpt, /2件目の本文です。/);
   assert.doesNotMatch(excerpt, /secret|id: m2/);
+});
+
+test("単位4修正3：turnsが欠けた・nullの壊れた会話でも詳細が開ける（削除へ到達できる）", async () => {
+  const broken = (turns: unknown) => ({
+    id: "c1", title: "壊れた会話", turns, startedAt: T, updatedAt: T,
+  }) as unknown as Conversation;
+  assert.equal(deviceExcerptOf("conversation", broken(undefined)), "壊れた会話");
+  assert.equal(deviceExcerptOf("conversation", broken(null)), "壊れた会話");
+  assert.equal(deviceExcerptOf("conversation", broken([null, { role: "user", content: null }, { role: "user", content: "本文です。" }])), "壊れた会話 本文です。");
+  const convRef: AttentionDetailRef = {
+    category: "unknown", reason: "invalid-local", recordType: "conversation",
+    recordId: "c1", date: T,
+  };
+  const detail = await inspectAttentionDetail(new MemVault({}).dir(), convRef,
+    async () => ({ recordType: "conversation", record: broken(null) }));
+  assert.equal(detail.date, "2026-12-20");
+  assert.equal(detail.deviceExcerpt, "壊れた会話");
+  assert.equal(detail.deviceMissing, false);
+});
+
+test("単位4修正3：日付・本文が壊れた記録でも例外にならず、推測で埋めない", async () => {
+  const brokenMemory = { id: "m1", date: null, summary: null, content: 42 } as unknown as MemoryObject;
+  assert.equal(deviceExcerptOf("memory", brokenMemory), null);
+  const detail = await inspectAttentionDetail(new MemVault({}).dir(), ref,
+    async () => ({ recordType: "memory", record: brokenMemory }));
+  assert.equal(detail.date, "2026-12-20", "参照の日付へ落とす");
+  assert.equal(detail.deviceExcerpt, null);
+  assert.equal(detail.vaultMissing, true, "場所を決められない場合は見つかりませんとして出す");
+  assert.equal(detail.vaultPath, null);
 });
