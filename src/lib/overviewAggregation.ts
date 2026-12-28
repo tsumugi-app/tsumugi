@@ -20,7 +20,9 @@
  * 好み・興味・目標の否定形（「興味がない」「好きではない」等）は肯定に数えず、negativeとして分ける。
  * 悩みの否定（「不安ではない」等）は肯定の悩みから外すだけで、negativeにはしない。
  * 前提の preference/goal 言明は本人の明示として証拠に数えるが、言明自体の極性を見る
- * （「ノアは好きじゃない」は negative。former/ended も negative）。
+ * （「ノアは好きじゃない」は negative。姿勢に関わるカテゴリの former/ended も negative）。
+ * 居住歴・職歴など姿勢と無関係なカテゴリの終了は、嫌い・興味の喪失ではないので
+ * negativeにせず中立（言及水準）のままにする。カテゴリ判定を終了変換より先に行う。
  * 頻度は証拠に含めない：何回出たかと、どういう姿勢で出たかは別の軸のまま渡す。
  */
 import { normalizeAnalyticsKeyword } from "./memoryAnalytics";
@@ -208,8 +210,11 @@ export function computeStanceEvidence(
         if (!claimText.includes(normalizeAnalyticsKeyword(surface))) continue;
         const e = entry(key);
         e.premise = true;
-        if (ended) { e.sets.negative.add(conv); continue; }
+        // カテゴリ判定が先：姿勢に関わるカテゴリ（好み・目標・取り組み）だけが
+        // 終了・否定で負の興味証拠になる。居住歴・職歴・世帯など無関係なカテゴリの
+        // 終了（「以前は大阪に住んでいた」）は中立のまま（negativeにも肯定にもしない）。
         if (claim.category !== "preference" && claim.category !== "goal" && claim.category !== "project") continue;
+        if (ended) { e.sets.negative.add(conv); continue; }
         const { negative, positive } = claimPolarity(claim, surface);
         if (negative) e.sets.negative.add(conv);
         // 否定だけの言明（「ノアは好きじゃない」）を肯定証拠にしない。

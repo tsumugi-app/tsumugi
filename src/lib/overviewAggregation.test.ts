@@ -233,3 +233,49 @@ test("sanitize往復で集約候補ID・構成語・証拠が保たれ、遮断�
   const checked = finalCheckBroadRecall(ctx, plan)!;
   assert.ok(!JSON.stringify(checked).includes("釉薬"), "構成語経由でも遮断話題を漏らさない");
 });
+
+test("姿勢と無関係なカテゴリの終了claim：居住歴・職歴はnegativeにせず中立にする", () => {
+  seq = 0;
+  const endedClaim = (category: string, statement: string, value: string, tense = "former", change = "ended") => ({
+    profileClaims: [{
+      id: `P-${category}`, category, slot: `${category}:${value}`, value,
+      statement, quote: statement, tense, change,
+      stated: "explicit", statedAt: "2026-08-01T03:00:00.000Z", sourceConversationId: "C1",
+      recordedAt: "2026-08-01T03:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+    }],
+  });
+  const memories = [
+    mem(["大阪"], "以前は大阪に住んでいた", "2026-08-01T03:00:00.000Z",
+      endedClaim("residence", "以前は大阪に住んでいた", "大阪")),
+    mem(["前職の会社"], "前職の会社を辞めた", "2026-08-02T03:00:00.000Z",
+      endedClaim("occupation", "以前は前職の会社で働いていた", "前職の会社")),
+    mem(["実家"], "実家を出た", "2026-08-03T03:00:00.000Z",
+      endedClaim("household", "以前は実家で暮らしていた", "実家")),
+    mem(["単なる言及"], "単なる言及の記録", "2026-08-04T03:00:00.000Z"),
+  ];
+  const evidence = computeStanceEvidence(memories);
+  for (const key of ["大阪", "前職の会社", "実家"]) {
+    assert.equal(evidence.get(key)?.evidence.negative, 0, `${key}: 終了を負の興味証拠にしない`);
+    assert.equal(evidence.get(key)?.evidence.positiveConversations, 0, `${key}: 肯定証拠にもしない`);
+    assert.equal(evidence.get(key)?.premise, true, `${key}: 前提由来であることは保つ`);
+  }
+  const ctx = interest(memories);
+  for (const key of ["大阪", "前職の会社", "実家"]) {
+    assert.equal(ctx.topics.find((t) => t.keyword === key)?.stanceEvidence?.negative, 0,
+      `${key}: 候補・プロンプト材料にも負の手がかりを出さない`);
+  }
+
+  // 姿勢に関わるカテゴリの終了は従来どおり負の信号のまま。
+  seq = 0;
+  const endedPreference = mem(["釣り"], "釣りの話", "2026-08-01T03:00:00.000Z",
+    endedClaim("preference", "以前は釣りが好きだった", "釣り"));
+  const prefEvidence = computeStanceEvidence([endedPreference]).get("釣り")!;
+  assert.equal(prefEvidence.evidence.negative, 1, "終了した好みはnegativeのまま");
+  assert.equal(prefEvidence.evidence.interest, 0, "終了した好みを現在の肯定証拠にしない");
+
+  seq = 0;
+  const endedGoal = mem(["マラソン"], "マラソンの話", "2026-08-01T03:00:00.000Z",
+    endedClaim("goal", "以前はマラソンを目標にしていた", "マラソン"));
+  assert.equal(computeStanceEvidence([endedGoal]).get("マラソン")?.evidence.negative, 1,
+    "終了した目標はnegativeのまま");
+});
