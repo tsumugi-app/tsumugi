@@ -44,6 +44,7 @@
     "test:memory-related-links": "tsc -p tsconfig.memory-related-links.json && node --test .test-out/lib/memoryRelatedLinks.test.js",
     "test:vault-attention-file": "tsc -p tsconfig.vault-attention-file.json && node --test .test-out/lib/vaultAttentionFile.test.js",
     "test:vault-attention-detail": "tsc -p tsconfig.vault-attention-detail.json && node --test .test-out/lib/vaultAttentionDetail.test.js",
+    "test:vault-attention-record": "tsc -p tsconfig.vault-attention-record.json && node --test .test-out/lib/vaultAttentionRecord.test.js",
     "test:vault-unreadable-diagnostics": "tsc -p tsconfig.vault-unreadable-diagnostics.json && node --test .test-out/lib/vaultUnreadableDiagnostics.test.js",
     "test:people-classifier": "tsc -p tsconfig.people-classifier.json && node --test .test-out/lib/vaultPeopleClassifier.test.js",
     "test:storage-p1": "tsc -p tsconfig.storage-p1.json && node --test .test-out/lib/storageP1Fixes.test.js",
