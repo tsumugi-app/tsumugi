@@ -5,7 +5,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildBroadRecallContext, detectBroadOverviewMode, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
+import { buildBroadRecallContext, classifyBroadOverviewContinuation, detectBroadOverviewMode, detectBroadRecallKind, detectBroadRecallRequest, sanitizeBroadRecallContext } from "./broadRecall";
 import { isReflectiveQuery, selectConversationDirectMatches } from "./retrieval";
 import { isRecallQuestion, recallTopicOf } from "./recallQuestion";
 import { explicitSearchMemoryBlocked, finalCheckBroadRecall, memoryPoolDeliveryView, prepareDeliveryWillPlan } from "./willDelivery";
@@ -566,4 +566,415 @@ test("全体俯瞰：対象限定の一般一覧を記憶俯瞰にせず検索�
   assert.equal(detectBroadOverviewMode("今までの車の話題を一覧にして"), "topics");
   assert.equal(detectBroadOverviewMode("興味を持ったことを一覧にして"), "interest");
   assert.equal(detectBroadOverviewMode("今までのキーワードランキングを教えて"), "ranking");
+});
+
+/** 俯瞰の続き（複数ページ）を検証できる候補数の多いプール。 */
+function overviewPool(topicCount = 70): MemoryObject[] {
+  seq = 0;
+  const pool = [
+    mem(["車"], "車が好きで乗りたい", "2026-09-10T03:00:00.000Z"),
+    mem(["仕事"], "仕事の調整をした", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+  ];
+  for (let i = 0; i < topicCount; i += 1) {
+    pool.push(mem([`話題${i}`], `話題${i}の記録`, `2026-08-${String((i % 28) + 1).padStart(2, "0")}T03:00:00.000Z`));
+  }
+  return pool;
+}
+
+test("継続目的：興味一覧→「いや、もっと全部出して」→「違う、気になったことを一覧にして」で俯瞰が維持される", () => {
+  const pool = overviewPool();
+  const turns = [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "いや、もっと全部出して",
+    "違う、気になったことを一覧にして",
+    "他にもあるでしょ",
+  ];
+  const contexts = turns.map((text, i) => buildBroadRecallContext(pool, text, turns.slice(0, i), { excludeConversationId: "NOW" })!);
+  // 初回は独立した興味俯瞰、2ターン目は拡大（続きの候補）、3ターン目は言い換え（最初から出し直し）。
+  assert.equal(contexts[0].overview?.mode, "interest");
+  assert.equal(contexts[0].overview?.purpose, undefined);
+  assert.equal(classifyBroadOverviewContinuation(turns[1], turns.slice(0, 1)), "expand");
+  assert.equal(contexts[1].overview?.mode, "continuation");
+  assert.equal(contexts[1].overview?.purpose, "expand");
+  assert.equal(classifyBroadOverviewContinuation(turns[2], turns.slice(0, 2)), "rephrase");
+  assert.equal(contexts[2].overview?.mode, "interest", "言い換えは連鎖の目的（興味）を引き継ぐ");
+  assert.equal(contexts[2].overview?.purpose, "rephrase");
+  for (const ctx of contexts) {
+    assert.ok(ctx.overview, "全ターンで俯瞰材料が付く");
+    assert.equal(ctx.suppressWebSearch, true, "記憶俯瞰の継続では検索を抑止する");
+  }
+  const ids = contexts.map((ctx) => new Set(ctx.topics.map((t) => t.candidateId)));
+  assert.equal(contexts[0].overview?.presentedFrom, 1);
+  assert.equal(contexts[1].overview?.presentedFrom, 19, "拡大は続きの候補を渡す");
+  assert.ok(contexts[1].topics.every((t) => !ids[0].has(t.candidateId)), "拡大で配送済み候補を繰り返さない");
+  assert.equal(contexts[2].overview?.presentedFrom, 1, "言い換えは最初から出し直す");
+  assert.deepEqual([...ids[2]].sort(), [...ids[0]].sort(), "言い換えで先頭候補が欠落しない");
+  // 言い換え後の続きは、言い換え後の提示を基準に数える（3ページ目に飛ばない）。
+  assert.equal(contexts[3].overview?.purpose, "expand");
+  assert.equal(contexts[3].overview?.presentedFrom, 19);
+  assert.ok(contexts[3].topics.every((t) => !ids[2].has(t.candidateId)), "言い換え後の続きで配送済みを繰り返さない");
+  // 目的は sanitize を通っても保持され、不正な目的は落とされる。
+  assert.equal(sanitizeBroadRecallContext(JSON.parse(JSON.stringify(contexts[1])))?.overview?.purpose, "expand");
+  assert.equal(sanitizeBroadRecallContext(JSON.parse(JSON.stringify(contexts[2])))?.overview?.purpose, "rephrase");
+  const invalid = JSON.parse(JSON.stringify(contexts[1]));
+  invalid.overview.purpose = "new-topic";
+  assert.equal(sanitizeBroadRecallContext(invalid)?.overview?.purpose, undefined);
+});
+
+test("継続目的の分類：拡大・不足・条件・言い換えを形で分け、連鎖の外では発火しない", () => {
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const cases: [string, string][] = [
+    ["もっと全部出して", "expand"],
+    ["全部出して", "expand"],
+    ["残りも出して", "expand"],
+    ["いや、他にもあるでしょ", "expand"],
+    ["少ない", "insufficiency"],
+    ["それだけじゃないでしょ", "insufficiency"],
+    ["まだあるでしょ", "insufficiency"],
+    ["少ない、もっと出して", "insufficiency"],
+    ["車以外で他にもあるでしょ", "condition"],
+    ["仕事関係は除いて他にもあるでしょ", "condition"],
+    ["人物は除いて他にもあるでしょ", "condition"],
+    ["仕事関係だけ出して", "condition"],
+    ["違う、気になったことを一覧にして", "rephrase"],
+    ["引っかかったもの一覧にして", "rephrase"],
+    ["心に残った話題を一覧にして", "rephrase"],
+    ["キーワードを一覧にして", "rephrase"],
+    ["違う、車以外で一覧にして", "rephrase"],
+    ["今までの話題をランキングにして", "rephrase"],
+  ];
+  for (const [text, purpose] of cases) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), purpose, text);
+    assert.ok(detectBroadOverviewMode(text, [head]), `俯瞰が維持される: ${text}`);
+    assert.equal(detectBroadRecallKind(text, [head]), "memory", text);
+  }
+  // 同じ形でも連鎖が無ければ俯瞰にしない（個人・記憶範囲は連鎖が供給する）。
+  for (const text of ["もっと全部出して", "少ない", "気になったことを一覧にして", "キーワードを一覧にして", "車は除いて"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, []), null, text);
+    assert.equal(detectBroadOverviewMode(text, []), null, text);
+    assert.equal(buildBroadRecallContext(overviewPool(), text, [], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 訂正標識付きの主語なし拡大は、創作の連鎖でも続きとして読める。
+  assert.equal(detectBroadRecallKind("いや、もっと全部出して", ["なんかアイデア出して"]), "creative");
+  assert.equal(detectBroadRecallKind("もっと全部出して", []), null);
+  // 言い換えで明示された mode は引き継ぎより優先する。
+  assert.equal(detectBroadOverviewMode("今までの話題をランキングにして", [head]), "ranking");
+  // 範囲明示の無い言い換えでも、明示されたランキング操作は興味順より優先する。
+  assert.equal(detectBroadOverviewMode("キーワードをランキングにして", [head]), "ranking");
+  assert.equal(detectBroadOverviewMode("話題を多い順に並べて", [head]), "ranking");
+  const ranked = buildBroadRecallContext(overviewPool(), "キーワードをランキングにして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(ranked.overview?.mode, "ranking");
+  assert.equal(ranked.overview?.purpose, "rephrase");
+  assert.equal(detectBroadOverviewMode("違う、気になったことを一覧にして", ["今までのキーワードランキングを教えて"]), "ranking", "明示が無い言い換えは連鎖の mode を引き継ぐ");
+});
+
+test("継続目的の配送：不足→条件→拡大でページが進み、除外条件が累積する", () => {
+  const pool = overviewPool();
+  const turns = [
+    "自分が今まで興味を持ったことって一覧にできる？",
+    "少ない",
+    "車以外で他にもあるでしょ",
+    "もっと全部出して",
+  ];
+  const contexts = turns.map((text, i) => buildBroadRecallContext(pool, text, turns.slice(0, i), { excludeConversationId: "NOW" })!);
+  assert.deepEqual(contexts.map((ctx) => ctx.overview?.purpose), [undefined, "insufficiency", "condition", "expand"]);
+  assert.deepEqual(contexts.map((ctx) => ctx.overview?.presentedFrom), [1, 19, 37, 55]);
+  const seen = new Set<string>();
+  for (const ctx of contexts) {
+    for (const topic of ctx.topics) {
+      assert.ok(!seen.has(topic.candidateId), `候補を繰り返さない: ${topic.keyword}`);
+      seen.add(topic.candidateId);
+    }
+  }
+  assert.ok(contexts[0].topics.some((t) => t.keyword === "車"), "前提：車は先頭ページにある");
+  assert.ok(contexts[2].topics.every((t) => t.keyword !== "車"), "条件で除外対象を出さない");
+  assert.ok(contexts[3].topics.every((t) => t.keyword !== "車"), "除外条件が次の拡大でも維持される");
+  // 条件＋一覧操作は最初から出し直し、条件を適用する。
+  const revised = buildBroadRecallContext(pool, "違う、仕事関係は除いて一覧にして", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.equal(revised.overview?.purpose, "rephrase");
+  assert.equal(revised.overview?.presentedFrom, 1);
+  assert.ok(revised.topics.every((t) => t.keyword !== "仕事"), "出し直しでも除外条件を適用する");
+  assert.ok(revised.topics.some((t) => t.keyword === "車"), "除外していない先頭候補は残る");
+  // 種別そのものの除外（人物）は、続きの候補から人物話題を外す。
+  seq = 0;
+  const personPool: MemoryObject[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j < 3; j += 1) personPool.push(personMem(`人物${i}さん`, ["日常"], `人物${i}さんと仕事の調整をした${j}`, "2026-09-01T03:00:00.000Z"));
+  }
+  for (let i = 0; i < 50; i += 1) personPool.push(mem([`話題${i}`], i < 25 ? `話題${i}が好き` : `話題${i}の記録`, "2026-08-01T03:00:00.000Z"));
+  const plainNext = buildBroadRecallContext(personPool, "他にもあるでしょ", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.ok(plainNext.topics.some((t) => t.kind === "person"), "前提：通常の続きには人物話題が残る");
+  const noPersons = buildBroadRecallContext(personPool, "人物は除いて他にもあるでしょ", [turns[0]], { excludeConversationId: "NOW" })!;
+  assert.equal(noPersons.overview?.purpose, "condition");
+  assert.ok(noPersons.topics.every((t) => t.kind !== "person"), "人物除外で人物話題を出さない");
+  assert.equal(noPersons.topics.length, 18, "除外で空いた枠を次候補で埋める");
+});
+
+test("継続目的の切断：新しい話題・外部要求・期間変更で連鎖を切り、検索を抑止しない", () => {
+  const pool = overviewPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  for (const text of ["他に夕飯のアイデアある？", "もっと面白いアイデア出して", "今日は疲れた", "違う、夕飯の候補を一覧にして", "Pythonのキーワード一覧にして", "もう一覧はやめて"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "new-topic", text);
+    assert.equal(detectBroadOverviewMode(text, [head]), null, text);
+  }
+  assert.equal(detectBroadRecallKind("もっと面白いアイデア出して", [head]), "creative", "新しい創作要求は俯瞰の続きにせず創作入口として扱う");
+  for (const text of ["他に最新のニュースはある？", "Webで調べて", "車の最新価格を教えて", "流行りの話題を一覧にして", "ニュースを一覧にして"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "external", text);
+    assert.equal(detectBroadOverviewMode(text, [head]), null, text);
+    assert.equal(buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" }), null, `外部要求で俯瞰材料を付けず検索を抑止しない: ${text}`);
+  }
+  // 期間限定への範囲変更は全期間集計の続きにしない。
+  for (const text of ["違う、去年の気になったことを一覧にして", "最近気になったことを一覧にして", "今日の分ももっと全部出して"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "new-topic", text);
+    assert.equal(buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" }), null, text);
+  }
+  // 話題変更を挟んだ後の拡大要求は、過去の俯瞰の続きにしない。
+  assert.equal(classifyBroadOverviewContinuation("他にもあるでしょ", [head, "今日は疲れた"]), null);
+  assert.equal(detectBroadOverviewMode("いや、もっと全部出して", [head, "他に最新のニュースはある？"]), null);
+  // 記憶俯瞰と現在情報の混合要求は俯瞰を維持しつつ検索を抑止しない。
+  const mixed = buildBroadRecallContext(pool, "今までの興味を一覧にして、最新のニュースも教えて", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(mixed.overview?.purpose, "rephrase");
+  assert.equal(mixed.suppressWebSearch, false);
+});
+
+test("継続目的の絞り込み：条件・言い換えのどちらでも一致候補だけを先頭から渡し、続きでも保持する", () => {
+  const pool = overviewPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const first = buildBroadRecallContext(pool, head, [], { excludeConversationId: "NOW" })!;
+  assert.ok(first.topics.some((t) => t.keyword === "仕事"), "前提：仕事は先頭ページにある");
+  // 条件形は未配送の続きではなく、配送済みの一致候補も含めて先頭から渡す。
+  const narrowed = buildBroadRecallContext(pool, "仕事関係だけ出して", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(narrowed.overview?.purpose, "condition");
+  assert.deepEqual(narrowed.topics.map((t) => t.keyword), ["仕事"], "無関係な話題を絞り込み結果として渡さない");
+  assert.equal(narrowed.overview?.presentedFrom, 1);
+  assert.equal(narrowed.overview?.candidateCount, 1);
+  assert.equal(narrowed.overview?.hasMore, false);
+  // 言い換え形でも同じく絞り込みを適用する。
+  const rephrased = buildBroadRecallContext(pool, "仕事関係だけ一覧にして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(rephrased.overview?.purpose, "rephrase");
+  assert.deepEqual(rephrased.topics.map((t) => t.keyword), ["仕事"]);
+  assert.equal(rephrased.overview?.presentedFrom, 1);
+  // 話題名での絞り込みも、配送済み候補を欠落させない。
+  const carOnly = buildBroadRecallContext(pool, "車だけ出して", [head], { excludeConversationId: "NOW" })!;
+  assert.deepEqual(carOnly.topics.map((t) => t.keyword), ["車"]);
+  // 一致候補が多い場合は、絞り込み後の続きも条件を保持してページが進む。
+  seq = 0;
+  const workPool: MemoryObject[] = [];
+  for (let i = 0; i < 25; i += 1) workPool.push(mem([`仕事話題${i}`], `仕事の調整をした${i}`, "2026-09-01T03:00:00.000Z"));
+  for (let i = 0; i < 40; i += 1) workPool.push(mem([`話題${i}`], `話題${i}が好き`, "2026-08-01T03:00:00.000Z"));
+  const workFirst = buildBroadRecallContext(workPool, "仕事関係だけ出して", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(workFirst.topics.length, 18);
+  assert.ok(workFirst.topics.every((t) => t.keyword.startsWith("仕事話題")), "絞り込み先頭ページは一致候補だけ");
+  assert.equal(workFirst.overview?.candidateCount, 25);
+  assert.equal(workFirst.overview?.hasMore, true);
+  const workNext = buildBroadRecallContext(workPool, "他にもあるでしょ", [head, "仕事関係だけ出して"], { excludeConversationId: "NOW" })!;
+  assert.equal(workNext.overview?.purpose, "expand");
+  assert.equal(workNext.overview?.presentedFrom, 19, "続きは絞り込み後の配送済みを基準に数える");
+  assert.equal(workNext.topics.length, 7);
+  assert.ok(workNext.topics.every((t) => t.keyword.startsWith("仕事話題")), "続きでも絞り込み条件を保持する");
+  const delivered = new Set(workFirst.topics.map((t) => t.candidateId));
+  assert.ok(workNext.topics.every((t) => !delivered.has(t.candidateId)), "絞り込み後の続きで候補を繰り返さない");
+});
+
+test("継続目的の切断：具体的な新しい対象の〜もの／〜こと一覧を言い換えにせず検索を抑止しない", () => {
+  const pool = overviewPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  for (const text of [
+    "旅行に必要なものを一覧にして",
+    "引っ越しでやることを一覧にして",
+    "旅行に持っていくものを一覧にして",
+    "買い物で買うものを一覧にして",
+    "旅行で買ったものを一覧にして",
+    "夕飯の候補だけ一覧にして",
+    "旅行に必要なものだけ出して",
+    "車への興味を一覧にして",
+  ]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "new-topic", text);
+    assert.equal(detectBroadOverviewMode(text, [head]), null, text);
+    assert.equal(buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" }), null, `俯瞰材料を付けず検索を抑止しない: ${text}`);
+  }
+  // 過去・現在の自分の状態を表す基準の言い換えは従来どおり維持する。
+  for (const text of ["気になったことを一覧にして", "気になることを一覧にして", "好きなものを一覧にして", "考えてきたことを一覧にして", "違う、引っかかったのだよ"]) {
+    assert.equal(classifyBroadOverviewContinuation(text, [head]), "rephrase", text);
+    assert.ok(detectBroadOverviewMode(text, [head]), text);
+  }
+});
+
+/** カテゴリ（仕事関係）と具体名（株式会社A）の両方を含むプール。 */
+function conditionPool(extraTopics = 0): MemoryObject[] {
+  seq = 0;
+  const pool = [
+    mem(["株式会社A"], "株式会社Aと契約の話をした", "2026-09-12T03:00:00.000Z"),
+    mem(["株式会社B"], "株式会社Bと契約の話をした", "2026-09-11T03:00:00.000Z"),
+    mem(["商談"], "会社で商談の調整をした", "2026-09-10T03:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+    mem(["コーヒー"], "コーヒーが好き", "2026-09-07T03:00:00.000Z"),
+  ];
+  for (let i = 0; i < extraTopics; i += 1) {
+    pool.push(mem([`話題${i}`], `話題${i}が好き`, "2026-08-01T03:00:00.000Z"));
+  }
+  return pool;
+}
+
+test("条件対象の共通判定：カテゴリ除外は姿勢信号の候補まで外れ、具体名の包含は名前の中の一般語で広がらない", () => {
+  const pool = conditionPool();
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const names = (text: string, recent: string[] = [head]) =>
+    buildBroadRecallContext(pool, text, recent, { excludeConversationId: "NOW" })!.topics.map((t) => t.keyword);
+  // 前提：仕事の姿勢を持つ候補（商談・株式会社A/B）は通常の俯瞰に含まれる。
+  const first = buildBroadRecallContext(pool, head, [], { excludeConversationId: "NOW" })!;
+  assert.deepEqual(new Set(first.topics.map((t) => t.keyword)), new Set(["株式会社A", "株式会社B", "商談", "車", "ガンダム", "コーヒー"]));
+  assert.ok(first.topics.filter((t) => ["株式会社A", "株式会社B", "商談"].includes(t.keyword)).every((t) => t.stanceSignals.includes("work")));
+  // (1) カテゴリ除外：話題名に「仕事」を含まない商談・株式会社A/Bも、包含側と同じ
+  // カテゴリ判定で外れる（文字列一致だけの除外にしない）。
+  const excluded = buildBroadRecallContext(pool, "仕事関係は除いて一覧にして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(excluded.overview?.purpose, "rephrase");
+  assert.equal(excluded.overview?.presentedFrom, 1);
+  assert.deepEqual(new Set(excluded.topics.map((t) => t.keyword)), new Set(["車", "ガンダム", "コーヒー"]));
+  assert.equal(excluded.overview?.candidateCount, 3);
+  // カテゴリ包含は従来どおり広く拾う（除外と対称）。
+  assert.deepEqual(new Set(names("仕事関係だけ出して")), new Set(["株式会社A", "株式会社B", "商談"]));
+  assert.deepEqual(new Set(names("会社関係だけ一覧にして")), new Set(["株式会社A", "株式会社B", "商談"]));
+  // (2) 具体名の包含：「株式会社A」の中の「会社」から仕事カテゴリを推測せず、
+  // 株式会社B・商談を含めない。条件形・言い換え形のどちらでも同じ。
+  const onlyA = buildBroadRecallContext(pool, "株式会社Aだけ出して", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(onlyA.overview?.purpose, "condition");
+  assert.deepEqual(onlyA.topics.map((t) => t.keyword), ["株式会社A"]);
+  assert.deepEqual(onlyA.topics.map((t) => t.candidateId), ["keyword:株式会社a"], "候補IDは従来どおり");
+  assert.equal(onlyA.overview?.candidateCount, 1);
+  assert.equal(onlyA.overview?.hasMore, false);
+  assert.deepEqual(names("株式会社Aだけ一覧にして"), ["株式会社A"]);
+  // 具体名の除外も対称に、名前全体が当たる候補だけを外す。
+  assert.deepEqual(new Set(names("株式会社Aは除いて一覧にして")), new Set(["株式会社B", "商談", "車", "ガンダム", "コーヒー"]));
+  // 複数対象でもカテゴリと具体名を同じ判定で扱う。
+  assert.deepEqual(new Set(names("仕事関係と車は除いて一覧にして")), new Set(["ガンダム", "コーヒー"]));
+  assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
+  // 短い話題名＋カテゴリの並びも語順によらず分割する（除外でも同じ）。
+  assert.deepEqual(new Set(names("車と仕事だけ出して")), new Set(["車", "商談", "株式会社A", "株式会社B"]));
+  assert.deepEqual(new Set(names("仕事と車だけ出して")), new Set(["車", "商談", "株式会社A", "株式会社B"]));
+  assert.ok(!names("車と仕事は除いて一覧にして").includes("商談"));
+  // 種別も包含・除外で同じ判定（このプールに人物話題は無い）。
+  assert.deepEqual(names("人物だけ出して"), []);
+  assert.deepEqual(names("人は除いて一覧にして"), names("キーワードだけ出して"));
+  // 検索分離は不変：記憶俯瞰の条件変更では検索を抑止する。
+  assert.equal(excluded.suppressWebSearch, true);
+  assert.equal(onlyA.suppressWebSearch, true);
+});
+
+test("条件対象の共通判定：同条件の継続では条件を保持し、条件変更では先頭から出し直す", () => {
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  // カテゴリ除外の同条件継続：続きのページにも仕事の姿勢の候補が戻らない。
+  const pool = conditionPool(25);
+  const excludedFirst = buildBroadRecallContext(pool, "仕事関係は除いて一覧にして", [head], { excludeConversationId: "NOW" })!;
+  assert.equal(excludedFirst.topics.length, 18);
+  assert.ok(excludedFirst.topics.every((t) => !t.stanceSignals.includes("work")), "先頭ページに仕事関係が無い");
+  assert.equal(excludedFirst.overview?.candidateCount, 28);
+  const excludedNext = buildBroadRecallContext(pool, "他にもあるでしょ", [head, "仕事関係は除いて一覧にして"], { excludeConversationId: "NOW" })!;
+  assert.equal(excludedNext.overview?.purpose, "expand");
+  assert.equal(excludedNext.overview?.presentedFrom, 19, "同条件の継続は続きを渡す");
+  assert.equal(excludedNext.topics.length, 10);
+  assert.ok(excludedNext.topics.every((t) => !t.stanceSignals.includes("work")), "続きでも仕事関係が戻らない");
+  const delivered = new Set(excludedFirst.topics.map((t) => t.candidateId));
+  assert.ok(excludedNext.topics.every((t) => !delivered.has(t.candidateId)), "同条件の継続で候補を繰り返さない");
+  // 具体名包含の同条件継続：続きで株式会社B・商談が紛れ込まない。
+  const small = conditionPool();
+  const onlyA = buildBroadRecallContext(small, "株式会社Aだけ出して", [head], { excludeConversationId: "NOW" })!;
+  const onlyANext = buildBroadRecallContext(small, "他にもあるでしょ", [head, "株式会社Aだけ出して"], { excludeConversationId: "NOW" })!;
+  assert.equal(onlyANext.overview?.purpose, "expand");
+  assert.deepEqual(onlyANext.topics, [], "具体名の条件を保持し、無関係な候補で埋めない");
+  assert.equal(onlyANext.overview?.candidateCount, 1);
+  assert.equal(onlyANext.overview?.hasMore, false);
+  assert.equal(onlyA.topics.length, 1);
+  // 条件変更：カテゴリ除外の後でも、具体名の絞り込み＋一覧は基準を替えて先頭から出し直す。
+  const changed = buildBroadRecallContext(small, "株式会社Aだけ一覧にして", [head, "仕事関係は除いて一覧にして"], { excludeConversationId: "NOW" })!;
+  assert.equal(changed.overview?.purpose, "rephrase");
+  assert.deepEqual(changed.topics.map((t) => t.keyword), ["株式会社A"]);
+  assert.equal(changed.overview?.presentedFrom, 1);
+  // 条件変更：具体名包含の後のカテゴリ除外＋一覧は、旧条件を引き継がず先頭から出し直す。
+  const changedBack = buildBroadRecallContext(small, "仕事関係は除いて一覧にして", [head, "株式会社Aだけ出して"], { excludeConversationId: "NOW" })!;
+  assert.equal(changedBack.overview?.purpose, "rephrase");
+  assert.deepEqual(new Set(changedBack.topics.map((t) => t.keyword)), new Set(["車", "ガンダム", "コーヒー"]));
+  assert.equal(changedBack.overview?.presentedFrom, 1);
+});
+
+test("条件対象の共通判定：俯瞰でない索引の下位化でもカテゴリと具体名を同じ判定で扱う", () => {
+  const pool = conditionPool();
+  const recent = ["なんかアイデア出して"];
+  // 具体名の除外は、その名前の候補だけを最下位に回す（株式会社B・商談は下位化しない）。
+  const onlyAOut = buildBroadRecallContext(pool, "株式会社A以外なんか無い？", recent, { excludeConversationId: "NOW" })!;
+  const aNames = onlyAOut.topics.map((t) => t.keyword);
+  assert.equal(aNames[aNames.length - 1], "株式会社A", `具体名だけが最下位: ${aNames}`);
+  assert.ok(aNames.indexOf("株式会社B") < aNames.length - 1 && aNames.indexOf("商談") < aNames.length - 1);
+  // カテゴリの除外は、仕事の姿勢を持つ候補をまとめて下位に回す。
+  const workOut = buildBroadRecallContext(pool, "仕事関係以外なんか無い？", recent, { excludeConversationId: "NOW" })!;
+  const workNames = workOut.topics.map((t) => t.keyword);
+  assert.deepEqual(new Set(workNames.slice(-3)), new Set(["株式会社A", "株式会社B", "商談"]), `仕事関係が下位: ${workNames}`);
+  assert.deepEqual(new Set(workNames.slice(0, 3)), new Set(["車", "ガンダム", "コーヒー"]));
+});
+
+test("条件対象の分割：敬称付き短名の内部の「と／や」を並びの区切りにしない", () => {
+  seq = 0;
+  const pool = [
+    mem(["あやかさん"], "あやかさんと話した", "2026-09-12T03:00:00.000Z"),
+    mem(["あきさん"], "あきさんと話した", "2026-09-11T03:00:00.000Z"),
+    mem(["さとみさん"], "さとみさんと話した", "2026-09-10T03:00:00.000Z"),
+    mem(["ゆうとさん"], "ゆうとさんと話した", "2026-09-09T12:00:00.000Z"),
+    mem(["ゆうこさん"], "ゆうこさんと話した", "2026-09-09T11:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-09-09T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-09-08T03:00:00.000Z"),
+  ];
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const names = (text: string) =>
+    buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" })!.topics.map((t) => t.keyword);
+  // 「あやかさん」を「あ」と「かさん」に割ると、先頭一致で「あきさん」まで含んでしまう。
+  assert.deepEqual(names("あやかさんだけ出して"), ["あやかさん"]);
+  assert.deepEqual(names("さとみさんだけ出して"), ["さとみさん"]);
+  // 除外でも同じ分割判定で、「あやかさん」だけを外し「あきさん」は残す。
+  assert.deepEqual(new Set(names("あやかさんは除いて一覧にして")), new Set(["あきさん", "さとみさん", "ゆうとさん", "ゆうこさん", "車", "ガンダム"]));
+  // 区切り文字の直後が敬称だけになる名前（ゆうとさん）も割らない。
+  assert.deepEqual(names("ゆうとさんだけ出して"), ["ゆうとさん"]);
+  assert.ok(names("ゆうとさんは除いて一覧にして").includes("ゆうこさん"));
+  // 本物の複数対象は従来どおり分ける（敬称付き同士・敬称付きと話題名・話題名同士）。
+  assert.deepEqual(new Set(names("あやかさんとあきさんだけ出して")), new Set(["あやかさん", "あきさん"]));
+  assert.deepEqual(new Set(names("あやかさんと車だけ出して")), new Set(["あやかさん", "車"]));
+  assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
+});
+
+test("集約候補の構成語名：代表ラベルでない構成語でも絞り込み・除外が当たる", () => {
+  seq = 0;
+  const aggMem = (keywords: string[], summary: string, date: string) => {
+    const m = mem(keywords, summary, date);
+    (m as unknown as Record<string, unknown>).topicId = "T1";
+    return m;
+  };
+  const pool = [
+    aggMem(["ろくろ"], "ろくろを回した", "2026-08-01T03:00:00.000Z"),
+    aggMem(["釉薬"], "釉薬の色を見た", "2026-08-05T03:00:00.000Z"),
+    aggMem(["窯元", "ろくろ"], "窯元でろくろを見た", "2026-08-09T03:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-08-08T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-08-07T03:00:00.000Z"),
+  ];
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const topics = (text: string) =>
+    buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" })!.topics;
+  // 前提：ろくろ／釉薬／窯元は1つの集約候補で、代表ラベルは構成語の先頭。
+  const all = buildBroadRecallContext(pool, head, [], { excludeConversationId: "NOW" })!.topics;
+  const agg = all.find((t) => (t.memberKeywords?.length ?? 0) >= 2);
+  assert.ok(agg, JSON.stringify(all));
+  assert.deepEqual([...agg!.memberKeywords!].sort(), ["ろくろ", "釉薬", "窯元"].sort());
+  // 構成語名での絞り込み（包含）：代表ラベルでない「釉薬」「窯元」でも集約候補だけが残る。
+  for (const name of ["釉薬", "窯元"]) {
+    const only = topics(`${name}だけ出して`);
+    assert.equal(only.length, 1, `${name}だけ: ${JSON.stringify(only.map((t) => t.keyword))}`);
+    assert.ok((only[0].memberKeywords ?? []).includes(name), `${name}を含む集約候補`);
+    // 絞り込んだ構成語が見出しと代表要約に残る（材料から消えない）。
+    assert.equal(only[0].keyword, name, `${name}が見出しに昇格する`);
+    assert.ok(only[0].representativeSummary.includes(name), `${name}の代表要約: ${only[0].representativeSummary}`);
+  }
+  // 構成語名での除外：集約候補が外れ、無関係な候補は残る。
+  const excluded = topics("釉薬は除いて一覧にして");
+  assert.ok(!excluded.some((t) => (t.memberKeywords ?? []).includes("釉薬")), "釉薬を含む集約候補は除外される");
+  assert.deepEqual(new Set(excluded.map((t) => t.keyword)), new Set(["車", "ガンダム"]));
 });
