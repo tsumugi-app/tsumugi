@@ -17,8 +17,10 @@
  *
  * 姿勢証拠（stance evidence）：記録全体への部分一致ではなく、「キーワードが現れる文」に
  * 姿勢表現がある場合だけ数える（単一キーワードの記録は帰属が一意なので全体でよい）。
- * 否定形（「興味がない」「好きではない」等）は肯定に数えず、negativeとして分ける。
- * 前提の preference/goal 言明は本人の明示として証拠に数える（former/ended は negative）。
+ * 好み・興味・目標の否定形（「興味がない」「好きではない」等）は肯定に数えず、negativeとして分ける。
+ * 悩みの否定（「不安ではない」等）は肯定の悩みから外すだけで、negativeにはしない。
+ * 前提の preference/goal 言明は本人の明示として証拠に数えるが、言明自体の極性を見る
+ * （「ノアは好きじゃない」は negative。former/ended も negative）。
  * 頻度は証拠に含めない：何回出たかと、どういう姿勢で出たかは別の軸のまま渡す。
  */
 import { normalizeAnalyticsKeyword } from "./memoryAnalytics";
@@ -36,32 +38,67 @@ export interface StanceEvidence {
   work: number;
   /** 否定された好み・興味・終了した前提があった会話数。 */
   negative: number;
+  /**
+   * interest/curiosity/goal のいずれかの手がかりがあった会話数の和集合。
+   * 1会話が複数カテゴリに当たっても1と数える（カテゴリ別件数の合計ではない）。
+   */
+  positiveConversations: number;
 }
 
-export const emptyStanceEvidence = (): StanceEvidence => ({ interest: 0, curiosity: 0, goal: 0, concern: 0, work: 0, negative: 0 });
+export const emptyStanceEvidence = (): StanceEvidence => ({ interest: 0, curiosity: 0, goal: 0, concern: 0, work: 0, negative: 0, positiveConversations: 0 });
 
-/** 興味として数える明示証拠（悩み・仕事は含めない）。 */
-export const explicitInterestEvidence = (e: StanceEvidence): number => e.interest + e.curiosity + e.goal;
+/**
+ * 興味として数える明示証拠の会話数（悩み・仕事は含めない）。
+ * カテゴリ別件数を合計すると、複数カテゴリに当たる1会話を複数会話と数えてしまうため、
+ * 和集合の positiveConversations を使う。旧payload等で欠けている場合は過大に数えないよう
+ * カテゴリ別件数の最大値を下限の近似として使う。
+ */
+export const explicitInterestEvidence = (e: StanceEvidence): number =>
+  typeof e.positiveConversations === "number" ? e.positiveConversations : Math.max(e.interest, e.curiosity, e.goal);
 
-const STANCE_PATTERNS: [keyof Omit<StanceEvidence, "negative">, RegExp][] = [
+const STANCE_PATTERNS: [Exclude<keyof StanceEvidence, "negative" | "positiveConversations">, RegExp][] = [
   ["interest", /好き|大好き|楽し|嬉し|欲しい|乗りたい|食べたい|行きたい|気に入/],
   ["curiosity", /気になる|知りたい|調べ|興味|面白|やってみたい|試してみたい/],
   ["goal", /目標|目指|将来|いつか|なりたい|できるよう|続けたい|再開したい/],
   ["concern", /悩|不安|心配|迷|困|しんど|つら|距離を考え|気持ちを整理/],
   ["work", /仕事|職場|会社|同僚|プレゼン|業務|調整/],
 ];
-/** 否定された姿勢句。肯定照合の前に取り除き、negative証拠として数える。 */
-const NEGATED_STANCE: RegExp[] = [
-  /(?:興味|関心)(?:が|は|も)?(?:ない|ありません|無い|持てない|持てません|湧かない|湧きません)/g,
-  /(?:好き|大好き)(?:では|じゃ|で)?(?:ない|ありません|無い)/g,
-  /(?:好き|大好き)になれ(?:ない|ません)/g,
-  /(?:楽し|嬉し|面白|しんど|つら)(?:く|め)?(?:ない|ありません|無い)/g,
-  /(?:気になら|気に入ら)(?:ない|ありません)/g,
-  /(?:気に入っ|悩ん|迷っ|困っ|目指し)て(?:い)?(?:ない|ません)/g,
-  /(?:不安|心配)(?:では|じゃ)?(?:ない|ありません|無い)/g,
-  /たく(?:ない|ありません)/g,
-  /欲しく(?:ない|ありません)/g,
+/**
+ * 否定された姿勢句。肯定照合の前に取り除く。
+ * negativeEvidence=true は「好み・興味・目標の否定」だけに付ける。
+ * 悩みの否定（「不安ではない」「悩んでいない」等）は肯定の悩み証拠から外すだけで、
+ * 嫌い・興味の無さの証拠にはしない（negativeEvidence=false）。
+ */
+const NEGATED_STANCE: { pattern: RegExp; negativeEvidence: boolean }[] = [
+  // 二重否定は先に取り除き、後段の「嫌い」「苦手」に拾わせない。
+  { pattern: /(?:嫌い|苦手)(?:では|じゃ)?(?:ない|ありません|無い)/g, negativeEvidence: false },
+  { pattern: /(?:興味|関心)(?:が|は|も)?(?:ない|ありません|無い|持てない|持てません|湧かない|湧きません)/g, negativeEvidence: true },
+  { pattern: /(?:好き|大好き)(?:では|じゃ|で)?(?:ない|ありません|無い)/g, negativeEvidence: true },
+  { pattern: /(?:好き|大好き)になれ(?:ない|ません)/g, negativeEvidence: true },
+  { pattern: /(?:楽し|嬉し|面白)(?:く|め)?(?:ない|ありません|無い)/g, negativeEvidence: true },
+  { pattern: /(?:しんど|つら)(?:く|め)?(?:ない|ありません|無い)/g, negativeEvidence: false },
+  { pattern: /(?:気になら|気に入ら)(?:ない|ありません)/g, negativeEvidence: true },
+  { pattern: /(?:気に入っ|目指し)て(?:い)?(?:ない|ません)/g, negativeEvidence: true },
+  { pattern: /(?:悩ん|迷っ|困っ)[てで](?:い)?(?:ない|ません)/g, negativeEvidence: false },
+  { pattern: /(?:不安|心配)(?:では|じゃ)?(?:ない|ありません|無い)/g, negativeEvidence: false },
+  { pattern: /目標(?:では|じゃ)?(?:ない|ありません|無い)/g, negativeEvidence: true },
+  { pattern: /(?:苦手|嫌い)/g, negativeEvidence: true },
+  { pattern: /たく(?:ない|ありません)/g, negativeEvidence: true },
+  { pattern: /欲しく(?:ない|ありません)/g, negativeEvidence: true },
 ];
+
+/** 否定句を取り除いた残りと、好み・興味・目標の否定があったかどうかを返す。 */
+function stripNegatedStance(sentence: string): { rest: string; negativeEvidence: boolean } {
+  let rest = sentence;
+  let negativeEvidence = false;
+  for (const { pattern, negativeEvidence: isNegative } of NEGATED_STANCE) {
+    pattern.lastIndex = 0;
+    if (pattern.test(rest) && isNegative) negativeEvidence = true;
+    pattern.lastIndex = 0;
+    rest = rest.replace(pattern, " ");
+  }
+  return { rest, negativeEvidence };
+}
 
 const conversationKeyOf = (m: MemoryObject) => (m.conversationId ? `c:${m.conversationId}` : `m:${m.id}`);
 
@@ -90,18 +127,51 @@ export interface StanceEvidenceEntry {
   evidence: StanceEvidence;
   premise: boolean;
   /** 集約時に会話の二重カウントを避けるための内部集合（配送payloadには含めない）。 */
-  conversations: Record<keyof StanceEvidence, Set<string>>;
+  conversations: Record<Exclude<keyof StanceEvidence, "positiveConversations">, Set<string>>;
+  /**
+   * interest/curiosity/goal の証拠を実際に供給した記録ID（内部用）。
+   * 集約候補の代表選定で、証拠語を含むだけの中立な記録ではなく
+   * 証拠そのものを持つ記録を選ぶために使う。
+   */
+  positiveMemoryIds: Set<string>;
+}
+
+/**
+ * 前提claimにおけるキーワードの極性。preference claim は「好きじゃない」「苦手」のような
+ * 否定の好みも正規の言明として保存されるため、categoryだけで肯定証拠にしない。
+ * キーワードが現れる文（無ければ言明全体）で、否定された好み・興味・目標と、
+ * 否定句を取り除いた後に残る肯定の姿勢表現を分けて見る。
+ * どちらも無い言明（「趣味は釣りである」「本命候補は…」等）は、category自体が
+ * 本人の明示として肯定側に倒す（呼び出し側で判定する）。
+ */
+function claimPolarity(claim: { statement: string; quote?: string }, surface: string): { negative: boolean; positive: boolean } {
+  const normSurface = normalizeAnalyticsKeyword(surface);
+  const sentences = [claim.statement, claim.quote ?? ""].filter(Boolean).flatMap(sentencesOf);
+  const relevant = sentences.filter((s) => normalizeAnalyticsKeyword(s).includes(normSurface));
+  let negative = false;
+  let positive = false;
+  for (const sentence of relevant.length ? relevant : sentences) {
+    const { rest, negativeEvidence } = stripNegatedStance(sentence);
+    if (negativeEvidence) negative = true;
+    if (STANCE_PATTERNS.some(([stance, re]) =>
+      (stance === "interest" || stance === "curiosity" || stance === "goal") && re.test(rest))) positive = true;
+  }
+  return { negative, positive };
 }
 
 export function computeStanceEvidence(
   memories: readonly MemoryObject[],
   excludeKeywords?: ReadonlySet<string>
 ): Map<string, StanceEvidenceEntry> {
-  const byKey = new Map<string, { sets: Record<keyof StanceEvidence, Set<string>>; premise: boolean }>();
+  type Sets = Record<Exclude<keyof StanceEvidence, "positiveConversations">, Set<string>>;
+  const byKey = new Map<string, { sets: Sets; premise: boolean; positiveMemoryIds: Set<string> }>();
   const entry = (key: string) => {
     let e = byKey.get(key);
     if (!e) {
-      e = { sets: { interest: new Set(), curiosity: new Set(), goal: new Set(), concern: new Set(), work: new Set(), negative: new Set() }, premise: false };
+      e = {
+        sets: { interest: new Set(), curiosity: new Set(), goal: new Set(), concern: new Set(), work: new Set(), negative: new Set() },
+        premise: false, positiveMemoryIds: new Set(),
+      };
       byKey.set(key, e);
     }
     return e;
@@ -120,17 +190,12 @@ export function computeStanceEvidence(
       if (relevant.length === 0) continue;
       const e = entry(key);
       for (const sentence of relevant) {
-        let rest = sentence;
-        let negated = false;
-        for (const re of NEGATED_STANCE) {
-          re.lastIndex = 0;
-          if (re.test(rest)) negated = true;
-          re.lastIndex = 0;
-          rest = rest.replace(re, " ");
-        }
-        if (negated) e.sets.negative.add(conv);
+        const { rest, negativeEvidence } = stripNegatedStance(sentence);
+        if (negativeEvidence) e.sets.negative.add(conv);
         for (const [stance, re] of STANCE_PATTERNS) {
-          if (re.test(rest)) e.sets[stance].add(conv);
+          if (!re.test(rest)) continue;
+          e.sets[stance].add(conv);
+          if (stance === "interest" || stance === "curiosity" || stance === "goal") e.positiveMemoryIds.add(memory.id);
         }
       }
     }
@@ -143,9 +208,16 @@ export function computeStanceEvidence(
         if (!claimText.includes(normalizeAnalyticsKeyword(surface))) continue;
         const e = entry(key);
         e.premise = true;
-        if (ended) e.sets.negative.add(conv);
-        else if (claim.category === "preference") e.sets.interest.add(conv);
-        else if (claim.category === "goal" || claim.category === "project") e.sets.goal.add(conv);
+        if (ended) { e.sets.negative.add(conv); continue; }
+        if (claim.category !== "preference" && claim.category !== "goal" && claim.category !== "project") continue;
+        const { negative, positive } = claimPolarity(claim, surface);
+        if (negative) e.sets.negative.add(conv);
+        // 否定だけの言明（「ノアは好きじゃない」）を肯定証拠にしない。
+        // 肯定表現が残る場合と、姿勢語の無い言明（category自体が明示）は肯定証拠。
+        if (positive || !negative) {
+          e.sets[claim.category === "preference" ? "interest" : "goal"].add(conv);
+          e.positiveMemoryIds.add(memory.id);
+        }
       }
     }
   }
@@ -155,9 +227,11 @@ export function computeStanceEvidence(
       evidence: {
         interest: e.sets.interest.size, curiosity: e.sets.curiosity.size, goal: e.sets.goal.size,
         concern: e.sets.concern.size, work: e.sets.work.size, negative: e.sets.negative.size,
+        positiveConversations: new Set([...e.sets.interest, ...e.sets.curiosity, ...e.sets.goal]).size,
       },
       premise: e.premise,
       conversations: e.sets,
+      positiveMemoryIds: e.positiveMemoryIds,
     });
   }
   return out;

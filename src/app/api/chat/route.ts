@@ -627,7 +627,11 @@ function buildBroadRecallSection(ctx: BroadRecallContext | null): string {
     .map((t) => {
       const members = t.memberKeywords && t.memberKeywords.length >= 2 ? `［関連語: ${t.memberKeywords.join("・")}］` : "";
       const ev = t.stanceEvidence;
-      const explicit = ev ? ev.interest + ev.curiosity + ev.goal : 0;
+      // カテゴリ別件数の合計ではなく、肯定の手がかりがあった会話数の和集合。
+      // 旧payloadで和集合が無い場合は過大に数えないようカテゴリ別件数の最大値を使う。
+      const explicit = ev
+        ? (typeof ev.positiveConversations === "number" ? ev.positiveConversations : Math.max(ev.interest, ev.curiosity, ev.goal))
+        : 0;
       const evidence = ev && (explicit > 0 || ev.negative > 0)
         ? `、明示的な好み・興味・目標の手がかり${explicit}会話${ev.negative > 0 ? `、否定の手がかり${ev.negative}会話` : ""}`
         : "";

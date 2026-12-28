@@ -539,27 +539,27 @@ export function buildBroadRecallContext(
       }).sort((a, b) => b.conversations - a.conversations || b.memories - a.memories || a.key.localeCompare(b.key));
       const memberKeywords = memberStats.map((m) => clip(m.surface, KEYWORD_MAX));
       // 姿勢証拠は会話集合の和集合で数える（同じ会話が複数構成語に証拠を与えても1）。
-      const evidenceSets: Record<keyof StanceEvidence, Set<string>> = {
+      const evidenceSets: Record<Exclude<keyof StanceEvidence, "positiveConversations">, Set<string>> = {
         interest: new Set(), curiosity: new Set(), goal: new Set(), concern: new Set(), work: new Set(), negative: new Set(),
       };
+      const positiveMemoryIds = new Set<string>();
       let premise = component.basis.includes("premise");
       for (const key of memberKeys) {
         const entry = stanceEvidenceByKey.get(key);
         if (!entry) continue;
         if (entry.premise) premise = true;
-        for (const stance of Object.keys(evidenceSets) as (keyof StanceEvidence)[]) {
+        for (const stance of Object.keys(evidenceSets) as (keyof typeof evidenceSets)[]) {
           for (const conv of entry.conversations[stance]) evidenceSets[stance].add(conv);
         }
+        for (const id of entry.positiveMemoryIds) positiveMemoryIds.add(id);
       }
       const basis = [...component.basis];
       if (premise && !basis.includes("premise")) basis.push("premise");
       const days = own.map((m) => (typeof m.date === "string" ? jstDateOf(m.date) : null)).filter((d): d is string => d !== null).sort();
-      const evidencedKeys = new Set(memberKeys.filter((key) => {
-        const e = stanceEvidenceByKey.get(key)?.evidence;
-        return e !== undefined && explicitInterestEvidence(e) > 0;
-      }));
-      const repPool = effectiveOverviewMode === "interest" && evidencedKeys.size > 0
-        ? own.filter((m) => (m.keywords ?? []).some((k) => typeof k === "string" && evidencedKeys.has(normalizeAnalyticsKeyword(k))))
+      // 代表は、証拠のある構成語を含むだけの記録ではなく、証拠を実際に供給した記録から選ぶ。
+      // 後からの中立な要約が、明示された好み・興味の言明を代表から押し出さないため。
+      const repPool = effectiveOverviewMode === "interest" && positiveMemoryIds.size > 0
+        ? own.filter((m) => positiveMemoryIds.has(m.id))
         : own;
       const rep = [...(repPool.length ? repPool : own)].sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
       for (const key of memberKeys) consumed.add(key);
@@ -572,6 +572,8 @@ export function buildBroadRecallContext(
         stanceEvidence: {
           interest: evidenceSets.interest.size, curiosity: evidenceSets.curiosity.size, goal: evidenceSets.goal.size,
           concern: evidenceSets.concern.size, work: evidenceSets.work.size, negative: evidenceSets.negative.size,
+          // カテゴリ・構成語をまたいでも、同じ会話は1と数える。
+          positiveConversations: new Set([...evidenceSets.interest, ...evidenceSets.curiosity, ...evidenceSets.goal]).size,
         },
         aggregationBasis: basis,
         conversationCount: conversations.size,
@@ -768,11 +770,22 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
       : [];
     const rawEvidence = typeof row.stanceEvidence === "object" && row.stanceEvidence !== null && !Array.isArray(row.stanceEvidence)
       ? row.stanceEvidence as Record<string, unknown> : null;
-    const stanceEvidence: StanceEvidence | undefined = rawEvidence ? {
-      interest: asCount(rawEvidence.interest) ?? 0, curiosity: asCount(rawEvidence.curiosity) ?? 0,
-      goal: asCount(rawEvidence.goal) ?? 0, concern: asCount(rawEvidence.concern) ?? 0,
-      work: asCount(rawEvidence.work) ?? 0, negative: asCount(rawEvidence.negative) ?? 0,
-    } : undefined;
+    const stanceEvidence: StanceEvidence | undefined = rawEvidence ? (() => {
+      const interest = asCount(rawEvidence.interest) ?? 0;
+      const curiosity = asCount(rawEvidence.curiosity) ?? 0;
+      const goal = asCount(rawEvidence.goal) ?? 0;
+      // 和集合はカテゴリ別件数の最大値以上・合計以下。欠落・不整合な値は過大に数えない側へ寄せる。
+      const union = asCount(rawEvidence.positiveConversations);
+      const positiveConversations = union === null
+        ? Math.max(interest, curiosity, goal)
+        : Math.min(Math.max(union, Math.max(interest, curiosity, goal)), interest + curiosity + goal);
+      return {
+        interest, curiosity, goal,
+        concern: asCount(rawEvidence.concern) ?? 0,
+        work: asCount(rawEvidence.work) ?? 0, negative: asCount(rawEvidence.negative) ?? 0,
+        positiveConversations,
+      };
+    })() : undefined;
     const allowedBasis = new Set(["topicId", "link", "cooccurrence", "synthesis", "premise"]);
     const aggregationBasis = Array.isArray(row.aggregationBasis)
       ? [...new Set(row.aggregationBasis.filter((x): x is AggregationBasis => typeof x === "string" && allowedBasis.has(x)))]

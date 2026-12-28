@@ -135,6 +135,84 @@ test("巨大成分は集約せず単独候補に戻す／入力順によらず�
   assert.deepEqual(reversed, forward, "入力順で候補集合・順序が変わらない");
 });
 
+test("否定の前提claim：好きじゃない・苦手は肯定証拠にせずnegativeにする", () => {
+  seq = 0;
+  const claim = (statement: string, value: string) => ({
+    profileClaims: [{
+      id: "P1", category: "preference", slot: `preference:${value}`, value,
+      statement, quote: statement, tense: "current", change: "none",
+      stated: "explicit", statedAt: "2026-08-01T03:00:00.000Z", sourceConversationId: "C1",
+      recordedAt: "2026-08-01T03:00:00.000Z", origin: "ai-extracted", schemaVersion: 1,
+    }],
+  });
+  const disliked = mem(["ノア"], "ノアは好きじゃない", "2026-08-01T03:00:00.000Z", claim("ノアは好きじゃない", "ノア"));
+  const evidence = computeStanceEvidence([disliked]).get("ノア")!;
+  assert.equal(evidence.evidence.interest, 0, "否定のpreferenceを肯定の興味証拠にしない");
+  assert.equal(evidence.evidence.positiveConversations, 0);
+  assert.equal(evidence.evidence.negative, 1);
+  assert.equal(evidence.premise, true);
+
+  seq = 0;
+  const weak = mem(["辛い食べ物"], "辛い食べ物が苦手だ", "2026-08-01T03:00:00.000Z", claim("辛い食べ物が苦手だ", "辛い食べ物"));
+  const weakEvidence = computeStanceEvidence([weak]).get("辛い食べ物")!;
+  assert.equal(weakEvidence.evidence.interest, 0, "苦手のpreferenceを肯定証拠にしない");
+  assert.equal(weakEvidence.evidence.negative, 1);
+});
+
+test("悩みの否定：不安ではない・心配ではないをnegative証拠にしない", () => {
+  seq = 0;
+  const memories = [
+    mem(["陶芸"], "陶芸は不安ではない", "2026-08-01T03:00:00.000Z"),
+    mem(["陶芸"], "陶芸のことは心配ではない", "2026-08-02T03:00:00.000Z"),
+    mem(["陶芸"], "陶芸について悩んでいない", "2026-08-03T03:00:00.000Z"),
+    mem(["単なる言及"], "単なる言及の記録", "2026-08-04T03:00:00.000Z"),
+  ];
+  const evidence = computeStanceEvidence(memories).get("陶芸")!;
+  assert.equal(evidence.evidence.concern, 0, "否定された悩みを肯定の悩みに数えない");
+  assert.equal(evidence.evidence.negative, 0, "悩みの否定を嫌い・興味の無さにしない");
+  const order = interest(memories).topics.map((t) => t.keyword);
+  assert.ok(order.indexOf("陶芸") < order.indexOf("単なる言及") || order.indexOf("単なる言及") < 0,
+    `悩みの否定だけで言及のみより下にしない: ${order}`);
+});
+
+test("肯定証拠の会話数：1会話が複数カテゴリに当たっても1会話と数える", () => {
+  seq = 0;
+  const single = mem(["陶芸"], "陶芸が好きで興味があり、いつか目標にしたい", "2026-08-01T03:00:00.000Z");
+  const evidence = computeStanceEvidence([single]).get("陶芸")!;
+  assert.equal(evidence.evidence.interest, 1);
+  assert.equal(evidence.evidence.curiosity, 1);
+  assert.equal(evidence.evidence.goal, 1);
+  assert.equal(evidence.evidence.positiveConversations, 1, "カテゴリ別件数の合計（3）ではない");
+
+  // 集約候補でも構成語・カテゴリをまたいだ和集合になる。
+  seq = 0;
+  const memories = [
+    mem(["陶芸", "釉薬"], "陶芸が好きで、釉薬に興味があり、いつか目標にしたい", "2026-08-01T03:00:00.000Z", { topicId: "T1" }),
+    mem(["釉薬"], "釉薬の色を見た", "2026-08-05T03:00:00.000Z", { topicId: "T1" }),
+  ];
+  const agg = interest(memories).topics.find((t) => (t.memberKeywords?.length ?? 0) >= 2)!;
+  assert.ok(agg, "集約候補がある");
+  assert.equal(agg.stanceEvidence?.positiveConversations, 1, "集約でも1会話を複数に数えない");
+  const round = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(interest(memories))))!;
+  assert.equal(
+    round.topics.find((t) => t.candidateId === agg.candidateId)?.stanceEvidence?.positiveConversations,
+    1, "sanitize往復でも和集合が保たれる");
+});
+
+test("集約候補の代表：証拠を供給した記録を、後の中立な要約より優先する", () => {
+  seq = 0;
+  const memories = [
+    mem(["陶芸"], "陶芸が好き", "2026-08-01T03:00:00.000Z", { topicId: "T1" }),
+    mem(["釉薬"], "釉薬の話", "2026-08-05T03:00:00.000Z", { topicId: "T1" }),
+    mem(["陶芸"], "陶芸の道具を片付けた", "2026-08-09T03:00:00.000Z", { topicId: "T1" }),
+  ];
+  const agg = interest(memories).topics.find((t) => (t.memberKeywords?.length ?? 0) >= 2)!;
+  assert.ok(agg, "集約候補がある");
+  assert.ok(agg.representativeSummary.includes("陶芸が好き"),
+    `明示された好みの言明が代表に残る: ${agg.representativeSummary}`);
+  assert.ok(!agg.representativeSummary.includes("片付けた"), "中立な最新要約に置き換えない");
+});
+
 test("sanitize往復で集約候補ID・構成語・証拠が保たれ、遮断構成語は最終検査で落ちる", () => {
   seq = 0;
   const memories = [
