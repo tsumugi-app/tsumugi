@@ -397,6 +397,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Web search on those turns (targeted current-information requests are excluded in
   // lib/broadRecall.ts detection). Normal turns add zero mass. Exact added / removed
   // lines of the chat route only (never a pattern); no storage format or will-control change.
+  // Overview aggregation unit 2 (PR #188) appends its exact chat-route lines to the same
+  // registry: the topic index additionally renders memberKeywords (［関連語］) and the
+  // stance-evidence conversation counts, with the matching answer-rule wording. Rendering
+  // only — aggregation lives in lib/overviewAggregation.ts / lib/broadRecall.ts, the
+  // will final check in lib/willDelivery.ts; no storage format or will-control change.
   const broadRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedBroadRecallLines.json"), "utf8")).lines);
   const broadRecall = (l: string) => broadRecallLines.has(l[0] + l.slice(1).trim());
   // Reviewed (recent notes, owner instruction 2026-12-20): turns right after writing in
