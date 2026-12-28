@@ -28,6 +28,7 @@ import {
   getAllMemoryObjects,
   getAllSources,
   getConversation,
+  getGivenUpSaves,
   getMemoryObject,
   getRegistryGenerationEpoch,
   getSource,
@@ -3054,10 +3055,11 @@ export async function flushPendingToVault(
   // recordは「失敗（未反映のまま残る）」として数える（Vault切替等が「全件同期済み」と誤認しないため）。
   // Recoveryが完了・破棄されれば、次のflushで通常どおり再試行される。journalが無い通常状態では何も変わらない。
   if (await isRecoveryBlockingNormalWrites()) {
+    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
     let unsynced = 0;
-    for (const conversation of conversations) if (!(await isAlreadySyncedToVault("conversation", conversation.id, conversation.updatedAt))) unsynced += 1;
-    for (const memoryObject of memoryObjects) if (!(await isAlreadySyncedToVault("memory", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;
-    for (const source of sources) if (!(await isAlreadySyncedToVault("source", source.id, source.updatedAt))) unsynced += 1;
+    for (const conversation of conversations) if (givenUp[`conversation:${conversation.id}`] !== conversation.updatedAt && !(await isAlreadySyncedToVault("conversation", conversation.id, conversation.updatedAt))) unsynced += 1;
+    for (const memoryObject of memoryObjects) if (givenUp[`memory:${memoryObject.id}`] !== memoryObject.updatedAt && givenUp[`reflection:${memoryObject.id}`] !== memoryObject.updatedAt && !(await isAlreadySyncedToVault("memory", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;
+    for (const source of sources) if (givenUp[`source:${source.id}`] !== source.updatedAt && !(await isAlreadySyncedToVault("source", source.id, source.updatedAt))) unsynced += 1;
     logTimingEvent("Vault flush:recovery-pending", { count: totalCount, unsynced });
     return { totalCount, writtenCount: 0, failedCount: unsynced, heldCount: 0, heldByReason: emptyHeldByReason() };
   }
@@ -3080,12 +3082,20 @@ export async function flushPendingToVault(
   // note-derived Memories are counted held, never failed, and not written.
   const noteGate = await loadNoteWriteBackGate();
   const alreadySynced = (kind: VaultSyncKind, id: string, updatedAt: string) => ledger.get(vaultSyncKeyFor(kind, id)) === updatedAt || isAlreadySyncedToVault(kind, id, updatedAt);
+  // 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、旧 flush 経路でも書き出さない
+  // （台帳に無い版でも同じ。同期済みの印付けはしない。記録を書き換えれば新しい版として保存再開）。
+  // flush の途中で「やめる」が選ばれた場合にも効くよう、書く直前に毎回読み直す。
+  const givenUpVersion = async (keys: string[], updatedAt: string): Promise<boolean> => {
+    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
+    return keys.some((k) => givenUp[k] === updatedAt);
+  };
   for (const conversation of conversations) {
     if (signal?.aborted) {
       logTimingEvent("Vault flush:aborted", { count: totalCount, writtenCount });
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
     }
     if (await alreadySynced("conversation", conversation.id, conversation.updatedAt)) continue;
+    if (await givenUpVersion([`conversation:${conversation.id}`], conversation.updatedAt)) continue;
     pendingCount += 1;
     try {
       await writeConversationMarkdown(root, conversation, priority, dirHandleCache);
@@ -3110,6 +3120,7 @@ export async function flushPendingToVault(
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
     }
     if (await alreadySynced("memory", memoryObject.id, memoryObject.updatedAt)) continue;
+    if (await givenUpVersion([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt)) continue;
     pendingCount += 1;
     const noteBlock = noteGate.block(memoryObject);
     if (noteBlock) {
@@ -3143,6 +3154,7 @@ export async function flushPendingToVault(
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
     }
     if (await alreadySynced("source", source.id, source.updatedAt)) continue;
+    if (await givenUpVersion([`source:${source.id}`], source.updatedAt)) continue;
     pendingCount += 1;
     const sourceBlock = await sourceWriteBlockReason(source);
     if (sourceBlock) {

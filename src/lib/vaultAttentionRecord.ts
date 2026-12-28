@@ -46,6 +46,7 @@ import {
 } from "./vaultConsistency";
 import { checkVaultConsistency } from "./vaultConsistencyCheck";
 import { withVaultFileDeletionLock } from "./vaultDeletion";
+import { withVaultSaveLock } from "./vaultSaveLock";
 import { createRecoveryApplyEnv, planRecoveryApply } from "./vaultRecoveryApply";
 import type { AttentionDetailRef } from "./vaultRecoveryUserView";
 
@@ -809,13 +810,19 @@ export async function executeAttentionRecordSaveExit(
   if (kind === "give-up-save" && !decision.canGiveUpSave) fail("issue-gone");
 
   const entryType = entry.id.slice(0, entry.id.indexOf(":"));
-  if (kind === "retry-save") {
-    const result = await retryOutboxEntry(entry.id);
-    if (result === "not-found") fail("issue-gone");
+  const seenOutboxUpdatedAt = inspection.outboxUpdatedAt;
+  // 実行中の projection（保存ロックの下で走る）と直列化する：projection がファイルを書き続けている
+  // 最中に「やめる」を確定させない。ロック取得後に entry が変わっていれば giveUpVaultSave /
+  // retryOutboxEntry 側の再検証で止まる（古い確認材料では書かない）。
+  return withVaultSaveLock(async () => {
+    if (kind === "retry-save") {
+      const result = await retryOutboxEntry(entry.id);
+      if (result === "not-found") fail("issue-gone");
+      return { entryId: entry.id, entryType, result };
+    }
+    const result = await giveUpVaultSave(entry.id, { seenOutboxUpdatedAt });
+    if (result === "changed") fail("record-changed");
+    if (result !== "given-up") fail("issue-gone");
     return { entryId: entry.id, entryType, result };
-  }
-  const result = await giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: inspection.outboxUpdatedAt });
-  if (result === "changed") fail("record-changed");
-  if (result !== "given-up") fail("issue-gone");
-  return { entryId: entry.id, entryType, result };
+  });
 }

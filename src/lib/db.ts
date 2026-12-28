@@ -1146,6 +1146,20 @@ async function deleteGivenUpSaveInTx(tx: { objectStore(name: string): any }, out
   if (outboxId in map) { delete map[outboxId]; await store.put(JSON.stringify(map), GIVEN_UP_SAVE_KEY); }
 }
 
+/**
+ * projection の古い outcome が「保存をやめた」確定を上書きしないための判定（同じ tx 内）。
+ * 本人が保存をやめた版そのものの outcome、または「やめた」確定（done）より古い版の outcome は書かない。
+ * 「保存をやり直す」は retryOutboxEntry が marker を消してから行うため、ここでは弾かれない。
+ */
+async function givenUpOutcomeIsStaleInTx(tx: { objectStore(name: string): any }, entry: VaultOutboxEntry): Promise<boolean> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+  const marker = givenUp[entry.id];
+  if (marker === undefined) return false;
+  if (marker === entry.recordUpdatedAt) return true;
+  const existing = await tx.objectStore("vaultOutbox").get(entry.id) as VaultOutboxEntry | undefined;
+  return existing?.status === "done" && marker === existing.recordUpdatedAt;
+}
+
 /** Thrown by the lifecycle mutators while a maintenance window / recovery owns the durable gate. Nothing is written. */
 export class RecoveryPendingError extends Error { constructor() { super("recovery-or-maintenance-in-progress"); this.name = "RecoveryPendingError"; } }
 /** Must equal RECOVERY_JOURNAL_VERSION in vaultRecoveryJournal.ts (asserted by a test; db.ts can not import that module: it imports db.ts). */
@@ -2480,6 +2494,7 @@ export async function putVaultOutboxEntry(entry: VaultOutboxEntry): Promise<void
   const db = await getDB();
   const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
   try {
+    if (await givenUpOutcomeIsStaleInTx(tx, entry)) { await tx.done; return; }
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     let next: VaultOutboxEntry | null = entry;
     if (entry.recordType === "source") {
@@ -4322,7 +4337,7 @@ export async function putMemoryProjectionOutcome(entry: VaultOutboxEntry): Promi
     const current = await tx.objectStore("memoryObjects").get(entry.recordId);
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     const existing = await tx.objectStore("vaultOutbox").get(entry.id);
-    if (!memoryBlocked(tombs, current ?? { id: entry.recordId }) && (!current || current.updatedAt === entry.recordUpdatedAt) &&
+    if (!(await givenUpOutcomeIsStaleInTx(tx, entry)) && !memoryBlocked(tombs, current ?? { id: entry.recordId }) && (!current || current.updatedAt === entry.recordUpdatedAt) &&
       (!existing || existing.recordUpdatedAt === entry.recordUpdatedAt)) {
       let next = entry;
       if (current && entry.status === "pending") next = adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, current), entry.updatedAt);

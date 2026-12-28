@@ -397,6 +397,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Web search on those turns (targeted current-information requests are excluded in
   // lib/broadRecall.ts detection). Normal turns add zero mass. Exact added / removed
   // lines of the chat route only (never a pattern); no storage format or will-control change.
+  // Overview aggregation unit 2 (PR #188) appends its exact chat-route lines to the same
+  // registry: the topic index additionally renders memberKeywords (［関連語］) and the
+  // stance-evidence conversation counts, with the matching answer-rule wording. Rendering
+  // only — aggregation lives in lib/overviewAggregation.ts / lib/broadRecall.ts, the
+  // will final check in lib/willDelivery.ts; no storage format or will-control change.
   const broadRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedBroadRecallLines.json"), "utf8")).lines);
   const broadRecall = (l: string) => broadRecallLines.has(l[0] + l.slice(1).trim());
   // Reviewed (recent notes, owner instruction 2026-12-20): turns right after writing in
@@ -582,7 +587,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const memoryRelatedLinks = (l: string) => memoryRelatedLinksLines.has(l[0] + l.slice(1).trim());
   // Reviewed (storage warning unit 5, owner approval 2026-12-28): a record version whose save the user
   // explicitly gave up ("この記録の保存をやめて、警告を消す") is not re-projected by the startup integrity
-  // reconcile, even when the Vault copy is absent. Exact added / removed lines of vaultProjection.ts only.
+  // reconcile, even when the Vault copy is absent, and is not written by the legacy flush either
+  // (fix round 1, Codex [P1] on PR #189). Exact added / removed lines of vaultProjection.ts / vault.ts only.
   const storageWarningUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageWarningUnit5Lines.json"), "utf8")).lines);
   const storageWarningUnit5 = (l: string) => storageWarningUnit5Lines.has(l[0] + l.slice(1).trim());
   for (const l of projDiff) assert.ok(storageWarningUnit5(l) || memoryRelatedLinks(l) || personBasicFacts(l) || entryUnit4(l) || entryUnit2(l) || realtimeDiary(l) || autoCaptureSafety(l) || issue69(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
@@ -632,7 +638,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // recalculation and registry old-path entry cleanup on path move. Exact lines only.
   const storageWarningUnit3Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageWarningUnit3Lines.json"), "utf8")).lines);
   const storageWarningUnit3 = (l: string) => storageWarningUnit3Lines.has(l[0] + l.slice(1).trim());
-  for (const l of vaultDiff) assert.ok(storageWarningUnit3(l) || removeExport(l) || memoryRelatedLinks(l) || loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
+  for (const l of vaultDiff) assert.ok(storageWarningUnit5(l) || storageWarningUnit3(l) || removeExport(l) || memoryRelatedLinks(l) || loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
 });
 
 /**
