@@ -518,7 +518,7 @@ test("単位1：現行コードの全保留理由が振り分けられ、unknown
   assert.equal(heldReasonDisplay("some-future-reason"), null, "将来の未知の理由だけが other の受け皿に残る");
 });
 
-test("単位1：実機の形（equivalent-existing＋管理情報の食い違い）は特定表示になり、無いボタンを案内しない", () => {
+test("単位4：実機の形（equivalent-existing＋管理情報の食い違い）は特定表示になり、消せるかどうか確認できることを案内する", () => {
   const r = classifyConsistency(plan({
     records: [rec("memory", "m1", "equivalent-existing")],
     held: [{ recordType: "memory", recordId: "m1", reason: "ledger-differs" }],
@@ -528,19 +528,19 @@ test("単位1：実機の形（equivalent-existing＋管理情報の食い違い
   assert.equal(sections.length, 1);
   assert.equal(sections[0].title, "今は自動で直せない記録");
   assert.deepEqual(sections[0].lines, ["記録 1件：保存先の状態の記録と、実際のファイルが一致しません"]);
-  assert.match(sections[0].action ?? "", /「内容を見る」で、どの記録か確認できます/);
+  assert.match(sections[0].action ?? "", /「内容を見る」で、消せるかどうか確認できます/);
   assert.doesNotMatch(sections[0].action ?? "", /削除して表示を消す/);
-  assert.match(sections[0].action ?? "", /画面から直したり消したりすることはできません/);
+  assert.doesNotMatch(sections[0].action ?? "", /画面から直したり消したりすることはできません/);
 });
 
-test("単位1：案内文は実態と合う（unreadable-fileだけ「内容を見る」、multiple-copiesはフォルダ操作を案内しない）", () => {
+test("単位4：案内文は実態と合う（unreadable-fileはファイル削除、traceは消せるか確認、multiple-copiesはフォルダ操作を案内しない）", () => {
   const fileOnly = classifyConsistency(plan({ issues: [{ path: "Memories/x.md", status: "invalid", error: "markdown-parse-or-shape-failure" }] }), idle, idle);
   assert.match(attentionSections(fileOnly)[0].action ?? "", /「内容を見る」から中身を確認して、削除して表示を消すこともできます/);
   const trace = classifyConsistency(plan({
     records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["metadata-trace-without-confirmed-markdown"] })],
     held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
   }), idle, idle);
-  assert.match(attentionSections(trace)[0].action ?? "", /「内容を見る」で、どの記録か確認できます/);
+  assert.match(attentionSections(trace)[0].action ?? "", /「内容を見る」で、消せるかどうか確認できます/);
   assert.doesNotMatch(attentionSections(trace)[0].action ?? "", /削除して表示を消す/);
   const copies = classifyConsistency(plan({
     records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: ["multiple-memory-files-for-day"] })],
