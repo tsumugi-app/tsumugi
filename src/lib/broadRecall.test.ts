@@ -926,3 +926,37 @@ test("条件対象の分割：敬称付き短名の内部の「と／や」を�
   assert.deepEqual(new Set(names("あやかさんと車だけ出して")), new Set(["あやかさん", "車"]));
   assert.deepEqual(new Set(names("車とガンダムだけ出して")), new Set(["車", "ガンダム"]));
 });
+
+test("集約候補の構成語名：代表ラベルでない構成語でも絞り込み・除外が当たる", () => {
+  seq = 0;
+  const aggMem = (keywords: string[], summary: string, date: string) => {
+    const m = mem(keywords, summary, date);
+    (m as unknown as Record<string, unknown>).topicId = "T1";
+    return m;
+  };
+  const pool = [
+    aggMem(["ろくろ"], "ろくろを回した", "2026-08-01T03:00:00.000Z"),
+    aggMem(["釉薬"], "釉薬の色を見た", "2026-08-05T03:00:00.000Z"),
+    aggMem(["窯元", "ろくろ"], "窯元でろくろを見た", "2026-08-09T03:00:00.000Z"),
+    mem(["車"], "車が好きで乗りたい", "2026-08-08T03:00:00.000Z"),
+    mem(["ガンダム"], "ガンダムが好き", "2026-08-07T03:00:00.000Z"),
+  ];
+  const head = "自分が今まで興味を持ったことって一覧にできる？";
+  const topics = (text: string) =>
+    buildBroadRecallContext(pool, text, [head], { excludeConversationId: "NOW" })!.topics;
+  // 前提：ろくろ／釉薬／窯元は1つの集約候補で、代表ラベルは構成語の先頭。
+  const all = buildBroadRecallContext(pool, head, [], { excludeConversationId: "NOW" })!.topics;
+  const agg = all.find((t) => (t.memberKeywords?.length ?? 0) >= 2);
+  assert.ok(agg, JSON.stringify(all));
+  assert.deepEqual([...agg!.memberKeywords!].sort(), ["ろくろ", "釉薬", "窯元"].sort());
+  // 構成語名での絞り込み（包含）：代表ラベルでない「釉薬」「窯元」でも集約候補だけが残る。
+  for (const name of ["釉薬", "窯元"]) {
+    const only = topics(`${name}だけ出して`);
+    assert.equal(only.length, 1, `${name}だけ: ${JSON.stringify(only.map((t) => t.keyword))}`);
+    assert.ok((only[0].memberKeywords ?? []).includes(name), `${name}を含む集約候補`);
+  }
+  // 構成語名での除外：集約候補が外れ、無関係な候補は残る。
+  const excluded = topics("釉薬は除いて一覧にして");
+  assert.ok(!excluded.some((t) => (t.memberKeywords ?? []).includes("釉薬")), "釉薬を含む集約候補は除外される");
+  assert.deepEqual(new Set(excluded.map((t) => t.keyword)), new Set(["車", "ガンダム"]));
+});
