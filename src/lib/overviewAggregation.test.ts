@@ -116,6 +116,20 @@ test("姿勢証拠の帰属：同じ記録の別話題への好みを移さな�
   const evidence = computeStanceEvidence([m]);
   assert.equal(evidence.get("編み物")?.evidence.interest, 1);
   assert.equal(evidence.get("確定申告")?.evidence.interest ?? 0, 0, "文が違う話題へ好みを帰属しない");
+
+  // 一般語除外後に1語だけ残っても、除外された語の話題への姿勢を帰属しない。
+  seq = 0;
+  const generic = mem(["日常", "確定申告"], "日常が楽しい。確定申告の書類を整理した", "2026-08-02T03:00:00.000Z");
+  const genericEvidence = computeStanceEvidence([generic], new Set(["日常"]));
+  assert.equal(genericEvidence.get("確定申告")?.evidence.interest ?? 0, 0,
+    "一般語除外後のsingletonで記録全体を帰属しない");
+  assert.equal(genericEvidence.has("日常"), false, "除外語自体は証拠にしない");
+
+  // 元々単一キーワードの記録は、文に表記が無くても全体帰属を維持する。
+  seq = 0;
+  const single = mem(["確定申告"], "書類を整理するのが楽しい", "2026-08-03T03:00:00.000Z");
+  assert.equal(computeStanceEvidence([single], new Set(["日常"])).get("確定申告")?.evidence.interest, 1,
+    "除外前から単一なら全体帰属");
 });
 
 test("巨大成分は集約せず単独候補に戻す／入力順によらず決定的", () => {

@@ -16,7 +16,8 @@
  * 巨大な連結成分は話題を飲み込むため集約せず、単一キーワード候補に戻す。
  *
  * 姿勢証拠（stance evidence）：記録全体への部分一致ではなく、「キーワードが現れる文」に
- * 姿勢表現がある場合だけ数える（単一キーワードの記録は帰属が一意なので全体でよい）。
+ * 姿勢表現がある場合だけ数える（除外前のキーワードが単一の記録だけ、帰属が一意なので全体でよい）。
+ * 一般語除外後に1語だけ残っても、除外前に複数話題あった記録では全体帰属しない。
  * 好み・興味・目標の否定形（「興味がない」「好きではない」等）は肯定に数えず、negativeとして分ける。
  * 悩みの否定（「不安ではない」等）は肯定の悩みから外すだけで、negativeにはしない。
  * 前提の preference/goal 言明は本人の明示として証拠に数えるが、言明自体の極性を見る
@@ -130,8 +131,10 @@ const sentencesOf = (text: string): string[] =>
 
 /**
  * キーワードごとの姿勢証拠（会話単位で数える。同じ会話の複数記録は1）。
- * 帰属：キーワード表記が現れる文に姿勢表現がある場合だけ。その記録のキーワードが
+ * 帰属：キーワード表記が現れる文に姿勢表現がある場合だけ。除外前のキーワードが
  * 1つだけなら、文に表記が無くても帰属は一意なので記録全体で判定する。
+ * 一般語除外の結果1語だけ残った場合は、除外された語の話題への姿勢を残った語へ
+ * 帰属させないため、文単位判定のままにする。
  * evidenceQuotes（本人の逐語）があれば要約より優先する材料として併せて見る。
  */
 export interface StanceEvidenceEntry {
@@ -189,6 +192,9 @@ export function computeStanceEvidence(
   };
   for (const memory of memories) {
     const keywords = keywordsOf(memory, excludeKeywords);
+    // singleton判定は一般語除外の前で行う。除外後に1語だけ残っても、
+    // 元々複数話題の記録なら記録全体の姿勢をその語へ帰属させない。
+    const originalKeywordCount = keywordsOf(memory).size;
     if (keywords.size === 0 && !(memory.profileClaims?.length)) continue;
     const conv = conversationKeyOf(memory);
     const texts = [memory.summary ?? "", memory.content ?? "", ...(memory.evidenceQuotes ?? [])].filter(Boolean);
@@ -209,7 +215,7 @@ export function computeStanceEvidence(
     const CURRENT_STANCE_MARKER = /今は|今も|現在|最近は|また|再び|再開|戻りた|始め直し/;
     for (const [key, surface] of keywords) {
       const normSurface = normalizeAnalyticsKeyword(surface);
-      const relevant = keywords.size === 1
+      const relevant = originalKeywordCount === 1
         ? sentences
         : sentences.filter((s) => normalizeAnalyticsKeyword(s).includes(normSurface));
       if (relevant.length === 0) continue;
