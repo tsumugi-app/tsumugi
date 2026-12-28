@@ -52,6 +52,8 @@ export interface ConsistencyPlanLike {
       recordId: string;
       /** 記録の日付（Memoryのday-fileの日）。 */
       date?: string;
+      /** 走査で実際に見つかった、この記録を含むファイルの場所。 */
+      vaultPaths?: readonly string[];
       classification: string;
       reasons: readonly string[];
       syncState: { savedUpdatedAt: string | null; matchesLocal: boolean | null };
@@ -100,8 +102,16 @@ export interface ConsistencyFinding {
   recordType: ConsistencyRecordType;
   /** repairableのときだけ：修復の方法 */
   action?: RepairAction;
-  /** 記録のID（ファイルの問題では無い）。画面には出さない（件数・種類・理由だけを出す）。 */
+  /** 記録のID（ファイルの問題では無い）。一覧には出さない（1件ごとの詳細を開くための参照）。 */
   recordId?: string;
+  /** 保留理由の生値（planRecoveryApply の held.reason / Outbox の heldReason）。詳細の平易な説明の材料。画面に生値は出さない。 */
+  heldReason?: string;
+  /** 記録の日付（Memoryのday-fileの日等。分かる場合だけ）。1件ごとの特定表示に使う。 */
+  date?: string;
+  /** ファイル単位の問題のパス（分かる場合だけ）。 */
+  path?: string;
+  /** 走査で実際に見つかった、この記録を含むファイルの場所（複数ありうる）。詳細表示が端末記録の有無と独立に読むための参照。 */
+  paths?: string[];
 }
 
 export type ConsistencyState =
@@ -311,10 +321,11 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   const heldFinding = (type: ConsistencyRecordType, id: string): ConsistencyFinding => {
     const e = heldEntryOf(type, id);
     const kind = heldReasonKind(e?.heldReason);
+    const extra = { ...(e?.heldReason ? { heldReason: e.heldReason } : {}), ...(recordOf(type, id)?.date ? { date: recordOf(type, id)!.date } : {}) };
     // 保存のやり直しは通常のMemoryだけ（書き直しで何も失われないことを確かめられる）。会話・振り返り・資料は1ファイルを丸ごと書き直すため、手で足された内容を確かめられず、自動では直さない
-    if (kind === "retry" && e && e.id.startsWith("memory:")) return { category: "repairable", reason: "save-held", recordType: "memory", recordId: id, action: "resave" };
-    if (kind === "conflict") return { category: "needsChoice", reason: "different-content", recordType: type, recordId: id };
-    return { category: "repairLater", reason: "save-held", recordType: type, recordId: id };
+    if (kind === "retry" && e && e.id.startsWith("memory:")) return { category: "repairable", reason: "save-held", recordType: "memory", recordId: id, action: "resave", ...extra };
+    if (kind === "conflict") return { category: "needsChoice", reason: "different-content", recordType: type, recordId: id, ...extra };
+    return { category: "repairLater", reason: "save-held", recordType: type, recordId: id, ...extra };
   };
   const bySave = (s: SaveState, type: ConsistencyRecordType, id: string, cause: { heldReason?: string; historyStepNeeded?: boolean } = {}): ConsistencyFinding | null =>
     s === "saving" ? { category: "saving", reason: "save-pending", recordType: type, recordId: id }
@@ -345,7 +356,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     if (h.reason === "unreadable-or-indeterminate" && own.length === 0) continue;
     const save = bySave(stateOf(type, h.recordId), type, h.recordId, { heldReason: h.reason });
     if (save) { add(save); continue; }
-    const base = { recordType: type, recordId: h.recordId };
+    const base = { recordType: type, recordId: h.recordId, heldReason: h.reason, ...(r?.date ? { date: r.date } : {}), ...(r?.vaultPaths?.length ? { paths: [...r.vaultPaths] } : {}) };
     if (h.reason === "record-unavailable") add({ ...base, category: "retryable", reason: "record-changed" });
     else if (h.reason === "conflict") add({ ...base, category: "needsChoice", reason: "different-content" });
     // 同じ日のファイルはあるが、この記録が入っていない：通常の保存（既存の記録をすべて残して追加する）をやり直す。
@@ -391,8 +402,8 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   const savingSeen = !settled || findings.some((f) => f.category === "saving") || hasPendingSaves(before) || hasPendingSaves(after);
   for (const issue of plan.plan.issues) {
     findings.push(issue.status === "read-error"
-      ? { category: "retryable", reason: "read-error", recordType: "file" }
-      : savingSeen ? { category: "retryable", reason: "read-during-save", recordType: "file" } : { category: "unknown", reason: "unreadable-file", recordType: "file" });
+      ? { category: "retryable", reason: "read-error", recordType: "file", path: issue.path }
+      : savingSeen ? { category: "retryable", reason: "read-during-save", recordType: "file", path: issue.path } : { category: "unknown", reason: "unreadable-file", recordType: "file", path: issue.path });
   }
   if (!plan.plan.scanCompleted && plan.plan.issues.length === 0) findings.push({ category: "retryable", reason: "read-error", recordType: "file" });
 
