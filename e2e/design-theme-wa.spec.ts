@@ -28,7 +28,9 @@ async function seed(page: Page) {
       kind: i === 0 ? "daily" : "scene",
       ...(i === 0 ? { lastDoneDate: "2026-12-29" } : {}),
       title: `架空のルール${i + 1}番目`,
-      instruction: `架空のルール${i + 1}番目の指示`,
+      instruction: i === 0
+        ? "架空のルール1番目の指示"
+        : "架空の長い指示文です。".repeat(16),
       triggerTerms: [],
       quote: `架空のルール${i + 1}番目をルール化して`,
       createdAt: T,
@@ -115,6 +117,31 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(ruleBox1.y).toBeGreaterThan(ruleBox0.y + ruleBox0.height);
   await expect(ruleButtons.nth(0)).toContainText("架空のルール1番目の指示");
   await expect(ruleButtons.nth(0)).toContainText("›");
+  // a long instruction stays a one-line ellipsis inside its card; the generic
+  // span.wa-only visibility rule must not leave the subtitle inline (PR #195)
+  const longSub = ruleButtons.nth(1).locator(".wa-rule-sub");
+  const subStyle = await longSub.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      display: cs.display,
+      overflow: cs.overflow,
+      textOverflow: cs.textOverflow,
+      whiteSpace: cs.whiteSpace,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+    };
+  });
+  expect(subStyle).toMatchObject({
+    display: "block",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  });
+  expect(subStyle.scrollWidth).toBeGreaterThan(subStyle.clientWidth);
+  const subBox = (await longSub.boundingBox())!;
+  const chevronBox = (await ruleButtons.nth(1).locator(".wa-rule-chevron").boundingBox())!;
+  expect(subBox.x + subBox.width).toBeLessThanOrEqual(chevronBox.x);
+  expect(subBox.x + subBox.width).toBeLessThanOrEqual(ruleBox1.x + ruleBox1.width);
   await expect(page.getByRole("button", { name: "カレンダーを見る" })).toBeVisible();
 
   // bottom nav: calendar + quiet import labels; about reachable from home

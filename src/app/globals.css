@@ -306,7 +306,7 @@ html[data-theme="wa"] .wa-rule-title {
   font-size: 14px;
   letter-spacing: 0.05em;
 }
-html[data-theme="wa"] .wa-rule-sub {
+html[data-theme="wa"] span.wa-only.wa-rule-sub {
   display: block;
   margin-top: 3px;
   overflow: hidden;
