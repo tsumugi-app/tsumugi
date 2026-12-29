@@ -67,6 +67,7 @@ export function CircledBackButton({
 export function PanelCloseButton({
   onClick,
   onHome,
+  onCalendar,
   testId,
   floating = false,
   label,
@@ -75,9 +76,17 @@ export function PanelCloseButton({
   onClick: () => void;
   /** ホームへ直接戻る。渡されなければホームボタンは出さない */
   onHome?: () => void;
+  /**
+   * カレンダーへ行く（waテーマのみ表示。オーナー2026-12-29：サブ画面の
+   * 下部バーを統一し、どの画面からでもホームとカレンダーへ行けて×がある形。
+   * 中央の画面名＝現在地表示は外し、画面名は上部の見出しで分かる）。
+   * カレンダーはこのパネルの上に重ねて開き、×でこの画面へ戻る想定で、
+   * パネル自体は閉じない（入力途中の文字が残る）。
+   */
+  onCalendar?: () => void;
   testId?: string;
   floating?: boolean;
-  /** waテーマの下部バー中央に出す画面名（表示のみ） */
+  /** 画面名（waでは下部バーに出さない。画面名は上部の見出しで分かる） */
   label?: string;
 }) {
   return (
@@ -99,9 +108,22 @@ export function PanelCloseButton({
             <path d="M3.5 11 12 4l8.5 7" />
             <path d="M5.5 9.5V20h4.5v-5.5h4V20h4.5V9.5" />
           </svg>
+          <span aria-hidden="true" className="wa-only wa-nav-label">ホーム</span>
         </button>
       ) : (
         <span aria-hidden="true" className="wa-subnav-home h-11 w-11 shrink-0" />
+      )}
+      {onCalendar && (
+        <button
+          type="button"
+          aria-label="カレンダーを見る"
+          data-testid="panel-calendar"
+          onClick={onCalendar}
+          className="wa-only wa-subnav-calendar"
+        >
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="2.5" /><path d="M3.5 10h17" /><path d="M8 3v4" /><path d="M16 3v4" /></svg>
+          <span aria-hidden="true" className="wa-nav-label">カレンダー</span>
+        </button>
       )}
       {label && <span aria-hidden="true" className="wa-only wa-subnav-title">{label}</span>}
       <CircledBackButton onClick={onClick} testId={testId} className="wa-subnav-close" />

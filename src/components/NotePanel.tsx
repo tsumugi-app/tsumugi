@@ -67,6 +67,20 @@ export interface NotePanelProps {
   /** ホームへ直接戻る（下部バー左下）。閉じるときと同じ保存完了待ち・Captureを経てから呼ぶ */
   onHome?: () => void;
   /**
+   * カレンダーへ行く（waの下部バー中央）。この画面は閉じず、カレンダーを上に
+   * 重ねて開くため、入力途中の本文はそのまま残り、Captureも走らない。
+   * 開く前に未保存分をflushする（自動保存の800ms待ちだと、保存されたメモが
+   * カレンダーを開き直すまで表示されないため。PR #200レビュー）。
+   * カレンダーの×でこの画面へ戻る。
+   */
+  onCalendar?: () => void;
+  /**
+   * カレンダーの上から開かれた場合（メモ詳細「編集する」）。このとき下部バーの
+   * カレンダーは、下にあるカレンダーへ戻る操作になるため、×と同じく保存完了
+   * 待ち・Captureを経て閉じる。
+   */
+  calendarUnderneath?: boolean;
+  /**
    * カレンダー・履歴のメモ詳細「編集する」から開かれた場合のみ渡される
    * （入り口再編・単位5）。読み込み完了後にそのメモのエディタを開く。
    * 見つからない（削除済み等）場合は空白の新しいメモにする。
@@ -119,7 +133,7 @@ function formatNoteDate(iso: string): string {
   return `${year}${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
 }
 
-export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderneath = false, initialNoteId, saveBlocked = null, aiLabel, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   /** { source: null }＝新規（未保存）、{ source }＝既存メモの編集。常にエディタを表示する。 */
   const [editor, setEditor] = useState<{ source: Source | null }>({ source: null });
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
@@ -143,12 +157,19 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
   const [deletedOverlayIds, setDeletedOverlayIds] = useState<ReadonlySet<string>>(new Set());
   const deletedOverlayIdsRef = useRef<ReadonlySet<string>>(new Set());
   /** 削除確認ダイアログ。after は削除確定後に進む先（new=空白の新しいメモ／panel=パネルを閉じる）。 */
-  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" | "home" } | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" | "home" | "switch" } | null>(null);
+  /** 削除確認を経て別メモへの切替を再開するための再実行契機（PR #200レビュー対応）。 */
+  const [switchRetry, setSwitchRetry] = useState(0);
   // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
   const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
   const contentRef = useRef("");
   const initialLoadingRef = useRef(!!initialNoteId);
+  /** マウント時に読み込んだ（読み込み中の）initialNoteId。開いたまま別のメモへ
+   *  切り替える遷移（下のswitch effect）と区別するために保持する。 */
+  const loadedInitialNoteIdRef = useRef(initialNoteId);
+  /** エディタ切替の競合対策：後から始めた切替だけを反映する。 */
+  const switchRequestRef = useRef(0);
   /** エディタを開いた時点の保存済み本文。閉じるときに変わっていればMemory化の対象にする。 */
   const openedContentRef = useRef("");
   /** 編集中メモの保存済みSource（新規で未保存ならnull）。保存のたびに最新へ差し替える。 */
@@ -577,9 +598,21 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
    * 送り先AIは画面stateで固定せず、送信直前のDB選択を正とする。
    * 空メモ・保存先切替中/stale・「記憶する」オフでは呼ばない。
    */
+  /**
+   * 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。
+   * 「保存しました。」表示中は入力欄を空に分離しているだけなので対象外
+   * （表示中に閉じても削除確認を出さず、保存済みの記録はそのまま残る）。
+   */
+  const emptiedExistingNow = () =>
+    !savedConfirmationRef.current &&
+    !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
+
   const capturePending = useCallback((trigger: "explicit" | "auto") => {
     const source = editorSourceRef.current;
     if (!source || saveBlockedRef.current) return;
+    // 全文を消した状態では元の本文を記憶作成へ送らない（削除の意思が未確認。
+    // 画面離脱・アンマウント等の確認を出せない経路でも同じ。PR #200レビュー対応）
+    if (emptiedExistingNow()) return;
     if (!memorizeRef.current) return;
     // 「記憶する」の希望値がまだSourceへ反映されていない間は送らない
     // （通常は直前のflushSave照合で解消している。防御）。
@@ -594,6 +627,102 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     });
   }, [onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
   capturePendingRef.current = capturePending;
+
+  /**
+   * 開いたまま別のメモへ切り替える遷移（PR #200 Codex P2）。
+   * waの下部バー統一で、書き留めるを開いたままカレンダーを重ね、別の保存済み
+   * メモの「編集する」を選べるようになった。initialNoteIdはマウント時にしか
+   * 読まれないため、そのままではエディタが元の下書きのままになり、編集が
+   * 誤った記録へ保存されてしまう。ここでは閉じるときと同じ手順（未保存分の
+   * 保存完了待ち→Capture→Vault投影依頼）を元のメモに対して済ませてから、
+   * 対象メモを読み込んでエディタを差し替える。保存できなければ切り替えず、
+   * 元の下書きを画面に残す（入力途中の文字を失わず、誤った記録へも書かない）。
+   */
+  useEffect(() => {
+    if (!initialNoteId || initialNoteId === loadedInitialNoteIdRef.current) return;
+    loadedInitialNoteIdRef.current = initialNoteId;
+    if (editorSourceRef.current?.id === initialNoteId) return; // 同じメモなら何もしない
+    if (emptiedExistingNow()) {
+      // 全文を消した状態での切替は、閉じるときと同じ削除確認を先に出す。
+      // 確認なしで切り替えると空にする編集が失われ元の本文が残るうえ、
+      // その本文が記憶作成へ送られてしまう（PR #200レビュー対応）。
+      // 削除が確定したらhandleDeleteDialogCloseが切替を再開し、
+      // 「編集を続ける」なら空にした画面のまま留まる。
+      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "switch" });
+      return;
+    }
+    const requestId = ++switchRequestRef.current;
+    initialLoadingRef.current = true;
+    setInitialLoading(true);
+    void (async () => {
+      try {
+        const ok = await flushSave();
+        if (!mountedRef.current || switchRequestRef.current !== requestId) return;
+        if (!ok) {
+          // 保存できなかった分を抱えたまま切り替えると失うため、元の下書きに留まる
+          setCloseBlocked(true);
+          return;
+        }
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        capturePending("explicit");
+        requestVaultFlush();
+        const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
+        if (!mountedRef.current || switchRequestRef.current !== requestId) return;
+        const deletedIds = new Set(sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id));
+        deletedOverlayIdsRef.current = deletedIds;
+        setDeletedOverlayIds(deletedIds);
+        if (saveConfirmationTimerRef.current) {
+          clearTimeout(saveConfirmationTimerRef.current);
+          saveConfirmationTimerRef.current = null;
+        }
+        savedConfirmationRef.current = false;
+        setSavedConfirmation(false);
+        setDeleteDialog(null);
+        const target = sources.find((note) => note.id === initialNoteId && isNoteSource(note) && !isNoteDeletionMarker(note));
+        discardRef.current = false;
+        firstDirtyAtRef.current = null;
+        pendingMemorizeRef.current = null;
+        setCloseBlocked(false);
+        if (target) {
+          editorSourceRef.current = target;
+          savedContentRef.current = target.content;
+          openedContentRef.current = target.content;
+          contentRef.current = target.content;
+          memorizeRef.current = isNoteMemorizeEnabled(target);
+          setMemorize(memorizeRef.current);
+          setContent(target.content);
+          setSaveState("saved");
+          setEditor({ source: target });
+        } else {
+          // 対象が見つからない（削除済み等）場合は空白の新しいメモにする。
+          // 元の下書きは保存済みのため失われていない。
+          editorSourceRef.current = null;
+          savedContentRef.current = "";
+          openedContentRef.current = "";
+          contentRef.current = "";
+          memorizeRef.current = true;
+          setMemorize(true);
+          setContent("");
+          setSaveState("idle");
+          setEditor({ source: null });
+        }
+      } catch {
+        // 読み込み失敗時は元の下書きのままにする（記録には触れていない）
+        if (mountedRef.current && switchRequestRef.current === requestId) setCloseBlocked(true);
+      } finally {
+        if (mountedRef.current && switchRequestRef.current === requestId) {
+          initialLoadingRef.current = false;
+          setInitialLoading(false);
+          if (saveBlockedRef.current !== "stale") {
+            requestAnimationFrame(() => editorRef.current?.focus());
+          }
+        }
+      }
+    })();
+  }, [initialNoteId, switchRetry, flushSave, capturePending, requestVaultFlush]);
 
   /**
    * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
@@ -656,7 +785,8 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
         if (!enabled) {
           // 掃除は投影完了後のゲート判定で進む。ここでは自動再開の契機だけ与える。
           void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
-        } else {
+        } else if (!emptiedExistingNow()) {
+          // 全文を消した状態では元の本文を記憶作成へ送らない（削除確認が先）
           openedContentRef.current = "";
           const capture = requestNoteCapture(result.source.id, { trigger: "explicit", onCaptured: onNoteMemoriesCaptured });
           void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
@@ -673,15 +803,6 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     saveChainRef.current = result;
     await result;
   };
-
-  /**
-   * 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。
-   * 「保存しました。」表示中は入力欄を空に分離しているだけなので対象外
-   * （表示中に閉じても削除確認を出さず、保存済みの記録はそのまま残る）。
-   */
-  const emptiedExistingNow = () =>
-    !savedConfirmationRef.current &&
-    !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
 
   /**
    * 「保存」ボタン：保存確定＋Memory形成（「記憶する」オンで本文が変わった
@@ -793,6 +914,11 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
     void reload();
     if (dialog.after === "panel") onClose();
     else if (dialog.after === "home" && onHome) onHome();
+    else if (dialog.after === "switch") {
+      // 削除確定後に、保留していた別メモへの切替を再開する
+      loadedInitialNoteIdRef.current = undefined;
+      setSwitchRetry((value) => value + 1);
+    }
   };
 
   const discardAndClose = () => {
@@ -971,7 +1097,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           )}
         </div>
       </div>
-      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} />
+      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} onCalendar={onCalendar ? () => (calendarUnderneath ? void closePanel() : void flushSave().then(() => onCalendar())) : undefined} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}

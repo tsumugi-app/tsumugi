@@ -54,6 +54,29 @@ async function fakeApi(page: Page) {
   });
 }
 
+// Centres of the unified sub-screen bottom bar items (home / calendar / ×),
+// measured inside the given root so overlays underneath do not confuse it.
+async function barCentres(page: Page, root: string, items: string[]) {
+  return page.evaluate(
+    ([rootSel, sels]) => {
+      const scope = document.querySelector(rootSel as string)!;
+      return (sels as string[]).map((sel) => {
+        const r = scope.querySelector(sel)!.getBoundingClientRect();
+        return r.left + r.width / 2;
+      });
+    },
+    [root, items] as const,
+  );
+}
+
+function expectEqualSpacing(centres: number[]) {
+  const spacing = centres[1] - centres[0];
+  expect(spacing).toBeGreaterThan(60);
+  for (let i = 2; i < centres.length; i++) {
+    expect(Math.abs(centres[i] - centres[i - 1] - spacing)).toBeLessThanOrEqual(2);
+  }
+}
+
 test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark mode", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 780 });
   await page.emulateMedia({ colorScheme: "dark" });
@@ -175,6 +198,15 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(nav.getByText("カレンダー")).toBeVisible();
   await expect(nav.getByText("取り込む")).toBeVisible();
   await expect(nav.locator(".wa-nav-label", { hasText: "設定" })).toBeVisible();
+  // settings is a gear line icon, not a sun (owner 2026-12-29), at the
+  // same 21px / 1.5 stroke as the other nav icons
+  const gear = nav.locator(".wa-settings-gear");
+  await expect(gear).toBeVisible();
+  const gearBox = (await gear.boundingBox())!;
+  expect(Math.round(gearBox.width)).toBe(21);
+  expect(Math.round(gearBox.height)).toBe(21);
+  expect(await gear.evaluate((el) => getComputedStyle(el).strokeWidth)).toBe("1.5px");
+  expect(await gear.locator("path").getAttribute("d")).toContain("19.4 15");
   // bottom bar flush with the viewport bottom, four equal items
   const navBox = (await nav.boundingBox())!;
   expect(Math.abs(navBox.y + navBox.height - 780)).toBeLessThanOrEqual(2);
@@ -197,41 +229,28 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(plusStyle.after).not.toBe("none");
   // About lives only on the launch screen (demo); home has no about link
   await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
-  // talk screen: sub bar (home / calendar / 話す / ×) in four equal
-  // columns; import/settings stay hidden. The calendar is reachable
-  // mid-conversation (owner 2026-12-29) and the half-typed input and
-  // the conversation survive the round trip (overlay, not a page change)
+  // talk screen: the unified sub bar (home / calendar / ×) in three
+  // equal columns, no current-place title in the bar (owner 2026-12-29:
+  // 下に話すっていらない); import/settings stay hidden. The calendar is
+  // reachable mid-conversation and the half-typed input and the
+  // conversation survive the round trip (overlay, not a page change)
   await talk.click();
   await expect(page.locator(".wa-chat-title")).toBeVisible();
   await expect(page.locator(".wa-fade-overlay")).toBeHidden();
   const subNav = page.getByRole("navigation", { name: "メインナビゲーション" });
-  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
+  await expect(subNav.locator(".wa-subnav-title")).toBeHidden();
+  await expect(subNav.getByText("ホーム")).toBeVisible();
   await expect(subNav.getByText("カレンダー")).toBeVisible();
   await expect(subNav.getByText("取り込む")).toBeHidden();
-  const subCentres = await subNav.evaluate((nav) => {
-    const centre = (sel: string) => {
-      const r = nav.querySelector(sel)!.getBoundingClientRect();
-      return r.left + r.width / 2;
-    };
-    return [
-      centre(".wa-nav-home-item"),
-      centre(".wa-nav-calendar-item"),
-      centre(".wa-subnav-title"),
-      centre(".wa-sub-close"),
-    ];
-  });
-  const subSpacing = subCentres[1] - subCentres[0];
-  expect(subSpacing).toBeGreaterThan(60);
-  for (let i = 2; i < subCentres.length; i++) {
-    expect(Math.abs(subCentres[i] - subCentres[i - 1] - subSpacing)).toBeLessThanOrEqual(2);
-  }
+  expectEqualSpacing(
+    await barCentres(page, ".wa-nav-sub", [".wa-nav-home-item", ".wa-nav-calendar-item", ".wa-sub-close"]),
+  );
   const chatInput = page.getByPlaceholder("思っていることを、そのまま");
   await expect(chatInput).toBeVisible();
   await chatInput.fill("入力途中の架空の下書き");
   await subNav.getByRole("button", { name: "これまでの記憶を見る" }).click();
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await page.getByTestId("panel-close").click();
-  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
   await expect(chatInput).toHaveValue("入力途中の架空の下書き");
   await page.getByTestId("conversation-close").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
@@ -310,6 +329,57 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(settings.getByRole("button", { name: "バックアップを作成" })).toBeVisible();
   await expect(settings.getByRole("button", { name: "控えファイルを選ぶ" })).toBeVisible();
   await expect(settings.getByRole("button", { name: "削除する…" })).toBeVisible();
+  // settings has the same unified bar: calendar over it, × returns
+  await expect(settings.locator(".wa-subnav-title")).toBeHidden();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-panel-settings .wa-subnav", [".wa-subnav-home", ".wa-subnav-calendar", ".wa-subnav-close"]),
+  );
+  await settings.getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(settings).toBeVisible();
+  await settings.getByTestId("panel-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // note screen: the same unified bar (owner 2026-12-29: 書き留めるにも
+  // カレンダー欲しい). The calendar opens over the note, so the
+  // half-written text is still there after the round trip
+  await note.click();
+  const noteEditor = page.getByTestId("note-editor");
+  await expect(noteEditor).toBeVisible();
+  await expect(page.locator(".wa-panel-note .wa-subnav-title")).toBeHidden();
+  await expect(page.locator(".wa-panel-note .wa-subnav").getByText("ホーム")).toBeVisible();
+  await expect(page.locator(".wa-panel-note .wa-subnav").getByText("カレンダー")).toBeVisible();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-panel-note .wa-subnav", [".wa-subnav-home", ".wa-subnav-calendar", ".wa-subnav-close"]),
+  );
+  await noteEditor.fill("書きかけの架空のメモ");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  // opened before the 800ms autosave: the save is flushed first, so the
+  // just-written note is already in the calendar (PR #200 review)
+  await expect(page.locator(".wa-panel-calendar").getByText("書きかけの架空のメモ")).toBeVisible();
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(noteEditor).toHaveValue("書きかけの架空のメモ");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // diary screen: the same unified bar, calendar round trip keeps the draft
+  await diary.click();
+  await expect(page.locator(".wa-chat-title")).toHaveText("リアルタイム日記");
+  await expect(subNav.locator(".wa-subnav-title")).toBeHidden();
+  await expect(subNav.getByText("カレンダー")).toBeVisible();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-nav-sub", [".wa-nav-home-item", ".wa-nav-calendar-item", ".wa-sub-close"]),
+  );
+  const diaryInput = page.locator("footer textarea");
+  await diaryInput.fill("書きかけの架空の日記");
+  await subNav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(diaryInput).toHaveValue("書きかけの架空の日記");
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
 
 test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
@@ -341,7 +411,9 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await expect(page.locator(".wa-chip-dot").first()).toBeHidden();
   await page.getByTestId("panel-close").click();
   // without the flag settings keeps the full explanations unfolded
+  await expect(page.locator(".wa-settings-gear")).toBeHidden();
   await page.getByRole("button", { name: "設定" }).click();
+  await expect(page.getByTestId("panel-calendar")).toBeHidden();
   await expect(page.locator("p", { hasText: /端末をなくしたり/ }).last()).toBeVisible();
   await expect(page.getByText(/会話と記憶は、この端末の中だけに保存され/)).toBeHidden();
 });
@@ -381,11 +453,11 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
     els.map((el) => getComputedStyle(el.querySelector(".wa-chip-dot")!).backgroundColor),
   );
   expect(chipDots).toEqual(["rgb(66, 84, 58)", "rgb(92, 92, 92)", "rgb(92, 92, 92)"]);
-  // compact calendar (owner 2026-12-29): the grid no longer takes most of
-  // the screen, the history below gets a wide visible region, and the
-  // frame's scroll viewport ends above the sub-nav bar so history does
-  // not show through its blur (day cells stay a 40px tap target; owner
-  // 2026-12-29 asked for smaller day numbers and more history room)
+  // compact calendar (owner 2026-12-29: 読みにくいのは、読むために表示
+  // されている部分が狭いから): the grid / search / chips / month head
+  // give their height to the record area below, and the frame's scroll
+  // viewport ends above the sub-nav bar so history does not show through
+  // its blur. Day cells are 34px tall — record height first.
   const calGeometry = await page.evaluate(() => {
     const frame = document.querySelector(".wa-cal-frame")!;
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
@@ -399,9 +471,9 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
       dayHeight: day.getBoundingClientRect().height,
     };
   });
-  expect(calGeometry.dayHeight).toBeLessThanOrEqual(42);
-  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(40);
-  expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(220);
+  expect(calGeometry.dayHeight).toBeLessThanOrEqual(36);
+  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(34);
+  expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(320);
   expect(calGeometry.frameBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
   expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
@@ -495,7 +567,8 @@ test("wa theme: short screens scroll as a whole instead of crushing content (PR 
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // 360x640 with a six-week month (2026-08): the day detail keeps a visible
-  // region and the whole calendar frame scrolls to it
+  // region above the bar (the compact calendar may now fit without the
+  // frame scrolling at all; either way nothing is crushed or clipped)
   await page.setViewportSize({ width: 360, height: 640 });
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
@@ -505,14 +578,12 @@ test("wa theme: short screens scroll as a whole instead of crushing content (PR 
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
     const before = {
       dayHeight: scroll.getBoundingClientRect().height,
-      scrollable: frame.scrollHeight > frame.clientHeight,
     };
     frame.scrollTop = frame.scrollHeight;
     const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!.getBoundingClientRect();
     return { ...before, dayBottom: scroll.getBoundingClientRect().bottom, barTop: bar.top };
   });
   expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(160);
-  expect(calGeometry.scrollable).toBe(true);
   expect(calGeometry.dayBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 });
 
@@ -664,8 +735,187 @@ test("wa theme: reflection card hierarchy, note paper without ruled lines, toggl
   expect(cardStyle.borderTopWidth).toBe("1px");
   expect(cardStyle.paddingTop).toBe("20px");
   expect(cardStyle.heading).toMatchObject({ fontSize: "12px", fontWeight: "600", color: "rgb(138, 118, 72)" });
-  expect(cardStyle.body).toMatchObject({ fontSize: "15px", color: "rgb(46, 42, 36)" });
+  expect(cardStyle.body).toMatchObject({ fontSize: "14.5px", color: "rgb(46, 42, 36)" });
   expect(cardStyle.learned).toMatchObject({ fontSize: "12px", fontWeight: "600", borderTopWidth: "1px" });
   expect(cardStyle.tag.backgroundColor).toBe("rgba(250, 246, 238, 0.9)");
   expect(cardStyle.detail.color).toBe("rgb(66, 84, 58)");
+});
+
+test("wa theme: editing another note from the calendar over an open draft switches the editor, and the menu path does not cover it (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // a saved note to edit later
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  const editor = page.getByTestId("note-editor");
+  await expect(editor).toBeVisible();
+  await editor.fill("保存済みの架空メモ甲");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // open a fresh draft, then go to the calendar over it and edit the saved
+  // note: the editor must switch to that note (not keep the draft, which
+  // would save the edit into the wrong record), and the draft must survive
+  // as its own record
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("書きかけの架空の下書き乙");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "保存済みの架空メモ甲" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("保存済みの架空メモ甲");
+  await editor.fill("保存済みの架空メモ甲・編集済み");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("保存済みの架空メモ甲・編集済み");
+  // × steps back one level: detail -> calendar list -> closed
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(page.getByTestId("history-note-detail")).toHaveCount(0);
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(page.locator(".wa-panel-calendar")).toHaveCount(0);
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("保存済みの架空メモ甲・編集済み");
+  expect(contents).toContain("書きかけの架空の下書き乙");
+  expect(contents).not.toContain("書きかけの架空の下書き乙・編集済み");
+
+  // menu -> calendar -> edit: the menu must not cover the editor
+  await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer").getByRole("button", { name: /カレンダー/ }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "書きかけの架空の下書き乙" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("書きかけの架空の下書き乙");
+  const editorCentreCovered = await editor.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !(top && (top === el || el.contains(top)));
+  });
+  expect(editorCentreCovered).toBe(false);
+  await editor.click();
+  await editor.pressSequentially("・追記");
+  await expect(editor).toHaveValue("書きかけの架空の下書き乙・追記");
+});
+
+
+async function confirmNoteDelete(page: Page) {
+  await expect(page.getByTestId("note-delete-confirm")).toBeVisible();
+  const checkbox = page.getByTestId("note-delete-dialog").locator('input[type="checkbox"]');
+  if (await checkbox.count()) await checkbox.check();
+  await page.getByTestId("note-delete-confirm").click();
+  await page.getByTestId("note-delete-close").click();
+}
+
+test("wa theme: emptying a note then editing another from the calendar asks before deleting (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // a saved note to edit later
+  const editor = page.getByTestId("note-editor");
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("残す架空メモ丁");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // write a note (autosaved), empty it, then open the calendar over it and
+  // edit the saved note: the delete confirmation must appear instead of
+  // silently switching (which would keep the emptied body and send it to
+  // memory capture)
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("消す予定の架空メモ丙");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await editor.fill("");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "残す架空メモ丁" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(page.getByRole("button", { name: "編集を続ける" })).toBeVisible();
+  await expect(editor).toHaveValue("");
+  await page.getByRole("button", { name: "編集を続ける" }).click();
+  await expect(editor).toHaveValue("");
+
+  // closing asks again; deleting removes the emptied body for good
+  await page.getByTestId("note-close").click();
+  await confirmNoteDelete(page);
+  // back on the calendar, still on the other note's detail
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("残す架空メモ丁");
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("残す架空メモ丁");
+  expect(contents).not.toContain("消す予定の架空メモ丙");
+});
+
+test("wa theme: confirming deletion of an emptied note resumes switching to the other note (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  const editor = page.getByTestId("note-editor");
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("残す架空メモ戊");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("消す予定の架空メモ己");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await editor.fill("");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "残す架空メモ戊" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await confirmNoteDelete(page);
+  // deletion confirmed: the pending switch resumes to the other note
+  await expect(editor).toHaveValue("残す架空メモ戊");
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("残す架空メモ戊");
+  expect(contents).not.toContain("消す予定の架空メモ己");
 });

@@ -79,7 +79,7 @@ export function HomeMenuPanel({
               </button>
             ))}
           </nav>
-          <PanelCloseButton onClick={onClose} onHome={onHome} label="メニュー" />
+          <PanelCloseButton onClick={onClose} onHome={onHome} onCalendar={onOpenCalendar} label="メニュー" />
         </div>
       );
     }
@@ -102,7 +102,7 @@ export function HomeMenuPanel({
             )}
           </div>
         </div>
-        <PanelCloseButton onClick={onClose} onHome={onHome} label={pageTitle} />
+        <PanelCloseButton onClick={onClose} onHome={onHome} onCalendar={onOpenCalendar} label={pageTitle} />
       </div>
     );
   }
@@ -123,7 +123,7 @@ export function HomeMenuPanel({
           </div>
         </div>
       </div>
-      <PanelCloseButton onClick={onClose} onHome={onHome} label="前提・ルール・予定" />
+      <PanelCloseButton onClick={onClose} onHome={onHome} onCalendar={onOpenCalendar} label="前提・ルール・予定" />
     </div>
   );
 }

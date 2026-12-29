@@ -57,6 +57,7 @@ export default function SettingsPanel({
   restoreStatus,
   onClose,
   onHome,
+  onCalendar,
   onDeleteApiKey,
   onOpenApiKeySetup,
   onSelectChatProvider,
@@ -114,6 +115,8 @@ export default function SettingsPanel({
   onClose: () => void;
   /** ホームへ直接戻る（下部バー左下）。渡されなければ出さない */
   onHome?: () => void;
+  /** カレンダーへ行く（waの下部バー中央。設定は閉じずに重ねて開く） */
+  onCalendar?: () => void;
   onDeleteApiKey: (provider: SupportedChatProvider) => void;
   onOpenApiKeySetup: (provider: SupportedChatProvider) => void;
   // 前提・希望ルールの管理入口はホーム右上の丸いボタンへ移した（2026-12-24 オーナー決定）。
@@ -1634,7 +1637,7 @@ export default function SettingsPanel({
           </div>
         </div>
       )}
-      <PanelCloseButton onClick={onClose} onHome={onHome} label="設定" />
+      <PanelCloseButton onClick={onClose} onHome={onHome} onCalendar={onCalendar} label="設定" />
       {deletionDialog && (
         <DeleteConversationDialog request={deletionDialog} onClose={() => { setDeletionDialog(null); reloadIncompleteDeletions(); }} />
       )}
