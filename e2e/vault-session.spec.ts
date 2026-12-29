@@ -10,10 +10,13 @@ const ENABLED = "http://localhost:3100", PANEL = `${ENABLED}/maintenance/repair`
 const USER = "e2e-user", PW = process.env.E2E_PW ?? "local-e2e-only-password";
 const BUNDLE = path.join(__dirname, ".build/harness.js");
 const DATA = JSON.parse(fs.readFileSync(path.join(ROOT, "docs/demo/fictional-repair-data.json"), "utf8"));
-const fx = require(path.join(ROOT, ".test-out/lib/memoryRepairTestWorld.js")) as any;
+// Lazy: --list (planned-list generation in the prepare job) must not need the
+// compiled test world; only running tests do.
+const loadFx = () => require(path.join(ROOT, ".test-out/lib/memoryRepairTestWorld.js")) as any;
 
 /** the same dummy world the node tests seed: the reviewed item's records go through the real projection into the Vault; everything else is plain */
 function payload(keys: string[]) {
+  const fx = loadFx();
   const w = fx.world();
   const T0 = fx.T0, DAY2 = "2026-08-21T00:00:00.000Z";
   const withType = (m: any) => ({ ...m, metadata: { ...m.metadata, sourceType: "chat" } });

@@ -352,6 +352,8 @@
 "+...(conversation.realtimeDiary ? { diaryDate: conversation.realtimeDiary.date } : {}),",
 "+realtimeDiary: f.realtimeDiary?.text ? { ...l.realtimeDiary, ...f.realtimeDiary } : (l.realtimeDiary ?? f.realtimeDiary),",
 "-const update: HistoryIndexUpdate = { kind: \"conversation\", id: canonical.id, day, mode, turnCount: canonical.turns.length };",
-"+const update: HistoryIndexUpdate = { kind: \"conversation\", id: canonical.id, day, mode, turnCount: canonical.turns.length, ...(canonical.realtimeDiary ? { diaryDate: canonical.realtimeDiary.date } : {}) };"
-]
+"+const update: HistoryIndexUpdate = { kind: \"conversation\", id: canonical.id, day, mode, turnCount: canonical.turns.length, ...(canonical.realtimeDiary ? { diaryDate: canonical.realtimeDiary.date } : {}) };",
+  "+// wa試行テーマ以外では日記でも送信ボタンの名前は表示どおり「送る」のままにする",
+  "+diary = diary && typeof document !== \"undefined\" && document.documentElement.dataset.theme === \"wa\";"
+ ]
 }

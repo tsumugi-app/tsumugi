@@ -27,12 +27,19 @@ async function seed(page: Page) {
   });
 }
 
-/** fictional AI: every /api/* call fails; returns the URLs requested (resettable by the caller) */
-async function fakeApi(page: Page): Promise<string[]> {
+/** fictional AI: every /api/* call fails, except Capture succeeds after
+ *  `captureFailures` failed attempts when that is given; returns the URLs
+ *  requested (resettable by the caller) */
+async function fakeApi(page: Page, captureFailures = Number.POSITIVE_INFINITY): Promise<string[]> {
   const requests: string[] = [];
+  let captures = 0;
   await page.route("**/api/**", async (route) => {
     requests.push(route.request().url());
-    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+    if (route.request().url().includes("/api/capture") && ++captures > captureFailures) {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ memories: [] }) });
+    } else {
+      await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+    }
   });
   return requests;
 }
@@ -68,10 +75,25 @@ async function openNoteFromHistory(page: Page, text: string) {
 
 /** confirm deletion, ticking the "other editors stopped" checkbox when the dialog shows it */
 async function confirmNoteDelete(page: Page) {
-  await expect(page.getByTestId("note-delete-confirm")).toBeVisible();
+  // the dialog first scans the Vault (確認しています…); at real scale /
+  // under parallel load that exceeds the default 5s expect timeout
+  await expect(page.getByTestId("note-delete-confirm")).toBeVisible({ timeout: 60_000 });
   const checkbox = page.getByTestId("note-delete-dialog").locator('input[type="checkbox"]');
   if (await checkbox.count()) await checkbox.check();
   await page.getByTestId("note-delete-confirm").click();
+  // A background save landing between the review and the execution makes
+  // the delete stop as incomplete (by design: it does not delete over a
+  // changed Vault). The person's exit is 削除を続ける, which re-reviews;
+  // follow it until the deletion completes, as every caller asserts.
+  const dialog = page.getByTestId("note-delete-dialog");
+  for (let i = 0; i < 3; i++) {
+    await expect(dialog).toContainText(/削除しました|削除を完了できませんでした/, { timeout: 60_000 });
+    if ((await dialog.innerText()).includes("削除しました")) return;
+    await page.getByTestId("note-delete-continue").click();
+    await expect(page.getByTestId("note-delete-continue-confirm")).toBeVisible({ timeout: 60_000 });
+    if (await checkbox.count()) await checkbox.check();
+    await page.getByTestId("note-delete-continue-confirm").click();
+  }
 }
 
 /** note bodies currently in IndexedDB (the sources store), newest content match first */
@@ -82,9 +104,13 @@ const sourceContents = (page: Page) => page.evaluate(async () => {
   return all.map((s) => s.content as string);
 });
 
-test("note panel: write -> autosave -> 保存 captures and blanks; reopen via calendar keeps body; unchanged close does not capture", async ({ page }) => {
+test("note panel: write -> autosave -> 保存 captures and blanks; reopen via calendar keeps body; unchanged close retries a failed capture, then does not capture again", async ({ page }) => {
   await seed(page);
-  const apiRequests = await fakeApi(page);
+  // Capture fails twice (保存 and the edit-close), then succeeds: closing
+  // an unchanged but still-uncaptured note is an explicit retry
+  // (「保存って打ったら反映されないと」2026-12-26), and only once the note
+  // is captured does an unchanged close call no API.
+  const apiRequests = await fakeApi(page, 2);
   await openApp(page);
   await page.waitForTimeout(500); // let startup settle, then only count requests caused by note operations
   apiRequests.length = 0;
@@ -125,7 +151,15 @@ test("note panel: write -> autosave -> 保存 captures and blanks; reopen via ca
   // wait for the edit-close capture to fire before counting (integration timing)
   await expect.poll(() => apiRequests.filter((u) => u.includes("/api/capture")).length).toBe(2);
 
-  // closing without changes must not call the API again (no unintended consumption)
+  // closing without changes retries the capture that failed before (the
+  // note is still uncaptured), and this time it lands
+  await openNoteFromHistory(page, "買い物のメモ");
+  await expect(editor).toHaveValue("買い物のメモ（架空）\n牛乳と卵とパン");
+  await page.getByTestId("note-close").click();
+  await expect.poll(() => apiRequests.filter((u) => u.includes("/api/capture")).length).toBe(3);
+  await page.waitForTimeout(500);
+  // now captured: closing without changes must not call the API again
+  // (no unintended consumption)
   const captureCalls = apiRequests.filter((u) => u.includes("/api/capture")).length;
   await openNoteFromHistory(page, "買い物のメモ");
   await expect(editor).toHaveValue("買い物のメモ（架空）\n牛乳と卵とパン");

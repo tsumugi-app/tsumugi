@@ -7805,6 +7805,8 @@ function ChatInput({
   onSend: (text: string) => boolean | void;
 }) {
   const [value, setValue] = useState("");
+  // wa試行テーマ以外では日記でも送信ボタンの名前は表示どおり「送る」のままにする
+  diary = diary && typeof document !== "undefined" && document.documentElement.dataset.theme === "wa";
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {

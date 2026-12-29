@@ -52,7 +52,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await page.getByTestId("home-menu-button").click();
     await expect(page.getByText("前提と記憶の意思", { exact: true })).toBeVisible();
     await expect(page.getByText("現在の前提はありません。")).toBeVisible();
-    await expect(page.getByText(/前提は、会話や「書き留める」であなた自身が述べた事実です/)).toBeVisible();
+    await expect(page.locator("p:visible", { hasText: /前提は、会話や「書き留める」であなた自身が述べた事実です/ })).toBeVisible();
     await expect(page.getByText("希望ルール", { exact: true })).toBeVisible();
     await expect(page.getByText("これからの予定", { exact: true })).toBeVisible();
 
@@ -99,7 +99,7 @@ test("profile panel: wife, elder son and younger son premises stand side by side
   // switch the elder-son premise off: it leaves the reflected list and appears
   // under 「反映していない前提」; the others stay reflected
   const elderRow = page.locator("div", { has: page.getByText("長男がいる", { exact: true }) }).last();
-  await elderRow.getByRole("button", { name: "反映しない", exact: true }).click();
+  await elderRow.getByRole("button", { name: "長男がいるを反映しない", exact: true }).click();
   await expect(page.getByText("反映していない前提", { exact: true })).toBeVisible();
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
@@ -109,7 +109,7 @@ test("profile panel: wife, elder son and younger son premises stand side by side
 
   // switch it back on from the bottom list: the section disappears and all three stand reflected
   const offRow = page.locator("div", { has: page.getByText("長男がいる", { exact: true }) }).last();
-  await offRow.getByRole("button", { name: "反映する", exact: true }).click();
+  await offRow.getByRole("button", { name: "長男がいるを反映する", exact: true }).click();
   await expect(page.getByText("反映していない前提", { exact: true })).toHaveCount(0);
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();

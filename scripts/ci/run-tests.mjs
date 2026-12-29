@@ -1,9 +1,17 @@
 // Runs every `test:*` npm script of the checked-out branch (new suites are picked up automatically), keeps each suite's FULL output in a file
 // (the app logs a lot while the tests run), and reports per suite: a table in the job summary and, for a failing suite, an error annotation with
 // the failing tests and the error text (app timing lines filtered). Exit code 1 if any suite fails. No secrets, no network.
+// First runs scripts/ci/check-test-orphans.mjs: a test file/spec that no suite/project executes fails here, before any suite runs. This is the
+// orphan check's CI entry point — ci.yml already runs this script in the `test` job, so the check executes on every PR with no workflow change.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+const orphanCheck = spawnSync(process.execPath, ["scripts/ci/check-test-orphans.mjs"], { stdio: "inherit" });
+if (orphanCheck.status !== 0) {
+  console.log("::error title=test orphans::orphan check failed; suites not run (see lines above)");
+  process.exit(1);
+}
 
 // Suites that do not belong to a branch's deliverable. `test:memory-repair` belongs to an abandoned design (needs a workflow file and a git history).
 const SKIP = new Set(["test:memory-repair"]);

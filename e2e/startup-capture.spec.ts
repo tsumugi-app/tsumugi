@@ -614,7 +614,13 @@ test.describe("startup Memory creation: who decides", () => {
     allWithUserKey(calls);
   });
 
-  test("a question left unmade because the key went is made by the home screen once the key is back", async ({ page }) => {
+  // The home random-question slot was replaced by premise questions
+  // (2026-12-19): the home screen no longer generates a revisit question
+  // for a Memory that lacks one, so a question left unmade because the key
+  // went is not made later either. What must still hold is the key safety:
+  // no prompt request goes out without the user's key, and the Capture
+  // itself is neither lost nor repeated.
+  test("a question left unmade because the key went sends nothing without it, and the home screen does not make it later", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page, [{ id: "q-1", ago: 120 * MIN }], undefined, { revisit: "unused" });
     let release = () => {};
@@ -629,9 +635,13 @@ test.describe("startup Memory creation: who decides", () => {
     expect(calls.prompt).toBe(0);
     await setKey(page, "fictional-test-key");
     await startApp(page);
-    await expect.poll(() => calls.prompt, { timeout: 30_000 }).toBe(1);
-    expect(calls.sent.filter((r) => r.api === "prompt")[0].key).toBe("fictional-test-key");
-    expect(calls.capture.length).toBe(1);
+    await page.waitForTimeout(SETTLE);
+    expect(calls.prompt, "no home-screen question generation any more").toBe(0);
+    expect(calls.capture.length, "the Capture is not repeated").toBe(1);
+    const memories = await memoriesOf(page, "q-1");
+    expect(memories).toHaveLength(1);
+    expect(memories[0].revisitPrompt).toBeUndefined();
+    allWithUserKey(calls);
   });
 
   test("without the permission only conversations known to be held with Gemini go to Gemini", async ({ page }) => {
@@ -657,10 +667,15 @@ test.describe("startup Memory creation: who decides", () => {
     await expect.poll(() => statusOf(page, "other-ai"), { timeout: 30_000 }).toBe("captured");
   });
 
-  test("a new conversation held with Gemini goes without the permission, also when it starts from a past question", async ({ page }) => {
+  test("a new conversation held with Gemini goes without the permission, also when it starts from a home question", async ({ page }) => {
     test.setTimeout(180_000);
-    const QUESTION = "架空の話題について、どう感じていますか？";
-    await seed(page, [{ id: "source", ago: 3000 * MIN, status: "captured" }], "source", { allowOtherProviders: false, revisit: QUESTION });
+    // The home question is the premise catalog now (the past-question slot
+    // was replaced 2026-12-19). Pin the day so the catalog choice is
+    // deterministic: 2026-12-28 noon UTC is a question day in any timezone
+    // and selects the residence question for a device with no premises.
+    await page.clock.setFixedTime(new Date("2026-12-28T12:00:00Z"));
+    const QUESTION = "住んでいるのは、どのあたり？ざっくりで大丈夫。";
+    await seed(page, [{ id: "source", ago: 3000 * MIN, status: "captured" }], "source", { allowOtherProviders: false });
     const calls = await fakeApi(page);
     await startApp(page);
     await expect(page.getByText(QUESTION)).toBeVisible({ timeout: 30_000 });
