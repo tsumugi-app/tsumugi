@@ -569,3 +569,23 @@ html[data-theme="wa"] .wa-nav-sub .wa-nav-row { margin: 0 auto; }
 html[data-theme="wa"] .wa-cal-top > p { order: 1; }
 html[data-theme="wa"] .wa-bottom-ui { padding-bottom: 0; gap: 0; }
 html[data-theme="wa"] .wa-sub-close { translate: none; }
+
+/* Short screens (PR #196 review round): fixed demo measures (56px calendar
+   days, 300px note editor, launch tree) must not crush the rest of the
+   screen to zero or clip it. The whole screen scrolls instead: calendar
+   frame and note column scroll as one, the day detail keeps a minimum
+   visible region, and the launch screen scrolls from the top. Other wa
+   screens already scroll their inner column (settings / about / drawer /
+   import / premise / rules) or the main column (home / talk / diary). */
+html[data-theme="wa"] .wa-launch { overflow-y: auto; justify-content: safe center; }
+html[data-theme="wa"] .wa-cal-frame { overflow-y: auto; }
+html[data-theme="wa"] .wa-cal-top,
+html[data-theme="wa"] .wa-cal-search,
+html[data-theme="wa"] .wa-cal-legend { flex-shrink: 0; }
+html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"],
+html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] { flex: 1 0 160px; min-height: 160px; }
+html[data-theme="wa"] .wa-note-inner { overflow-y: auto; }
+html[data-theme="wa"] .wa-note-card { flex: 1 0 auto; }
+html[data-theme="wa"] .wa-note-desc,
+html[data-theme="wa"] .wa-note-foot { flex-shrink: 0; }
+html[data-theme="wa"] .wa-panel-scroll { min-height: 0; }
