@@ -701,7 +701,7 @@ test.describe("realtime diary: History in New York", () => {
     await page.getByRole("button", { name: "前月" }).click();
     await expect(page.getByText("2026年12月", { exact: true }).first()).toBeVisible();
     const day31 = page.getByRole("button", { name: "31", exact: true });
-    await expect(day31.locator("span").nth(1)).toHaveClass(/bg-stone-500/, { timeout: 30_000 });
+    await expect(day31.locator(".wa-dot-talk")).toHaveClass(/bg-stone-500/, { timeout: 30_000 });
     await day31.click();
     const card = page.getByRole("button", { name: /架空の大晦日の夜の出来事です/ }).first();
     await expect(card).toContainText("20:00", { timeout: 30_000 });
@@ -711,6 +711,6 @@ test.describe("realtime diary: History in New York", () => {
     await expect(page.getByTestId("history-realtime-diary")).toContainText(DIARY_TEXT);
     // nothing on 1 January
     await page.getByRole("button", { name: "翌月" }).click();
-    await expect(page.getByRole("button", { name: "1", exact: true }).first().locator("span").nth(1)).not.toHaveClass(/bg-stone-500/);
+    await expect(page.getByRole("button", { name: "1", exact: true }).first().locator(".wa-dot-talk")).not.toHaveClass(/bg-stone-500/);
   });
 });
