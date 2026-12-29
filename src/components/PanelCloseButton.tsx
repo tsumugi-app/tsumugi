@@ -50,13 +50,13 @@ export function CircledBackButton({
       data-testid={testId ?? "panel-close"}
       onClick={onClick}
       className={
-        "flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 " +
+        "wa-close-button flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition hover:bg-stone-900/5 hover:text-stone-700 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-200 " +
         className
       }
     >
       <span
         aria-hidden="true"
-        className="flex h-7 w-7 items-center justify-center rounded-full border border-stone-500/80 text-base leading-none dark:border-stone-400/80"
+        className="wa-close-circle flex h-7 w-7 items-center justify-center rounded-full border border-stone-500/80 text-base leading-none dark:border-stone-400/80"
       >
         ×
       </span>
@@ -69,6 +69,7 @@ export function PanelCloseButton({
   onHome,
   testId,
   floating = false,
+  label,
 }: {
   /** ×（一つ戻る／閉じる） */
   onClick: () => void;
@@ -76,12 +77,14 @@ export function PanelCloseButton({
   onHome?: () => void;
   testId?: string;
   floating?: boolean;
+  /** waテーマの下部バー中央に出す画面名（表示のみ） */
+  label?: string;
 }) {
   return (
     <div
       className={
         (floating ? "absolute inset-x-0 bottom-0 " : "") +
-        "mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pb-[env(safe-area-inset-bottom)] sm:pb-4"
+        "wa-subnav mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pb-[env(safe-area-inset-bottom)] sm:pb-4"
       }
     >
       {onHome ? (
@@ -90,7 +93,7 @@ export function PanelCloseButton({
           aria-label="ホームへ戻る"
           data-testid="panel-home"
           onClick={onHome}
-          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300"
+          className="wa-subnav-home flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300"
         >
           <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <path d="M3.5 11 12 4l8.5 7" />
@@ -98,9 +101,10 @@ export function PanelCloseButton({
           </svg>
         </button>
       ) : (
-        <span aria-hidden="true" className="h-11 w-11 shrink-0" />
+        <span aria-hidden="true" className="wa-subnav-home h-11 w-11 shrink-0" />
       )}
-      <CircledBackButton onClick={onClick} testId={testId} />
+      {label && <span aria-hidden="true" className="wa-only wa-subnav-title">{label}</span>}
+      <CircledBackButton onClick={onClick} testId={testId} className="wa-subnav-close" />
     </div>
   );
 }

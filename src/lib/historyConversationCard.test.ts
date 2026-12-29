@@ -424,9 +424,9 @@ test("R/S: month navigation and day selection are unchanged", () => {
 });
 test("calendar is more compact vertically (spacing classes), without shrinking numbers or the month buttons", () => {
   const panel = fs.readFileSync("src/components/HistoryPanel.tsx", "utf8");
-  assert.ok(panel.includes('<div className="flex shrink-0 flex-col gap-2">'), "section gap 20px -> 8px");
+  assert.ok(panel.includes('<div className="wa-cal-top flex shrink-0 flex-col gap-2">'), "section gap 20px -> 8px");
   assert.ok(panel.includes("text-center text-[11px] leading-3"), "weekday row line-height 16px -> 12px");
-  assert.ok(panel.includes('<div className="flex flex-col gap-0">') && panel.includes("gap-x-1 gap-y-0"), "week row gap 4px -> 0");
+  assert.ok(panel.includes('<div className="wa-cal-grid flex flex-col gap-0">') && panel.includes("gap-x-1 gap-y-0"), "week row gap 4px -> 0");
   assert.ok(panel.includes("rounded-xl border px-1 py-1 text-xs transition"), "day cell padding 6px -> 4px (same number size text-xs)");
   assert.ok(panel.includes('mt-3 min-h-0 flex-1 overflow-y-auto') && panel.includes("border-t border-black/5 pt-3"), "space below the calendar 20px/16px -> 12px/12px");
   assert.ok(panel.includes("px-3 py-1 text-xs text-stone-500") && panel.includes("前月") && panel.includes("翌月"), "前月/翌月 buttons keep their size");
