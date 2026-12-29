@@ -384,7 +384,8 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   // compact calendar (owner 2026-12-29): the grid no longer takes most of
   // the screen, the history below gets a wide visible region, and the
   // frame's scroll viewport ends above the sub-nav bar so history does
-  // not show through its blur (day cells stay a 44px tap target)
+  // not show through its blur (day cells stay a 40px tap target; owner
+  // 2026-12-29 asked for smaller day numbers and more history room)
   const calGeometry = await page.evaluate(() => {
     const frame = document.querySelector(".wa-cal-frame")!;
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
@@ -398,16 +399,17 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
       dayHeight: day.getBoundingClientRect().height,
     };
   });
-  expect(calGeometry.dayHeight).toBeLessThanOrEqual(46);
-  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(44);
+  expect(calGeometry.dayHeight).toBeLessThanOrEqual(42);
+  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(40);
   expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(220);
   expect(calGeometry.frameBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
   expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
-  // move selection off today so the 29th shows its unselected dot colours
+  // the selected day's dot keeps its colour (owner 2026-12-29: 当日の印が
+  // 出ない — selected dots were paper-coloured and vanished on paper)
   await page.evaluate(() => {
     [...document.querySelectorAll("button")]
-      .find((b) => b.querySelector("span")?.textContent === "20" && b.querySelector(".wa-dot-talk"))
+      .find((b) => b.querySelector("span")?.textContent === "28" && b.querySelector(".wa-dot-talk"))
       ?.click();
   });
 
@@ -426,9 +428,14 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
       return { talk: read(".wa-dot-talk"), note: read(".wa-dot-note") };
     }, day);
 
-  // 28th: conversation -> deep-green talk dot, no sumi dot
+  // 28th (selected): conversation -> deep-green talk dot stays visible, no sumi dot
   await expect.poll(async () => (await dots("28"))?.talk?.backgroundColor).toBe("rgb(66, 84, 58)");
   expect((await dots("28"))?.note).toBeNull();
+  await page.evaluate(() => {
+    [...document.querySelectorAll("button")]
+      .find((b) => b.querySelector("span")?.textContent === "20" && b.querySelector(".wa-dot-talk"))
+      ?.click();
+  });
   // 29th: note only -> sumi dot, talk dot hidden (not green)
   await expect.poll(async () => (await dots("29"))?.note?.backgroundColor).toBe("rgb(92, 92, 92)");
   expect((await dots("29"))?.talk?.display).toBe("none");

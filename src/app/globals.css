@@ -451,10 +451,9 @@ html[data-theme="wa"] .wa-dot-talk[data-has-talk] {
 html[data-theme="wa"] .wa-dot-talk:not([data-has-talk]) {
   display: none;
 }
-html[data-theme="wa"] .wa-dot-talk[data-has-talk][data-selected],
-html[data-theme="wa"] .wa-dot-note[data-selected] {
-  background: #fbf8f2;
-}
+/* Selected day in wa is only a gold ring on paper, so the dots keep their
+   colours; paper-coloured dots would vanish (owner 2026-12-29: 当日の印が
+   出ない — it was the selected day's dot, not only today's). */
 
 /* ==== wa full-demo pass (owner 2026-12-29: 完全に寄せて当てはめて) ====
    Every screen follows the demo measure, not only home. Blur exists only
@@ -585,8 +584,8 @@ html[data-theme="wa"] .wa-cal-month-label { order: -1; font-size: 17px; letter-s
 html[data-theme="wa"] .wa-cal-month-btn { width: 34px; height: 34px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
 html[data-theme="wa"] .wa-cal-weekdays { border-top: 1px solid #ece2cb; padding-top: 6px; margin-top: 8px; font-size: 11px; color: #a3977f; }
 html[data-theme="wa"] .wa-cal-week { border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-cal-day { min-height: 44px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 3px 0 2px; }
-html[data-theme="wa"] .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 27px; height: 27px; border-radius: 9999px; font-size: 13.5px; }
+html[data-theme="wa"] .wa-cal-day { min-height: 40px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 2px 0 1px; }
+html[data-theme="wa"] .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 9999px; font-size: 12.5px; }
 html[data-theme="wa"] .wa-cal-day[data-today] .wa-cal-day-num { background: #42543a; color: #fff; font-weight: 700; }
 html[data-theme="wa"] .wa-cal-day[data-selected-day] .wa-cal-day-num { box-shadow: 0 0 0 1.5px #a08c62; }
 html[data-theme="wa"] .wa-cal-day[data-today][data-selected-day] .wa-cal-day-num { background: #42543a; color: #fff; }
