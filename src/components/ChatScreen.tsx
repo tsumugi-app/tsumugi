@@ -6350,9 +6350,9 @@ export default function ChatScreen() {
           onClick={() => setHomeMenuOpen(true)}
           aria-label="前提・ルール・これからの予定を見る"
           data-testid="home-menu-button"
-          className="absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
+          className="wa-home-menu absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
         >
-          <span aria-hidden="true" className="flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/35 bg-stone-100/20 dark:border-stone-500/35 dark:bg-stone-800/20">
+          <span aria-hidden="true" className="wa-home-menu-circle flex h-9 w-9 items-center justify-center rounded-full border border-stone-400/35 bg-stone-100/20 dark:border-stone-500/35 dark:bg-stone-800/20">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
               <path d="M4 7h16" />
               <path d="M4 12h16" />
@@ -6514,7 +6514,7 @@ export default function ChatScreen() {
           </button>
         </header>
       )}
-      <main className={`mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? (homeQuestion ? "pt-4" : "pt-8") : "pt-2 sm:pt-0"}`}>
+      <main className={`wa-main mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? `wa-main-home ${homeQuestion ? "pt-4" : "pt-8"}` : "pt-2 sm:pt-0"}`}>
         {/*
           ロゴ（header）とneeds-permissionカードは、以前はroot直下・main（スクロール
           コンテナ）の外にあり、会話をスクロールしても画面上部に残り続けていた。
@@ -6595,7 +6595,7 @@ export default function ChatScreen() {
         )}
 
         {showEntryScreen ? (
-          <div className={`flex flex-1 flex-col items-center justify-center text-center ${homeQuestion ? "gap-5" : "gap-8"}`}>
+          <div className={`wa-home flex flex-1 flex-col items-center justify-center text-center ${homeQuestion ? "gap-5" : "gap-8"}`}>
             {interruptedConversation && (
               <div className="flex flex-col items-center gap-3 rounded-xl bg-amber-50/60 px-4 py-3 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
                 <p>前回の応答が途中で止まっています。届いた部分は残っています。</p>
@@ -6642,7 +6642,7 @@ export default function ChatScreen() {
               );
             })()}
             {homeQuestion && (
-              <div className="flex w-full shrink-0 flex-col items-center gap-3 border-b border-black/5 pb-4 dark:border-white/10">
+              <div className="wa-home-question-block flex w-full shrink-0 flex-col items-center gap-3 border-b border-black/5 pb-4 dark:border-white/10">
                 <p className="whitespace-pre-wrap text-base text-stone-600 dark:text-stone-300">
                   {homeQuestion.question}
                 </p>
@@ -6698,13 +6698,15 @@ export default function ChatScreen() {
                   }}
                   className="wa-entry wa-entry-talk rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                 >
-                  話す
+                  <span className="wa-entry-title">話す</span>
+                  <span className="wa-only wa-entry-sub">思っていることを、<br />そのまま言葉に</span>
                 </button>
                 <button
                   onClick={() => setNoteOpen(true)}
                   className="wa-entry wa-entry-note rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                 >
-                  書き留める
+                  <span className="wa-entry-title">書き留める</span>
+                  <span className="wa-only wa-entry-sub">返事はいらない、<br />ただ残しておく</span>
                 </button>
               </div>
               <button
@@ -6715,7 +6717,12 @@ export default function ChatScreen() {
                 {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
               </button>
             </div>
-            {homeRules.length > 0 && <p className="wa-only wa-rules-heading">ルール</p>}
+            {homeRules.length > 0 && (
+              <div className="wa-only wa-rules-head">
+                <span className="wa-rules-heading">ルール</span>
+                <button type="button" onClick={() => setHistoryOpen(true)} className="wa-rules-calendar-link">カレンダーを見る</button>
+              </div>
+            )}
             {homeRules.length > 0 && (
               <div className="wa-rule-buttons flex shrink-0 flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
                 {homeRules.map(({ rule, doneToday }) => (
@@ -6731,7 +6738,14 @@ export default function ChatScreen() {
                         : "wa-rule-button rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                     }
                   >
-                    {rule.title}
+                    <span aria-hidden="true" className="wa-only wa-rule-dot" />
+                    <span className="wa-rule-text">
+                      <span className="wa-rule-title">{rule.title}</span>
+                      {rule.instruction && rule.instruction !== rule.title && (
+                        <span className="wa-only wa-rule-sub">{rule.instruction}</span>
+                      )}
+                    </span>
+                    <span aria-hidden="true" className="wa-only wa-rule-chevron">›</span>
                   </button>
                 ))}
               </div>
@@ -6743,7 +6757,7 @@ export default function ChatScreen() {
               type="button"
               onClick={() => setAboutOpen(true)}
               data-testid="about-open-home-wa"
-              className="wa-only text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600"
+              className="wa-only wa-about-link text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600"
             >
               Tsumugiについて
             </button>
@@ -7089,10 +7103,10 @@ export default function ChatScreen() {
         visualViewportによるkeyboard detectionロジックは変更しない。
       */}
       <div
-        className={`flex flex-col gap-2 sm:gap-7 ${keyboardVisible ? "pb-0" : "pb-2"} sm:pb-4`}
+        className={`wa-bottom-ui flex flex-col gap-2 sm:gap-7 ${keyboardVisible ? "pb-0" : "pb-2"} sm:pb-4`}
       >
       {!showEntryScreen && (
-      <footer className="mx-auto w-full max-w-2xl px-5">
+      <footer className="wa-footer mx-auto w-full max-w-2xl px-5">
         {diaryDayChange && diaryDayChange.id === conversation.id && (() => {
           const md = (d: string) => `${Number(d.slice(5, 7))}月${Number(d.slice(8, 10))}日`;
           return (
@@ -7258,26 +7272,37 @@ export default function ChatScreen() {
         ホームをフローから外すことで、中央グループの位置はホームの有無で動かない。
         PC（sm以上）はホームが sm:hidden のため見た目・配置は従来どおり。
       */}
-      <nav aria-label="メインナビゲーション" className="mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500">
-        <div className="relative -mt-3 -mb-2 flex w-full items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
+      <nav aria-label="メインナビゲーション" className="wa-nav mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500">
+        <div className="wa-nav-row relative -mt-3 -mb-2 flex w-full items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
           {!showEntryScreen && (
             <button
               type="button"
               onClick={handleGoToTop}
               aria-label="ホームへ戻る"
-              className="absolute top-1/2 left-0 flex h-11 min-w-11 shrink-0 -translate-y-1/2 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden"
+              className="wa-hide absolute top-1/2 left-0 flex h-11 min-w-11 shrink-0 -translate-y-1/2 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:hidden"
             >
               <HomeIcon />
             </button>
           )}
           <button
             type="button"
+            onClick={handleGoToTop}
+            aria-label="ホームへ戻る"
+            data-wa-active={showEntryScreen || undefined}
+            className="wa-only wa-nav-item"
+          >
+            <HomeIcon />
+            <span className="wa-nav-label">ホーム</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setHistoryOpen(true)}
             aria-label="これまでの記憶を見る"
-            className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+            className="wa-nav-item flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
-            <HistoryIcon />
-            <span className="wa-hide hidden text-xs sm:inline">履歴</span><span className="wa-only text-xs">カレンダー</span>
+            <span className="wa-hide inline-flex"><HistoryIcon /></span>
+            <svg aria-hidden="true" className="wa-only" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="2.5" /><path d="M3.5 10h17" /><path d="M8 3v4" /><path d="M16 3v4" /></svg>
+            <span className="wa-hide hidden text-xs sm:inline">履歴</span><span className="wa-only wa-nav-label">カレンダー</span>
           </button>
           <button
             type="button"
@@ -7287,29 +7312,30 @@ export default function ChatScreen() {
               setImportOpen(true);
             }}
             aria-label="読み込む"
-            className="wa-import-button flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+            className="wa-nav-item wa-import-button flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
-            <span aria-hidden="true" className="text-lg leading-none">＋</span>
-            <span className="wa-hide hidden text-xs sm:inline">読み込む</span><span className="wa-only text-xs">取り込む</span>
+            <span aria-hidden="true" className="wa-hide text-lg leading-none">＋</span><span aria-hidden="true" className="wa-only wa-import-plus">＋</span>
+            <span className="wa-hide hidden text-xs sm:inline">読み込む</span><span className="wa-only wa-nav-label">取り込む</span>
           </button>
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="設定"
-            className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+            className="wa-nav-item flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
-            <span aria-hidden="true" className="text-lg leading-none">⚙</span>
-            <span className="hidden text-xs sm:inline">設定</span>
+            <span aria-hidden="true" className="wa-hide text-lg leading-none">⚙</span>
+            <svg aria-hidden="true" className="wa-only" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
+            <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
             <CircledBackButton
               onClick={handleGoToTop}
               testId="conversation-close"
-              className="absolute top-1/2 right-0 -translate-y-1/2"
+              className="wa-hide absolute top-1/2 right-0 -translate-y-1/2"
             />
           )}
         </div>
-        <p className="mt-1 hidden items-center gap-1.5 sm:flex">
+        <p className="wa-nav-meta mt-1 hidden items-center gap-1.5 sm:flex">
           <span>{PROVIDER_LABEL[chatProvider]}</span>
           <span aria-hidden="true">・</span>
           <span>{vaultStatusLabel}</span>
