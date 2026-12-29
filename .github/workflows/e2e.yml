@@ -1,31 +1,77 @@
 # Browser E2E (Playwright, headless Chromium) against a production build
 # with job-local dummy credentials. Fictional data only; no secrets, no
 # deploy. Read-only permissions.
-# F3 stage A: planned list, dynamic time budget, summary gate, artifacts.
-# Job id stays `maintenance-panel` (existing required check name kept);
-# renaming is a later, separate decision (docs/e2e-ci-migration.md).
+# F3 stage B: the suite runs as parallel split jobs
+# (scripts/ci/e2e-jobs.json is the single source of truth for the split;
+# scripts/ci/check-test-orphans.mjs refuses a spec assigned to zero or two
+# jobs). Stage A measured why: one job exhausted its 1980s global budget
+# (run 52519186413: 13 timeouts, 9 never-run, 1 skipped, 34m12s), so a slow
+# area starved the rest of the suite. Each split job keeps the stage A
+# machinery (planned list, dynamic time budget, summary gate, artifacts);
+# the aggregate job below cross-checks the union of executed identities
+# against the whole planned list.
+# The aggregate job id stays `maintenance-panel` (existing required check
+# name kept); it runs with if: always() so a failed/cancelled split job or
+# a missing report still produces a red aggregate, never a silent pass.
 name: e2e
 on:
   pull_request:
   push:
     branches: [main]   # post-merge verification on main itself
   workflow_dispatch:
-  # push: branches ["claude/**"] removed: together with pull_request it
-  # double-triggered the same branch and the concurrency group cancelled
-  # one run, mixing "cancelled by a newer push" with real results.
-  # Branch-only work without a PR can use workflow_dispatch.
 permissions:
   contents: read
 concurrency:
   group: e2e-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  maintenance-panel:    # job id = required check name; keep until the rename decision (docs/e2e-ci-migration.md §4)
+  prepare:
+    name: e2e prepare (orphan check, matrix, planned list)
     runs-on: ubuntu-24.04   # pinned: the Playwright version used here supports Ubuntu 24.04
-    timeout-minutes: 40
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Refuses unclassified specs and specs assigned to zero/two split jobs
+      # before anything runs. No dependencies needed.
+      - name: Test orphan check (unit + e2e classification, job assignment, exclusions)
+        run: node scripts/ci/check-test-orphans.mjs
+      - name: Job matrix from scripts/ci/e2e-jobs.json
+        id: matrix
+        run: echo "matrix=$(node scripts/ci/e2e-matrix.mjs)" >> "$GITHUB_OUTPUT"
+      - name: Install @playwright/test (kept in e2e/, not an app dependency)
+        working-directory: e2e
+        run: npm install --no-audit --no-fund
+      - name: Planned test list for the whole suite (aggregate cross-check)
+        working-directory: e2e
+        run: npx playwright test -c playwright.config.ts --list --reporter=json > planned.json
+      - name: Upload planned list
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-planned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: e2e/planned.json
+          if-no-files-found: error
+          retention-days: 14
+  e2e-job:
+    name: e2e ${{ matrix.job.id }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.job.timeoutMinutes }}
+    strategy:
+      fail-fast: false   # one job's failure must not cancel the others' evidence
+      matrix:
+        job: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     env:
       NEXT_TELEMETRY_DISABLED: "1"
       CI: "true"
+      E2E_WORKERS: ${{ matrix.job.workers }}
     steps:
       - name: Record job start (time budget anchor)
         run: echo "E2E_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -36,11 +82,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      # Same script the ci.yml `test` job runs via scripts/ci/run-tests.mjs;
-      # repeated here so this job independently refuses unclassified specs
-      # (an unclassified spec is absent from --list too, so the summary
-      # cross-check alone cannot see it). No dependencies needed.
-      - name: Test orphan check (unit + e2e classification, exclusions)
+      - name: Test orphan check (unit + e2e classification, job assignment, exclusions)
         run: node scripts/ci/check-test-orphans.mjs
       - run: npm ci
       - name: Compile the fictional test world (reused by the E2E seed)
@@ -60,26 +102,25 @@ jobs:
           PW=$(openssl rand -hex 16)
           echo "::add-mask::$PW"
           echo "E2E_PW=$PW" >> "$GITHUB_ENV"
-      - name: Planned test list (summary cross-checks executed vs planned)
+      - name: Planned test list for this job (summary cross-checks executed vs planned)
         working-directory: e2e
         # Outside test-results/: Playwright wipes its outputDir at run
         # start, which would delete the planned list before the summary.
-        run: npx playwright test -c playwright.config.ts --list --reporter=json > planned.json
+        run: npx playwright test -c playwright.config.ts --list --reporter=json ${{ matrix.job.specs }} > planned.json
       - name: Compute test-phase budget from the whole-job window
-        # Job limit 40m = setup (already spent) + test phase + 3m reserve
-        # for summary + artifact upload. A slow setup shrinks the test
-        # phase; the summary is never the part that gets killed.
-        # The budget is also capped at 33m so it always stays below the
-        # E2E step's 34m timeout (cap + 1m for Playwright to flush its
-        # report after globalTimeout): with a fast setup the uncapped
-        # budget would exceed 34m and the step timeout would kill
-        # Playwright before it writes the report the summary reads.
+        # Job limit = setup (already spent) + test phase + 3m reserve for
+        # summary + artifact upload. The budget is also capped 7m below the
+        # job limit so it always stays under the E2E step timeout
+        # (limit - 6m): with a fast setup the uncapped budget would let the
+        # step timeout kill Playwright before it writes its report.
+        env:
+          JOB_TIMEOUT_MINUTES: ${{ matrix.job.timeoutMinutes }}
         run: |
           now=$(date +%s)
-          deadline=$((E2E_JOB_START_EPOCH + 40*60))
+          deadline=$((E2E_JOB_START_EPOCH + JOB_TIMEOUT_MINUTES*60))
           reserve=180
           budget_ms=$(( (deadline - now - reserve) * 1000 ))
-          max_budget_ms=$((33*60*1000))
+          max_budget_ms=$(( (JOB_TIMEOUT_MINUTES - 7) * 60 * 1000 ))
           if [ "$budget_ms" -gt "$max_budget_ms" ]; then budget_ms=$max_budget_ms; fi
           echo "setup elapsed: $((now - E2E_JOB_START_EPOCH))s; test-phase globalTimeout: $((budget_ms/1000))s; reserve: ${reserve}s"
           if [ "$budget_ms" -lt 300000 ]; then
@@ -87,27 +128,47 @@ jobs:
             exit 1
           fi
           echo "E2E_GLOBAL_TIMEOUT_MS=$budget_ms" >> "$GITHUB_ENV"
-      - name: E2E
+      - name: E2E (${{ matrix.job.label }})
         id: e2e
         working-directory: e2e
-        timeout-minutes: 34   # backstop above the 33m budget cap; globalTimeout is the real bound
-        run: npx playwright test -c playwright.config.ts
-      - name: E2E summary (planned vs executed; failed/timedOut/interrupted/skipped/never-run)
+        timeout-minutes: ${{ matrix.job.timeoutMinutes - 6 }}
+        run: npx playwright test -c playwright.config.ts ${{ matrix.job.specs }}
+      - name: E2E summary for this job (planned vs executed; failed/timedOut/interrupted/skipped/never-run)
         if: always() && steps.e2e.outcome != 'skipped'
         timeout-minutes: 2
         env:
           E2E_REQUIRE_PLANNED: "1"
           E2E_REQUIRE_REPORTS: "1"
         run: node scripts/ci/e2e-summary.mjs
-      - name: Upload E2E reports and failure traces
+      - name: Upload E2E reports and failure traces for this job
         if: always() && steps.e2e.outcome != 'skipped'
         timeout-minutes: 3
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          name: e2e-job-${{ matrix.job.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             e2e/planned.json
             e2e/test-results/
             e2e/playwright-report/
           if-no-files-found: error
           retention-days: 14
+  maintenance-panel:    # aggregate gate; job id = required check name, kept from stage A
+    name: maintenance-panel
+    needs: [prepare, e2e-job]
+    if: always()   # aggregate even when a split job failed/cancelled/missing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download planned list and per-job reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-*
+          path: artifacts
+      - name: Aggregate gate (union of executed identities vs whole planned list)
+        run: node scripts/ci/e2e-aggregate.mjs artifacts
