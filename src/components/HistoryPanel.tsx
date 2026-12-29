@@ -1463,6 +1463,12 @@ export default function HistoryPanel({
    * 近似する（その日を一度開けばv2へlazy upgradeされ、以降は正確になる。既知の
    * Phase 1の制約——最終報告のリスク欄参照）。
    */
+  // wa試行テーマ（2026-12-29）：カレンダーの点を話す（深緑）と
+  // 書き留める・日記（墨）で色分けするため、由来を分けて判定する。
+  // 表示のみで、記録の読み方・絞り込みは変えない。
+  function dayHasNoteRecord(day: string): boolean {
+    return noteDays.has(day);
+  }
   function dayHasRecord(day: string): boolean {
     // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
     // メモだけの日も見つけられるようにする）。
@@ -1668,11 +1674,14 @@ export default function HistoryPanel({
                           }`}
                         >
                           <span>{dayNumber}</span>
-                          <span
-                            className={`h-1 w-1 rounded-full ${
-                              hasRecord ? (isSelected ? "bg-stone-50 dark:bg-stone-900" : "bg-stone-500 dark:bg-stone-400") : ""
-                            }`}
-                          />
+                          <span className="flex items-center gap-0.5">
+                            <span
+                              className={`wa-dot-talk h-1 w-1 rounded-full ${
+                                hasRecord ? (isSelected ? "bg-stone-50 dark:bg-stone-900" : "bg-stone-500 dark:bg-stone-400") : ""
+                              }`}
+                            />
+                            {dayHasNoteRecord(day) && <span className="wa-dot-note h-1 w-1 rounded-full" />}
+                          </span>
                         </button>
                       );
                     })}

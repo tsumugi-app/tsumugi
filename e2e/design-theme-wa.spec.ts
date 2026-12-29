@@ -1,0 +1,120 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+// Design trial theme (owner decision 2026-12-29): ?theme=wa restyles the app
+// as light paper + mincho for the owner's device only; without the flag the
+// current design is unchanged, and removing the flag is the whole rollback.
+// Appearance only. The AI is never called: /api/* are fictional stand-ins.
+import { test, expect, type Page } from "@playwright/test";
+import path from "node:path";
+
+const BASE = "http://localhost:3100";
+const bundle = path.join(__dirname, ".build/harness.js");
+
+test.use({ timezoneId: "Asia/Tokyo" });
+
+async function seed(page: Page) {
+  await page.goto(`${BASE}/data`);
+  await page.addScriptTag({ path: bundle });
+  await page.evaluate(async () => {
+    const { dbm, bootstrap } = (window as any).D; const root = await navigator.storage.getDirectory();
+    const T = new Date(Date.now() - 86_400_000).toISOString();
+    const meta = { id: "meta-wa-theme-conv", source: "ai-capture", sourceType: "chat", schemaVersion: "0.1", createdAt: T, updatedAt: T };
+    await dbm.saveVaultHandle(root); await dbm.markVaultEpochCommitted(0); await dbm.markVaultWorldJournalMigrated();
+    await dbm.putConversationWithOutbox({ id: "wa-theme-conv-0001", persona: "companion", status: "captured", startedAt: T, endedAt: T, createdAt: T, updatedAt: T, turns: [{ role: "user", content: "昨日の散歩の話（架空）", timestamp: T }, { role: "ai", content: "そうでしたか。", timestamp: T }], memoryObjectIds: [], metadata: meta });
+    await bootstrap.runSaveFoundationBootstrap({ root });
+    const identity = await dbm.getVaultIdentityRecord();
+    if (!identity?.vaultId) throw new Error("vault identity was not created by bootstrap");
+    const rules = [0, 1].map((i) => ({
+      id: `wa-rule-${i + 1}`,
+      kind: i === 0 ? "daily" : "scene",
+      ...(i === 0 ? { lastDoneDate: "2026-12-29" } : {}),
+      title: `架空のルール${i + 1}番目`,
+      instruction: `架空のルール${i + 1}番目の指示`,
+      triggerTerms: [],
+      quote: `架空のルール${i + 1}番目をルール化して`,
+      createdAt: T,
+      updatedAt: T,
+      enabled: true,
+      status: "active",
+      schemaVersion: 1,
+    }));
+    await dbm.updatePreferenceRulesRaw(identity.vaultId, () => ({
+      value: JSON.stringify({ version: 1, rules }),
+      result: undefined,
+    }));
+  });
+}
+
+async function fakeApi(page: Page) {
+  await page.route("**/api/**", async (route) => {
+    await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+  });
+}
+
+test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark mode", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // name at the top left with the date; the centred logo is gone
+  const title = page.getByTestId("wa-home-title");
+  await expect(title).toBeVisible();
+  await expect(title).toContainText("つむぎ");
+  await expect(title).toContainText("Tsumugi");
+  await expect(title).toContainText("2026年12月29日");
+  const titleBox = (await title.boundingBox())!;
+  expect(titleBox.x).toBeLessThan(60);
+
+  // light paper even though the OS is dark; mincho stack on the body
+  const bodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundImage);
+  expect(bodyBg).toContain("linear-gradient");
+  const fontVar = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--font-sans"));
+  expect(fontVar).toContain("Mincho");
+
+  // entries: 話す deep green + 書き留める sumi side by side, diary full width below
+  const talk = page.getByRole("button", { name: "話す", exact: true });
+  const note = page.getByRole("button", { name: "書き留める", exact: true });
+  const diary = page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ });
+  expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("103, 121, 90");
+  expect(await note.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("122, 122, 122");
+  const talkBox = (await talk.boundingBox())!;
+  const noteBox = (await note.boundingBox())!;
+  const diaryBox = (await diary.boundingBox())!;
+  expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
+  expect(diaryBox.y).toBeGreaterThan(talkBox.y + talkBox.height - 2);
+  expect(diaryBox.width).toBeGreaterThan(talkBox.width + noteBox.width - 20);
+
+  // rules: heading shown, done rule greyed only (no label), still pressable
+  await expect(page.getByText("ルール", { exact: true })).toBeVisible();
+  const ruleButtons = page.getByTestId("preference-rule-buttons").getByRole("button");
+  await expect(ruleButtons).toHaveCount(2);
+  await expect(ruleButtons.nth(0)).not.toContainText("今日済み");
+  expect(await ruleButtons.nth(0).evaluate((el) => getComputedStyle(el).opacity)).toBe("0.45");
+
+  // bottom nav: calendar + quiet import labels; about reachable from home
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await expect(nav.getByText("カレンダー")).toBeVisible();
+  await expect(nav.getByText("取り込む")).toBeVisible();
+  await page.getByTestId("about-open-home-wa").click();
+  await expect(page.getByText(/Tsumugiについて|ベータ版のご案内/).first()).toBeVisible();
+});
+
+test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  await expect(page.getByTestId("wa-home-title")).toBeHidden();
+  await expect(page.getByTestId("about-open-home-wa")).toBeHidden();
+  const talk = page.getByRole("button", { name: "話す", exact: true });
+  expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
+  const bg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--background").trim());
+  expect(bg).toBe("#1b1815");
+});
