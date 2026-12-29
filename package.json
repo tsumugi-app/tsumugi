@@ -95,7 +95,7 @@
     "test:material-replay": "tsc -p tsconfig.material-replay.json && node --test .test-out/lib/materialReplay.test.js",
     "test:note-reflection": "tsc -p tsconfig.note-reflection.json && node --test .test-out/lib/noteReflection.test.js",
     "test:vault-registry-ownership": "tsc -p tsconfig.vault-registry-ownership.json && node --test .test-out/lib/vaultRegistryOwnership.test.js",
-    "test:ci-scripts": "node --test scripts/ci/e2e-summary.test.mjs"
+    "test:ci-scripts": "node --test scripts/ci/e2e-summary.test.mjs scripts/ci/e2e-aggregate.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.13.0",

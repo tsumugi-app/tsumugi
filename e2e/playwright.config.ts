@@ -76,7 +76,11 @@ export default defineConfig({
   // run is harder to read than an honest single pass. Flake vs real failure is
   // distinguished from the JSON report across runs until then.
   retries: 0,
-  workers: 2,
+  // Stage B: each split job sets E2E_WORKERS from scripts/ci/e2e-jobs.json.
+  // Default stays 2 (stage A value); heavy-real-scale runs 1 so real-scale
+  // volumes do not contend with themselves. Workers are never raised to
+  // buy speed: stage A timeouts worsened under load.
+  workers: process.env.E2E_WORKERS ? Number(process.env.E2E_WORKERS) : 2,
   outputDir: "test-results",
   reporter: [
     ["list"],

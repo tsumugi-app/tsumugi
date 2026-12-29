@@ -81,6 +81,38 @@ for (const c of classified) {
   if (!specs.includes(c)) problems.push(`SPEC_GROUPS names a missing spec: e2e/${c}`);
 }
 
+// 2b. Stage B job assignment: every spec in exactly one job of
+// scripts/ci/e2e-jobs.json, every assigned spec exists, job ids unique.
+// A spec in no job would silently never run after the split; a spec in two
+// jobs would run twice and the aggregate identity check would (correctly)
+// fail every run. Catch both here, before CI.
+try {
+  const { jobs } = JSON.parse(readFileSync(join(root, "scripts/ci/e2e-jobs.json"), "utf8"));
+  if (!Array.isArray(jobs) || jobs.length === 0) throw new Error("jobs is not a non-empty array");
+  const jobIds = new Set();
+  const assigned = [];
+  for (const job of jobs) {
+    if (!job.id || jobIds.has(job.id)) problems.push(`e2e-jobs.json: duplicate or missing job id: ${job.id ?? "?"}`);
+    jobIds.add(job.id);
+    if (!Array.isArray(job.specs) || job.specs.length === 0)
+      problems.push(`e2e-jobs.json: job ${job.id} has no specs`);
+    if (!(job.workers >= 1) || !(job.timeoutMinutes >= 10))
+      problems.push(`e2e-jobs.json: job ${job.id} has implausible workers/timeoutMinutes`);
+    for (const s of job.specs ?? []) assigned.push(s);
+  }
+  for (const s of specs) {
+    const n = assigned.filter((a) => a === s).length;
+    if (n === 0) problems.push(`e2e spec assigned to no stage B job (add to scripts/ci/e2e-jobs.json): e2e/${s}`);
+    if (n > 1) problems.push(`e2e spec assigned to ${n} stage B jobs: e2e/${s}`);
+  }
+  for (const a of assigned) {
+    if (!specs.includes(a)) problems.push(`e2e-jobs.json names a missing spec: e2e/${a}`);
+  }
+  console.log(`e2e stage B jobs: ${jobs.map((j) => `${j.id} (${j.specs.length} specs, workers ${j.workers}, ${j.timeoutMinutes}m)`).join(", ")}`);
+} catch (e) {
+  problems.push(`scripts/ci/e2e-jobs.json unusable: ${e.message}`);
+}
+
 // 3. Visible suite exclusions.
 const runTests = readFileSync(join(root, "scripts/ci/run-tests.mjs"), "utf8");
 const skip = runTests.match(/const SKIP = new Set\(\[([^\]]*)\]\)/)?.[1] ?? "";

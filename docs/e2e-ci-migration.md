@@ -76,3 +76,35 @@
 - `ci.yml` は push `main` では走らない（`branches-ignore: [main]`）。orphan検査の「必ず実行」はPRゲートでの保証であり、編集後の e2e ワークフロー（push `main` でも orphan検査を実行）が main 側を補う。
 - artifact サイズ（失敗時trace保持）は初回実行で実測し、大きければスクリーンショットのみへ絞る判断をする。
 - E2Eが通っても実機確認の代替にはならない：PC Chrome の File System Access、Android OPFS、iOS OPFS・PWA は実機確認項目として残る。
+
+## 6. 段階B（ジョブ分割）への移行（2026-12-29）
+
+段階Aの実CI（run 52519186413）で単一ジョブが全体予算1980秒を使い切り、失敗13件（全てタイムアウト系）・未実行9件・skip 1件・レポートレベルエラー2件・ジョブ全体34分12秒となったため、ジョブ分割へ移行する。前回runは20分57秒・赤3件で完走しており、負荷次第で全量実行できるかが変わる状態だった。
+
+構成（`scripts/ci/e2e-jobs.json` が唯一の配分定義、予定件数は2026-12-29時点・計314件）：
+
+| ジョブ | 内容 | 予定 | workers | 上限 |
+|---|---|---|---|---|
+| safety | maintenance-ui＋harness-contract＋vault/data-lifecycle系 | 78 | 2 | 30分 |
+| heavy | vault-real-scale（実規模） | 18 | 1 | 40分 |
+| conflict | vault-conflict-resolution | 54 | 2 | 30分 |
+| startup | startup-capture | 59 | 2 | 30分 |
+| diary-empty | realtime-diary＋empty-ai-reply（段階Aタイムアウト13件中11件） | 36 | 2 | 30分 |
+| general | 残りのmixed-ui-harness | 69 | 2 | 30分 |
+
+workersは増やしていない。負荷下でタイムアウトが悪化した実測があるため、heavyのみ自己競合を除くため1へ下げた。
+
+保証の維持：
+
+- 未分類・未配線検出：orphan検査がSPEC_GROUPS分類に加え、ジョブ配分（0ジョブ／2ジョブ配分）も拒否する。prepareジョブと各分割ジョブで実行。
+- 実行予定一覧：prepareが全量planned.jsonを生成・保存。各分割ジョブも自ジョブ分を生成し、段階Aの集計ゲートで照合。
+- 動的時間予算：各ジョブでセットアップ実績から算出（予約3分、上限−7分キャップ）。
+- 全体集計ゲート：ジョブid `maintenance-panel` のまま、`needs`＋`if: always()` で分割ジョブの失敗・キャンセル・レポート欠落でも必ず実行。全ジョブのartifact必須、実行識別の和集合と全量予定の多重集合一致（重複・未実行・分類漏れ検出）、JSON/JUnit/HTML欠落・skip・never-run・レポートレベルエラーは赤。既知失敗登録は緑化しない。
+- artifact：ジョブごとに `e2e-job-<id>-<run>-<attempt>`（planned/results/junit/HTML/trace・スクリーンショット、14日保持）、予定一覧は `e2e-planned-*`。
+
+移行手順（検証の空白を作らない順序）：
+
+1. 段階Bコード差分（e2e-jobs.json、集計・matrixスクリプト、orphan検査拡張、workers環境変数、提案ワークフロー、本書）をPR #193へpushする。この時点では段階Aワークフローのまま単一ジョブで走り、集計ゲート単体モードは不変なので検証は弱くならない。
+2. 所有者がPR #193ブランチ内で `.github/workflows/e2e.yml` を `docs/e2e-workflow-proposed.yml` の本文（所有者適用用ファイル）へ全文差し替え、そのブランチへ直接コミットする。集計ジョブidが `maintenance-panel` のままなので必須チェック名は変わらない。
+3. 実CIで確認する：prepare・分割6ジョブ・集計ジョブが起動すること、集計サマリのジョブ別表（予定・実行・内訳）、和集合と予定314件の識別一致、artifact取得、残存失敗（段階Aの13件との比較。時間予算不足による未実行と個別タイムアウトを区別し、全量実行できても個別不安定性の解消とは判断しない）。
+4. 必須チェック設定（§1）は未確認のまま。`maintenance-panel` が必須なら集計ジョブがそのまま担う。解除・回避は行わない。
