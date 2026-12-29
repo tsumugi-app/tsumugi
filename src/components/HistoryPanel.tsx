@@ -638,14 +638,28 @@ export default function HistoryPanel({
     });
   }, [searchActive, noteRows, searchConversations, searchKinds, searchKeyword]);
 
-  const toggleSearchKind = (kind: HistorySearchKind) => {
+  const toggleSearchKinds = (kinds: HistorySearchKind[]) => {
     setSearchKinds((prev) => {
       const next = new Set(prev);
-      if (next.has(kind)) next.delete(kind);
-      else next.add(kind);
+      const allActive = kinds.every((kind) => next.has(kind));
+      for (const kind of kinds) {
+        if (allActive) next.delete(kind);
+        else next.add(kind);
+      }
       return next;
     });
   };
+  // wa試行テーマ（オーナー指摘2026-12-29）：検索の下の種別は凡例ではなく、
+  // デモ通り 話す／書き留める／日記 の3チップで絞り込めるボタンにする。
+  // 日記チップは既存の diary と realtime-diary をまとめて切り替えるだけで、
+  // 絞り込み自体は既存の searchKinds のまま。フラグなしは従来の4チップ。
+  const searchKindChips: { key: string; label: string; kinds: HistorySearchKind[] }[] = waTheme
+    ? [
+        { key: "conversation", label: "話す", kinds: ["conversation"] },
+        { key: "note", label: "書き留める", kinds: ["note"] },
+        { key: "diary", label: "日記", kinds: ["diary", "realtime-diary"] },
+      ]
+    : HISTORY_SEARCH_KINDS.map((kind) => ({ key: kind, label: HISTORY_SEARCH_KIND_LABEL[kind], kinds: [kind] }));
 
   const openSearchResult = (result: HistorySearchResult) => {
     setDetailUnavailable(false);
@@ -1703,7 +1717,6 @@ export default function HistoryPanel({
           )}
         </div>
 
-        <p aria-hidden="true" className="wa-only wa-cal-legend"><span className="wa-legend-dot wa-legend-talk" />話す<span className="wa-legend-dot wa-legend-note" />書き留める・日記</p>
         <div className="wa-cal-search mt-3 flex shrink-0 flex-col gap-2">
           <input
             type="search"
@@ -1725,22 +1738,24 @@ export default function HistoryPanel({
             className="wa-cal-search-input w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
           />
           <div className="wa-cal-chips flex flex-wrap gap-1.5">
-            {HISTORY_SEARCH_KINDS.map((kind) => {
-              const active = searchKinds.has(kind);
+            {searchKindChips.map((chip) => {
+              const active = chip.kinds.every((kind) => searchKinds.has(kind));
               return (
                 <button
-                  key={kind}
+                  key={chip.key}
                   type="button"
-                  data-testid={`history-search-kind-${kind}`}
+                  data-testid={`history-search-kind-${chip.key}`}
+                  data-wa-chip={chip.key}
                   aria-pressed={active}
-                  onClick={() => toggleSearchKind(kind)}
-                  className={`rounded-full border px-3 py-1 text-xs transition ${
+                  onClick={() => toggleSearchKinds(chip.kinds)}
+                  className={`wa-cal-chip rounded-full border px-3 py-1 text-xs transition ${
                     active
                       ? "border-stone-800 bg-stone-800 text-stone-50 dark:border-stone-200 dark:bg-stone-200 dark:text-stone-900"
                       : "border-stone-300/70 text-stone-500 hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
                   }`}
                 >
-                  {HISTORY_SEARCH_KIND_LABEL[kind]}
+                  <span aria-hidden="true" className={`wa-only wa-chip-dot wa-chip-dot-${chip.key}`} />
+                  {chip.label}
                 </button>
               );
             })}
@@ -2129,7 +2144,7 @@ export default function HistoryPanel({
                             aria-label="記憶する"
                             data-testid="history-note-memorize-switch"
                             onClick={() => void toggleNoteMemorize(selectedNote, !memorizeEnabled)}
-                            className={`relative h-6 w-11 shrink-0 rounded-full transition ${memorizeEnabled ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
+                            className={`wa-toggle relative h-6 w-11 shrink-0 rounded-full transition ${memorizeEnabled ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
                           >
                             <span
                               className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${memorizeEnabled ? "left-[22px]" : "left-0.5"}`}

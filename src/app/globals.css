@@ -1,3 +1,4 @@
+@import url("https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&display=swap");
 @import "tailwindcss";
 
 :root {
@@ -135,17 +136,29 @@ html[data-theme="wa"] .wa-home {
   text-align: left;
 }
 .wa-home-title .wa-home-kana {
+  margin: 2px 0 4px 2px;
   font-size: 11px;
   letter-spacing: 0.5em;
   color: #a08c62;
 }
 .wa-home-title .wa-home-name {
-  margin-top: 4px;
+  margin: 0;
   font-size: 27px;
+  line-height: 1.15;
+}
+/* New logo (owner decision 2026-12-29, demo tsumugi-dezaindemo): lowercase
+   tsumugi in a thin soft serif, ruby つ む ぎ above, and only the i dot is a
+   deep-green leaf ellipse (dotless ı + CSS dot). Launch + home only. */
+html[data-theme="wa"] .wa-logo {
+  font-family: "Cormorant Garamond", "Hiragino Mincho ProN", "Hiragino Mincho Pro", YuMincho, "Yu Mincho", "Noto Serif JP", serif;
   font-weight: 500;
-  line-height: 1.25;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.15em;
   color: #2e2a24;
+}
+html[data-theme="wa"] .wa-logo-i { position: relative; display: inline-block; letter-spacing: 0; }
+html[data-theme="wa"] .wa-logo-dot {
+  position: absolute; left: 50%; top: 0.17em; width: 0.175em; height: 0.12em;
+  border-radius: 50%; background: #37512e; transform: translateX(-50%) rotate(-24deg);
 }
 .wa-home-title .wa-home-date {
   margin-top: 9px;
@@ -451,8 +464,8 @@ html[data-theme="wa"] .wa-about-link { display: none; }
 
 /* Launch: kana / name / tree / tagline / about / tap, no nav, no hamburger */
 html[data-theme="wa"] .wa-launch { gap: 0; padding: 28px 24px calc(28px + env(safe-area-inset-bottom)); max-width: 480px; margin: 0 auto; }
-html[data-theme="wa"] .wa-launch-kana { font-size: 12px; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
-html[data-theme="wa"] .wa-launch-name { margin-top: 8px; font-size: 37px; font-weight: 500; letter-spacing: 0.16em; text-align: center; }
+html[data-theme="wa"] .wa-launch-kana { margin: 0 0 10px; padding-left: 0.55em; font-size: 12px; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
+html[data-theme="wa"] .wa-launch-name { margin: 0; font-size: 36px; line-height: 1.15; text-align: center; }
 html[data-theme="wa"] .wa-launch-tree { width: min(94%, 392px); max-width: 392px; margin-top: 24px; }
 html[data-theme="wa"] .wa-launch-logo { display: none; }
 html[data-theme="wa"] .wa-launch-tagline { font-size: 14px; letter-spacing: 0.24em; color: #6f675a; text-align: center; }
@@ -479,6 +492,18 @@ html[data-theme="wa"] .wa-nav-sub .wa-sub-close { flex: 1; display: flex; justif
 html[data-theme="wa"] .wa-close-circle { width: 48px; height: 48px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); box-shadow: 0 6px 18px rgba(74,64,44,.12); font-size: 19px; font-weight: 300; color: #6f675a; }
 html[data-theme="wa"] .wa-nav-sub { padding: 0; }
 html[data-theme="wa"] .wa-nav-sub .wa-nav-item:not(.wa-nav-home-item) { display: none; }
+/* Talk screen only: the calendar stays in the bottom bar (owner
+   2026-12-29: 会話の最中にカレンダーに飛びたいけど飛べない). The bar
+   becomes four equal columns (home / calendar / 話す / ×), the same
+   measure as the home nav, so the demo shape is kept and the title and
+   the × circle stay where they were. Opening the calendar is the
+   existing overlay, so the conversation and any half-typed input stay
+   mounted underneath and × returns to them. The diary bar keeps three
+   parts: its title (リアルタイム日記) needs the wider centre. */
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-nav-row { display: grid; grid-template-columns: repeat(4, 1fr); }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-nav-calendar-item { display: flex; color: #42543a; }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-subnav-title { align-self: center; }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-sub-close { justify-self: center; }
 html[data-theme="wa"] .wa-nav-sub .wa-nav-home-item .wa-nav-label { font-size: 10.5px; letter-spacing: .18em; }
 
 /* Panels: 480 column, 28/24 padding, paper gradient, title only at top */
@@ -516,14 +541,17 @@ html[data-theme="wa"] .wa-diary-time { text-align: left; font-size: 12px; color:
 html[data-theme="wa"] .wa-note-inner { padding: 12px 24px 12px; }
 html[data-theme="wa"] .wa-note-desc { font-size: 12.5px; line-height: 1.9; color: #6f675a; }
 html[data-theme="wa"] .wa-note-card { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-radius: 18px; overflow: hidden; }
-html[data-theme="wa"] .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: repeating-linear-gradient(180deg, transparent 0, transparent calc(2.15em - 1px), #ece2cb calc(2.15em - 1px), #ece2cb 2.15em); line-height: 2.15; padding: 14px 18px; }
+html[data-theme="wa"] .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: transparent; line-height: 1.95; padding: 16px 18px; }
 html[data-theme="wa"] .wa-note-foot { padding-top: 14px; }
 html[data-theme="wa"] .wa-note-count { font-size: 11.5px; color: #a3977f; }
 html[data-theme="wa"] .wa-toggle { width: 50px; height: 30px; }
 html[data-theme="wa"] .wa-toggle[aria-checked="true"] { background: #5c5c5c; }
+html[data-theme="wa"] .wa-toggle[aria-checked="false"] { background: #d8cdb2; }
+html[data-theme="wa"] .wa-toggle > span { top: 3px; left: 3px; width: 24px; height: 24px; }
+html[data-theme="wa"] .wa-toggle[aria-checked="true"] > span { left: 23px; }
 html[data-theme="wa"] .wa-note-save { background: linear-gradient(150deg,#7a7a7a,#5c5c5c); color: #fff; border-radius: 9999px; padding: 8px 22px; }
 
-/* Calendar: search pill first, month head, grid, legend, no chips */
+/* Calendar: search pill first, kind chips, month head, grid */
 html[data-theme="wa"] .wa-panel-calendar { padding: 0; justify-content: flex-start; align-items: stretch; }
 /* Compact calendar (owner 2026-12-29: the grid took most of the screen and
    the history below was barely visible): tighter cells / search pill /
@@ -537,7 +565,21 @@ html[data-theme="wa"] .wa-cal-search { order: 2; margin-top: 10px; }
 html[data-theme="wa"] .wa-cal-month { margin-top: 12px; gap: 0; }
 html[data-theme="wa"] .wa-cal-title { font-size: 16px; font-weight: 500; letter-spacing: .14em; }
 html[data-theme="wa"] .wa-cal-search-input { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); padding: 9px 16px 9px 38px; background-image: radial-gradient(circle at 20px 50%, transparent 5px, #a3977f 5px, #a3977f 6px, transparent 7px); }
-html[data-theme="wa"] .wa-cal-chips { display: none; }
+/* Kind chips under the search pill (owner 2026-12-29: 検索の下の項目は
+   話す／書き留める／日記で項目別にボタンになっていたはず): the existing
+   search-kind filter in demo form, each chip carrying its calendar dot
+   colour (talk deep green, note / diary sumi) so the dots stay readable
+   without a separate legend. Pressed chips fill with their kind colour. */
+html[data-theme="wa"] .wa-cal-chips { display: flex; gap: 8px; margin-top: 2px; }
+html[data-theme="wa"] .wa-cal-chip { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border: 1px solid #e2d7bf; border-radius: 9999px; background: rgba(255,255,255,.62); color: #6f675a; font-size: 12px; letter-spacing: .12em; font-family: inherit; cursor: pointer; }
+html[data-theme="wa"] .wa-chip-dot { width: 6px; height: 6px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
+html[data-theme="wa"] .wa-chip-dot-conversation { background: #42543a; }
+html[data-theme="wa"] .wa-chip-dot-note, html[data-theme="wa"] .wa-chip-dot-diary { background: #5c5c5c; }
+html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] { color: #fff; border-color: transparent; }
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="conversation"][aria-pressed="true"] { background: #42543a; }
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="note"][aria-pressed="true"],
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="diary"][aria-pressed="true"] { background: #5c5c5c; }
+html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] .wa-chip-dot { background: #fbf8f2; }
 html[data-theme="wa"] .wa-cal-month-head { margin-top: 4px; }
 html[data-theme="wa"] .wa-cal-month-label { order: -1; font-size: 17px; letter-spacing: .1em; color: #2e2a24; }
 html[data-theme="wa"] .wa-cal-month-btn { width: 34px; height: 34px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
@@ -550,10 +592,6 @@ html[data-theme="wa"] .wa-cal-day[data-selected-day] .wa-cal-day-num { box-shado
 html[data-theme="wa"] .wa-cal-day[data-today][data-selected-day] .wa-cal-day-num { background: #42543a; color: #fff; }
 html[data-theme="wa"] .wa-cal-dots { height: 5px; gap: 3px; }
 html[data-theme="wa"] .wa-dot-talk, html[data-theme="wa"] .wa-dot-note { width: 5px; height: 5px; }
-html[data-theme="wa"] .wa-cal-legend { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 11px; color: #6f675a; letter-spacing: .1em; }
-html[data-theme="wa"] .wa-legend-dot { width: 5px; height: 5px; border-radius: 9999px; display: inline-block; }
-html[data-theme="wa"] .wa-legend-talk { background: #42543a; }
-html[data-theme="wa"] .wa-legend-note { background: #5c5c5c; margin-left: 12px; }
 
 /* Settings (owner 2026-12-29: 一つ一つ囲まなくてもいい、データの下の文章は
    囲みいらない): heading + hairline rows, no per-item cards. This departs
@@ -634,7 +672,6 @@ html[data-theme="wa"] .wa-cal-top { display: contents; }
 html[data-theme="wa"] .wa-cal-title-row { order: 1; }
 html[data-theme="wa"] .wa-cal-search { order: 2; }
 html[data-theme="wa"] .wa-cal-month { order: 3; }
-html[data-theme="wa"] .wa-cal-legend { order: 4; }
 html[data-theme="wa"] .wa-cal-frame > div:not(.wa-cal-top):not(.wa-cal-search) { order: 5; }
 html[data-theme="wa"] .wa-cal-month-btn:first-of-type { margin-left: auto; margin-right: 8px; }
 html[data-theme="wa"] .wa-subnav-title { white-space: nowrap; }
@@ -653,8 +690,7 @@ html[data-theme="wa"] .wa-sub-close { translate: none; }
 html[data-theme="wa"] .wa-launch { overflow-y: auto; justify-content: safe center; }
 html[data-theme="wa"] .wa-cal-frame { overflow-y: auto; }
 html[data-theme="wa"] .wa-cal-top,
-html[data-theme="wa"] .wa-cal-search,
-html[data-theme="wa"] .wa-cal-legend { flex-shrink: 0; }
+html[data-theme="wa"] .wa-cal-search { flex-shrink: 0; }
 html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"],
 html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] { flex: 1 0 160px; min-height: 160px; }
 html[data-theme="wa"] .wa-note-inner { overflow-y: auto; }
@@ -735,3 +771,21 @@ html[data-theme="wa"] .wa-about-subheading::before { content: ""; width: 7px; he
 html[data-theme="wa"] .wa-about-list { list-style: none; }
 html[data-theme="wa"] .wa-about-list li { padding: 10px 2px; border-bottom: 1px solid #ece2cb; font-size: 13.5px; line-height: 1.9; color: #4a443a; }
 html[data-theme="wa"] .wa-about-list li:last-child { border-bottom: none; }
+
+/* Reflection card (owner 2026-12-29: 振り返りのところが少し見えにくい):
+   the card was the current design's stone tints on the paper gradient, so
+   it nearly dissolved into the background and every line weighed the
+   same. Now it is a white paper card like the AI bubble, with a clear
+   order: quiet gold heading, the reflection itself largest and darkest,
+   覚えた内容 under a hairline, tags as pale pills, 詳細を見る in green. */
+html[data-theme="wa"] .wa-reflection-card { background: rgba(255,255,255,.85); border: 1px solid #e2d7bf; border-radius: 18px; padding: 20px; gap: 14px; box-shadow: 0 6px 18px rgba(74,64,44,.08); }
+html[data-theme="wa"] .wa-reflection-main { gap: 10px; }
+html[data-theme="wa"] .wa-reflection-heading { font-size: 12px; font-weight: 600; letter-spacing: .34em; color: #8a7648; }
+html[data-theme="wa"] .wa-reflection-body { font-size: 15px; line-height: 2; color: #2e2a24; }
+html[data-theme="wa"] .wa-reflection-learned-heading { font-size: 12px; font-weight: 600; letter-spacing: .3em; color: #6f675a; }
+html[data-theme="wa"] .wa-reflection-main + .wa-reflection-learned-heading,
+html[data-theme="wa"] .wa-reflection-heading + .wa-reflection-learned-heading { border-top: 1px solid #ece2cb; padding-top: 14px; }
+html[data-theme="wa"] .wa-reflection-list { gap: 8px; }
+html[data-theme="wa"] .wa-reflection-item { font-size: 14px; line-height: 1.9; color: #4a443a; }
+html[data-theme="wa"] .wa-reflection-tag { border-color: #d8cdb2; background: rgba(250,246,238,.9); color: #8a7648; padding: 2px 10px; font-size: 11px; letter-spacing: .08em; }
+html[data-theme="wa"] .wa-reflection-detail { font-size: 12.5px; letter-spacing: .14em; color: #42543a; text-decoration-color: #c9b992; padding: 4px 0; }
