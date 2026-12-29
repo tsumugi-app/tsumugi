@@ -37,6 +37,10 @@ console.log(
       label: job.label ?? job.id,
       workers: job.workers ?? 2,
       timeoutMinutes: job.timeoutMinutes ?? 30,
+      // Precomputed here: GitHub expressions have no arithmetic operators,
+      // so the workflow cannot write timeoutMinutes - 6 (that made the
+      // whole workflow fail at startup with no jobs created).
+      stepTimeoutMinutes: (job.timeoutMinutes ?? 30) - 6,
       specs: job.specs.join(" "),
     })),
   ),

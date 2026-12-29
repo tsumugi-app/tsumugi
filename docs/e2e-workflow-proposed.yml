@@ -144,7 +144,7 @@ jobs:
       - name: E2E (${{ matrix.job.label }})
         id: e2e
         working-directory: e2e
-        timeout-minutes: ${{ matrix.job.timeoutMinutes - 6 }}
+        timeout-minutes: ${{ matrix.job.stepTimeoutMinutes }}
         run: npx playwright test -c playwright.config.ts ${{ matrix.job.specs }}
       - name: E2E summary for this job (planned vs executed; failed/timedOut/interrupted/skipped/never-run)
         if: always() && steps.e2e.outcome != 'skipped'
