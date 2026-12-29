@@ -7144,6 +7144,7 @@ export default function ChatScreen() {
                 : PERSONAS.find((p) => p.value === persona)?.placeholder ?? "話しかけてみてください"
             }
             diary={!!conversation.realtimeDiary}
+            waTheme={waTheme}
             onSend={(text) => {
               // 書きかけの日記の対象日が過ぎていたら（午前4時を越えた）、送らずに切り替えを案内する。発言を勝手に別の日記へ移さない
               const open = latestConversationRef.current;
@@ -7797,10 +7798,12 @@ function ChatInput({
   placeholder,
   onSend,
   diary = false,
+  waTheme = false,
 }: {
   disabled: boolean;
   placeholder: string;
   diary?: boolean;
+  waTheme?: boolean;
   /** falseを返したら送らなかった：入力中の文章を消さない（リアルタイム日記の日付の切り替えの案内など） */
   onSend: (text: string) => boolean | void;
 }) {
@@ -7847,7 +7850,7 @@ function ChatInput({
       <button
         onClick={handleSendClick}
         disabled={disabled || !value.trim()}
-        aria-label={diary ? "残す" : "送る"}
+        aria-label={waTheme && diary ? "残す" : "送る"}
         className={`wa-send-button shrink-0 rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900 ${diary ? "wa-send-diary" : ""}`}
       >
         <span className="wa-hide">送る</span>
