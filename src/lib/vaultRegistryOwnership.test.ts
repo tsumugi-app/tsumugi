@@ -2,19 +2,13 @@
  * B2（軽量Registry index・多tab安全性設計）：ownership state machineの
  * table-driven test。
  *
- * このファイルはpackage.jsonのどのscript（dev/build/start/lint）からも
- * 呼ばれておらず、CIや`npm run`経由で自動実行される仕組みは現時点で存在
- * しない。このセッションではnode/npm/npxが利用不可のため、実際の実行は
- * 行っていない（全16ケースは実装コードとの手動突き合わせのみで検証した）。
- * 将来この環境でTS対応runner（tsx等）が使えるようになった場合の実行方法の
- * メモ：
- *   npx tsx src/lib/vaultRegistryOwnership.test.ts
- * プロジェクトへ将来テストランナー（vitest等）を導入した場合は、そちらの
- * conventionへ合わせて書き換えてよい。現時点ではこのプロジェクトにテスト
- * ランナーの依存関係が存在しないため（package.json確認済み）、Node組み込みの
- * `node:assert/strict`のみを使い、新規の外部依存を一切追加しない形にしている
- * （`node:test`は使わない——このプロジェクトにはテストランナーの実行経路が
- * 無いため、`run()`を素朴に呼ぶだけの自作の最小runnerにとどめている）。
+ * 2026-12-28: orphan検出（scripts/ci/check-test-orphans.mjs）で未実行が判明し、
+ * node:test形式へ変換して専用スイート test:vault-registry-ownership として
+ * CI配線した（このファイルの所有スイートはこの1つだけ。他スイートへ相乗り
+ * させると二重実行になり、orphan検査がエラーにする）。
+ * 実行方法： npm run test:vault-registry-ownership
+ * 新規の外部依存は追加していない（Node組み込みの `node:test` +
+ * `node:assert/strict` のみ。他の test:* スイートと同じ形）。
  *
  * 対象は`decideVaultRegistryOwnershipStart`／
  * `checkVaultRegistryIndexPersistPreconditions`（いずれも純粋関数、Vault I/O
@@ -27,6 +21,7 @@
  * 継続する」という2ケースは、この関数の責務外になったため削除した。
  */
 import { strict as assert } from "node:assert";
+import { test } from "node:test";
 import {
   VAULT_REGISTRY_DIRTY_OWNER_MULTIPLE,
   checkVaultRegistryIndexPersistPreconditions,
@@ -243,42 +238,17 @@ const preconditionCases: PreconditionCase[] = [
   },
 ];
 
-function run(): void {
-  let failures = 0;
-
-  for (const c of startCases) {
+for (const c of startCases) {
+  test(c.name, () => {
     const result = decideVaultRegistryOwnershipStart(c.input);
-    try {
-      assert.equal(result.action, c.expectedAction, `action mismatch for "${c.name}"`);
-      assert.equal(
-        result.requiresMultipleMarkerWrite,
-        c.expectedRequiresMultipleMarkerWrite,
-        `requiresMultipleMarkerWrite mismatch for "${c.name}"`
-      );
-      console.log(`ok - ${c.name}`);
-    } catch (error) {
-      failures += 1;
-      console.error(`FAIL - ${c.name}:`, error);
-    }
-  }
-
-  for (const c of preconditionCases) {
-    const result = checkVaultRegistryIndexPersistPreconditions(c.input);
-    try {
-      assert.equal(result.canPersist, c.expectedCanPersist, `canPersist mismatch for "${c.name}"`);
-      console.log(`ok - ${c.name}`);
-    } catch (error) {
-      failures += 1;
-      console.error(`FAIL - ${c.name}:`, error);
-    }
-  }
-
-  if (failures > 0) {
-    console.error(`\n${failures} case(s) failed.`);
-    process.exitCode = 1;
-  } else {
-    console.log(`\nAll ${startCases.length + preconditionCases.length} cases passed.`);
-  }
+    assert.equal(result.action, c.expectedAction);
+    assert.equal(result.requiresMultipleMarkerWrite, c.expectedRequiresMultipleMarkerWrite);
+  });
 }
 
-run();
+for (const c of preconditionCases) {
+  test(c.name, () => {
+    const result = checkVaultRegistryIndexPersistPreconditions(c.input);
+    assert.equal(result.canPersist, c.expectedCanPersist);
+  });
+}

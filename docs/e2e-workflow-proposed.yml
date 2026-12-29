@@ -1,0 +1,122 @@
+# PROPOSAL ONLY (2026-12-28, F3 stage A) — not the live workflow.
+# The live file is .github/workflows/e2e.yml; workflow files cannot be changed
+# by the GitHub App, so the owner applies this in the GitHub UI.
+# Full procedure, required-check handling, and how to get a diagnosis while
+# the current CI is red: docs/e2e-ci-migration.md.
+#
+# This file is written in its FIRST-EDIT form: the job id stays
+# `maintenance-panel` and there is no `name:` line, so the existing required
+# check name does not change and the gate never lapses. Only the internals
+# (triggers, planned list, time budget, summary gate, artifacts) change.
+# Renaming to `E2E (all specs)` is a later, separate owner decision
+# (docs/e2e-ci-migration.md §4); do not rename in the same edit.
+#
+# Order: ideally apply after the code diff (playwright.config.ts
+# classification/reporters, scripts/ci/e2e-summary.mjs,
+# scripts/ci/check-test-orphans.mjs, e2e/known-failures.json) is on main.
+# Applying it BEFORE that merge is also workable and is the route to a
+# decomposed diagnosis when the red required check blocks the merge itself:
+# PR runs check out the PR head, which contains the scripts, so the summary
+# and artifacts appear on the PR. The push-to-main run will be red until
+# the code diff lands on main (scripts missing there) — expected, and it
+# does not weaken the PR gate. See docs/e2e-ci-migration.md §3.
+name: e2e
+on:
+  pull_request:
+  push:
+    branches: [main]   # post-merge verification on main itself
+  workflow_dispatch:
+  # push: branches ["claude/**"] removed: together with pull_request it
+  # double-triggered the same branch and the concurrency group cancelled
+  # one run, mixing "cancelled by a newer push" with real results.
+  # Branch-only work without a PR can use workflow_dispatch.
+permissions:
+  contents: read
+concurrency:
+  group: e2e-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  maintenance-panel:    # job id = required check name; keep until the rename decision (docs/e2e-ci-migration.md §4)
+    runs-on: ubuntu-24.04   # pinned: the Playwright version used here supports Ubuntu 24.04
+    timeout-minutes: 40
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      CI: "true"
+    steps:
+      - name: Record job start (time budget anchor)
+        run: echo "E2E_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Same script the ci.yml `test` job runs via scripts/ci/run-tests.mjs;
+      # repeated here so this job independently refuses unclassified specs
+      # (an unclassified spec is absent from --list too, so the summary
+      # cross-check alone cannot see it). No dependencies needed.
+      - name: Test orphan check (unit + e2e classification, exclusions)
+        run: node scripts/ci/check-test-orphans.mjs
+      - run: npm ci
+      - name: Compile the fictional test world (reused by the E2E seed)
+        run: npx tsc -p tsconfig.maintenance.json
+      - run: npm run build
+      - name: Install @playwright/test (kept in e2e/, not an app dependency)
+        working-directory: e2e
+        run: npm install --no-audit --no-fund
+      - name: Install Chromium
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium
+      - name: Build the browser harness (production modules bundled; loaded from a local file by the tests)
+        working-directory: e2e
+        run: npm run build:harness
+      - name: Job-local dummy password
+        run: |
+          PW=$(openssl rand -hex 16)
+          echo "::add-mask::$PW"
+          echo "E2E_PW=$PW" >> "$GITHUB_ENV"
+      - name: Planned test list (summary cross-checks executed vs planned)
+        working-directory: e2e
+        # Outside test-results/: Playwright wipes its outputDir at run
+        # start, which would delete the planned list before the summary.
+        run: npx playwright test -c playwright.config.ts --list --reporter=json > planned.json
+      - name: Compute test-phase budget from the whole-job window
+        # Job limit 40m = setup (already spent) + test phase + 3m reserve
+        # for summary + artifact upload. A slow setup shrinks the test
+        # phase; the summary is never the part that gets killed.
+        run: |
+          now=$(date +%s)
+          deadline=$((E2E_JOB_START_EPOCH + 40*60))
+          reserve=180
+          budget_ms=$(( (deadline - now - reserve) * 1000 ))
+          echo "setup elapsed: $((now - E2E_JOB_START_EPOCH))s; test-phase globalTimeout: $((budget_ms/1000))s; reserve: ${reserve}s"
+          if [ "$budget_ms" -lt 300000 ]; then
+            echo "::error title=E2E budget::setup consumed the job window; less than 5m left for tests + summary"
+            exit 1
+          fi
+          echo "E2E_GLOBAL_TIMEOUT_MS=$budget_ms" >> "$GITHUB_ENV"
+      - name: E2E
+        id: e2e
+        working-directory: e2e
+        timeout-minutes: 34   # backstop; globalTimeout above is the real bound
+        run: npx playwright test -c playwright.config.ts
+      - name: E2E summary (planned vs executed; failed/timedOut/interrupted/skipped/never-run)
+        if: always() && steps.e2e.outcome != 'skipped'
+        timeout-minutes: 2
+        env:
+          E2E_REQUIRE_PLANNED: "1"
+          E2E_REQUIRE_REPORTS: "1"
+        run: node scripts/ci/e2e-summary.mjs
+      - name: Upload E2E reports and failure traces
+        if: always() && steps.e2e.outcome != 'skipped'
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            e2e/planned.json
+            e2e/test-results/
+            e2e/playwright-report/
+          if-no-files-found: error
+          retention-days: 14
