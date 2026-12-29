@@ -7512,7 +7512,7 @@ export default function ChatScreen() {
       )}
 
       {noteOpen && (
-        <div className={`fixed inset-0 ${historyOpen && !historyOverNote ? "z-50" : "z-40"}`}>
+        <div className={`fixed inset-0 ${historyOpen && !historyOverNote ? "z-[70]" : "z-40"}`}>
           <NotePanel
             initialNoteId={noteInitialId}
             onClose={() => {

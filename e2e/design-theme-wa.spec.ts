@@ -737,3 +737,75 @@ test("wa theme: reflection card hierarchy, note paper without ruled lines, toggl
   expect(cardStyle.tag.backgroundColor).toBe("rgba(250, 246, 238, 0.9)");
   expect(cardStyle.detail.color).toBe("rgb(66, 84, 58)");
 });
+
+test("wa theme: editing another note from the calendar over an open draft switches the editor, and the menu path does not cover it (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // a saved note to edit later
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  const editor = page.getByTestId("note-editor");
+  await expect(editor).toBeVisible();
+  await editor.fill("保存済みの架空メモ甲");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // open a fresh draft, then go to the calendar over it and edit the saved
+  // note: the editor must switch to that note (not keep the draft, which
+  // would save the edit into the wrong record), and the draft must survive
+  // as its own record
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("書きかけの架空の下書き乙");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "保存済みの架空メモ甲" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("保存済みの架空メモ甲");
+  await editor.fill("保存済みの架空メモ甲・編集済み");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-close").click();
+  await expect(page.getByTestId("history-note-detail")).toContainText("保存済みの架空メモ甲・編集済み");
+  // × steps back one level: detail -> calendar list -> closed
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(page.getByTestId("history-note-detail")).toHaveCount(0);
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(page.locator(".wa-panel-calendar")).toHaveCount(0);
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("保存済みの架空メモ甲・編集済み");
+  expect(contents).toContain("書きかけの架空の下書き乙");
+  expect(contents).not.toContain("書きかけの架空の下書き乙・編集済み");
+
+  // menu -> calendar -> edit: the menu must not cover the editor
+  await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer").getByRole("button", { name: /カレンダー/ }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "書きかけの架空の下書き乙" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("書きかけの架空の下書き乙");
+  const editorCentreCovered = await editor.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return !(top && (top === el || el.contains(top)));
+  });
+  expect(editorCentreCovered).toBe(false);
+  await editor.click();
+  await editor.pressSequentially("・追記");
+  await expect(editor).toHaveValue("書きかけの架空の下書き乙・追記");
+});

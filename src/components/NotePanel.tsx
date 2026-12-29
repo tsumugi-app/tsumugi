@@ -161,6 +161,11 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
 
   const contentRef = useRef("");
   const initialLoadingRef = useRef(!!initialNoteId);
+  /** マウント時に読み込んだ（読み込み中の）initialNoteId。開いたまま別のメモへ
+   *  切り替える遷移（下のswitch effect）と区別するために保持する。 */
+  const loadedInitialNoteIdRef = useRef(initialNoteId);
+  /** エディタ切替の競合対策：後から始めた切替だけを反映する。 */
+  const switchRequestRef = useRef(0);
   /** エディタを開いた時点の保存済み本文。閉じるときに変わっていればMemory化の対象にする。 */
   const openedContentRef = useRef("");
   /** 編集中メモの保存済みSource（新規で未保存ならnull）。保存のたびに最新へ差し替える。 */
@@ -606,6 +611,93 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
     });
   }, [onNoteMemoriesCaptured, onTrackMemoryTask, reload]);
   capturePendingRef.current = capturePending;
+
+  /**
+   * 開いたまま別のメモへ切り替える遷移（PR #200 Codex P2）。
+   * waの下部バー統一で、書き留めるを開いたままカレンダーを重ね、別の保存済み
+   * メモの「編集する」を選べるようになった。initialNoteIdはマウント時にしか
+   * 読まれないため、そのままではエディタが元の下書きのままになり、編集が
+   * 誤った記録へ保存されてしまう。ここでは閉じるときと同じ手順（未保存分の
+   * 保存完了待ち→Capture→Vault投影依頼）を元のメモに対して済ませてから、
+   * 対象メモを読み込んでエディタを差し替える。保存できなければ切り替えず、
+   * 元の下書きを画面に残す（入力途中の文字を失わず、誤った記録へも書かない）。
+   */
+  useEffect(() => {
+    if (!initialNoteId || initialNoteId === loadedInitialNoteIdRef.current) return;
+    loadedInitialNoteIdRef.current = initialNoteId;
+    if (editorSourceRef.current?.id === initialNoteId) return; // 同じメモなら何もしない
+    const requestId = ++switchRequestRef.current;
+    initialLoadingRef.current = true;
+    setInitialLoading(true);
+    void (async () => {
+      try {
+        const ok = await flushSave();
+        if (!mountedRef.current || switchRequestRef.current !== requestId) return;
+        if (!ok) {
+          // 保存できなかった分を抱えたまま切り替えると失うため、元の下書きに留まる
+          setCloseBlocked(true);
+          return;
+        }
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        capturePending("explicit");
+        requestVaultFlush();
+        const [sources, gate] = await Promise.all([getAllSources(), readNoteInvalidationSnapshot()]);
+        if (!mountedRef.current || switchRequestRef.current !== requestId) return;
+        const deletedIds = new Set(sources.filter((s) => applicableOverlayEntry(gate.overlay, gate.vaultId, s.id)?.kind === "deleted").map((s) => s.id));
+        deletedOverlayIdsRef.current = deletedIds;
+        setDeletedOverlayIds(deletedIds);
+        if (saveConfirmationTimerRef.current) {
+          clearTimeout(saveConfirmationTimerRef.current);
+          saveConfirmationTimerRef.current = null;
+        }
+        savedConfirmationRef.current = false;
+        setSavedConfirmation(false);
+        setDeleteDialog(null);
+        const target = sources.find((note) => note.id === initialNoteId && isNoteSource(note) && !isNoteDeletionMarker(note));
+        discardRef.current = false;
+        firstDirtyAtRef.current = null;
+        pendingMemorizeRef.current = null;
+        setCloseBlocked(false);
+        if (target) {
+          editorSourceRef.current = target;
+          savedContentRef.current = target.content;
+          openedContentRef.current = target.content;
+          contentRef.current = target.content;
+          memorizeRef.current = isNoteMemorizeEnabled(target);
+          setMemorize(memorizeRef.current);
+          setContent(target.content);
+          setSaveState("saved");
+          setEditor({ source: target });
+        } else {
+          // 対象が見つからない（削除済み等）場合は空白の新しいメモにする。
+          // 元の下書きは保存済みのため失われていない。
+          editorSourceRef.current = null;
+          savedContentRef.current = "";
+          openedContentRef.current = "";
+          contentRef.current = "";
+          memorizeRef.current = true;
+          setMemorize(true);
+          setContent("");
+          setSaveState("idle");
+          setEditor({ source: null });
+        }
+      } catch {
+        // 読み込み失敗時は元の下書きのままにする（記録には触れていない）
+        if (mountedRef.current && switchRequestRef.current === requestId) setCloseBlocked(true);
+      } finally {
+        if (mountedRef.current && switchRequestRef.current === requestId) {
+          initialLoadingRef.current = false;
+          setInitialLoading(false);
+          if (saveBlockedRef.current !== "stale") {
+            requestAnimationFrame(() => editorRef.current?.focus());
+          }
+        }
+      }
+    })();
+  }, [initialNoteId, flushSave, capturePending, requestVaultFlush]);
 
   /**
    * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
