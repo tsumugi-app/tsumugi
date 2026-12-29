@@ -23,7 +23,7 @@ async function seed(page: Page) {
     await bootstrap.runSaveFoundationBootstrap({ root });
     const identity = await dbm.getVaultIdentityRecord();
     if (!identity?.vaultId) throw new Error("vault identity was not created by bootstrap");
-    const rules = [0, 1].map((i) => ({
+    const rules = [0, 1, 2].map((i) => ({
       id: `wa-rule-${i + 1}`,
       kind: i === 0 ? "daily" : "scene",
       ...(i === 0 ? { lastDoneDate: "2026-12-29" } : {}),
@@ -35,7 +35,7 @@ async function seed(page: Page) {
       quote: `架空のルール${i + 1}番目をルール化して`,
       createdAt: T,
       updatedAt: T,
-      enabled: true,
+      enabled: i !== 2,
       status: "active",
       schemaVersion: 1,
     }));
@@ -59,6 +59,21 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await seed(page);
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  // about: big tagline, item rows, long text folded but beta limits visible
+  // (owner 2026-12-29: 強弱つけて見やすく)
+  await page.getByRole("button", { name: "Tsumugiについて" }).click();
+  const about = page.getByTestId("about-panel");
+  await expect(about).toBeVisible();
+  const tagline = about.locator(".wa-about-tagline");
+  await expect(tagline).toHaveText("もう一人の自分と、話せる。");
+  expect(await tagline.evaluate((el) => getComputedStyle(el).fontSize)).toBe("22px");
+  await expect(about.getByText("日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して返します。")).toBeVisible();
+  const talkFull = about.locator("p", { hasText: /区切らずに画面を閉じると/ }).first();
+  await expect(talkFull).toBeHidden();
+  await expect(about.getByText(/累計50ターン・14日間までです/).first()).toBeVisible();
+  await expect(about.getByText("データはあなたのもの")).toBeVisible();
+  await page.getByTestId("panel-close").click();
   await expect(page.locator(".wa-launch-name")).toBeVisible();
   // the start prompt is a real button: keyboard users can focus and press
   // Enter on it (the logo button is hidden in wa; PR #196 review)
@@ -162,6 +177,20 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(navBox.width).toBeGreaterThanOrEqual(388);
   const navItems = nav.getByRole("button");
   await expect(navItems).toHaveCount(4);
+  // import ＋ is drawn centred in its circle (pseudo-elements), not the
+  // off-centre fullwidth glyph; same 21px box as the other nav icons
+  const plus = nav.locator(".wa-import-plus");
+  const plusBox = (await plus.boundingBox())!;
+  expect(Math.round(plusBox.width)).toBe(21);
+  expect(Math.round(plusBox.height)).toBe(21);
+  const plusStyle = await plus.evaluate((el) => ({
+    fontSize: getComputedStyle(el).fontSize,
+    before: getComputedStyle(el, "::before").content,
+    after: getComputedStyle(el, "::after").content,
+  }));
+  expect(plusStyle.fontSize).toBe("0px");
+  expect(plusStyle.before).not.toBe("none");
+  expect(plusStyle.after).not.toBe("none");
   // About lives only on the launch screen (demo); home has no about link
   await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
   // talk screen: sub bar (home / 話す / ×), no calendar/import/settings items
@@ -174,6 +203,81 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(page.getByPlaceholder("思っていることを、そのまま")).toBeVisible();
   await page.getByTestId("conversation-close").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // drawer is the demo item list, not stacked premise/rules/schedule;
+  // each row navigates to its own page (owner 2026-12-29)
+  await page.getByTestId("home-menu-button").click();
+  const drawer = page.locator(".wa-drawer");
+  await expect(drawer).toBeVisible();
+  for (const label of ["前提と意思", "ルール", "予定", "カレンダー", "設定"]) {
+    await expect(drawer.getByRole("button", { name: new RegExp(label) })).toBeVisible();
+  }
+  await expect(page.getByText("前提・ルール・予定")).toHaveCount(0);
+  // premise page: short description, full text behind 詳しく, no pill button
+  await drawer.getByRole("button", { name: /前提と意思/ }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("前提と意思");
+  await expect(page.locator(".wa-premise-desc > p")).toBeVisible();
+  await expect(page.getByText("詳しく")).toBeVisible();
+  await expect(page.getByRole("button", { name: "反映しない", exact: true })).toHaveCount(0);
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  // schedule page: rows only page
+  await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer").getByRole("button", { name: /予定/ }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("予定");
+  await page.getByTestId("panel-close").click();
+  // rules row opens the management page: a stopped rule is absent from the
+  // home launch buttons, so stop / resume / delete must stay reachable here
+  // (PR #197 review)
+  await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer").getByRole("button", { name: /ルール/ }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("ルール");
+  await expect(page.getByText("架空のルール3番目停止中")).toBeVisible();
+  await expect(page.getByText("停止中")).toBeVisible();
+  await expect(page.getByRole("button", { name: "再開する" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "止める" })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "消す" })).toHaveCount(3);
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // settings: heading + hairline rows, no per-item cards (owner 2026-12-29:
+  // 一つ一つ囲まなくてもいい / データの下の文章は囲みいらない). 保存先・
+  // 最新の状態・詳細な管理 are rows of one group; long text is folded.
+  await nav.getByRole("button", { name: "設定" }).click();
+  const settings = page.locator(".wa-panel-settings");
+  await expect(settings).toBeVisible();
+  await expect(settings.getByText("自分のAPIキーを使いたい場合のみ設定してください。").first()).toBeVisible();
+  const rowStyle = (text: string) =>
+    settings.evaluate((root, t) => {
+      const el = [...root.querySelectorAll("section > div")].find((d) => d.textContent?.includes(t));
+      if (!el) return null;
+      const cs = getComputedStyle(el);
+      return { backgroundColor: cs.backgroundColor, borderRadius: cs.borderRadius, borderBottomWidth: cs.borderBottomWidth };
+    }, text);
+  // 保存先・最新の状態 are hairline rows; 詳細な管理 closes the group
+  // (last row, no hairline under it). None of them is a card.
+  for (const [label, border] of [["保存先：", "1px"], ["最新の状態です", "1px"], ["詳細な管理", "0px"]] as const) {
+    expect(await rowStyle(label)).toEqual({
+      backgroundColor: "rgba(0, 0, 0, 0)",
+      borderRadius: "0px",
+      borderBottomWidth: border,
+    });
+  }
+  await expect(settings.getByRole("button", { name: "確認する", exact: true })).toBeVisible();
+  await expect(settings.getByRole("button", { name: /詳細な管理/ })).toBeVisible();
+  // データ explanation: unboxed short text, full text behind 詳しく
+  const dataDesc = settings.locator(".wa-settings-desc", { hasText: "会話と記憶は、この端末の中だけに保存され" });
+  await dataDesc.scrollIntoViewIfNeeded();
+  await expect(dataDesc).toBeVisible();
+  expect(await dataDesc.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgba(0, 0, 0, 0)");
+  const dataFull = settings.locator("p", { hasText: /端末をなくしたり/ }).first();
+  await expect(dataFull).toBeHidden();
+  await dataDesc.getByText("詳しく").click();
+  await expect(dataFull).toBeVisible();
+  // backup / restore / danger exits stay reachable
+  await expect(settings.getByRole("button", { name: "バックアップを作成" })).toBeVisible();
+  await expect(settings.getByRole("button", { name: "控えファイルを選ぶ" })).toBeVisible();
+  await expect(settings.getByRole("button", { name: "削除する…" })).toBeVisible();
 });
 
 test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
@@ -192,6 +296,15 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--background").trim());
   expect(bg).toBe("#1b1815");
+  // without the flag the home menu stays the stacked premise/rules/schedule
+  await page.getByTestId("home-menu-button").click();
+  await expect(page.getByText("前提・ルール・予定").first()).toBeVisible();
+  await expect(page.locator(".wa-drawer")).toHaveCount(0);
+  // without the flag settings keeps the full explanations unfolded
+  await page.getByTestId("panel-close").click();
+  await page.getByRole("button", { name: "設定" }).click();
+  await expect(page.locator("p", { hasText: /端末をなくしたり/ }).last()).toBeVisible();
+  await expect(page.getByText(/会話と記憶は、この端末の中だけに保存され/)).toBeHidden();
 });
 
 test("wa theme: calendar dots only where records are (talk green, note-only sumi, empty none)", async ({ page }) => {
@@ -218,22 +331,27 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await expect(page.locator(".wa-cal-chips")).toBeHidden();
   await expect(page.getByPlaceholder("記録を検索")).toBeVisible();
-  // the floating sub-nav bar must not cover the scroll area's end: after
-  // scrolling the whole calendar frame to its end, the day detail finishes
-  // above the bar (PR #196 review; short screens scroll as a whole)
+  // compact calendar (owner 2026-12-29): the grid no longer takes most of
+  // the screen, the history below gets a wide visible region, and the
+  // frame's scroll viewport ends above the sub-nav bar so history does
+  // not show through its blur (day cells stay a 44px tap target)
   const calGeometry = await page.evaluate(() => {
     const frame = document.querySelector(".wa-cal-frame")!;
-    frame.scrollTop = frame.scrollHeight;
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
     const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!;
+    const day = document.querySelector(".wa-cal-day")!;
     return {
-      framePaddingBottom: parseFloat(getComputedStyle(frame).paddingBottom),
+      frameBottom: frame.getBoundingClientRect().bottom,
       scrollBottom: scroll.getBoundingClientRect().bottom,
+      scrollHeight: scroll.getBoundingClientRect().height,
       barTop: bar.getBoundingClientRect().top,
-      barHeight: bar.getBoundingClientRect().height,
+      dayHeight: day.getBoundingClientRect().height,
     };
   });
-  expect(calGeometry.framePaddingBottom).toBeGreaterThanOrEqual(calGeometry.barHeight);
+  expect(calGeometry.dayHeight).toBeLessThanOrEqual(46);
+  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(44);
+  expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(220);
+  expect(calGeometry.frameBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
   expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
   // move selection off today so the 29th shows its unselected dot colours

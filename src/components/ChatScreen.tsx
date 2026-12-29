@@ -7555,6 +7555,14 @@ export default function ChatScreen() {
               void refreshHomePreference(false).catch(() => undefined);
             }}
             onHome={goHomeFromPanels}
+            onOpenCalendar={() => {
+              setHomeMenuOpen(false);
+              setHistoryOpen(true);
+            }}
+            onOpenSettings={() => {
+              setHomeMenuOpen(false);
+              setSettingsOpen(true);
+            }}
           />
         </div>
       )}
