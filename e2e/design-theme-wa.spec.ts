@@ -19,7 +19,9 @@ async function seed(page: Page) {
     const T = new Date(Date.now() - 86_400_000).toISOString();
     const meta = { id: "meta-wa-theme-conv", source: "ai-capture", sourceType: "chat", schemaVersion: "0.1", createdAt: T, updatedAt: T };
     await dbm.saveVaultHandle(root); await dbm.markVaultEpochCommitted(0); await dbm.markVaultWorldJournalMigrated();
-    await dbm.putConversationWithOutbox({ id: "wa-theme-conv-0001", persona: "companion", status: "captured", startedAt: T, endedAt: T, createdAt: T, updatedAt: T, turns: [{ role: "user", content: "昨日の散歩の話（架空）", timestamp: T }, { role: "ai", content: "そうでしたか。", timestamp: T }], memoryObjectIds: [], metadata: meta });
+    await dbm.putConversationWithOutbox({ id: "wa-theme-conv-0001", persona: "companion", entryType: "conversation", status: "captured", startedAt: T, endedAt: T, createdAt: T, updatedAt: T, turns: [{ role: "user", content: "昨日の散歩の話（架空）", timestamp: T }, { role: "ai", content: "そうでしたか。", timestamp: T }], memoryObjectIds: [], metadata: meta });
+    const T2 = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    await dbm.putConversationWithOutbox({ id: "wa-theme-diary-0001", persona: "companion", entryType: "diary", status: "captured", startedAt: T2, endedAt: T2, createdAt: T2, updatedAt: T2, turns: [{ role: "user", content: "一昨日の日記の言葉（架空）", timestamp: T2 }, { role: "ai", content: "そうでしたか。", timestamp: T2 }], memoryObjectIds: [], realtimeDiary: { date: T2.slice(0, 10), text: "一昨日の日記の言葉（架空）", writtenAt: T2 }, metadata: { ...meta, id: "meta-wa-theme-diary" } });
     await bootstrap.runSaveFoundationBootstrap({ root });
     const identity = await dbm.getVaultIdentityRecord();
     if (!identity?.vaultId) throw new Error("vault identity was not created by bootstrap");
@@ -86,8 +88,10 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   // name at the top left with the date; the centred logo is gone
   const title = page.getByTestId("wa-home-title");
   await expect(title).toBeVisible();
-  await expect(title).toContainText("つむぎ");
-  await expect(title).toContainText("Tsumugi");
+  await expect(title).toContainText("つ む ぎ");
+  await expect(title.locator(".wa-home-name")).toHaveAttribute("aria-label", "tsumugi");
+  await expect(title.locator(".wa-home-name")).toContainText("tsumugı");
+  expect(await title.locator(".wa-logo-dot").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(55, 81, 46)");
   await expect(title).toContainText("2026年12月29日");
   const titleBox = (await title.boundingBox())!;
   expect(titleBox.x).toBeLessThan(60);
@@ -193,14 +197,42 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(plusStyle.after).not.toBe("none");
   // About lives only on the launch screen (demo); home has no about link
   await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
-  // talk screen: sub bar (home / 話す / ×), no calendar/import/settings items
+  // talk screen: sub bar (home / calendar / 話す / ×) in four equal
+  // columns; import/settings stay hidden. The calendar is reachable
+  // mid-conversation (owner 2026-12-29) and the half-typed input and
+  // the conversation survive the round trip (overlay, not a page change)
   await talk.click();
   await expect(page.locator(".wa-chat-title")).toBeVisible();
   await expect(page.locator(".wa-fade-overlay")).toBeHidden();
   const subNav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
-  await expect(subNav.getByText("カレンダー")).toBeHidden();
-  await expect(page.getByPlaceholder("思っていることを、そのまま")).toBeVisible();
+  await expect(subNav.getByText("カレンダー")).toBeVisible();
+  await expect(subNav.getByText("取り込む")).toBeHidden();
+  const subCentres = await subNav.evaluate((nav) => {
+    const centre = (sel: string) => {
+      const r = nav.querySelector(sel)!.getBoundingClientRect();
+      return r.left + r.width / 2;
+    };
+    return [
+      centre(".wa-nav-home-item"),
+      centre(".wa-nav-calendar-item"),
+      centre(".wa-subnav-title"),
+      centre(".wa-sub-close"),
+    ];
+  });
+  const subSpacing = subCentres[1] - subCentres[0];
+  expect(subSpacing).toBeGreaterThan(60);
+  for (let i = 2; i < subCentres.length; i++) {
+    expect(Math.abs(subCentres[i] - subCentres[i - 1] - subSpacing)).toBeLessThanOrEqual(2);
+  }
+  const chatInput = page.getByPlaceholder("思っていることを、そのまま");
+  await expect(chatInput).toBeVisible();
+  await chatInput.fill("入力途中の架空の下書き");
+  await subNav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("panel-close").click();
+  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
+  await expect(chatInput).toHaveValue("入力途中の架空の下書き");
   await page.getByTestId("conversation-close").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
@@ -300,8 +332,15 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await page.getByTestId("home-menu-button").click();
   await expect(page.getByText("前提・ルール・予定").first()).toBeVisible();
   await expect(page.locator(".wa-drawer")).toHaveCount(0);
-  // without the flag settings keeps the full explanations unfolded
+  // without the flag the calendar search keeps the four kind chips
   await page.getByTestId("panel-close").click();
+  await page.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  const plainChips = page.locator(".wa-cal-chip");
+  await expect(plainChips).toHaveCount(4);
+  await expect(plainChips.nth(3)).toHaveText("リアルタイム日記");
+  await expect(page.locator(".wa-chip-dot").first()).toBeHidden();
+  await page.getByTestId("panel-close").click();
+  // without the flag settings keeps the full explanations unfolded
   await page.getByRole("button", { name: "設定" }).click();
   await expect(page.locator("p", { hasText: /端末をなくしたり/ }).last()).toBeVisible();
   await expect(page.getByText(/会話と記憶は、この端末の中だけに保存され/)).toBeHidden();
@@ -329,8 +368,19 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
-  await expect(page.locator(".wa-cal-chips")).toBeHidden();
   await expect(page.getByPlaceholder("記録を検索")).toBeVisible();
+  // kind chips under the search pill, not a legend (owner 2026-12-29):
+  // 話す／書き留める／日記 as filter buttons, each with its dot colour
+  const chips = page.locator(".wa-cal-chip");
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(0)).toHaveText("話す");
+  await expect(chips.nth(1)).toHaveText("書き留める");
+  await expect(chips.nth(2)).toHaveText("日記");
+  await expect(page.locator(".wa-cal-legend")).toHaveCount(0);
+  const chipDots = await chips.evaluateAll((els) =>
+    els.map((el) => getComputedStyle(el.querySelector(".wa-chip-dot")!).backgroundColor),
+  );
+  expect(chipDots).toEqual(["rgb(66, 84, 58)", "rgb(92, 92, 92)", "rgb(92, 92, 92)"]);
   // compact calendar (owner 2026-12-29): the grid no longer takes most of
   // the screen, the history below gets a wide visible region, and the
   // frame's scroll viewport ends above the sub-nav bar so history does
@@ -386,6 +436,25 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   const empty = await dots("20");
   expect(empty?.talk?.display).toBe("none");
   expect(empty?.note).toBeNull();
+
+  // the chips filter by kind with the existing search (owner 2026-12-29):
+  // 書き留める alone finds only the note, 日記 alone finds the realtime
+  // diary (grouped), 話す alone finds only the conversation
+  const results = page.getByTestId("history-search-result");
+  await page.getByTestId("history-search-kind-note").click();
+  await expect(page.getByTestId("history-search-kind-note")).toHaveAttribute("aria-pressed", "true");
+  await expect(results).toHaveCount(1);
+  await expect(results.first()).toContainText("今日のメモ");
+  await page.getByTestId("history-search-kind-note").click();
+  await page.getByTestId("history-search-kind-diary").click();
+  await expect(page.getByTestId("history-search-kind-diary")).toHaveAttribute("aria-pressed", "true");
+  await expect(results).toHaveCount(1);
+  await expect(results.first()).toContainText("一昨日の日記の言葉");
+  await page.getByTestId("history-search-kind-diary").click();
+  await page.getByTestId("history-search-kind-conversation").click();
+  await expect(results).toHaveCount(1);
+  await expect(results.first()).toContainText("昨日の散歩の話");
+  await page.getByTestId("history-search-kind-conversation").click();
 });
 
 test("wa theme: short screens scroll as a whole instead of crushing content (PR #196)", async ({ page }) => {
@@ -438,4 +507,158 @@ test("wa theme: short screens scroll as a whole instead of crushing content (PR 
   expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(160);
   expect(calGeometry.scrollable).toBe(true);
   expect(calGeometry.dayBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
+});
+
+test("wa theme: reflection card hierarchy, note paper without ruled lines, toggle knob centred", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  // fictional AI: one reply, one diary-type memory, one reflection
+  await page.route("**/api/**", async (route) => {
+    const url = route.request().url();
+    if (url.includes("/api/chat")) {
+      await route.fulfill({ status: 200, contentType: "text/plain; charset=utf-8", body: "架空の返答です。落ち着いた夜ですね。" });
+    } else if (url.includes("/api/capture")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          memories: [{
+            topicDecision: "newTopic",
+            summary: "細かな買い物をした一日で、落ち着いた（架空）",
+            content: "細かな買い物をした一日だった（架空）。",
+            keywords: ["買い物"],
+            types: ["diary", "event", "emotion"],
+            confidence: 0.9,
+          }],
+        }),
+      });
+    } else if (url.includes("/api/reflect")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          title: "落ち着いた一日（架空）",
+          reflection: "細かな買い物をした。落ち着いた一日だった（架空）。",
+        }),
+      });
+    } else {
+      await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
+    }
+  });
+  await page.goto(`${BASE}/?theme=wa`);
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // note: paper card without the ruled lines (owner 2026-12-29: 横線
+  // いらない), and the 記憶する knob centred on its 50x30 track in both
+  // states (owner: トグルボタンもズレてる)
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  const editor = page.getByTestId("note-editor");
+  await expect(editor).toBeVisible();
+  expect(await editor.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
+  expect(
+    await page.locator(".wa-note-card").evaluate((el) => getComputedStyle(el).backgroundColor),
+  ).not.toBe("rgba(0, 0, 0, 0)");
+  const toggleGeometry = (testId: string) =>
+    page.getByTestId(testId).evaluate((el) => {
+      const track = el.getBoundingClientRect();
+      const knob = el.querySelector("span")!.getBoundingClientRect();
+      return {
+        checked: el.getAttribute("aria-checked"),
+        trackWidth: track.width,
+        trackHeight: track.height,
+        knobWidth: knob.width,
+        centreDy: Math.abs(track.top + track.height / 2 - (knob.top + knob.height / 2)),
+        leftInset: knob.left - track.left,
+        rightInset: track.right - knob.right,
+      };
+    });
+  const on = await toggleGeometry("note-memorize-switch");
+  expect(on.checked).toBe("true");
+  expect(on.trackWidth).toBe(50);
+  expect(on.trackHeight).toBe(30);
+  expect(on.knobWidth).toBe(24);
+  expect(on.centreDy).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(on.rightInset - 3)).toBeLessThanOrEqual(0.5);
+  await page.getByTestId("note-memorize-switch").click();
+  await expect(page.getByTestId("note-memorize-switch")).toHaveAttribute("aria-checked", "false");
+  // the knob slides (transition); wait for it to settle at the left inset
+  await expect
+    .poll(async () => Math.abs((await toggleGeometry("note-memorize-switch")).leftInset - 3))
+    .toBeLessThanOrEqual(0.5);
+  const off = await toggleGeometry("note-memorize-switch");
+  expect(off.centreDy).toBeLessThanOrEqual(0.5);
+  await page.getByTestId("note-memorize-switch").click();
+  await expect(page.getByTestId("note-memorize-switch")).toHaveAttribute("aria-checked", "true");
+  await editor.fill("今日のメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // the same switch in the calendar's note detail is centred too
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "今日のメモ" }).first().click();
+  await expect(page.getByTestId("history-note-memorize-switch")).toBeVisible();
+  const historyToggle = await toggleGeometry("history-note-memorize-switch");
+  expect(historyToggle.trackWidth).toBe(50);
+  expect(historyToggle.knobWidth).toBe(24);
+  expect(historyToggle.centreDy).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(historyToggle.rightInset - 3)).toBeLessThanOrEqual(0.5);
+  await page.goto(`${BASE}/?theme=wa`);
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // reflection card: white paper card, heading / body / learned / tags /
+  // detail each at their own weight (owner 2026-12-29: 見えにくい)
+  await page.getByRole("button", { name: /^話す/ }).click();
+  await page.getByPlaceholder("思っていることを、そのまま").fill("今日は細かな買い物をした（架空）");
+  await page.locator("footer").getByRole("button", { name: "送る" }).click();
+  await expect(page.getByText("架空の返答です。落ち着いた夜ですね。")).toBeVisible();
+  await page.getByRole("button", { name: "会話を終える" }).click();
+  const card = page.locator(".wa-reflection-card");
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  await expect(card.locator(".wa-reflection-heading")).toHaveText("振り返り");
+  await expect(card.locator(".wa-reflection-body")).toContainText("落ち着いた一日だった（架空）");
+  await expect(card.locator(".wa-reflection-learned-heading")).toHaveText("覚えた内容");
+  await expect(card.locator(".wa-reflection-tag").first()).toHaveText("日記");
+  await expect(card.locator(".wa-reflection-detail")).toHaveText("詳細を見る");
+  const cardStyle = await card.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const read = (sel: string) => {
+      const s = getComputedStyle(el.querySelector(sel)!);
+      return {
+        fontSize: s.fontSize,
+        fontWeight: s.fontWeight,
+        color: s.color,
+        borderTopWidth: s.borderTopWidth,
+        backgroundColor: s.backgroundColor,
+      };
+    };
+    return {
+      backgroundColor: cs.backgroundColor,
+      borderTopWidth: cs.borderTopWidth,
+      paddingTop: cs.paddingTop,
+      heading: read(".wa-reflection-heading"),
+      body: read(".wa-reflection-body"),
+      learned: read(".wa-reflection-learned-heading"),
+      tag: read(".wa-reflection-tag"),
+      detail: read(".wa-reflection-detail"),
+    };
+  });
+  // the card stands off the paper background instead of dissolving in it
+  expect(cardStyle.backgroundColor).toBe("rgba(255, 255, 255, 0.85)");
+  expect(cardStyle.borderTopWidth).toBe("1px");
+  expect(cardStyle.paddingTop).toBe("20px");
+  expect(cardStyle.heading).toMatchObject({ fontSize: "12px", fontWeight: "600", color: "rgb(138, 118, 72)" });
+  expect(cardStyle.body).toMatchObject({ fontSize: "15px", color: "rgb(46, 42, 36)" });
+  expect(cardStyle.learned).toMatchObject({ fontSize: "12px", fontWeight: "600", borderTopWidth: "1px" });
+  expect(cardStyle.tag.backgroundColor).toBe("rgba(250, 246, 238, 0.9)");
+  expect(cardStyle.detail.color).toBe("rgb(66, 84, 58)");
 });
