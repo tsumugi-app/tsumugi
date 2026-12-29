@@ -28,7 +28,9 @@ async function seed(page: Page) {
       kind: i === 0 ? "daily" : "scene",
       ...(i === 0 ? { lastDoneDate: "2026-12-29" } : {}),
       title: `架空のルール${i + 1}番目`,
-      instruction: `架空のルール${i + 1}番目の指示`,
+      instruction: i === 0
+        ? "架空のルール1番目の指示"
+        : "架空の長い指示文です。".repeat(16),
       triggerTerms: [],
       quote: `架空のルール${i + 1}番目をルール化して`,
       createdAt: T,
@@ -76,11 +78,11 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   // body and a button both compute to it (PR #194 review)
   const bodyFont = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
   expect(bodyFont).toContain("Mincho");
-  expect(await page.getByRole("button", { name: "話す", exact: true }).evaluate((el) => getComputedStyle(el).fontFamily)).toContain("Mincho");
+  expect(await page.getByRole("button", { name: /^話す/ }).evaluate((el) => getComputedStyle(el).fontFamily)).toContain("Mincho");
 
   // entries: 話す deep green + 書き留める sumi side by side, diary full width below
-  const talk = page.getByRole("button", { name: "話す", exact: true });
-  const note = page.getByRole("button", { name: "書き留める", exact: true });
+  const talk = page.getByRole("button", { name: /^話す/ });
+  const note = page.getByRole("button", { name: /^書き留める/ });
   const diary = page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ });
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("103, 121, 90");
   expect(await note.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("122, 122, 122");
@@ -90,18 +92,70 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
   expect(diaryBox.y).toBeGreaterThan(talkBox.y + talkBox.height - 2);
   expect(diaryBox.width).toBeGreaterThan(talkBox.width + noteBox.width - 20);
+  // demo structure, not a recolour: single 480px column starting at the top,
+  // entry cards at least 104px tall with sub-lines, 19px question
+  expect(talkBox.height).toBeGreaterThanOrEqual(104);
+  expect(talkBox.x).toBeGreaterThanOrEqual(20);
+  expect(talkBox.x).toBeLessThanOrEqual(28);
+  await expect(talk).toContainText("思っていることを、");
+  await expect(note).toContainText("返事はいらない、");
+  const question = page.getByText("今日は、どうする？");
+  expect(await question.evaluate((el) => getComputedStyle(el).fontSize)).toBe("19px");
+  const questionBox = (await question.boundingBox())!;
+  expect(questionBox.y).toBeLessThan(320); // top-aligned, no vertical centring (premise question above)
 
   // rules: heading shown, done rule greyed only (no label), still pressable
   await expect(page.getByText("ルール", { exact: true })).toBeVisible();
   const ruleButtons = page.getByTestId("preference-rule-buttons").getByRole("button");
   await expect(ruleButtons).toHaveCount(2);
   await expect(ruleButtons.nth(0)).not.toContainText("今日済み");
-  expect(await ruleButtons.nth(0).evaluate((el) => getComputedStyle(el).opacity)).toBe("0.45");
+  expect(await ruleButtons.nth(0).evaluate((el) => getComputedStyle(el).opacity)).toBe("0.42");
+  // rule cards: full-width vertical list with dot, sub-line and chevron
+  const ruleBox0 = (await ruleButtons.nth(0).boundingBox())!;
+  const ruleBox1 = (await ruleButtons.nth(1).boundingBox())!;
+  expect(ruleBox0.width).toBeGreaterThan(320);
+  expect(ruleBox1.y).toBeGreaterThan(ruleBox0.y + ruleBox0.height);
+  await expect(ruleButtons.nth(0)).toContainText("架空のルール1番目の指示");
+  await expect(ruleButtons.nth(0)).toContainText("›");
+  // a long instruction stays a one-line ellipsis inside its card; the generic
+  // span.wa-only visibility rule must not leave the subtitle inline (PR #195)
+  const longSub = ruleButtons.nth(1).locator(".wa-rule-sub");
+  const subStyle = await longSub.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      display: cs.display,
+      overflow: cs.overflow,
+      textOverflow: cs.textOverflow,
+      whiteSpace: cs.whiteSpace,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+    };
+  });
+  expect(subStyle).toMatchObject({
+    display: "block",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  });
+  expect(subStyle.scrollWidth).toBeGreaterThan(subStyle.clientWidth);
+  const subBox = (await longSub.boundingBox())!;
+  const chevronBox = (await ruleButtons.nth(1).locator(".wa-rule-chevron").boundingBox())!;
+  expect(subBox.x + subBox.width).toBeLessThanOrEqual(chevronBox.x);
+  expect(subBox.x + subBox.width).toBeLessThanOrEqual(ruleBox1.x + ruleBox1.width);
+  await expect(page.getByRole("button", { name: "カレンダーを見る" })).toBeVisible();
 
   // bottom nav: calendar + quiet import labels; about reachable from home
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await expect(nav.getByText("ホーム")).toBeVisible();
   await expect(nav.getByText("カレンダー")).toBeVisible();
   await expect(nav.getByText("取り込む")).toBeVisible();
+  await expect(nav.locator(".wa-nav-label", { hasText: "設定" })).toBeVisible();
+  // bottom bar flush with the viewport bottom, four equal items
+  const navBox = (await nav.boundingBox())!;
+  expect(Math.abs(navBox.y + navBox.height - 780)).toBeLessThanOrEqual(2);
+  expect(navBox.width).toBeGreaterThanOrEqual(388);
+  const navItems = nav.getByRole("button");
+  await expect(navItems).toHaveCount(4);
   await page.getByTestId("about-open-home-wa").click();
   await expect(page.getByText(/Tsumugiについて|ベータ版のご案内/).first()).toBeVisible();
 });
@@ -116,6 +170,8 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   await expect(page.getByTestId("wa-home-title")).toBeHidden();
   await expect(page.getByTestId("about-open-home-wa")).toBeHidden();
+  await expect(page.getByText("思っていることを、")).toBeHidden();
+  await expect(page.getByRole("button", { name: "カレンダーを見る" })).toBeHidden();
   const talk = page.getByRole("button", { name: "話す", exact: true });
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--background").trim());
@@ -132,7 +188,7 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // a note today (2026-12-29), no conversation today
-  await page.getByRole("button", { name: "書き留める", exact: true }).click();
+  await page.getByRole("button", { name: /^書き留める/ }).click();
   await page.getByTestId("note-editor").fill("今日のメモ（架空）");
   await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
   await page.getByTestId("note-save").click();
