@@ -13,6 +13,9 @@
 //   before the run; required when E2E_REQUIRE_PLANNED=1). Identity is
 //   project + file + line + column + title as a multiset, not just the
 //   count: a swapped/duplicated/lost test with the same total still fails;
+// - the report carries top-level errors (Playwright `errors` array:
+//   worker teardown / global setup failures outside any single test) —
+//   all tests passing does not make a run with teardown errors green;
 // - any test failed, timed out, was interrupted, was skipped, never ran,
 //   or ended in a status this script cannot account for exactly once
 //   (e.g. Playwright "unexpected": a test.fail annotation that passed)
@@ -85,6 +88,25 @@ const tests = collect(report);
 if (tests.length === 0) fail(`JSON report at ${reportPath} contains zero tests — treated as no report`);
 
 const violations = [];
+
+// Top-level report errors (worker teardown, global setup/teardown) live
+// outside every test result; without this the gate would report an
+// all-pass summary for a run Playwright itself failed.
+const reportErrors = [];
+if (report.errors !== undefined) {
+  if (!Array.isArray(report.errors)) {
+    violations.push(`report top-level errors is not an array (${typeof report.errors}) — cannot account for run-level errors`);
+  } else {
+    for (const e of report.errors) {
+      const msg = (e?.message ?? e?.stack ?? String(e ?? ""))
+        .replace(/\u001b\[[0-9;]*m/g, "")
+        .split("\n")[0]
+        .slice(0, 300);
+      reportErrors.push(msg || "(empty error entry)");
+    }
+  }
+}
+for (const msg of reportErrors) violations.push(`report-level error (outside any test): ${msg}`);
 
 const identity = (t) => `${t.project}|${t.file}|${t.line}|${t.column ?? ""}|${t.title}`;
 const identityLabel = (t) => `[${t.project}] ${t.file}:${t.line} ${t.title}`;
@@ -210,7 +232,7 @@ const lines = [];
 lines.push(`## E2E summary`);
 lines.push("");
 lines.push(
-  `planned ${plannedTotal ?? "(no planned report)"} | total ${tests.length} | passed ${buckets.passed} | flaky ${buckets.flaky} | failed ${buckets.failed} | timedOut ${buckets.timedOut} | interrupted ${buckets.interrupted} | skipped ${buckets.skipped} | never-run ${buckets.neverRun} | unaccounted ${unaccounted.length}`,
+  `planned ${plannedTotal ?? "(no planned report)"} | total ${tests.length} | passed ${buckets.passed} | flaky ${buckets.flaky} | failed ${buckets.failed} | timedOut ${buckets.timedOut} | interrupted ${buckets.interrupted} | skipped ${buckets.skipped} | never-run ${buckets.neverRun} | unaccounted ${unaccounted.length} | report-errors ${reportErrors.length}`,
 );
 lines.push("");
 lines.push("| project | total | passed | flaky | failed | timedOut | interrupted | skipped | never-run |");
@@ -232,6 +254,10 @@ if (bad.length) {
     if (t.error) lines.push(`  - ${t.error}`);
     if (t.attachments.length) lines.push(`  - attachments: ${t.attachments.join(", ")}`);
   }
+}
+if (reportErrors.length) {
+  lines.push("", `### Report-level errors (${reportErrors.length}) — outside any test, not a pass`, "");
+  for (const msg of reportErrors) lines.push(`- ${msg}`);
 }
 if (flaky.length) {
   lines.push("", `### Flaky (passed on retry) (${flaky.length})`, "");

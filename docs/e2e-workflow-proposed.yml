@@ -85,11 +85,18 @@ jobs:
         # Job limit 40m = setup (already spent) + test phase + 3m reserve
         # for summary + artifact upload. A slow setup shrinks the test
         # phase; the summary is never the part that gets killed.
+        # The budget is also capped at 33m so it always stays below the
+        # E2E step's 34m timeout (cap + 1m for Playwright to flush its
+        # report after globalTimeout): with a fast setup the uncapped
+        # budget would exceed 34m and the step timeout would kill
+        # Playwright before it writes the report the summary reads.
         run: |
           now=$(date +%s)
           deadline=$((E2E_JOB_START_EPOCH + 40*60))
           reserve=180
           budget_ms=$(( (deadline - now - reserve) * 1000 ))
+          max_budget_ms=$((33*60*1000))
+          if [ "$budget_ms" -gt "$max_budget_ms" ]; then budget_ms=$max_budget_ms; fi
           echo "setup elapsed: $((now - E2E_JOB_START_EPOCH))s; test-phase globalTimeout: $((budget_ms/1000))s; reserve: ${reserve}s"
           if [ "$budget_ms" -lt 300000 ]; then
             echo "::error title=E2E budget::setup consumed the job window; less than 5m left for tests + summary"
@@ -99,7 +106,7 @@ jobs:
       - name: E2E
         id: e2e
         working-directory: e2e
-        timeout-minutes: 34   # backstop; globalTimeout above is the real bound
+        timeout-minutes: 34   # backstop above the 33m budget cap; globalTimeout is the real bound
         run: npx playwright test -c playwright.config.ts
       - name: E2E summary (planned vs executed; failed/timedOut/interrupted/skipped/never-run)
         if: always() && steps.e2e.outcome != 'skipped'
