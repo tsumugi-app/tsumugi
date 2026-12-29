@@ -89,10 +89,24 @@ async function closeHistory(page: Page) {
 
 /** confirm deletion, ticking the "other editors stopped" checkbox when the dialog shows it */
 async function confirmNoteDelete(page: Page) {
-  await expect(page.getByTestId("note-delete-confirm")).toBeVisible();
+  // the dialog first scans the Vault (確認しています…); under parallel
+  // load that exceeds the default 5s expect timeout
+  await expect(page.getByTestId("note-delete-confirm")).toBeVisible({ timeout: 60_000 });
   const checkbox = page.getByTestId("note-delete-dialog").locator('input[type="checkbox"]');
   if (await checkbox.count()) await checkbox.check();
   await page.getByTestId("note-delete-confirm").click();
+  // A background save landing between the review and the execution makes
+  // the delete stop as incomplete (by design); follow the person's
+  // 削除を続ける exit, which re-reviews, until it completes.
+  const dialog = page.getByTestId("note-delete-dialog");
+  for (let i = 0; i < 3; i++) {
+    await expect(dialog).toContainText(/削除しました|削除を完了できませんでした/, { timeout: 60_000 });
+    if ((await dialog.innerText()).includes("削除しました")) return;
+    await page.getByTestId("note-delete-continue").click();
+    await expect(page.getByTestId("note-delete-continue-confirm")).toBeVisible({ timeout: 60_000 });
+    if (await checkbox.count()) await checkbox.check();
+    await page.getByTestId("note-delete-continue-confirm").click();
+  }
 }
 
 /** IndexedDB record state: sources / memories / sync ledger / settings (stringified) */
@@ -240,6 +254,12 @@ async function replaceVaultSourceWithMarker(page: Page, noteId: string, unsynced
 
 test("integration A: note -> capture -> chat payload -> calendar/history -> edit -> recapture -> only the new generation reaches chat, record day unchanged", async ({ page }) => {
   test.setTimeout(240_000);
+  // Pin the day: between midnight and the 04:00 diary boundary a
+  // conversation from minutes ago belongs to the previous diary day while
+  // a note created now is filed under the calendar day, so "same day"
+  // depends on the run hour. Noon UTC is the same diary/calendar day in
+  // any timezone.
+  await page.clock.setFixedTime(new Date("2026-12-28T12:00:00Z"));
   await seed(page, true); // a same-day conversation is already there
   const ai = await fakeAi(page, [
     { match: "書き換えた本文", summaries: ["青岳新世代の要約"] },

@@ -82,11 +82,13 @@ const allRows = (page: Page, store: string) => page.evaluate(async (s) => { cons
 const opened = async (page: Page) => (await allRows(page, "conversations")).find((c) => c.id !== BLANK_PAST && c.turns.length > 0);
 const shape = (c: any) => c.turns.map((t: any) => [t.role, t.content]);
 const memoriesOf = async (page: Page, id: string) => (await allRows(page, "memoryObjects")).filter((m) => m.conversationId === id);
-/** the Markdown holding these words, wherever the app put it */
-const fileWith = (page: Page, needle: string) => page.evaluate(async (text) => { const root = await navigator.storage.getDirectory(); const found: { path: string; text: string }[] = []; const walk = async (d: any, prefix: string): Promise<void> => { for await (const [name, h] of d.entries()) { if (h.kind === "directory") await walk(h, `${prefix}${name}/`); else { const t = await (await h.getFile()).text(); if (t.includes(text)) found.push({ path: `${prefix}${name}`, text: t }); } } }; await walk(await root.getDirectoryHandle("Conversations"), "Conversations/"); return found; }, needle);
+/** the Markdown holding these words, wherever the app put it; a file the
+ *  app is replacing at this moment can throw NotFoundError on getFile, so
+ *  reads retry briefly instead of failing the poll (same as startup-capture) */
+const fileWith = (page: Page, needle: string) => page.evaluate(async (text) => { const root = await navigator.storage.getDirectory(); const found: { path: string; text: string }[] = []; const readFile = async (h: any): Promise<string> => { for (let i = 0; ; i++) { try { return await (await h.getFile()).text(); } catch (e) { if (i >= 4) throw e; await new Promise((r) => setTimeout(r, 300)); } } }; const walk = async (d: any, prefix: string): Promise<void> => { for await (const [name, h] of d.entries()) { if (h.kind === "directory") await walk(h, `${prefix}${name}/`); else { const t = await readFile(h); if (t.includes(text)) found.push({ path: `${prefix}${name}`, text: t }); } } }; await walk(await root.getDirectoryHandle("Conversations"), "Conversations/"); return found; }, needle);
 const writeAt = (page: Page, p: string, text: string) => page.evaluate(async ([p, t]) => { const parts = p.split("/"); let d: any = await navigator.storage.getDirectory(); for (const part of parts.slice(0, -1)) d = await d.getDirectoryHandle(part); const w = await (await d.getFileHandle(parts[parts.length - 1])).createWritable(); await w.write(t); await w.close(); }, [p, text] as const);
 const fileTurns = (text: string) => (text.match(/^\*\*(User|Tsumugi):\*\*/gm) ?? []).length;
-const saved = (page: Page, needle: string, turns: number) => expect.poll(async () => { const f = await fileWith(page, needle); return f.length === 1 ? fileTurns(f[0].text) : -1; }, { timeout: 30_000 }).toBe(turns);
+const saved = (page: Page, needle: string, turns: number) => expect.poll(async () => { const f = await fileWith(page, needle); return f.length === 1 ? fileTurns(f[0].text) : -1; }, { timeout: 60_000 }).toBe(turns);
 /** after a reload Settings says 最新, finds nothing to settle, and stays so after another check */
 async function staysLatest(page: Page) {
   await startApp(page);

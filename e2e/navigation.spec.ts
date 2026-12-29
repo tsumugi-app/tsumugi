@@ -65,6 +65,13 @@ const VIEWPORTS = [
 
 for (const [name, size, phone] of VIEWPORTS) {
   test(`navigation (${name}): bottom bar, the home button (ends the conversation, drops the draft), the history (keeps the conversation, the place and the draft)`, async ({ page }) => {
+    // Pin the day: on home-question days (date ordinal % 3 !== 0) the entry
+    // screen compacts its top padding (pt-4) to fit the question, so the PC
+    // logo sits 16px higher there than in a conversation. That layout is
+    // covered by home-rule-buttons; here the logo-position invariant is
+    // checked on a no-question day (2026-12-27, ordinal % 3 === 0 in any
+    // timezone at noon UTC), deterministically on every run date.
+    await page.clock.setFixedTime(new Date("2026-12-27T12:00:00Z"));
     await page.setViewportSize(size);
     await seed(page);
     const captures = await fakeApi(page);

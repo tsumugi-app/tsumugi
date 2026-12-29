@@ -197,13 +197,17 @@ test.describe("Android (download, then verify the saved file)", () => {
     const saved = test.info().outputPath("downloaded.zip"); await download.saveAs(saved);
     await expectVisible(page, "書き出しました。まだ確認していません。");
     await expect(page.getByText(EXPORTED)).toHaveCount(0);
-    // a wrong / broken file is not accepted
-    const broken = test.info().outputPath("broken.zip"); fs.writeFileSync(broken, fs.readFileSync(saved).subarray(0, 200));
-    await page.getByTestId("vault-backup-verify-input").setInputFiles(broken);
+    // a wrong / broken file is not accepted. The picked bytes are handed over
+    // as a buffer: setInputFiles by path did not fire change on this input
+    // under Android emulation here (the same bytes as a buffer do), which
+    // left the screen at まだ確認していません with no error shown.
+    const broken = fs.readFileSync(saved).subarray(0, 200);
+    const pick = (buffer: Buffer) => page.getByTestId("vault-backup-verify-input").setInputFiles({ name: "picked.zip", mimeType: "application/zip", buffer });
+    await pick(broken);
     await expectVisible(page, "選んだファイルは途中で欠けているか、壊れています。もう一度書き出してください。");
     await expect(page.getByText(EXPORTED)).toHaveCount(0);
     // the real saved file is accepted
-    await page.getByTestId("vault-backup-verify-input").setInputFiles(saved);
+    await pick(fs.readFileSync(saved));
     await expectVisible(page, EXPORTED);
   });
 });
