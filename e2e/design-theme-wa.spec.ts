@@ -23,7 +23,7 @@ async function seed(page: Page) {
     await bootstrap.runSaveFoundationBootstrap({ root });
     const identity = await dbm.getVaultIdentityRecord();
     if (!identity?.vaultId) throw new Error("vault identity was not created by bootstrap");
-    const rules = [0, 1].map((i) => ({
+    const rules = [0, 1, 2].map((i) => ({
       id: `wa-rule-${i + 1}`,
       kind: i === 0 ? "daily" : "scene",
       ...(i === 0 ? { lastDoneDate: "2026-12-29" } : {}),
@@ -35,7 +35,7 @@ async function seed(page: Page) {
       quote: `架空のルール${i + 1}番目をルール化して`,
       createdAt: T,
       updatedAt: T,
-      enabled: true,
+      enabled: i !== 2,
       status: "active",
       schemaVersion: 1,
     }));
@@ -226,10 +226,19 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await page.locator(".wa-drawer").getByRole("button", { name: /予定/ }).click();
   await expect(page.locator(".wa-menu-page-title")).toHaveText("予定");
   await page.getByTestId("panel-close").click();
-  // rules row returns home to the rule list
+  // rules row opens the management page: a stopped rule is absent from the
+  // home launch buttons, so stop / resume / delete must stay reachable here
+  // (PR #197 review)
   await page.getByTestId("home-menu-button").click();
   await page.locator(".wa-drawer").getByRole("button", { name: /ルール/ }).click();
-  await expect(page.getByTestId("preference-rule-buttons")).toBeVisible();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("ルール");
+  await expect(page.getByText("架空のルール3番目停止中")).toBeVisible();
+  await expect(page.getByText("停止中")).toBeVisible();
+  await expect(page.getByRole("button", { name: "再開する" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "止める" })).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "消す" })).toHaveCount(3);
+  await page.getByTestId("panel-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // settings: heading + hairline rows, no per-item cards (owner 2026-12-29:
   // 一つ一つ囲まなくてもいい / データの下の文章は囲みいらない). 保存先・
