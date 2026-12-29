@@ -809,3 +809,110 @@ test("wa theme: editing another note from the calendar over an open draft switch
   await editor.pressSequentially("・追記");
   await expect(editor).toHaveValue("書きかけの架空の下書き乙・追記");
 });
+
+
+async function confirmNoteDelete(page: Page) {
+  await expect(page.getByTestId("note-delete-confirm")).toBeVisible();
+  const checkbox = page.getByTestId("note-delete-dialog").locator('input[type="checkbox"]');
+  if (await checkbox.count()) await checkbox.check();
+  await page.getByTestId("note-delete-confirm").click();
+  await page.getByTestId("note-delete-close").click();
+}
+
+test("wa theme: emptying a note then editing another from the calendar asks before deleting (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // a saved note to edit later
+  const editor = page.getByTestId("note-editor");
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("残す架空メモ丁");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // write a note (autosaved), empty it, then open the calendar over it and
+  // edit the saved note: the delete confirmation must appear instead of
+  // silently switching (which would keep the emptied body and send it to
+  // memory capture)
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("消す予定の架空メモ丙");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await editor.fill("");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "残す架空メモ丁" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(page.getByRole("button", { name: "編集を続ける" })).toBeVisible();
+  await expect(editor).toHaveValue("");
+  await page.getByRole("button", { name: "編集を続ける" }).click();
+  await expect(editor).toHaveValue("");
+
+  // closing asks again; deleting removes the emptied body for good
+  await page.getByTestId("note-close").click();
+  await confirmNoteDelete(page);
+  // back on the calendar, still on the other note's detail
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await expect(editor).toHaveValue("残す架空メモ丁");
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("残す架空メモ丁");
+  expect(contents).not.toContain("消す予定の架空メモ丙");
+});
+
+test("wa theme: confirming deletion of an emptied note resumes switching to the other note (PR #200 review)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.locator(".wa-launch-tap").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  const editor = page.getByTestId("note-editor");
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("残す架空メモ戊");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(editor).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  await expect(editor).toBeVisible();
+  await editor.fill("消す予定の架空メモ己");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await editor.fill("");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.getByTestId("history-note-card").filter({ hasText: "残す架空メモ戊" }).first().click();
+  await expect(page.getByTestId("history-note-detail")).toBeVisible();
+  await page.getByTestId("history-note-edit").click();
+  await confirmNoteDelete(page);
+  // deletion confirmed: the pending switch resumes to the other note
+  await expect(editor).toHaveValue("残す架空メモ戊");
+  const contents = await page.evaluate(async () => {
+    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const all: any[] = await new Promise((res, rej) => { const q = db.transaction("sources", "readonly").objectStore("sources").getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    db.close();
+    return all.map((s) => s.content as string);
+  });
+  expect(contents).toContain("残す架空メモ戊");
+  expect(contents).not.toContain("消す予定の架空メモ己");
+});

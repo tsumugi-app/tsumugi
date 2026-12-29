@@ -155,7 +155,9 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
   const [deletedOverlayIds, setDeletedOverlayIds] = useState<ReadonlySet<string>>(new Set());
   const deletedOverlayIdsRef = useRef<ReadonlySet<string>>(new Set());
   /** 削除確認ダイアログ。after は削除確定後に進む先（new=空白の新しいメモ／panel=パネルを閉じる）。 */
-  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" | "home" } | null>(null);
+  const [deleteDialog, setDeleteDialog] = useState<{ noteId: string; emptied: boolean; after: "new" | "panel" | "home" | "switch" } | null>(null);
+  /** 削除確認を経て別メモへの切替を再開するための再実行契機（PR #200レビュー対応）。 */
+  const [switchRetry, setSwitchRetry] = useState(0);
   // 反映中状態はパネルを閉じても続くためモジュール側の共有状態を購読する。
   const captureActivityVersion = useSyncExternalStore(subscribeNoteCaptureActivity, noteCaptureActivityVersion, noteCaptureActivityVersion);
 
@@ -594,9 +596,21 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
    * 送り先AIは画面stateで固定せず、送信直前のDB選択を正とする。
    * 空メモ・保存先切替中/stale・「記憶する」オフでは呼ばない。
    */
+  /**
+   * 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。
+   * 「保存しました。」表示中は入力欄を空に分離しているだけなので対象外
+   * （表示中に閉じても削除確認を出さず、保存済みの記録はそのまま残る）。
+   */
+  const emptiedExistingNow = () =>
+    !savedConfirmationRef.current &&
+    !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
+
   const capturePending = useCallback((trigger: "explicit" | "auto") => {
     const source = editorSourceRef.current;
     if (!source || saveBlockedRef.current) return;
+    // 全文を消した状態では元の本文を記憶作成へ送らない（削除の意思が未確認。
+    // 画面離脱・アンマウント等の確認を出せない経路でも同じ。PR #200レビュー対応）
+    if (emptiedExistingNow()) return;
     if (!memorizeRef.current) return;
     // 「記憶する」の希望値がまだSourceへ反映されていない間は送らない
     // （通常は直前のflushSave照合で解消している。防御）。
@@ -626,6 +640,15 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
     if (!initialNoteId || initialNoteId === loadedInitialNoteIdRef.current) return;
     loadedInitialNoteIdRef.current = initialNoteId;
     if (editorSourceRef.current?.id === initialNoteId) return; // 同じメモなら何もしない
+    if (emptiedExistingNow()) {
+      // 全文を消した状態での切替は、閉じるときと同じ削除確認を先に出す。
+      // 確認なしで切り替えると空にする編集が失われ元の本文が残るうえ、
+      // その本文が記憶作成へ送られてしまう（PR #200レビュー対応）。
+      // 削除が確定したらhandleDeleteDialogCloseが切替を再開し、
+      // 「編集を続ける」なら空にした画面のまま留まる。
+      setDeleteDialog({ noteId: editorSourceRef.current!.id, emptied: true, after: "switch" });
+      return;
+    }
     const requestId = ++switchRequestRef.current;
     initialLoadingRef.current = true;
     setInitialLoading(true);
@@ -697,7 +720,7 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
         }
       }
     })();
-  }, [initialNoteId, flushSave, capturePending, requestVaultFlush]);
+  }, [initialNoteId, switchRetry, flushSave, capturePending, requestVaultFlush]);
 
   /**
    * 「記憶する」スイッチの切り替え。未保存の新規メモでは画面側の状態を変え、
@@ -760,7 +783,8 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
         if (!enabled) {
           // 掃除は投影完了後のゲート判定で進む。ここでは自動再開の契機だけ与える。
           void autoResumeNoteCleanupDeletions().catch(() => { /* held safely; retried on the next trigger */ });
-        } else {
+        } else if (!emptiedExistingNow()) {
+          // 全文を消した状態では元の本文を記憶作成へ送らない（削除確認が先）
           openedContentRef.current = "";
           const capture = requestNoteCapture(result.source.id, { trigger: "explicit", onCaptured: onNoteMemoriesCaptured });
           void (onTrackMemoryTask ? onTrackMemoryTask(capture) : capture).then(() => {
@@ -777,15 +801,6 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
     saveChainRef.current = result;
     await result;
   };
-
-  /**
-   * 既存メモを空にした状態か（保存済み本文は空でないのに画面の本文が空白のみ）。
-   * 「保存しました。」表示中は入力欄を空に分離しているだけなので対象外
-   * （表示中に閉じても削除確認を出さず、保存済みの記録はそのまま残る）。
-   */
-  const emptiedExistingNow = () =>
-    !savedConfirmationRef.current &&
-    !!editorSourceRef.current && normalizeNoteContent(contentRef.current).trim() === "" && savedContentRef.current.trim() !== "";
 
   /**
    * 「保存」ボタン：保存確定＋Memory形成（「記憶する」オンで本文が変わった
@@ -897,6 +912,11 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
     void reload();
     if (dialog.after === "panel") onClose();
     else if (dialog.after === "home" && onHome) onHome();
+    else if (dialog.after === "switch") {
+      // 削除確定後に、保留していた別メモへの切替を再開する
+      loadedInitialNoteIdRef.current = undefined;
+      setSwitchRetry((value) => value + 1);
+    }
   };
 
   const discardAndClose = () => {
