@@ -106,10 +106,21 @@ export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClos
 
   const content = (
         <div className="flex flex-col gap-3">
-          <p className="text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+          <p className="wa-hide text-xs leading-relaxed text-stone-500 dark:text-stone-400">
             前提は、会話や「書き留める」であなた自身が述べた事実です。「反映しない」にすると、その事実は今後の会話で前提としては使われなくなります。記録自体は残り、下の「反映していない前提」からいつでも反映に戻せます。
             会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
           </p>
+          {/* wa試行テーマ：説明は短く、全文は「詳しく」で開く（意味は変えない） */}
+          <div className="wa-only wa-premise-desc">
+            <p>あなた自身が述べた事実です。切ると、今後の会話で前提として使われなくなります。記録は残り、いつでも戻せます。</p>
+            <details className="wa-premise-details">
+              <summary>詳しく</summary>
+              <p>
+                前提は、会話や「書き留める」であなた自身が述べた事実です。切ると、その事実は今後の会話で前提としては使われなくなります。記録自体は残り、下の「反映していない前提」からいつでも反映に戻せます。
+                会話の記録そのものや、通常の記憶の検索、人物・経緯の情報からは触れられることがあります。その会話の記録を削除すると、その会話と、そこから作られた記憶・前提は消えます。ただし、別の会話で触れた同じ話題、この意思の記録そのもの、問題が起きたときのために保管されている版までは消えません。
+              </p>
+            </details>
+          </div>
 
           {willState?.status === "unreadable" && (
             <p className="text-xs leading-relaxed text-stone-600 dark:text-stone-300">
@@ -123,34 +134,38 @@ export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClos
           )}
           {loaded && facts.length === 0 && willState?.status !== "unreadable" && willState?.status !== "partially-unreadable" && <p className="text-xs text-stone-400 dark:text-stone-500">現在の前提はありません。</p>}
           {facts.map((fact) => (
-            <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="flex items-center justify-between gap-2">
-              <span className="text-sm text-stone-700 dark:text-stone-300">
+            <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="wa-premise-row flex items-center justify-between gap-2">
+              <span className="wa-premise-statement text-sm text-stone-700 dark:text-stone-300">
                 {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
               </span>
               <button
-                className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                className="wa-premise-toggle shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
                 aria-pressed={true}
+                aria-label={`${fact.statement}を反映しない`}
                 onClick={() => void reflectOff(fact)}
               >
-                反映しない
+                <span className="wa-hide">反映しない</span>
+                <span aria-hidden="true" className="wa-only wa-toggle-knob" />
               </button>
             </div>
           ))}
 
           {offFacts.length > 0 && (
             <div className="flex flex-col gap-2 pt-2">
-              <p className="text-xs text-stone-500 dark:text-stone-400">反映していない前提</p>
+              <p className="wa-premise-subhead text-xs text-stone-500 dark:text-stone-400">反映していない前提</p>
               {offFacts.map(({ fact, recordIds }) => (
-                <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="flex items-center justify-between gap-2">
-                  <span className="text-sm text-stone-400 dark:text-stone-500">
+                <div key={`${fact.slot}:${fact.status}:${fact.statement}`} className="wa-premise-row wa-premise-row-off flex items-center justify-between gap-2">
+                  <span className="wa-premise-statement text-sm text-stone-400 dark:text-stone-500">
                     {fact.status === "planned" ? `予定：${fact.statement}` : fact.statement}
                   </span>
                   <button
-                    className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
+                    className="wa-premise-toggle wa-premise-toggle-off shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
                     aria-pressed={false}
+                    aria-label={`${fact.statement}を反映する`}
                     onClick={() => void reflectOn(recordIds)}
                   >
-                    反映する
+                    <span className="wa-hide">反映する</span>
+                    <span aria-hidden="true" className="wa-only wa-toggle-knob" />
                   </button>
                 </div>
               ))}
@@ -159,10 +174,10 @@ export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClos
 
           {active.length > 0 && (
             <div className="flex flex-col gap-2 pt-2">
-              <p className="text-xs text-stone-500 dark:text-stone-400">あなたの意思の記録</p>
+              <p className="wa-premise-subhead text-xs text-stone-500 dark:text-stone-400">あなたの意思の記録</p>
               {active.map((record) => (
-                <div key={record.id} className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-stone-600 dark:text-stone-300">
+                <div key={record.id} className="wa-premise-row flex items-center justify-between gap-2">
+                  <span className="wa-premise-statement text-xs text-stone-600 dark:text-stone-300">
                     {KIND_LABEL[record.kind]}{record.kind === "refuse-delivery" ? "" : `：${record.anchorTerms[0] ?? record.slot ?? ""}`}
                   </span>
                   <span className="flex shrink-0 gap-2">
@@ -189,7 +204,7 @@ export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClos
   if (embedded) {
     return (
       <section className="flex flex-col gap-3">
-        <p className="text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
+        <p className="wa-premise-heading text-sm text-stone-500 dark:text-stone-400">前提と記憶の意思</p>
         {content}
       </section>
     );

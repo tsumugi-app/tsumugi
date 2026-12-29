@@ -7555,6 +7555,23 @@ export default function ChatScreen() {
               void refreshHomePreference(false).catch(() => undefined);
             }}
             onHome={goHomeFromPanels}
+            onOpenCalendar={() => {
+              setHomeMenuOpen(false);
+              setHistoryOpen(true);
+            }}
+            onOpenSettings={() => {
+              setHomeMenuOpen(false);
+              setSettingsOpen(true);
+            }}
+            onOpenRules={() => {
+              setHomeMenuOpen(false);
+              void refreshHomePreference(false).catch(() => undefined);
+              window.setTimeout(() => {
+                document
+                  .querySelector('[data-testid="preference-rule-buttons"]')
+                  ?.scrollIntoView({ behavior: "smooth", block: "center" });
+              }, 60);
+            }}
           />
         </div>
       )}

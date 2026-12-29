@@ -109,10 +109,10 @@ export default function VaultBackupSection({ root, backend, disabled }: { root: 
 
   return (
     <div data-testid="vault-backup" className="flex flex-col gap-2 text-xs text-stone-500 dark:text-stone-400">
-      <div className="flex items-center justify-between gap-4">
+      <div className="wa-settings-action flex items-center justify-between gap-4">
         <div className="flex flex-col gap-0.5">
-          <span>バックアップ</span>
-          <span className="text-[11px] text-stone-400 dark:text-stone-500">
+          <span className="wa-settings-title">バックアップ</span>
+          <span className="wa-settings-sub text-[11px] text-stone-400 dark:text-stone-500">
             端末と保存先の両方の記録（保存先へ未反映の記録や、内容の違う版も含む）を、1つのファイルに退避します。今ある記録は変更しません。
           </span>
         </div>

@@ -113,10 +113,10 @@ export default function VaultRestoreIntoEmptySection({ root, disabled }: { root:
 
   return (
     <div data-testid="vault-restore-empty" className="flex flex-col gap-2 text-xs text-stone-500 dark:text-stone-400">
-      <div className="flex items-center justify-between gap-4">
+      <div className="wa-settings-action flex items-center justify-between gap-4">
         <div className="flex flex-col gap-0.5">
-          <span>控えから戻す</span>
-          <span className="text-[11px] text-stone-400 dark:text-stone-500">
+          <span className="wa-settings-title">控えから戻す</span>
+          <span className="wa-settings-sub text-[11px] text-stone-400 dark:text-stone-500">
             新しい端末では、端末の外に置いた控え（クラウドやパソコンにあるファイルも選べます）を選ぶと、記録を戻すことができます。記録がまだ無い端末でだけ使えます。
           </span>
         </div>

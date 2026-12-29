@@ -131,8 +131,8 @@ export function ScheduleSection() {
       : [];
 
   return (
-    <section className="flex flex-col gap-2" data-testid="home-menu-schedule">
-      <p className="text-sm text-stone-500 dark:text-stone-400">これからの予定</p>
+    <section className="wa-schedule flex flex-col gap-2" data-testid="home-menu-schedule">
+      <p className="wa-schedule-heading text-sm text-stone-500 dark:text-stone-400">これからの予定</p>
       {state.kind === "will-unreadable" && (
         <p data-testid="home-menu-schedule-will-unreadable" className="text-xs text-stone-400 dark:text-stone-500">
           意思の記録が読み取れないため、予定を表示していません。
@@ -149,12 +149,15 @@ export function ScheduleSection() {
         </p>
       )}
       {state.kind === "ready" && visibleItems.length === 0 && (
-        <p className="text-xs text-stone-400 dark:text-stone-500">これからの予定はありません。会話や「書き留める」で話した約束が、ここに日付順に並びます。</p>
+        <>
+          <p className="wa-hide text-xs text-stone-400 dark:text-stone-500">これからの予定はありません。会話や「書き留める」で話した約束が、ここに日付順に並びます。</p>
+          <p className="wa-only wa-schedule-empty">これからの予定はありません。</p>
+        </>
       )}
       {state.kind === "ready" &&
         visibleItems.map((item) => (
-          <p key={item.identity ?? item.memoryId} className="flex items-center gap-2 text-sm text-stone-700 dark:text-stone-300">
-            <span className="shrink-0 text-stone-400 dark:text-stone-500">{scheduleDateLabel(item, today)}</span>
+          <p key={item.identity ?? item.memoryId} className="wa-schedule-row flex items-center gap-2 text-sm text-stone-700 dark:text-stone-300">
+            <span className="wa-schedule-date shrink-0 text-stone-400 dark:text-stone-500">{scheduleDateLabel(item, today)}</span>
             <span className="flex-1">{scheduleDisplaySummary(item, today)}</span>
             <button
               type="button"
