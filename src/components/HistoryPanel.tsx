@@ -1463,10 +1463,18 @@ export default function HistoryPanel({
    * 近似する（その日を一度開けばv2へlazy upgradeされ、以降は正確になる。既知の
    * Phase 1の制約——最終報告のリスク欄参照）。
    */
+  // wa試行テーマ（2026-12-29）：カレンダーの点を話す（深緑）と
+  // 書き留める・日記（墨）で色分けするため、由来を分けて判定する。
+  // 表示のみで、記録の読み方・絞り込みは変えない。
   function dayHasRecord(day: string): boolean {
     // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
     // メモだけの日も見つけられるようにする）。
-    if (noteDays.has(day)) return true;
+    return dayHasNoteRecord(day) || dayHasConversationRecord(day);
+  }
+  function dayHasNoteRecord(day: string): boolean {
+    return noteDays.has(day);
+  }
+  function dayHasConversationRecord(day: string): boolean {
     // Conversation History v2：ドット ＝ その日にHistoryで表示するConversationが1件以上ある。
     // 日付一覧がConversationの行を絞り込むのと同じ論理日の判定（`conversationLogicalDay`）を使い、
     // 通常Memory・Reflectionだけを理由にはドットを付けない。
@@ -1656,6 +1664,8 @@ export default function HistoryPanel({
                       const dayNumber = Number(day.slice(8, 10));
                       const isSelected = day === selectedDay;
                       const hasRecord = dayHasRecord(day);
+                      const hasConversation = dayHasConversationRecord(day);
+                      const hasNote = dayHasNoteRecord(day);
                       return (
                         <button
                           key={day}
@@ -1668,11 +1678,16 @@ export default function HistoryPanel({
                           }`}
                         >
                           <span>{dayNumber}</span>
-                          <span
-                            className={`h-1 w-1 rounded-full ${
-                              hasRecord ? (isSelected ? "bg-stone-50 dark:bg-stone-900" : "bg-stone-500 dark:bg-stone-400") : ""
-                            }`}
-                          />
+                          <span className="flex h-1 items-center gap-0.5">
+                            <span
+                              data-has-talk={hasConversation || undefined}
+                              data-selected={isSelected || undefined}
+                              className={`wa-dot-talk h-1 w-1 rounded-full ${
+                                hasRecord ? (isSelected ? "bg-stone-50 dark:bg-stone-900" : "bg-stone-500 dark:bg-stone-400") : ""
+                              }`}
+                            />
+                            {hasNote && <span data-selected={isSelected || undefined} className="wa-dot-note h-1 w-1 rounded-full" />}
+                          </span>
                         </button>
                       );
                     })}

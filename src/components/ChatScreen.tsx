@@ -896,6 +896,20 @@ export default function ChatScreen() {
   const [noteOpen, setNoteOpen] = useState(false);
   /** 「Tsumugiについて」リンク（起動画面の木とロゴの下のみ。ホーム入口の下は希望ルール用）で開閉するAboutPanelの開閉状態。 */
   const [aboutOpen, setAboutOpen] = useState(false);
+  // Design trial theme (owner decision 2026-12-29): ?theme=wa puts
+  // data-theme="wa" on <html> and globals.css restyles from there. Without
+  // the flag the attribute is removed and the current design is untouched;
+  // removing the flag from the URL is the whole rollback. Appearance only:
+  // no function, storage, conversation or memory logic reads this.
+  useLayoutEffect(() => {
+    try {
+      if (new URLSearchParams(window.location.search).get("theme") === "wa") {
+        document.documentElement.dataset.theme = "wa";
+      } else {
+        delete document.documentElement.dataset.theme;
+      }
+    } catch { /* a malformed URL keeps the current design */ }
+  }, []);
   /** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */
   const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);
   /**
@@ -6327,7 +6341,7 @@ export default function ChatScreen() {
   const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
 
   return (
-    <div className="relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+    <div className="wa-root relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       {/* ホーム右上の静かな入口（2026-12-24 オーナー決定）：丸い透かしの中に三本線。
           開くと前提・希望ルール・これからの予定の管理と確認の場所。目立たせない。 */}
       {showEntryScreen && (
@@ -6516,7 +6530,14 @@ export default function ChatScreen() {
           ロゴ画像自体（img・button）のクラスは一切変更していない。
         */}
         {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへは下部ナビのボタンで戻る）。トップ画面とPCは従来どおり */}
-        <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "flex" : "hidden sm:flex"}`}>
+        {showEntryScreen && (
+          <div className="wa-only wa-home-title" data-testid="wa-home-title">
+            <p className="wa-home-kana">つむぎ</p>
+            <p className="wa-home-name">Tsumugi</p>
+            <p className="wa-home-date" suppressHydrationWarning>{waHomeDateLabel()}</p>
+          </div>
+        )}
+        <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "wa-hide flex" : "hidden sm:flex"}`}>
           <button
             type="button"
             onClick={handleGoToTop}
@@ -6651,7 +6672,7 @@ export default function ChatScreen() {
                 </div>
               </div>
             )}
-            <p className="text-xl text-stone-500 dark:text-stone-400">今日は、どうする？</p>
+            <p className="wa-home-question text-xl text-stone-500 dark:text-stone-400">今日は、どうする？</p>
             {/*
               入り口再編・単位1（2026-12-15）：「日記」＋「会話」を「話す」1つに統合。
               「話す」はpersona="analyst"、entryType="conversation"（従来の「会話」）。
@@ -6664,8 +6685,8 @@ export default function ChatScreen() {
             {/* 入口の並び（オーナー決定 2026-12-28）：スマホ幅は上段「話す」「書き留める」・
                 下段「リアルタイム日記」の2+1固定（flex-wrapだとiPhoneとAndroidで見え方が違った）。
                 PC幅（sm以上）は3つ横並び。 */}
-            <div className="flex shrink-0 flex-col items-center gap-3 sm:flex-row sm:justify-center" data-testid="home-entries">
-              <div className="flex justify-center gap-3">
+            <div className="wa-entries flex shrink-0 flex-col items-center gap-3 sm:flex-row sm:justify-center" data-testid="home-entries">
+              <div className="wa-entries-row flex justify-center gap-3">
                 <button
                   onClick={() => {
                     const fresh = createConversation("analyst", "conversation");
@@ -6675,13 +6696,13 @@ export default function ChatScreen() {
                     setEntryType("conversation");
                     setEntryConfirmed(true);
                   }}
-                  className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                  className="wa-entry wa-entry-talk rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                 >
                   話す
                 </button>
                 <button
                   onClick={() => setNoteOpen(true)}
-                  className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                  className="wa-entry wa-entry-note rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                 >
                   書き留める
                 </button>
@@ -6689,13 +6710,14 @@ export default function ChatScreen() {
               <button
                 onClick={() => void handleOpenRealtimeDiary()}
                 disabled={isVaultSwitching || crossTabStale}
-                className="rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
+                className="wa-entry-diary rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
               >
                 {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
               </button>
             </div>
+            {homeRules.length > 0 && <p className="wa-only wa-rules-heading">ルール</p>}
             {homeRules.length > 0 && (
-              <div className="flex shrink-0 flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
+              <div className="wa-rule-buttons flex shrink-0 flex-wrap justify-center gap-2" data-testid="preference-rule-buttons">
                 {homeRules.map(({ rule, doneToday }) => (
                   <button
                     key={rule.id}
@@ -6705,8 +6727,8 @@ export default function ChatScreen() {
                     aria-label={doneToday ? `${rule.title}（今日済み）` : undefined}
                     className={
                       doneToday
-                        ? "rounded-full border border-stone-200/70 px-4 py-2 text-sm text-stone-400 transition hover:border-stone-400 hover:bg-stone-100 hover:text-stone-600 disabled:opacity-50 dark:border-stone-800/70 dark:text-stone-500 dark:hover:border-stone-500 dark:hover:bg-stone-900 dark:hover:text-stone-300"
-                        : "rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                        ? "wa-rule-button rounded-full border border-stone-200/70 px-4 py-2 text-sm text-stone-400 transition hover:border-stone-400 hover:bg-stone-100 hover:text-stone-600 disabled:opacity-50 dark:border-stone-800/70 dark:text-stone-500 dark:hover:border-stone-500 dark:hover:bg-stone-900 dark:hover:text-stone-300"
+                        : "wa-rule-button rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
                     }
                   >
                     {rule.title}
@@ -6715,7 +6737,16 @@ export default function ChatScreen() {
               </div>
             )}
             {/* ホーム入口の下は希望ルールのボタンが入る場所（オーナー指摘 2026-12-19）。
-                「Tsumugiについて」は起動画面の木とロゴの下のみに置く。 */}
+                「Tsumugiについて」は起動画面の木とロゴの下のみに置く。wa試行では
+                ホーム到達後も開けるよう静かなリンクを1つ置く（2026-12-29）。 */}
+            <button
+              type="button"
+              onClick={() => setAboutOpen(true)}
+              data-testid="about-open-home-wa"
+              className="wa-only text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600"
+            >
+              Tsumugiについて
+            </button>
           </div>
         ) : (
           <>
@@ -7246,7 +7277,7 @@ export default function ChatScreen() {
             className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
             <HistoryIcon />
-            <span className="hidden text-xs sm:inline">履歴</span>
+            <span className="wa-hide hidden text-xs sm:inline">履歴</span><span className="wa-only text-xs">カレンダー</span>
           </button>
           <button
             type="button"
@@ -7256,10 +7287,10 @@ export default function ChatScreen() {
               setImportOpen(true);
             }}
             aria-label="読み込む"
-            className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+            className="wa-import-button flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
             <span aria-hidden="true" className="text-lg leading-none">＋</span>
-            <span className="hidden text-xs sm:inline">読み込む</span>
+            <span className="wa-hide hidden text-xs sm:inline">読み込む</span><span className="wa-only text-xs">取り込む</span>
           </button>
           <button
             type="button"
@@ -7515,6 +7546,13 @@ export default function ChatScreen() {
   );
 }
 
+/** wa試行テーマのホーム左上の日付（表示のみ）。 */
+function waHomeDateLabel(): string {
+  const now = new Date();
+  const weekday = ["日", "月", "火", "水", "木", "金", "土"][now.getDay()];
+  return `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日（${weekday}）`;
+}
+
 /**
  * 起動時（アプリを新しく開いた／リロードした直後）にだけ表示する「つむぎの木」画面。
  * ChatScreen.tsxのshowLaunchTreeがtrueの間だけ、通常の画面（どう話す？／会話画面）の
@@ -7594,7 +7632,7 @@ function LaunchTreeScreen({
     // 機能し続ける。キーボード操作は従来どおりロゴボタン（フォーカスしてEnter）で進める。
     <div
       onClick={onProceed}
-      className="flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
+      className="wa-launch flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
     >
       {imagePath && !imageFailed && (
         /*

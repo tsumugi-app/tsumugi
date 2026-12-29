@@ -33,6 +33,7 @@ export const SPEC_GROUPS: Record<string, string[]> = {
   "mixed-ui-harness": [
     "calendar-delete.spec.ts",
     "data-lifecycle.spec.ts",
+    "design-theme-wa.spec.ts",
     "empty-ai-reply.spec.ts",
     "entry-merge.spec.ts",
     "history-memory-reflection.spec.ts",
