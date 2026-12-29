@@ -624,12 +624,6 @@
   "-<p aria-hidden=\"true\" className=\"wa-only wa-launch-kana\">つむぎ</p>",
   "-<p aria-hidden=\"true\" className=\"wa-only wa-launch-name\">Tsumugi</p>",
   "+<p aria-hidden=\"true\" className=\"wa-only wa-launch-kana\">つ む ぎ</p>",
-  "+<p className=\"wa-only wa-launch-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>",
-  "+waTheme={waTheme}",
-  "+waTheme = false,",
-  "+waTheme?: boolean;",
-  "+aria-label={waTheme && diary ? \"残す\" : \"送る\"}",
-  "-aria-label={diary ? \"残す\" : \"送る\"}",
-  "-@import url(\"https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&display=swap\");"
+  "+<p className=\"wa-only wa-launch-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>"
  ]
 }
