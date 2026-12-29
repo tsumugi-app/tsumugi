@@ -53,7 +53,6 @@ select {
 html[data-theme="wa"] {
   --background: #f3ecdd;
   --foreground: #2e2a24;
-  --font-sans: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
   /* Warm paper remap of the stone palette every surface already uses, so
      panels, chat and settings follow the theme without touching them. */
   --color-stone-50: #fbf8f2;
@@ -72,6 +71,11 @@ html[data-theme="wa"] {
 
 html[data-theme="wa"] body {
   background: linear-gradient(180deg, #fbf8f2 0%, #f3ecdd 100%);
+  /* Mincho for the whole body. Overriding --font-sans would not reach the
+     text: Tailwind's font-sans utility resolves --font-geist-sans directly
+     (Codex review on PR #194). This unlayered rule wins over that layered
+     utility, and form controls inherit it via preflight. */
+  font-family: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
   letter-spacing: 0.04em;
 }
 
@@ -204,6 +208,17 @@ html[data-theme="wa"] .wa-dot-note {
   display: block;
   background: #5c5c5c;
 }
-html[data-theme="wa"] .wa-dot-talk {
+/* The deep-green dot only where a conversation exists that day
+   (data-has-talk); a note-only day shows the sumi dot alone and an empty
+   day shows nothing (Codex review on PR #194). Without the flag the stone
+   dot classes apply exactly as before. */
+html[data-theme="wa"] .wa-dot-talk[data-has-talk] {
   background: #42543a;
+}
+html[data-theme="wa"] .wa-dot-talk:not([data-has-talk]) {
+  display: none;
+}
+html[data-theme="wa"] .wa-dot-talk[data-has-talk][data-selected],
+html[data-theme="wa"] .wa-dot-note[data-selected] {
+  background: #fbf8f2;
 }

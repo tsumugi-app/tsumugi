@@ -72,8 +72,11 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   // light paper even though the OS is dark; mincho stack on the body
   const bodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundImage);
   expect(bodyBg).toContain("linear-gradient");
-  const fontVar = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--font-sans"));
-  expect(fontVar).toContain("Mincho");
+  // the mincho stack must reach the actual text, not just a CSS variable:
+  // body and a button both compute to it (PR #194 review)
+  const bodyFont = await page.evaluate(() => getComputedStyle(document.body).fontFamily);
+  expect(bodyFont).toContain("Mincho");
+  expect(await page.getByRole("button", { name: "話す", exact: true }).evaluate((el) => getComputedStyle(el).fontFamily)).toContain("Mincho");
 
   // entries: 話す deep green + 書き留める sumi side by side, diary full width below
   const talk = page.getByRole("button", { name: "話す", exact: true });
@@ -117,4 +120,60 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--background").trim());
   expect(bg).toBe("#1b1815");
+});
+
+test("wa theme: calendar dots only where records are (talk green, note-only sumi, empty none)", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.clock.setFixedTime(new Date("2026-12-29T10:00:00+09:00"));
+  await seed(page); // conversation on 2026-12-28
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // a note today (2026-12-29), no conversation today
+  await page.getByRole("button", { name: "書き留める", exact: true }).click();
+  await page.getByTestId("note-editor").fill("今日のメモ（架空）");
+  await expect(page.getByTestId("note-save-status")).toHaveText("保存済み");
+  await page.getByTestId("note-save").click();
+  await expect(page.getByTestId("note-editor")).toHaveValue("");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+
+  // move selection off today so the 29th shows its unselected dot colours
+  await page.evaluate(() => {
+    [...document.querySelectorAll("button")]
+      .find((b) => b.querySelector("span")?.textContent === "20" && b.querySelector(".wa-dot-talk"))
+      ?.click();
+  });
+
+  const dots = (day: string) =>
+    page.evaluate((d) => {
+      const btn = [...document.querySelectorAll("button")].find(
+        (b) => b.querySelector("span")?.textContent === d && b.querySelector(".wa-dot-talk"),
+      );
+      if (!btn) return null;
+      const read = (sel: string) => {
+        const el = btn.querySelector(sel);
+        if (!el) return null;
+        const cs = getComputedStyle(el);
+        return { display: cs.display, backgroundColor: cs.backgroundColor };
+      };
+      return { talk: read(".wa-dot-talk"), note: read(".wa-dot-note") };
+    }, day);
+
+  // 28th: conversation -> deep-green talk dot, no sumi dot
+  await expect.poll(async () => (await dots("28"))?.talk?.backgroundColor).toBe("rgb(66, 84, 58)");
+  expect((await dots("28"))?.note).toBeNull();
+  // 29th: note only -> sumi dot, talk dot hidden (not green)
+  await expect.poll(async () => (await dots("29"))?.note?.backgroundColor).toBe("rgb(92, 92, 92)");
+  expect((await dots("29"))?.talk?.display).toBe("none");
+  // 20th: no record -> no visible dot at all
+  const empty = await dots("20");
+  expect(empty?.talk?.display).toBe("none");
+  expect(empty?.note).toBeNull();
 });
