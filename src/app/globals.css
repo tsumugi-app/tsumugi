@@ -34,3 +34,191 @@ textarea,
 select {
   font-size: 16px;
 }
+
+/* Design trial theme (owner decision 2026-12-29): ?theme=wa only.
+   ChatScreen sets data-theme="wa" on <html> from the URL flag; without the
+   flag nothing here applies and the current design is unchanged. Removing
+   the flag is the whole rollback. The wa theme is light paper + mincho;
+   dark: utilities must not fire on a dark-mode phone, so the dark variant
+   keeps prefers-color-scheme but excludes the wa subtree, preserving the
+   current dark behaviour exactly while letting wa stay light. */
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme="wa"]) *) {
+      @slot;
+    }
+  }
+}
+
+html[data-theme="wa"] {
+  --background: #f3ecdd;
+  --foreground: #2e2a24;
+  /* Warm paper remap of the stone palette every surface already uses, so
+     panels, chat and settings follow the theme without touching them. */
+  --color-stone-50: #fbf8f2;
+  --color-stone-100: #f5efe1;
+  --color-stone-200: #ece1cb;
+  --color-stone-300: #e2d7bf;
+  --color-stone-400: #b8a888;
+  --color-stone-500: #8a7a5c;
+  --color-stone-600: #6f6049;
+  --color-stone-700: #574b39;
+  --color-stone-800: #40372a;
+  --color-stone-900: #2e2a24;
+  --color-stone-950: #211d17;
+  color-scheme: light;
+}
+
+html[data-theme="wa"] body {
+  background: linear-gradient(180deg, #fbf8f2 0%, #f3ecdd 100%);
+  /* Mincho for the whole body. Overriding --font-sans would not reach the
+     text: Tailwind's font-sans utility resolves --font-geist-sans directly
+     (Codex review on PR #194). This unlayered rule wins over that layered
+     utility, and form controls inherit it via preflight. */
+  font-family: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
+  letter-spacing: 0.04em;
+}
+
+/* wa-only elements (home title block, ルール heading, nav labels, about link)
+   stay hidden in the current design; wa-hide elements are the reverse. */
+.wa-only {
+  display: none;
+}
+html[data-theme="wa"] .wa-only {
+  display: block;
+}
+html[data-theme="wa"] span.wa-only {
+  display: inline;
+}
+html[data-theme="wa"] .wa-hide {
+  display: none;
+}
+
+html[data-theme="wa"] .wa-root,
+html[data-theme="wa"] .wa-launch {
+  background: linear-gradient(180deg, #fbf8f2 0%, #f3ecdd 100%);
+}
+
+/* Home title: name at the top left, date under it (demo spec). */
+.wa-home-title {
+  width: 100%;
+  text-align: left;
+}
+.wa-home-title .wa-home-kana {
+  font-size: 11px;
+  letter-spacing: 0.5em;
+  color: #a08c62;
+}
+.wa-home-title .wa-home-name {
+  font-size: 27px;
+  line-height: 1.35;
+  letter-spacing: 0.08em;
+  color: #2e2a24;
+}
+.wa-home-title .wa-home-date {
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  color: #8a7a5c;
+}
+
+html[data-theme="wa"] .wa-home-question {
+  align-self: flex-start;
+  font-size: 17px;
+  letter-spacing: 0.18em;
+  color: #574b39;
+}
+
+/* Entries: 話す deep green, 書き留める muted sumi, diary full-width outline.
+   Two across on the top row at every width in the trial. */
+html[data-theme="wa"] .wa-entries {
+  width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+}
+html[data-theme="wa"] .wa-entries-row {
+  display: flex;
+  gap: 12px;
+}
+html[data-theme="wa"] .wa-entry {
+  flex: 1;
+  border: none;
+  border-radius: 18px;
+  padding: 20px 12px;
+  color: #fff;
+  letter-spacing: 0.22em;
+}
+html[data-theme="wa"] .wa-entry-talk {
+  background: linear-gradient(160deg, #67795a 0%, #42543a 100%);
+}
+html[data-theme="wa"] .wa-entry-note {
+  background: linear-gradient(160deg, #7a7a7a 0%, #5c5c5c 100%);
+}
+html[data-theme="wa"] .wa-entry-diary {
+  width: 100%;
+  border: 1px solid #cdbd97;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.35);
+  color: #574b39;
+  letter-spacing: 0.22em;
+}
+html[data-theme="wa"] .wa-entry:hover,
+html[data-theme="wa"] .wa-entry-diary:hover {
+  filter: brightness(1.05);
+}
+
+/* Rules: divider + wide-tracked heading, translucent white buttons.
+   A done rule is greyed only (no 「今日済み」 label). */
+.wa-rules-heading {
+  width: 100%;
+  border-top: 1px solid #e2d7bf;
+  padding-top: 18px;
+  text-align: left;
+  font-size: 12px;
+  letter-spacing: 0.5em;
+  color: #a08c62;
+}
+html[data-theme="wa"] .wa-rule-buttons {
+  justify-content: flex-start;
+  width: 100%;
+}
+html[data-theme="wa"] .wa-rule-button {
+  border: 1px solid #e2d7bf;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.55);
+  color: #40372a;
+  letter-spacing: 0.08em;
+}
+html[data-theme="wa"] .wa-rule-button[data-done-today] {
+  opacity: 0.45;
+  filter: grayscale(0.6);
+}
+
+/* Bottom navigation: ＋ stays quiet, same rank as the other items. */
+html[data-theme="wa"] .wa-import-button {
+  border: 1px solid #d8c9a8;
+  background: rgba(255, 255, 255, 0.4);
+  color: #8a7a5c;
+}
+
+/* Calendar dots: deep green for 話す, sumi for 書き留める・日記. */
+.wa-dot-note {
+  display: none;
+}
+html[data-theme="wa"] .wa-dot-note {
+  display: block;
+  background: #5c5c5c;
+}
+/* The deep-green dot only where a conversation exists that day
+   (data-has-talk); a note-only day shows the sumi dot alone and an empty
+   day shows nothing (Codex review on PR #194). Without the flag the stone
+   dot classes apply exactly as before. */
+html[data-theme="wa"] .wa-dot-talk[data-has-talk] {
+  background: #42543a;
+}
+html[data-theme="wa"] .wa-dot-talk:not([data-has-talk]) {
+  display: none;
+}
+html[data-theme="wa"] .wa-dot-talk[data-has-talk][data-selected],
+html[data-theme="wa"] .wa-dot-note[data-selected] {
+  background: #fbf8f2;
+}
