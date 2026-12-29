@@ -60,7 +60,12 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
   await expect(page.locator(".wa-launch-name")).toBeVisible();
-  await page.locator(".wa-launch-tap").click();
+  // the start prompt is a real button: keyboard users can focus and press
+  // Enter on it (the logo button is hidden in wa; PR #196 review)
+  const launchTap = page.getByRole("button", { name: "タップして始める" });
+  await expect(launchTap).toBeVisible();
+  await launchTap.focus();
+  await page.keyboard.press("Enter");
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // name at the top left with the date; the centred logo is gone
@@ -213,6 +218,21 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await expect(page.locator(".wa-cal-chips")).toBeHidden();
   await expect(page.getByPlaceholder("記録を検索")).toBeVisible();
+  // the floating sub-nav bar must not cover the scroll area's end: the day
+  // scroll container finishes above the bar (PR #196 review)
+  const calGeometry = await page.evaluate(() => {
+    const frame = document.querySelector(".wa-cal-frame")!;
+    const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
+    const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!;
+    return {
+      framePaddingBottom: parseFloat(getComputedStyle(frame).paddingBottom),
+      scrollBottom: scroll.getBoundingClientRect().bottom,
+      barTop: bar.getBoundingClientRect().top,
+      barHeight: bar.getBoundingClientRect().height,
+    };
+  });
+  expect(calGeometry.framePaddingBottom).toBeGreaterThanOrEqual(calGeometry.barHeight);
+  expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
   // move selection off today so the 29th shows its unselected dot colours
   await page.evaluate(() => {

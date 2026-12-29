@@ -444,7 +444,7 @@ html[data-theme="wa"] .wa-launch-tree { width: min(94%, 392px); max-width: 392px
 html[data-theme="wa"] .wa-launch-logo { display: none; }
 html[data-theme="wa"] .wa-launch-tagline { font-size: 14px; letter-spacing: 0.24em; color: #6f675a; text-align: center; }
 html[data-theme="wa"] .wa-launch-about { margin-top: 18px; font-size: 13px; color: #a08c62; text-decoration: underline; text-underline-offset: 4px; }
-html[data-theme="wa"] .wa-launch-tap { margin-top: 40px; font-size: 12px; letter-spacing: 0.36em; color: #a08c62; text-align: center; }
+html[data-theme="wa"] .wa-launch-tap { margin-top: 40px; font-size: 12px; letter-spacing: 0.36em; color: #a08c62; text-align: center; background: none; border: none; cursor: pointer; font-family: inherit; padding: 8px 4px 8px calc(4px + 0.36em); }
 
 /* Home header clears the hamburger */
 html[data-theme="wa"] .wa-home-title { width: calc(100% - 60px); }
@@ -512,7 +512,10 @@ html[data-theme="wa"] .wa-note-save { background: linear-gradient(150deg,#7a7a7a
 
 /* Calendar: search pill first, month head, grid, legend, no chips */
 html[data-theme="wa"] .wa-panel-calendar { padding: 0; justify-content: flex-start; align-items: stretch; }
-html[data-theme="wa"] .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto; padding: 28px 24px 0; }
+/* Reserve the floating sub-nav bar's height (72px + safe-area) below the
+   calendar frame so the day-detail / search scroll ends above the bar and
+   the last content can be scrolled clear of it (PR #196 review). */
+html[data-theme="wa"] .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto; padding: 28px 24px calc(72px + env(safe-area-inset-bottom)); }
 html[data-theme="wa"] .wa-cal-top { order: 1; }
 html[data-theme="wa"] .wa-cal-search { order: 2; margin-top: 14px; }
 html[data-theme="wa"] .wa-cal-month { margin-top: 18px; }

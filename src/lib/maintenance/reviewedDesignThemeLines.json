@@ -215,6 +215,7 @@
   "-className=\"mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2\"",
   "+className=\"wa-launch-about mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2\"",
   "+<p aria-hidden=\"true\" className=\"wa-only wa-launch-tap\">タップして始める</p>",
+  "+<button type=\"button\" onClick={onProceed} className=\"wa-only wa-launch-tap\">タップして始める</button>",
   "+diary = false,",
   "+diary?: boolean;",
   "-className=\"min-h-10 max-h-24 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-base outline-none placeholder:text-stone-400 disabled:opacity-60 sm:min-h-24 sm:max-h-64 sm:text-sm\"",

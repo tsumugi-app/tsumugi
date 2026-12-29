@@ -7740,7 +7740,7 @@ function LaunchTreeScreen({
         >
           Tsumugiについて
         </button>
-        <p aria-hidden="true" className="wa-only wa-launch-tap">タップして始める</p>
+        <button type="button" onClick={onProceed} className="wa-only wa-launch-tap">タップして始める</button>
       </div>
     </div>
   );
