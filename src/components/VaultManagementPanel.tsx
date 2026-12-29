@@ -24,6 +24,7 @@ import { VaultKeptVersions } from "./VaultConflictSection";
 export function VaultManagementPanel({
   onClose,
   onHome,
+  onCalendar,
   vaultStatus,
   vaultHandle,
   vaultBackend,
@@ -40,6 +41,8 @@ export function VaultManagementPanel({
 }: {
   onClose: () => void;
   onHome?: () => void;
+  /** カレンダーへ行く（waの下部バー中央。この画面は閉じずに重ねて開く） */
+  onCalendar?: () => void;
   vaultStatus: VaultStatus;
   vaultHandle: FileSystemDirectoryHandle | null;
   vaultBackend: VaultBackend | null;
@@ -352,7 +355,7 @@ export function VaultManagementPanel({
           )}
         </div>
       </div>
-      <PanelCloseButton testId="vault-management-close" onClick={onClose} onHome={onHome} />
+      <PanelCloseButton testId="vault-management-close" onClick={onClose} onHome={onHome} onCalendar={onCalendar} />
     </div>
   );
 }

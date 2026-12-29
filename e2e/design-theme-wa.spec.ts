@@ -54,6 +54,29 @@ async function fakeApi(page: Page) {
   });
 }
 
+// Centres of the unified sub-screen bottom bar items (home / calendar / ×),
+// measured inside the given root so overlays underneath do not confuse it.
+async function barCentres(page: Page, root: string, items: string[]) {
+  return page.evaluate(
+    ([rootSel, sels]) => {
+      const scope = document.querySelector(rootSel as string)!;
+      return (sels as string[]).map((sel) => {
+        const r = scope.querySelector(sel)!.getBoundingClientRect();
+        return r.left + r.width / 2;
+      });
+    },
+    [root, items] as const,
+  );
+}
+
+function expectEqualSpacing(centres: number[]) {
+  const spacing = centres[1] - centres[0];
+  expect(spacing).toBeGreaterThan(60);
+  for (let i = 2; i < centres.length; i++) {
+    expect(Math.abs(centres[i] - centres[i - 1] - spacing)).toBeLessThanOrEqual(2);
+  }
+}
+
 test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark mode", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 780 });
   await page.emulateMedia({ colorScheme: "dark" });
@@ -175,6 +198,15 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(nav.getByText("カレンダー")).toBeVisible();
   await expect(nav.getByText("取り込む")).toBeVisible();
   await expect(nav.locator(".wa-nav-label", { hasText: "設定" })).toBeVisible();
+  // settings is a gear line icon, not a sun (owner 2026-12-29), at the
+  // same 21px / 1.5 stroke as the other nav icons
+  const gear = nav.locator(".wa-settings-gear");
+  await expect(gear).toBeVisible();
+  const gearBox = (await gear.boundingBox())!;
+  expect(Math.round(gearBox.width)).toBe(21);
+  expect(Math.round(gearBox.height)).toBe(21);
+  expect(await gear.evaluate((el) => getComputedStyle(el).strokeWidth)).toBe("1.5px");
+  expect(await gear.locator("path").getAttribute("d")).toContain("19.4 15");
   // bottom bar flush with the viewport bottom, four equal items
   const navBox = (await nav.boundingBox())!;
   expect(Math.abs(navBox.y + navBox.height - 780)).toBeLessThanOrEqual(2);
@@ -197,41 +229,28 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(plusStyle.after).not.toBe("none");
   // About lives only on the launch screen (demo); home has no about link
   await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
-  // talk screen: sub bar (home / calendar / 話す / ×) in four equal
-  // columns; import/settings stay hidden. The calendar is reachable
-  // mid-conversation (owner 2026-12-29) and the half-typed input and
-  // the conversation survive the round trip (overlay, not a page change)
+  // talk screen: the unified sub bar (home / calendar / ×) in three
+  // equal columns, no current-place title in the bar (owner 2026-12-29:
+  // 下に話すっていらない); import/settings stay hidden. The calendar is
+  // reachable mid-conversation and the half-typed input and the
+  // conversation survive the round trip (overlay, not a page change)
   await talk.click();
   await expect(page.locator(".wa-chat-title")).toBeVisible();
   await expect(page.locator(".wa-fade-overlay")).toBeHidden();
   const subNav = page.getByRole("navigation", { name: "メインナビゲーション" });
-  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
+  await expect(subNav.locator(".wa-subnav-title")).toBeHidden();
+  await expect(subNav.getByText("ホーム")).toBeVisible();
   await expect(subNav.getByText("カレンダー")).toBeVisible();
   await expect(subNav.getByText("取り込む")).toBeHidden();
-  const subCentres = await subNav.evaluate((nav) => {
-    const centre = (sel: string) => {
-      const r = nav.querySelector(sel)!.getBoundingClientRect();
-      return r.left + r.width / 2;
-    };
-    return [
-      centre(".wa-nav-home-item"),
-      centre(".wa-nav-calendar-item"),
-      centre(".wa-subnav-title"),
-      centre(".wa-sub-close"),
-    ];
-  });
-  const subSpacing = subCentres[1] - subCentres[0];
-  expect(subSpacing).toBeGreaterThan(60);
-  for (let i = 2; i < subCentres.length; i++) {
-    expect(Math.abs(subCentres[i] - subCentres[i - 1] - subSpacing)).toBeLessThanOrEqual(2);
-  }
+  expectEqualSpacing(
+    await barCentres(page, ".wa-nav-sub", [".wa-nav-home-item", ".wa-nav-calendar-item", ".wa-sub-close"]),
+  );
   const chatInput = page.getByPlaceholder("思っていることを、そのまま");
   await expect(chatInput).toBeVisible();
   await chatInput.fill("入力途中の架空の下書き");
   await subNav.getByRole("button", { name: "これまでの記憶を見る" }).click();
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await page.getByTestId("panel-close").click();
-  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
   await expect(chatInput).toHaveValue("入力途中の架空の下書き");
   await page.getByTestId("conversation-close").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
@@ -310,6 +329,54 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(settings.getByRole("button", { name: "バックアップを作成" })).toBeVisible();
   await expect(settings.getByRole("button", { name: "控えファイルを選ぶ" })).toBeVisible();
   await expect(settings.getByRole("button", { name: "削除する…" })).toBeVisible();
+  // settings has the same unified bar: calendar over it, × returns
+  await expect(settings.locator(".wa-subnav-title")).toBeHidden();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-panel-settings .wa-subnav", [".wa-subnav-home", ".wa-subnav-calendar", ".wa-subnav-close"]),
+  );
+  await settings.getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(settings).toBeVisible();
+  await settings.getByTestId("panel-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // note screen: the same unified bar (owner 2026-12-29: 書き留めるにも
+  // カレンダー欲しい). The calendar opens over the note, so the
+  // half-written text is still there after the round trip
+  await note.click();
+  const noteEditor = page.getByTestId("note-editor");
+  await expect(noteEditor).toBeVisible();
+  await expect(page.locator(".wa-panel-note .wa-subnav-title")).toBeHidden();
+  await expect(page.locator(".wa-panel-note .wa-subnav").getByText("ホーム")).toBeVisible();
+  await expect(page.locator(".wa-panel-note .wa-subnav").getByText("カレンダー")).toBeVisible();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-panel-note .wa-subnav", [".wa-subnav-home", ".wa-subnav-calendar", ".wa-subnav-close"]),
+  );
+  await noteEditor.fill("書きかけの架空のメモ");
+  await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(noteEditor).toHaveValue("書きかけの架空のメモ");
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // diary screen: the same unified bar, calendar round trip keeps the draft
+  await diary.click();
+  await expect(page.locator(".wa-chat-title")).toHaveText("リアルタイム日記");
+  await expect(subNav.locator(".wa-subnav-title")).toBeHidden();
+  await expect(subNav.getByText("カレンダー")).toBeVisible();
+  expectEqualSpacing(
+    await barCentres(page, ".wa-nav-sub", [".wa-nav-home-item", ".wa-nav-calendar-item", ".wa-sub-close"]),
+  );
+  const diaryInput = page.locator("footer textarea");
+  await diaryInput.fill("書きかけの架空の日記");
+  await subNav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
+  await expect(diaryInput).toHaveValue("書きかけの架空の日記");
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
 
 test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
@@ -341,7 +408,9 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await expect(page.locator(".wa-chip-dot").first()).toBeHidden();
   await page.getByTestId("panel-close").click();
   // without the flag settings keeps the full explanations unfolded
+  await expect(page.locator(".wa-settings-gear")).toBeHidden();
   await page.getByRole("button", { name: "設定" }).click();
+  await expect(page.getByTestId("panel-calendar")).toBeHidden();
   await expect(page.locator("p", { hasText: /端末をなくしたり/ }).last()).toBeVisible();
   await expect(page.getByText(/会話と記憶は、この端末の中だけに保存され/)).toBeHidden();
 });
@@ -381,11 +450,11 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
     els.map((el) => getComputedStyle(el.querySelector(".wa-chip-dot")!).backgroundColor),
   );
   expect(chipDots).toEqual(["rgb(66, 84, 58)", "rgb(92, 92, 92)", "rgb(92, 92, 92)"]);
-  // compact calendar (owner 2026-12-29): the grid no longer takes most of
-  // the screen, the history below gets a wide visible region, and the
-  // frame's scroll viewport ends above the sub-nav bar so history does
-  // not show through its blur (day cells stay a 40px tap target; owner
-  // 2026-12-29 asked for smaller day numbers and more history room)
+  // compact calendar (owner 2026-12-29: 読みにくいのは、読むために表示
+  // されている部分が狭いから): the grid / search / chips / month head
+  // give their height to the record area below, and the frame's scroll
+  // viewport ends above the sub-nav bar so history does not show through
+  // its blur. Day cells are 34px tall — record height first.
   const calGeometry = await page.evaluate(() => {
     const frame = document.querySelector(".wa-cal-frame")!;
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
@@ -399,9 +468,9 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
       dayHeight: day.getBoundingClientRect().height,
     };
   });
-  expect(calGeometry.dayHeight).toBeLessThanOrEqual(42);
-  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(40);
-  expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(220);
+  expect(calGeometry.dayHeight).toBeLessThanOrEqual(36);
+  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(34);
+  expect(calGeometry.scrollHeight).toBeGreaterThanOrEqual(320);
   expect(calGeometry.frameBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
   expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
@@ -495,7 +564,8 @@ test("wa theme: short screens scroll as a whole instead of crushing content (PR 
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // 360x640 with a six-week month (2026-08): the day detail keeps a visible
-  // region and the whole calendar frame scrolls to it
+  // region above the bar (the compact calendar may now fit without the
+  // frame scrolling at all; either way nothing is crushed or clipped)
   await page.setViewportSize({ width: 360, height: 640 });
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
@@ -505,14 +575,12 @@ test("wa theme: short screens scroll as a whole instead of crushing content (PR 
     const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
     const before = {
       dayHeight: scroll.getBoundingClientRect().height,
-      scrollable: frame.scrollHeight > frame.clientHeight,
     };
     frame.scrollTop = frame.scrollHeight;
     const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!.getBoundingClientRect();
     return { ...before, dayBottom: scroll.getBoundingClientRect().bottom, barTop: bar.top };
   });
   expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(160);
-  expect(calGeometry.scrollable).toBe(true);
   expect(calGeometry.dayBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 });
 
@@ -664,7 +732,7 @@ test("wa theme: reflection card hierarchy, note paper without ruled lines, toggl
   expect(cardStyle.borderTopWidth).toBe("1px");
   expect(cardStyle.paddingTop).toBe("20px");
   expect(cardStyle.heading).toMatchObject({ fontSize: "12px", fontWeight: "600", color: "rgb(138, 118, 72)" });
-  expect(cardStyle.body).toMatchObject({ fontSize: "15px", color: "rgb(46, 42, 36)" });
+  expect(cardStyle.body).toMatchObject({ fontSize: "14.5px", color: "rgb(46, 42, 36)" });
   expect(cardStyle.learned).toMatchObject({ fontSize: "12px", fontWeight: "600", borderTopWidth: "1px" });
   expect(cardStyle.tag.backgroundColor).toBe("rgba(250, 246, 238, 0.9)");
   expect(cardStyle.detail.color).toBe("rgb(66, 84, 58)");

@@ -67,6 +67,18 @@ export interface NotePanelProps {
   /** ホームへ直接戻る（下部バー左下）。閉じるときと同じ保存完了待ち・Captureを経てから呼ぶ */
   onHome?: () => void;
   /**
+   * カレンダーへ行く（waの下部バー中央）。この画面は閉じず、カレンダーを上に
+   * 重ねて開くため、入力途中の本文はそのまま残り、保存・Captureも走らない
+   * （自動保存は従来どおり）。カレンダーの×でこの画面へ戻る。
+   */
+  onCalendar?: () => void;
+  /**
+   * カレンダーの上から開かれた場合（メモ詳細「編集する」）。このとき下部バーの
+   * カレンダーは、下にあるカレンダーへ戻る操作になるため、×と同じく保存完了
+   * 待ち・Captureを経て閉じる。
+   */
+  calendarUnderneath?: boolean;
+  /**
    * カレンダー・履歴のメモ詳細「編集する」から開かれた場合のみ渡される
    * （入り口再編・単位5）。読み込み完了後にそのメモのエディタを開く。
    * 見つからない（削除済み等）場合は空白の新しいメモにする。
@@ -119,7 +131,7 @@ function formatNoteDate(iso: string): string {
   return `${year}${get("month")}月${get("day")}日 ${get("hour")}:${get("minute")}`;
 }
 
-export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked = null, aiLabel, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
+export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderneath = false, initialNoteId, saveBlocked = null, aiLabel, onNoteMemoriesCaptured, onTrackMemoryTask, onRequestVaultFlush }: NotePanelProps) {
   /** { source: null }＝新規（未保存）、{ source }＝既存メモの編集。常にエディタを表示する。 */
   const [editor, setEditor] = useState<{ source: Source | null }>({ source: null });
   /** 「記憶する」スイッチ（デフォルトでオン）。未保存の新規メモでは画面側の状態として持ち、作成時にSourceへ書く。 */
@@ -971,7 +983,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           )}
         </div>
       </div>
-      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} />
+      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} onCalendar={onCalendar ? () => (calendarUnderneath ? void closePanel() : onCalendar()) : undefined} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}

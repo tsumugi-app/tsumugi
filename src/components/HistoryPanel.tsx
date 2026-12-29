@@ -1792,7 +1792,7 @@ export default function HistoryPanel({
                           {jstTimeOf(result.at) ? `・${jstTimeOf(result.at)}` : ""}
                         </span>
                       </span>
-                      <span className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+                      <span className="wa-record-excerpt line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
                         {result.excerpt || "（本文なし）"}
                       </span>
                     </button>
@@ -1864,7 +1864,7 @@ export default function HistoryPanel({
                       <div data-testid="history-realtime-diary" className="flex flex-col gap-2 pt-2">
                         <p className="text-xs text-stone-400 dark:text-stone-500">リアルタイム日記（{diaryDayLabel(selectedConversation.realtimeDiary.date)}）</p>
                         {selectedConversation.realtimeDiary.text ? (
-                          <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{selectedConversation.realtimeDiary.text}</p>
+                          <p className="wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{selectedConversation.realtimeDiary.text}</p>
                         ) : (
                           <p className="text-sm text-stone-500 dark:text-stone-400">
                             {selectedConversation.endedAt ? "日記の本文はまだできていません。ホームの「日記を仕上げる」から作れます。" : "書きかけの日記です。"}
@@ -1880,7 +1880,7 @@ export default function HistoryPanel({
                     {selectedConversationReflection && (
                       <div className="flex flex-col gap-2 pt-2">
                         <p className="text-xs text-stone-400 dark:text-stone-500">振り返り</p>
-                        <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+                        <p className="wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                           {selectedConversationReflection.content}
                         </p>
                         {/* キーワードは新しく生成せず、Reflection（MemoryObject）が既に持つkeywordsを表示する（重複は除く）。 */}
@@ -1983,7 +1983,7 @@ export default function HistoryPanel({
                                   className={
                                     index === 0
                                       ? "whitespace-pre-wrap text-sm text-stone-800 dark:text-stone-100"
-                                      : "whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
+                                      : "wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
                                   }
                                 >
                                   {text}
@@ -2038,7 +2038,7 @@ export default function HistoryPanel({
                       className={
                         index === 0 && memoryDisplayTexts(selectedMemory.summary, selectedMemory.content).length > 1
                           ? "text-base text-stone-800 dark:text-stone-100"
-                          : "whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
+                          : "wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300"
                       }
                     >
                       {text}
@@ -2087,7 +2087,7 @@ export default function HistoryPanel({
                       {jstTimeOf(selectedNote.createdAt) ? `・${jstTimeOf(selectedNote.createdAt)}` : ""}
                     </span>
                   </div>
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+                  <p className="wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                     {selectedNote.content}
                   </p>
                   {(() => {
@@ -2341,11 +2341,11 @@ function ConversationCard({
         一覧には出さず、詳細の中で必要なときだけ開ける。振り返りが題とほぼ同じ
         内容なら繰り返さない。
       */}
-      <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+      <p className="wa-record-excerpt line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
         {displayTitle ?? (loading ? "読み込んでいます…" : "詳細を読み込めませんでした")}
       </p>
       {reflection && displayTitle && !isNearDuplicateText(displayTitle, reflection.content) && (
-        <p className="line-clamp-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+        <p className="wa-record-excerpt line-clamp-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-stone-500 dark:text-stone-400">
           {reflection.content}
         </p>
       )}
@@ -2379,7 +2379,7 @@ function NoteCard({
         <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400">書き留める</span>
         <span className="shrink-0 text-[11px] text-stone-400 dark:text-stone-500">{jstTimeOf(row.createdAt) ?? ""}</span>
       </div>
-      <p className="line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
+      <p className="wa-record-excerpt line-clamp-2 whitespace-pre-wrap break-words text-sm text-stone-800 dark:text-stone-100">
         {row.excerpt || "（本文なし）"}
       </p>
     </button>
@@ -2403,7 +2403,7 @@ function HistoryTurnBubble({ turn, superseded }: { turn: ConversationTurn; super
     );
   }
   return (
-    <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+    <div className="max-w-[85%] wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
       <ReplyText content={turn.content} />
     </div>
   );

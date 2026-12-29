@@ -73,9 +73,12 @@ function SectionBody({ section }: { section: CapabilitiesSection }) {
 export default function AboutPanel({
   onClose,
   onHome,
+  onCalendar,
 }: {
   onClose: () => void;
   onHome?: () => void;
+  /** カレンダーへ行く（waの下部バー中央。この画面は閉じずに重ねて開く） */
+  onCalendar?: () => void;
 }) {
   const [tagline, ...leadRest] = CAPABILITIES_SUMMARY.lead.split("。");
   return (
@@ -116,7 +119,7 @@ export default function AboutPanel({
           ))}
         </div>
       </div>
-      <PanelCloseButton onClick={onClose} onHome={onHome} label="Tsumugiについて" />
+      <PanelCloseButton onClick={onClose} onHome={onHome} onCalendar={onCalendar} label="Tsumugiについて" />
     </div>
   );
 }

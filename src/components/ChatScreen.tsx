@@ -894,6 +894,13 @@ export default function ChatScreen() {
   const [historyOpen, setHistoryOpen] = useState(false);
   /** ホーム入口「書き留める」で開閉するNotePanel（メモ一覧＋エディタ、入り口再編・単位2）の開閉状態。 */
   const [noteOpen, setNoteOpen] = useState(false);
+  /**
+   * waの下部バー統一（2026-12-29）：書き留めるからカレンダーを開いたときは、
+   * 入力途中の本文を残すため書き留めるを閉じず、カレンダーをその上に重ねる。
+   * 逆にカレンダーのメモ詳細から書き留めるを開いたときは書き留めるが上。
+   * どちらが上かをこの真偽で決める（表示の重なり順だけ。保存・記憶は不変）。
+   */
+  const [historyOverNote, setHistoryOverNote] = useState(false);
   /** 「Tsumugiについて」リンク（起動画面の木とロゴの下のみ。ホーム入口の下は希望ルール用）で開閉するAboutPanelの開閉状態。 */
   const [aboutOpen, setAboutOpen] = useState(false);
   // Design trial theme (owner decision 2026-12-29): ?theme=wa puts
@@ -5438,6 +5445,7 @@ export default function ChatScreen() {
     setHistoryInitialMemoryId(undefined);
     setNoteOpen(false);
     setNoteInitialId(undefined);
+    setHistoryOverNote(false);
     setApiKeySetupProvider(null);
     setHomeMenuOpen(false);
     void refreshHomePreference(false).catch(() => undefined);
@@ -7319,7 +7327,8 @@ export default function ChatScreen() {
             className="wa-nav-item flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
             <span aria-hidden="true" className="wa-hide text-lg leading-none">⚙</span>
-            <svg aria-hidden="true" className="wa-only" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3.2" /><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" /></svg>
+            {/* 設定は歯車の線画（オーナー2026-12-29：太陽のような形ではなく一般的な歯車。他アイコンと同じ21px・線1.5） */}
+            <svg aria-hidden="true" className="wa-only wa-settings-gear" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
             <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
@@ -7356,6 +7365,7 @@ export default function ChatScreen() {
               setSettingsOpen(false);
             }}
             onHome={goHomeFromPanels}
+            onCalendar={() => setHistoryOpen(true)}
             onDeleteApiKey={(deleteTarget) => void handleDeleteApiKey(deleteTarget)}
             onOpenApiKeySetup={(provider) => setApiKeySetupProvider(provider)}
             onSelectChatProvider={handleSelectChatProvider}
@@ -7421,6 +7431,7 @@ export default function ChatScreen() {
           <VaultManagementPanel
             onClose={() => setVaultManagementOpen(false)}
             onHome={goHomeFromPanels}
+            onCalendar={() => setHistoryOpen(true)}
             vaultStatus={vaultStatus}
             vaultHandle={vaultHandle}
             vaultBackend={vaultBackend}
@@ -7457,7 +7468,7 @@ export default function ChatScreen() {
       )}
 
       {historyOpen && (
-        <div className="fixed inset-0 z-40">
+        <div className={`fixed inset-0 ${noteOpen && !historyOverNote ? "z-40" : "z-[60]"}`}>
           <HistoryPanel
             vaultHandle={vaultHandle}
             initialMemoryId={historyInitialMemoryId}
@@ -7471,6 +7482,7 @@ export default function ChatScreen() {
               // 編集のたびに履歴が初期状態へ戻ると、その次、その次と見ていけない）。
               // 閉じれば月・選択日・検索・スクロール位置・開いていたメモ詳細が残る。
               setNoteInitialId(noteId);
+              setHistoryOverNote(false);
               setNoteOpen(true);
             }}
             provider={chatProvider}
@@ -7491,6 +7503,7 @@ export default function ChatScreen() {
             }}
             onClose={() => {
               setHistoryOpen(false);
+              setHistoryOverNote(false);
               setHistoryInitialMemoryId(undefined);
             }}
             onHome={goHomeFromPanels}
@@ -7499,7 +7512,7 @@ export default function ChatScreen() {
       )}
 
       {noteOpen && (
-        <div className={`fixed inset-0 ${historyOpen ? "z-50" : "z-40"}`}>
+        <div className={`fixed inset-0 ${historyOpen && !historyOverNote ? "z-50" : "z-40"}`}>
           <NotePanel
             initialNoteId={noteInitialId}
             onClose={() => {
@@ -7509,6 +7522,11 @@ export default function ChatScreen() {
               if (historyOpen) setHistoryNoteReloadToken((token) => token + 1);
             }}
             onHome={goHomeFromPanels}
+            onCalendar={() => {
+              setHistoryOverNote(true);
+              setHistoryOpen(true);
+            }}
+            calendarUnderneath={historyOpen && !historyOverNote}
             saveBlocked={isVaultSwitching ? "switching" : crossTabStale ? "stale" : null}
             aiLabel={PROVIDER_LABEL[chatProvider]}
             provider={chatProvider}
@@ -7538,6 +7556,7 @@ export default function ChatScreen() {
             provider={apiKeySetupProvider}
             onClose={() => setApiKeySetupProvider(null)}
             onHome={goHomeFromPanels}
+            onCalendar={() => setHistoryOpen(true)}
             onSaved={(savedProvider) => {
               setApiKeySetupProvider(null);
               refreshKeyStatus();
@@ -7555,10 +7574,7 @@ export default function ChatScreen() {
               void refreshHomePreference(false).catch(() => undefined);
             }}
             onHome={goHomeFromPanels}
-            onOpenCalendar={() => {
-              setHomeMenuOpen(false);
-              setHistoryOpen(true);
-            }}
+            onOpenCalendar={() => setHistoryOpen(true)}
             onOpenSettings={() => {
               setHomeMenuOpen(false);
               setSettingsOpen(true);
@@ -7569,7 +7585,7 @@ export default function ChatScreen() {
 
       {aboutOpen && (
         <div className="fixed inset-0 z-50">
-          <AboutPanel onClose={() => setAboutOpen(false)} onHome={goHomeFromPanels} />
+          <AboutPanel onClose={() => setAboutOpen(false)} onHome={goHomeFromPanels} onCalendar={() => setHistoryOpen(true)} />
         </div>
       )}
       <DebugTimingPanel />
