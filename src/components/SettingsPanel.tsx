@@ -266,7 +266,7 @@ export default function SettingsPanel({
         <section className="wa-settings-section flex flex-col gap-3">
           <p className="wa-settings-heading text-sm text-stone-500 dark:text-stone-400"><span className="wa-hide">AI</span><span className="wa-only">話し相手</span></p>
 
-          <div className="flex flex-col gap-2 text-xs text-stone-500 dark:text-stone-400">
+          <div className="wa-settings-keys flex flex-col gap-2 text-xs text-stone-500 dark:text-stone-400">
             <div className="flex items-center justify-between gap-4">
               <span>Gemini APIキー：{keyStatusByProvider.gemini ? "設定済み" : chatProvider === "gemini" ? "未設定（Tsumugi提供のキーを使用中）" : "未設定"}</span>
               <div className="flex shrink-0 gap-3">
@@ -287,9 +287,19 @@ export default function SettingsPanel({
               </div>
             </div>
             {!keyStatusByProvider.gemini && (
-              <p className="text-[11px] text-stone-400 dark:text-stone-500">
+              <>
+              {/* waでは短く＋詳しくに畳む（オーナー指摘 2026-12-29：長い説明の見栄え）。全文は同じ。 */}
+              <div className="wa-only">
+                <p className="wa-settings-desc">自分のAPIキーを使いたい場合のみ設定してください。</p>
+                <details className="wa-settings-details">
+                  <summary>詳しく</summary>
+                  <p>Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。</p>
+                </details>
+              </div>
+              <p className="wa-hide text-[11px] text-stone-400 dark:text-stone-500">
                 Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
               </p>
+              </>
             )}
 
             <div className="flex items-center justify-between gap-4">
@@ -312,9 +322,19 @@ export default function SettingsPanel({
               </div>
             </div>
             {!keyStatusByProvider.openai && (
-              <p className="text-[11px] text-stone-400 dark:text-stone-500">
+              <>
+              {/* waでは短く＋詳しくに畳む（オーナー指摘 2026-12-29：長い説明の見栄え）。全文は同じ。 */}
+              <div className="wa-only">
+                <p className="wa-settings-desc">自分のAPIキーを使いたい場合のみ設定してください。</p>
+                <details className="wa-settings-details">
+                  <summary>詳しく</summary>
+                  <p>OpenAIを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。</p>
+                </details>
+              </div>
+              <p className="wa-hide text-[11px] text-stone-400 dark:text-stone-500">
                 OpenAIを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
               </p>
+              </>
             )}
           </div>
 
@@ -1257,10 +1277,10 @@ export default function SettingsPanel({
                 onClick={onOpenVaultManagement}
                 className="flex items-center justify-between gap-4 text-left"
               >
-                <span className="text-sm text-stone-600 dark:text-stone-300">詳細な管理</span>
+                <span className="wa-settings-title text-sm text-stone-600 dark:text-stone-300">詳細な管理</span>
                 <span aria-hidden="true" className="text-lg leading-none text-stone-400 dark:text-stone-500">›</span>
               </button>
-              <span className="text-[11px] text-stone-400 dark:text-stone-500">残している記録・実行結果・保存先からの記録の追加など、必要なときだけ使う管理画面です。</span>
+              <span className="wa-settings-sub text-[11px] text-stone-400 dark:text-stone-500">残している記録・実行結果・保存先からの記録の追加など、必要なときだけ使う管理画面です。</span>
               {keptUnreadableCount > 0 && (
                 <div className="flex items-center justify-between gap-4 rounded-xl bg-amber-50/60 px-3 py-2 text-xs text-amber-700 dark:bg-amber-950/20 dark:text-amber-400">
                   <span>読み取れないファイルが{keptUnreadableCount}件あります。削除はしていません。</span>
@@ -1476,7 +1496,16 @@ export default function SettingsPanel({
           <p className="text-sm text-stone-500 dark:text-stone-400">データ</p>
 
           {/* バックアップ案内（短い版＋控えから戻す案内。オーナー決定 2026-12-20 案A） */}
-          <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
+          {/* waでは囲みなしの文章で、短く＋詳しくに畳む（オーナー指摘 2026-12-29）。全文は同じ。 */}
+          <div className="wa-only wa-settings-desc">
+            <p>会話と記憶は、この端末の中だけに保存され、運営側には残りません。端末の外にも控えを置いておくことをおすすめします。</p>
+            <details className="wa-settings-details">
+              <summary>詳しく</summary>
+              <p>あなたの会話と記憶は、この端末の中にだけ保存されています。運営側には残りません。そのため、端末をなくしたり、ブラウザのデータを消したりすると、記録も一緒に消えてしまいます。設定の「データ」からバックアップを作って、端末の外（クラウドやパソコンなど）に置いておくことをおすすめします。</p>
+              <p>新しい端末では、設定の「データ」から、書き出しておいた控えを選ぶと、記録を戻すことができます。戻るのは控えを作った時点の状態です。それより後に消したものや、使わないでほしいと伝えた内容も、控えの時点の状態に戻ります。</p>
+            </details>
+          </div>
+          <div className="wa-hide flex flex-col gap-1 text-[11px] leading-relaxed text-stone-400 dark:text-stone-500">
             <p>あなたの会話と記憶は、この端末の中にだけ保存されています。運営側には残りません。そのため、端末をなくしたり、ブラウザのデータを消したりすると、記録も一緒に消えてしまいます。設定の「データ」からバックアップを作って、端末の外（クラウドやパソコンなど）に置いておくことをおすすめします。</p>
             <p>新しい端末では、設定の「データ」から、書き出しておいた控えを選ぶと、記録を戻すことができます。戻るのは控えを作った時点の状態です。それより後に消したものや、使わないでほしいと伝えた内容も、控えの時点の状態に戻ります。</p>
           </div>

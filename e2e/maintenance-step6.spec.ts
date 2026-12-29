@@ -10,7 +10,9 @@ const DECISIONS = path.join(ROOT, "docs/demo/fictional-decisions.json");
 const ENABLED = "http://localhost:3100", DISABLED = "http://localhost:3101";
 const USER = "e2e-user", PW = process.env.E2E_PW ?? "local-e2e-only-password";
 const PANEL = `${ENABLED}/maintenance/repair`;
-const fx = require(path.join(ROOT, ".test-out/lib/memoryRepairTestWorld.js")) as { world(): { memories: any[]; conversations: any[] } };
+// Lazy: --list (planned-list generation in the prepare job) must not need the
+// compiled test world; only running tests do.
+const loadFx = () => require(path.join(ROOT, ".test-out/lib/memoryRepairTestWorld.js")) as { world(): { memories: any[]; conversations: any[] } };
 
 test("disabled deployment: the maintenance area is a 404, with or without credentials", async ({ request }) => {
   for (const p of ["/maintenance", "/maintenance/repair"]) {
@@ -47,7 +49,7 @@ test.describe("panel in a browser", () => {
   const json = (name: string, v: unknown) => ({ name, mimeType: "application/json", buffer: Buffer.from(JSON.stringify(v)) });
 
   async function seed(page: Page, edit?: (w: { memories: any[]; conversations: any[] }) => void) {
-    const w = fx.world();
+    const w = loadFx().world();
     edit?.(w);
     const memories = w.memories.map((m) => ({ ...m, metadata: { ...m.metadata, sourceType: "chat" } }));
     await page.evaluate(async ({ conversations, memories }) => {

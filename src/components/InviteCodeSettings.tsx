@@ -68,9 +68,9 @@ export default function InviteCodeSettings() {
   }
 
   return (
-    <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
-      <p className="text-sm text-stone-500 dark:text-stone-400">招待コード</p>
-      <p className="text-[11px] text-stone-400 dark:text-stone-500">
+    <section className="wa-settings-section flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10">
+      <p className="wa-settings-heading text-sm text-stone-500 dark:text-stone-400">招待コード</p>
+      <p className="wa-settings-desc text-[11px] text-stone-400 dark:text-stone-500">
         招待を受けている方は、コードを入力すると無料体験の上限なく利用できます。コードはこの端末にのみ保存されます。
       </p>
       {saved ? (

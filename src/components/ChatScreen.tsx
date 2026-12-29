@@ -6534,8 +6534,8 @@ export default function ChatScreen() {
         {/* スマホの会話中はロゴを出さない（表示領域を広げる。ホームへは下部ナビのボタンで戻る）。トップ画面とPCは従来どおり */}
         {showEntryScreen && (
           <div className="wa-only wa-home-title" data-testid="wa-home-title">
-            <p className="wa-home-kana">つむぎ</p>
-            <p className="wa-home-name">Tsumugi</p>
+            <p className="wa-home-kana">つ む ぎ</p>
+            <p className="wa-home-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<span className="wa-logo-dot" /></span></span></p>
             <p className="wa-home-date" suppressHydrationWarning>{waHomeDateLabel()}</p>
           </div>
         )}
@@ -6885,29 +6885,29 @@ export default function ChatScreen() {
           「記憶しました」と偽らないよう、有無で文言ごと出し分ける。
         */}
         {endedConversationMemories !== null && (
-          <div className="flex flex-col gap-2 rounded-2xl border border-stone-300/60 bg-stone-100/60 px-4 py-3 text-sm dark:border-stone-700/60 dark:bg-stone-900/40">
+          <div className="wa-reflection-card flex flex-col gap-2 rounded-2xl border border-stone-300/60 bg-stone-100/60 px-4 py-3 text-sm dark:border-stone-700/60 dark:bg-stone-900/40">
             {reflectionStatus === "done" && (
-              <div className="flex flex-col gap-2">
-                <p className="text-xs text-stone-400 dark:text-stone-500">振り返り</p>
-                <p className="whitespace-pre-wrap leading-relaxed text-stone-700 dark:text-stone-300">{reflectionText}</p>
+              <div className="wa-reflection-main flex flex-col gap-2">
+                <p className="wa-reflection-heading text-xs text-stone-400 dark:text-stone-500">振り返り</p>
+                <p className="wa-reflection-body whitespace-pre-wrap leading-relaxed text-stone-700 dark:text-stone-300">{reflectionText}</p>
               </div>
             )}
             {reflectionStatus === "generating" && (
-              <p className="text-xs text-stone-400 dark:text-stone-500">振り返っています…</p>
+              <p className="wa-reflection-heading text-xs text-stone-400 dark:text-stone-500">振り返っています…</p>
             )}
             {endedConversationMemories.length > 0 ? (
               <>
-                <p className="text-stone-500 dark:text-stone-400">
+                <p className="wa-reflection-learned-heading text-stone-500 dark:text-stone-400">
                   {reflectionStatus === "done" ? "覚えた内容" : "ここまでを記憶しました。"}
                 </p>
-                <ul className="flex flex-col gap-1.5 text-stone-700 dark:text-stone-300">
+                <ul className="wa-reflection-list flex flex-col gap-1.5 text-stone-700 dark:text-stone-300">
                   {endedConversationMemories.slice(0, 3).map((memory) => (
-                    <li key={memory.id} className="flex flex-wrap items-center gap-2">
+                    <li key={memory.id} className="wa-reflection-item flex flex-wrap items-center gap-2">
                       <span>・{memory.summary}</span>
                       {memory.types.map((type) => (
                         <span
                           key={type}
-                          className="rounded-full border border-stone-300/60 px-2 py-0.5 text-[11px] text-stone-400 dark:border-stone-600/60 dark:text-stone-500"
+                          className="wa-reflection-tag rounded-full border border-stone-300/60 px-2 py-0.5 text-[11px] text-stone-400 dark:border-stone-600/60 dark:text-stone-500"
                         >
                           {MEMORY_TYPE_LABEL[type] ?? type}
                         </span>
@@ -6921,7 +6921,7 @@ export default function ChatScreen() {
                     setHistoryInitialMemoryId(endedConversationMemories[0]?.id);
                     setHistoryOpen(true);
                   }}
-                  className="self-start text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+                  className="wa-reflection-detail self-start text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
                 >
                   詳細を見る
                 </button>
@@ -7293,7 +7293,7 @@ export default function ChatScreen() {
             type="button"
             onClick={() => setHistoryOpen(true)}
             aria-label="これまでの記憶を見る"
-            className="wa-nav-item flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
+            className="wa-nav-item wa-nav-calendar-item flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-full text-stone-400 transition hover:bg-stone-900/5 hover:text-stone-600 dark:text-stone-500 dark:hover:bg-white/5 dark:hover:text-stone-300 sm:h-10 sm:px-3"
           >
             <span className="wa-hide inline-flex"><HistoryIcon /></span>
             <svg aria-hidden="true" className="wa-only" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="16" rx="2.5" /><path d="M3.5 10h17" /><path d="M8 3v4" /><path d="M16 3v4" /></svg>
@@ -7555,6 +7555,14 @@ export default function ChatScreen() {
               void refreshHomePreference(false).catch(() => undefined);
             }}
             onHome={goHomeFromPanels}
+            onOpenCalendar={() => {
+              setHomeMenuOpen(false);
+              setHistoryOpen(true);
+            }}
+            onOpenSettings={() => {
+              setHomeMenuOpen(false);
+              setSettingsOpen(true);
+            }}
           />
         </div>
       )}
@@ -7658,8 +7666,8 @@ function LaunchTreeScreen({
       onClick={onProceed}
       className="wa-launch flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
     >
-      <p aria-hidden="true" className="wa-only wa-launch-kana">つむぎ</p>
-      <p aria-hidden="true" className="wa-only wa-launch-name">Tsumugi</p>
+      <p aria-hidden="true" className="wa-only wa-launch-kana">つ む ぎ</p>
+      <p className="wa-only wa-launch-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<span className="wa-logo-dot" /></span></span></p>
       {imagePath && !imageFailed && (
         /*
           6段階の画像は「同じ一本の木」に見える必要があるため、実際の画像ファイルの

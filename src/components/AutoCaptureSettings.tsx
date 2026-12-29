@@ -64,8 +64,8 @@ export default function AutoCaptureSettings({ onRetry, selectedProvider }: { onR
   if (!settings) return null;
   const ai = AI_LABEL[selectedProvider] ?? selectedProvider;
   return (
-    <section className="flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10" data-testid="auto-capture">
-      <p className="text-sm text-stone-500 dark:text-stone-400">閉じた会話の記憶</p>
+    <section className="wa-settings-section flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10" data-testid="auto-capture">
+      <p className="wa-settings-heading text-sm text-stone-500 dark:text-stone-400">閉じた会話の記憶</p>
       <label className="flex items-start gap-2 text-sm">
         <input
           type="checkbox"
@@ -76,7 +76,15 @@ export default function AutoCaptureSettings({ onRetry, selectedProvider }: { onR
         />
         <span>終了操作をしなかった会話からも、次回の起動時にMemoryを作成する</span>
       </label>
-      <p className="text-xs text-stone-500 dark:text-stone-400">
+      {/* waでは短く＋詳しくに畳む（オーナー指摘 2026-12-29）。全文は同じ。 */}
+      <div className="wa-only wa-settings-desc">
+        <p>対象の会話を利用するAIへ送ってMemoryを作成します。APIキーがなければ何も送りません。</p>
+        <details className="wa-settings-details">
+          <summary>詳しく</summary>
+          <p>最後の更新から30分以上経った会話を、起動ごとに1件、24時間で5件まで、利用するAI（いまは{ai}）へ、登録済みの{ai} APIキーで送ります。APIキーがなければ何も送りません。失敗した会話は3回まで試します。</p>
+        </details>
+      </div>
+      <p className="wa-hide text-xs text-stone-500 dark:text-stone-400">
         最後の更新から30分以上経った会話を、起動ごとに1件、24時間で5件まで、利用するAI（いまは{ai}）へ、登録済みの{ai} APIキーで送ります。APIキーがなければ何も送りません。失敗した会話は3回まで試します。
       </p>
       <label className="flex items-start gap-2 text-sm">
@@ -90,12 +98,12 @@ export default function AutoCaptureSettings({ onRetry, selectedProvider }: { onR
         <span>{ai}以外のAIでも話した会話と、どのAIで話したか記録がない以前の会話も{ai}へ送る</span>
       </label>
       {summary && (
-        <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="auto-capture-summary">
+        <p className="wa-settings-note text-xs text-stone-500 dark:text-stone-400" data-testid="auto-capture-summary">
           未処理 {summary.waiting} 件 ／ 許可待ち {summary.needsPermission} 件 ／ 停止中 {summary.stopped} 件
         </p>
       )}
       {summary && summary.heldForMemory > 0 && (
-        <p className="text-xs text-stone-500 dark:text-stone-400" data-testid="auto-capture-held">
+        <p className="wa-settings-note text-xs text-stone-500 dark:text-stone-400" data-testid="auto-capture-held">
           作成済みのMemoryが見つからない会話 {summary.heldForMemory} 件は、重複を防ぐため新しく作らず、元のMemoryが戻るのを待っています。
         </p>
       )}

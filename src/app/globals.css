@@ -1,3 +1,4 @@
+@import url("https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&display=swap");
 @import "tailwindcss";
 
 :root {
@@ -135,17 +136,29 @@ html[data-theme="wa"] .wa-home {
   text-align: left;
 }
 .wa-home-title .wa-home-kana {
+  margin: 2px 0 4px 2px;
   font-size: 11px;
   letter-spacing: 0.5em;
   color: #a08c62;
 }
 .wa-home-title .wa-home-name {
-  margin-top: 4px;
+  margin: 0;
   font-size: 27px;
+  line-height: 1.15;
+}
+/* New logo (owner decision 2026-12-29, demo tsumugi-dezaindemo): lowercase
+   tsumugi in a thin soft serif, ruby つ む ぎ above, and only the i dot is a
+   deep-green leaf ellipse (dotless ı + CSS dot). Launch + home only. */
+html[data-theme="wa"] .wa-logo {
+  font-family: "Cormorant Garamond", "Hiragino Mincho ProN", "Hiragino Mincho Pro", YuMincho, "Yu Mincho", "Noto Serif JP", serif;
   font-weight: 500;
-  line-height: 1.25;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.15em;
   color: #2e2a24;
+}
+html[data-theme="wa"] .wa-logo-i { position: relative; display: inline-block; letter-spacing: 0; }
+html[data-theme="wa"] .wa-logo-dot {
+  position: absolute; left: 50%; top: 0.17em; width: 0.175em; height: 0.12em;
+  border-radius: 50%; background: #37512e; transform: translateX(-50%) rotate(-24deg);
 }
 .wa-home-title .wa-home-date {
   margin-top: 9px;
@@ -391,18 +404,31 @@ html[data-theme="wa"] .wa-nav-label {
   letter-spacing: 0.18em;
   line-height: 1.4;
 }
+/* The ＋ is drawn with pseudo-elements, not the fullwidth glyph: in mincho
+   the glyph sits off-centre in the circle (owner report 2026-12-29). Bars
+   are centred on the circle by construction, same 21px box as the other
+   nav icons so the row stays aligned. */
 html[data-theme="wa"] .wa-import-plus {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  position: relative;
+  display: block;
   width: 21px;
   height: 21px;
   border: 1px solid #c9b992;
   border-radius: 9999px;
   color: #a08c62;
-  font-size: 13px;
+  font-size: 0;
   line-height: 1;
 }
+html[data-theme="wa"] .wa-import-plus::before,
+html[data-theme="wa"] .wa-import-plus::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  background: #a08c62;
+}
+html[data-theme="wa"] .wa-import-plus::before { width: 11px; height: 1.5px; transform: translate(-50%, -50%); }
+html[data-theme="wa"] .wa-import-plus::after { width: 1.5px; height: 11px; transform: translate(-50%, -50%); }
 html[data-theme="wa"] .wa-nav-meta {
   display: none;
 }
@@ -438,8 +464,8 @@ html[data-theme="wa"] .wa-about-link { display: none; }
 
 /* Launch: kana / name / tree / tagline / about / tap, no nav, no hamburger */
 html[data-theme="wa"] .wa-launch { gap: 0; padding: 28px 24px calc(28px + env(safe-area-inset-bottom)); max-width: 480px; margin: 0 auto; }
-html[data-theme="wa"] .wa-launch-kana { font-size: 12px; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
-html[data-theme="wa"] .wa-launch-name { margin-top: 8px; font-size: 37px; font-weight: 500; letter-spacing: 0.16em; text-align: center; }
+html[data-theme="wa"] .wa-launch-kana { margin: 0 0 10px; padding-left: 0.55em; font-size: 12px; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
+html[data-theme="wa"] .wa-launch-name { margin: 0; font-size: 36px; line-height: 1.15; text-align: center; }
 html[data-theme="wa"] .wa-launch-tree { width: min(94%, 392px); max-width: 392px; margin-top: 24px; }
 html[data-theme="wa"] .wa-launch-logo { display: none; }
 html[data-theme="wa"] .wa-launch-tagline { font-size: 14px; letter-spacing: 0.24em; color: #6f675a; text-align: center; }
@@ -466,6 +492,18 @@ html[data-theme="wa"] .wa-nav-sub .wa-sub-close { flex: 1; display: flex; justif
 html[data-theme="wa"] .wa-close-circle { width: 48px; height: 48px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); box-shadow: 0 6px 18px rgba(74,64,44,.12); font-size: 19px; font-weight: 300; color: #6f675a; }
 html[data-theme="wa"] .wa-nav-sub { padding: 0; }
 html[data-theme="wa"] .wa-nav-sub .wa-nav-item:not(.wa-nav-home-item) { display: none; }
+/* Talk screen only: the calendar stays in the bottom bar (owner
+   2026-12-29: 会話の最中にカレンダーに飛びたいけど飛べない). The bar
+   becomes four equal columns (home / calendar / 話す / ×), the same
+   measure as the home nav, so the demo shape is kept and the title and
+   the × circle stay where they were. Opening the calendar is the
+   existing overlay, so the conversation and any half-typed input stay
+   mounted underneath and × returns to them. The diary bar keeps three
+   parts: its title (リアルタイム日記) needs the wider centre. */
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-nav-row { display: grid; grid-template-columns: repeat(4, 1fr); }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-nav-calendar-item { display: flex; color: #42543a; }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-subnav-title { align-self: center; }
+html[data-theme="wa"] [data-wa-screen="talk"] .wa-nav-sub .wa-sub-close { justify-self: center; }
 html[data-theme="wa"] .wa-nav-sub .wa-nav-home-item .wa-nav-label { font-size: 10.5px; letter-spacing: .18em; }
 
 /* Panels: 480 column, 28/24 padding, paper gradient, title only at top */
@@ -503,47 +541,120 @@ html[data-theme="wa"] .wa-diary-time { text-align: left; font-size: 12px; color:
 html[data-theme="wa"] .wa-note-inner { padding: 12px 24px 12px; }
 html[data-theme="wa"] .wa-note-desc { font-size: 12.5px; line-height: 1.9; color: #6f675a; }
 html[data-theme="wa"] .wa-note-card { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-radius: 18px; overflow: hidden; }
-html[data-theme="wa"] .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: repeating-linear-gradient(180deg, transparent 0, transparent calc(2.15em - 1px), #ece2cb calc(2.15em - 1px), #ece2cb 2.15em); line-height: 2.15; padding: 14px 18px; }
+html[data-theme="wa"] .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: transparent; line-height: 1.95; padding: 16px 18px; }
 html[data-theme="wa"] .wa-note-foot { padding-top: 14px; }
 html[data-theme="wa"] .wa-note-count { font-size: 11.5px; color: #a3977f; }
 html[data-theme="wa"] .wa-toggle { width: 50px; height: 30px; }
 html[data-theme="wa"] .wa-toggle[aria-checked="true"] { background: #5c5c5c; }
+html[data-theme="wa"] .wa-toggle[aria-checked="false"] { background: #d8cdb2; }
+html[data-theme="wa"] .wa-toggle > span { top: 3px; left: 3px; width: 24px; height: 24px; }
+html[data-theme="wa"] .wa-toggle[aria-checked="true"] > span { left: 23px; }
 html[data-theme="wa"] .wa-note-save { background: linear-gradient(150deg,#7a7a7a,#5c5c5c); color: #fff; border-radius: 9999px; padding: 8px 22px; }
 
-/* Calendar: search pill first, month head, grid, legend, no chips */
+/* Calendar: search pill first, kind chips, month head, grid */
 html[data-theme="wa"] .wa-panel-calendar { padding: 0; justify-content: flex-start; align-items: stretch; }
-/* Reserve the floating sub-nav bar's height (72px + safe-area) below the
-   calendar frame so the day-detail / search scroll ends above the bar and
-   the last content can be scrolled clear of it (PR #196 review). */
-html[data-theme="wa"] .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto; padding: 28px 24px calc(72px + env(safe-area-inset-bottom)); }
+/* Compact calendar (owner 2026-12-29: the grid took most of the screen and
+   the history below was barely visible): tighter cells / search pill /
+   month head, and the sub-nav bar's height (72px + safe-area) is reserved
+   as the frame's bottom margin so the scroll viewport itself ends above
+   the bar instead of history showing through its blur. Day cells stay
+   44px tall (tap target). */
+html[data-theme="wa"] .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto calc(72px + env(safe-area-inset-bottom)); padding: 16px 20px 12px; }
 html[data-theme="wa"] .wa-cal-top { order: 1; }
-html[data-theme="wa"] .wa-cal-search { order: 2; margin-top: 14px; }
-html[data-theme="wa"] .wa-cal-month { margin-top: 18px; }
-html[data-theme="wa"] .wa-cal-title { font-size: 19px; font-weight: 500; letter-spacing: .14em; }
-html[data-theme="wa"] .wa-cal-search-input { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); padding: 12px 18px 12px 42px; background-image: radial-gradient(circle at 20px 50%, transparent 5px, #a3977f 5px, #a3977f 6px, transparent 7px); }
-html[data-theme="wa"] .wa-cal-chips { display: none; }
+html[data-theme="wa"] .wa-cal-search { order: 2; margin-top: 10px; }
+html[data-theme="wa"] .wa-cal-month { margin-top: 12px; gap: 0; }
+html[data-theme="wa"] .wa-cal-title { font-size: 16px; font-weight: 500; letter-spacing: .14em; }
+html[data-theme="wa"] .wa-cal-search-input { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); padding: 9px 16px 9px 38px; background-image: radial-gradient(circle at 20px 50%, transparent 5px, #a3977f 5px, #a3977f 6px, transparent 7px); }
+/* Kind chips under the search pill (owner 2026-12-29: 検索の下の項目は
+   話す／書き留める／日記で項目別にボタンになっていたはず): the existing
+   search-kind filter in demo form, each chip carrying its calendar dot
+   colour (talk deep green, note / diary sumi) so the dots stay readable
+   without a separate legend. Pressed chips fill with their kind colour. */
+html[data-theme="wa"] .wa-cal-chips { display: flex; gap: 8px; margin-top: 2px; }
+html[data-theme="wa"] .wa-cal-chip { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border: 1px solid #e2d7bf; border-radius: 9999px; background: rgba(255,255,255,.62); color: #6f675a; font-size: 12px; letter-spacing: .12em; font-family: inherit; cursor: pointer; }
+html[data-theme="wa"] .wa-chip-dot { width: 6px; height: 6px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
+html[data-theme="wa"] .wa-chip-dot-conversation { background: #42543a; }
+html[data-theme="wa"] .wa-chip-dot-note, html[data-theme="wa"] .wa-chip-dot-diary { background: #5c5c5c; }
+html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] { color: #fff; border-color: transparent; }
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="conversation"][aria-pressed="true"] { background: #42543a; }
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="note"][aria-pressed="true"],
+html[data-theme="wa"] .wa-cal-chip[data-wa-chip="diary"][aria-pressed="true"] { background: #5c5c5c; }
+html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] .wa-chip-dot { background: #fbf8f2; }
 html[data-theme="wa"] .wa-cal-month-head { margin-top: 4px; }
-html[data-theme="wa"] .wa-cal-month-label { order: -1; font-size: 19px; letter-spacing: .1em; color: #2e2a24; }
-html[data-theme="wa"] .wa-cal-month-btn { width: 40px; height: 40px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
-html[data-theme="wa"] .wa-cal-weekdays { border-top: 1px solid #ece2cb; padding-top: 10px; margin-top: 12px; font-size: 11px; color: #a3977f; }
+html[data-theme="wa"] .wa-cal-month-label { order: -1; font-size: 17px; letter-spacing: .1em; color: #2e2a24; }
+html[data-theme="wa"] .wa-cal-month-btn { width: 34px; height: 34px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
+html[data-theme="wa"] .wa-cal-weekdays { border-top: 1px solid #ece2cb; padding-top: 6px; margin-top: 8px; font-size: 11px; color: #a3977f; }
 html[data-theme="wa"] .wa-cal-week { border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-cal-day { min-height: 56px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 8px 0 6px; }
-html[data-theme="wa"] .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 9999px; font-size: 14px; }
+html[data-theme="wa"] .wa-cal-day { min-height: 44px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 3px 0 2px; }
+html[data-theme="wa"] .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 27px; height: 27px; border-radius: 9999px; font-size: 13.5px; }
 html[data-theme="wa"] .wa-cal-day[data-today] .wa-cal-day-num { background: #42543a; color: #fff; font-weight: 700; }
 html[data-theme="wa"] .wa-cal-day[data-selected-day] .wa-cal-day-num { box-shadow: 0 0 0 1.5px #a08c62; }
 html[data-theme="wa"] .wa-cal-day[data-today][data-selected-day] .wa-cal-day-num { background: #42543a; color: #fff; }
 html[data-theme="wa"] .wa-cal-dots { height: 5px; gap: 3px; }
 html[data-theme="wa"] .wa-dot-talk, html[data-theme="wa"] .wa-dot-note { width: 5px; height: 5px; }
-html[data-theme="wa"] .wa-cal-legend { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 11px; color: #6f675a; letter-spacing: .1em; }
-html[data-theme="wa"] .wa-legend-dot { width: 5px; height: 5px; border-radius: 9999px; display: inline-block; }
-html[data-theme="wa"] .wa-legend-talk { background: #42543a; }
-html[data-theme="wa"] .wa-legend-note { background: #5c5c5c; margin-left: 12px; }
 
-/* Settings / premise / schedule: card rows */
-html[data-theme="wa"] .wa-panel-settings .wa-settings-section { border-top: none; padding-top: 8px; gap: 10px; }
+/* Settings (owner 2026-12-29: 一つ一つ囲まなくてもいい、データの下の文章は
+   囲みいらない): heading + hairline rows, no per-item cards. This departs
+   from the demo's independent card rows on the owner's word; only warnings
+   and the danger zone keep a modest box. 保存先・最新の状態・詳細な管理
+   read as one group of rows under the データ heading, and long explanations
+   are unboxed text folded behind 詳しく (markup side). */
+html[data-theme="wa"] .wa-panel-settings .wa-panel-inner { gap: 34px; }
+html[data-theme="wa"] .wa-panel-settings section { border-top: none; padding-top: 0; gap: 0; }
+html[data-theme="wa"] .wa-panel-settings section > p:first-child { margin-bottom: 6px; }
 html[data-theme="wa"] .wa-panel-settings section > div,
-html[data-theme="wa"] .wa-panel-home-menu section > div { background: rgba(255,255,255,.62); border: 1px solid #ece2cb; border-radius: 15px; padding: 17px 18px; }
-html[data-theme="wa"] .wa-panel-settings section > div > div { font-size: 14.5px; color: #2e2a24; }
+html[data-theme="wa"] .wa-panel-settings section > label,
+html[data-theme="wa"] .wa-panel-settings section > details {
+  padding: 15px 2px; border: none; border-bottom: 1px solid #ece2cb;
+  border-radius: 0; background: none; font-size: 14px; color: #2e2a24;
+}
+html[data-theme="wa"] .wa-panel-settings section > div:last-child,
+html[data-theme="wa"] .wa-panel-settings section > label:last-child,
+html[data-theme="wa"] .wa-panel-settings section > details:last-child { border-bottom: none; }
+html[data-theme="wa"] .wa-panel-settings section > label { font-size: 14.5px; line-height: 1.8; }
+html[data-theme="wa"] .wa-panel-settings input[type="checkbox"] { accent-color: #5c5c5c; width: 18px; height: 18px; flex-shrink: 0; }
+html[data-theme="wa"] .wa-settings-title { font-size: 14.5px; letter-spacing: .06em; color: #2e2a24; }
+html[data-theme="wa"] .wa-settings-sub { font-size: 11.5px; line-height: 1.85; color: #6f675a; }
+html[data-theme="wa"] .wa-settings-desc { font-size: 12px; line-height: 1.9; letter-spacing: .08em; color: #6f675a; padding: 8px 2px 14px; }
+html[data-theme="wa"] .wa-settings-note { font-size: 12px; line-height: 1.9; color: #6f675a; padding: 10px 2px; }
+html[data-theme="wa"] .wa-settings-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; margin-top: 4px; }
+html[data-theme="wa"] .wa-settings-details summary::-webkit-details-marker { display: none; }
+html[data-theme="wa"] .wa-settings-details p { margin-top: 8px; font-size: 12px; line-height: 1.9; color: #6f675a; }
+/* API keys: the two key rows and their notes are rows inside one group,
+   separated by the same hairline, not a card inside a card. */
+html[data-theme="wa"] .wa-panel-settings .wa-settings-keys { padding-top: 0; padding-bottom: 0; gap: 0; }
+html[data-theme="wa"] .wa-settings-keys > div { padding: 14px 0; border-bottom: 1px solid #ece2cb; }
+html[data-theme="wa"] .wa-settings-keys .wa-settings-desc { padding: 0; }
+html[data-theme="wa"] .wa-settings-keys > p,
+html[data-theme="wa"] .wa-settings-keys > details { padding: 10px 0 14px; border-bottom: 1px solid #ece2cb; }
+html[data-theme="wa"] .wa-settings-keys > div:last-child,
+html[data-theme="wa"] .wa-settings-keys > p:last-child,
+html[data-theme="wa"] .wa-settings-keys > details:last-child { border-bottom: none; }
+/* Action rows (backup / restore): title + sub take the width, pill at right. */
+html[data-theme="wa"] .wa-settings-action { align-items: flex-start; gap: 16px; }
+html[data-theme="wa"] .wa-settings-action > div { flex: 1; min-width: 0; gap: 4px; }
+html[data-theme="wa"] .wa-settings-action > button { margin-top: 2px; }
+/* Warnings and the danger zone keep a modest box; nested result/warning
+   boxes soften to the same measure. Everything else stays unboxed. */
+html[data-theme="wa"] .wa-panel-settings section > div[class*="bg-amber"],
+html[data-theme="wa"] .wa-panel-settings section > div[class*="border-amber"],
+html[data-theme="wa"] .wa-panel-settings section > div[class*="bg-red"] {
+  margin: 12px 0; padding: 14px 16px; border: 1px solid #e2d7bf;
+  border-radius: 14px; background: rgba(255,255,255,.45);
+}
+html[data-theme="wa"] .wa-panel-settings section > div[class*="border-red"] {
+  margin-top: 20px; padding: 16px 18px; border: 1px solid #e3c8c0;
+  background: rgba(255,248,246,.5);
+}
+html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-amber"],
+html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-red"],
+html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-stone-50"] {
+  border: 1px solid #ece2cb; border-radius: 12px;
+  background: rgba(255,255,255,.45); padding: 12px 14px; margin-top: 10px;
+}
+html[data-theme="wa"] .wa-panel-settings button[class*="rounded-full"] { border-color: #e2d7bf; }
+html[data-theme="wa"] .wa-panel-settings button[class*="bg-stone-800"] { background: #5c5c5c; border-color: #5c5c5c; color: #fff; }
+html[data-theme="wa"] .wa-panel-settings input[type="text"] { background: rgba(255,255,255,.62); border-color: #e2d7bf; padding: 10px 16px; }
 
 /* Import bottom sheet */
 html[data-theme="wa"] .wa-panel-import { position: absolute; left: 14px; right: 14px; bottom: 14px; height: auto; max-height: calc(100dvh - 28px); background: #fdfaf3; border-radius: 22px; box-shadow: 0 18px 44px rgba(74,64,44,.22); overflow: hidden; }
@@ -561,7 +672,6 @@ html[data-theme="wa"] .wa-cal-top { display: contents; }
 html[data-theme="wa"] .wa-cal-title-row { order: 1; }
 html[data-theme="wa"] .wa-cal-search { order: 2; }
 html[data-theme="wa"] .wa-cal-month { order: 3; }
-html[data-theme="wa"] .wa-cal-legend { order: 4; }
 html[data-theme="wa"] .wa-cal-frame > div:not(.wa-cal-top):not(.wa-cal-search) { order: 5; }
 html[data-theme="wa"] .wa-cal-month-btn:first-of-type { margin-left: auto; margin-right: 8px; }
 html[data-theme="wa"] .wa-subnav-title { white-space: nowrap; }
@@ -570,7 +680,7 @@ html[data-theme="wa"] .wa-cal-top > p { order: 1; }
 html[data-theme="wa"] .wa-bottom-ui { padding-bottom: 0; gap: 0; }
 html[data-theme="wa"] .wa-sub-close { translate: none; }
 
-/* Short screens (PR #196 review round): fixed demo measures (56px calendar
+/* Short screens (PR #196 review round): fixed measures (44px calendar
    days, 300px note editor, launch tree) must not crush the rest of the
    screen to zero or clip it. The whole screen scrolls instead: calendar
    frame and note column scroll as one, the day detail keeps a minimum
@@ -580,8 +690,7 @@ html[data-theme="wa"] .wa-sub-close { translate: none; }
 html[data-theme="wa"] .wa-launch { overflow-y: auto; justify-content: safe center; }
 html[data-theme="wa"] .wa-cal-frame { overflow-y: auto; }
 html[data-theme="wa"] .wa-cal-top,
-html[data-theme="wa"] .wa-cal-search,
-html[data-theme="wa"] .wa-cal-legend { flex-shrink: 0; }
+html[data-theme="wa"] .wa-cal-search { flex-shrink: 0; }
 html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"],
 html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] { flex: 1 0 160px; min-height: 160px; }
 html[data-theme="wa"] .wa-note-inner { overflow-y: auto; }
@@ -589,3 +698,94 @@ html[data-theme="wa"] .wa-note-card { flex: 1 0 auto; }
 html[data-theme="wa"] .wa-note-desc,
 html[data-theme="wa"] .wa-note-foot { flex-shrink: 0; }
 html[data-theme="wa"] .wa-panel-scroll { min-height: 0; }
+
+/* Drawer as demo item list + separate pages (owner 2026-12-29): premise /
+   rules / schedule are not stacked on one screen. Menu rows navigate;
+   premise and schedule are their own full pages. */
+html[data-theme="wa"] .wa-drawer { padding: 30px 26px 0; }
+html[data-theme="wa"] .wa-drawer-head { margin-bottom: 30px; }
+html[data-theme="wa"] .wa-drawer-kana { font-size: 11px; letter-spacing: .5em; color: #a08c62; }
+html[data-theme="wa"] .wa-drawer-name { margin-top: 4px; font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
+html[data-theme="wa"] .wa-drawer-rows { display: flex; flex-direction: column; flex: 1; overflow-y: auto; }
+html[data-theme="wa"] .wa-drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 2px; border: none; border-bottom: 1px solid #ece2cb; background: none; text-align: left; cursor: pointer; font: inherit; }
+html[data-theme="wa"] .wa-drawer-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+html[data-theme="wa"] .wa-drawer-row-label { font-size: 14.5px; letter-spacing: .18em; color: #2e2a24; }
+html[data-theme="wa"] .wa-drawer-row-sub { font-size: 11px; letter-spacing: .08em; color: #a3977f; }
+html[data-theme="wa"] .wa-drawer-chevron { font-size: 16px; color: #a3977f; }
+html[data-theme="wa"] .wa-menu-page { width: 100%; margin-left: 0; background: linear-gradient(180deg,#fbf8f2 0%,#f7f1e4 55%,#f3ecdd 100%); box-shadow: none; }
+html[data-theme="wa"] .wa-menu-page .wa-panel-head { padding: 28px 24px 4px; }
+html[data-theme="wa"] .wa-menu-page .wa-panel-scroll { padding: 12px 24px calc(112px + env(safe-area-inset-bottom)); }
+html[data-theme="wa"] .wa-menu-page-title { font-size: 16px; font-weight: 700; letter-spacing: .3em; color: #2e2a24; }
+
+/* Premise page: short description (full text behind 詳しく), card rows with
+   a sumi toggle instead of a pill button. */
+html[data-theme="wa"] .wa-premise-heading, html[data-theme="wa"] .wa-schedule-heading { display: none; }
+html[data-theme="wa"] .wa-premise-desc { font-size: 12px; line-height: 1.9; letter-spacing: .1em; color: #6f675a; }
+html[data-theme="wa"] .wa-premise-details { margin-top: 6px; }
+html[data-theme="wa"] .wa-premise-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; }
+html[data-theme="wa"] .wa-premise-details summary::-webkit-details-marker { display: none; }
+html[data-theme="wa"] .wa-premise-details p { margin-top: 8px; }
+html[data-theme="wa"] .wa-premise-subhead { font-size: 12px; letter-spacing: .3em; color: #6f675a; padding-top: 14px; }
+html[data-theme="wa"] .wa-premise-row { background: rgba(255,255,255,.62); border: 1px solid #ece2cb; border-radius: 15px; padding: 14px 16px; gap: 14px; }
+html[data-theme="wa"] .wa-premise-row-off { opacity: .55; }
+html[data-theme="wa"] .wa-premise-statement { flex: 1; min-width: 0; font-size: 14px; line-height: 1.7; color: #2e2a24; overflow-wrap: anywhere; }
+html[data-theme="wa"] .wa-premise-toggle { position: relative; width: 50px; height: 30px; padding: 0; border: none; border-radius: 9999px; background: #5c5c5c; cursor: pointer; }
+html[data-theme="wa"] .wa-premise-toggle-off { background: #d8cdb2; }
+html[data-theme="wa"] .wa-premise-toggle .wa-toggle-knob { position: absolute; top: 3px; left: 23px; width: 24px; height: 24px; border-radius: 9999px; background: #fff; box-shadow: 0 1px 4px rgba(74,64,44,.25); }
+html[data-theme="wa"] .wa-premise-toggle-off .wa-toggle-knob { left: 3px; }
+
+/* Schedule page: rows only, date quiet gold, summary takes the width. */
+html[data-theme="wa"] .wa-schedule { gap: 0; }
+html[data-theme="wa"] .wa-schedule-row { padding: 15px 2px; border-bottom: 1px solid #ece2cb; gap: 14px; font-size: 14px; color: #2e2a24; }
+html[data-theme="wa"] .wa-schedule-date { font-size: 12px; letter-spacing: .08em; color: #a08c62; min-width: 64px; }
+html[data-theme="wa"] .wa-schedule-empty { font-size: 12.5px; line-height: 1.9; color: #a3977f; padding-top: 8px; }
+
+/* Long text balance on other wa screens: wrap anywhere instead of
+   overflowing, calm line-height; warning text itself is never clamped. */
+html[data-theme="wa"] .wa-panel p { overflow-wrap: anywhere; }
+html[data-theme="wa"] .wa-panel-settings section p { line-height: 1.85; }
+
+html[data-theme="wa"] .wa-drawer::before { content: ""; position: fixed; top: 0; bottom: 0; left: 0; width: calc(100% - min(300px, 82%)); background: rgba(46,42,36,.32); }
+html[data-theme="wa"] .wa-drawer .wa-subnav { display: none; }
+
+/* About (owner 2026-12-29: 強弱つけて見やすく。文字の羅列で見にくい):
+   big tagline, quiet wide-tracked section headings over a hairline, item
+   rows with a green dot, body at a calm line-height. Long explanations
+   fold behind 詳しく in the markup; beta limits stay visible in the short
+   line. */
+html[data-theme="wa"] .wa-panel-about .wa-panel-inner { gap: 0; }
+html[data-theme="wa"] .wa-about-subtitle { font-size: 11px; letter-spacing: .3em; color: #a08c62; }
+html[data-theme="wa"] .wa-about-lead { padding: 10px 0 4px; }
+html[data-theme="wa"] .wa-about-tagline { font-size: 22px; font-weight: 500; letter-spacing: .12em; line-height: 1.9; color: #2e2a24; }
+html[data-theme="wa"] .wa-about-lead-rest { margin-top: 14px; font-size: 14.5px; line-height: 2.1; color: #6f675a; }
+html[data-theme="wa"] .wa-about-section { margin-top: 30px; padding-top: 22px; border-top: 1px solid #e2d7bf; }
+html[data-theme="wa"] .wa-about-heading { font-size: 13px; font-weight: 600; letter-spacing: .42em; color: #6f675a; padding-bottom: 0; margin-bottom: 14px; }
+html[data-theme="wa"] .wa-about-body { font-size: 14px; line-height: 2.05; color: #4a443a; }
+html[data-theme="wa"] .wa-about-details { margin-top: 6px; }
+html[data-theme="wa"] .wa-about-details p { font-size: 13.5px; line-height: 2.05; color: #6f675a; }
+html[data-theme="wa"] .wa-about-subsections { border-left: none; padding-left: 0; margin-top: 6px; gap: 0; }
+html[data-theme="wa"] .wa-about-subsection { padding: 16px 2px; border-bottom: 1px solid #ece2cb; }
+html[data-theme="wa"] .wa-about-subsection:last-child { border-bottom: none; padding-bottom: 4px; }
+html[data-theme="wa"] .wa-about-subheading { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 600; letter-spacing: .2em; color: #2e2a24; padding-bottom: 0; margin-bottom: 8px; }
+html[data-theme="wa"] .wa-about-subheading::before { content: ""; width: 7px; height: 7px; border-radius: 9999px; background: #67795a; flex-shrink: 0; }
+html[data-theme="wa"] .wa-about-list { list-style: none; }
+html[data-theme="wa"] .wa-about-list li { padding: 10px 2px; border-bottom: 1px solid #ece2cb; font-size: 13.5px; line-height: 1.9; color: #4a443a; }
+html[data-theme="wa"] .wa-about-list li:last-child { border-bottom: none; }
+
+/* Reflection card (owner 2026-12-29: 振り返りのところが少し見えにくい):
+   the card was the current design's stone tints on the paper gradient, so
+   it nearly dissolved into the background and every line weighed the
+   same. Now it is a white paper card like the AI bubble, with a clear
+   order: quiet gold heading, the reflection itself largest and darkest,
+   覚えた内容 under a hairline, tags as pale pills, 詳細を見る in green. */
+html[data-theme="wa"] .wa-reflection-card { background: rgba(255,255,255,.85); border: 1px solid #e2d7bf; border-radius: 18px; padding: 20px; gap: 14px; box-shadow: 0 6px 18px rgba(74,64,44,.08); }
+html[data-theme="wa"] .wa-reflection-main { gap: 10px; }
+html[data-theme="wa"] .wa-reflection-heading { font-size: 12px; font-weight: 600; letter-spacing: .34em; color: #8a7648; }
+html[data-theme="wa"] .wa-reflection-body { font-size: 15px; line-height: 2; color: #2e2a24; }
+html[data-theme="wa"] .wa-reflection-learned-heading { font-size: 12px; font-weight: 600; letter-spacing: .3em; color: #6f675a; }
+html[data-theme="wa"] .wa-reflection-main + .wa-reflection-learned-heading,
+html[data-theme="wa"] .wa-reflection-heading + .wa-reflection-learned-heading { border-top: 1px solid #ece2cb; padding-top: 14px; }
+html[data-theme="wa"] .wa-reflection-list { gap: 8px; }
+html[data-theme="wa"] .wa-reflection-item { font-size: 14px; line-height: 1.9; color: #4a443a; }
+html[data-theme="wa"] .wa-reflection-tag { border-color: #d8cdb2; background: rgba(250,246,238,.9); color: #8a7648; padding: 2px 10px; font-size: 11px; letter-spacing: .08em; }
+html[data-theme="wa"] .wa-reflection-detail { font-size: 12.5px; letter-spacing: .14em; color: #42543a; text-decoration-color: #c9b992; padding: 4px 0; }
