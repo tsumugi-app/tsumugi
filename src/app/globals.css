@@ -38,10 +38,13 @@ select {
 /* Design trial theme (owner decision 2026-12-29): ?theme=wa only.
    ChatScreen sets data-theme="wa" on <html> from the URL flag; without the
    flag nothing here applies and the current design is unchanged. Removing
-   the flag is the whole rollback. The wa theme is light paper + mincho;
-   dark: utilities must not fire on a dark-mode phone, so the dark variant
-   keeps prefers-color-scheme but excludes the wa subtree, preserving the
-   current dark behaviour exactly while letting wa stay light. */
+   the flag is the whole rollback. The wa theme is the design demo itself
+   (Space tsumugi-dezaindemo), measured values, not a recolour: single
+   480px column, entry cards with sub-lines, rule cards in a vertical list,
+   and a four-item bottom bar. dark: utilities must not fire on a dark-mode
+   phone, so the dark variant keeps prefers-color-scheme but excludes the
+   wa subtree, preserving the current dark behaviour exactly while letting
+   wa stay light. */
 @custom-variant dark {
   @media (prefers-color-scheme: dark) {
     &:where(:root:not([data-theme="wa"]) *) {
@@ -70,16 +73,17 @@ html[data-theme="wa"] {
 }
 
 html[data-theme="wa"] body {
-  background: linear-gradient(180deg, #fbf8f2 0%, #f3ecdd 100%);
+  background: linear-gradient(180deg, #fbf8f2 0%, #f7f1e4 55%, #f3ecdd 100%);
   /* Mincho for the whole body. Overriding --font-sans would not reach the
      text: Tailwind's font-sans utility resolves --font-geist-sans directly
      (Codex review on PR #194). This unlayered rule wins over that layered
      utility, and form controls inherit it via preflight. */
   font-family: "Hiragino Mincho ProN", "Hiragino Mincho Pro", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
+  color: #2e2a24;
 }
 
-/* wa-only elements (home title block, ルール heading, nav labels, about link)
+/* wa-only elements (home title, entry sub-lines, rule card parts, nav items)
    stay hidden in the current design; wa-hide elements are the reverse. */
 .wa-only {
   display: none;
@@ -96,10 +100,36 @@ html[data-theme="wa"] .wa-hide {
 
 html[data-theme="wa"] .wa-root,
 html[data-theme="wa"] .wa-launch {
-  background: linear-gradient(180deg, #fbf8f2 0%, #f3ecdd 100%);
+  background: linear-gradient(180deg, #fbf8f2 0%, #f7f1e4 55%, #f3ecdd 100%);
 }
 
-/* Home title: name at the top left, date under it (demo spec). */
+/* Single column, demo measure: max 480px, 24px sides. The home scroll area
+   starts at the top (no vertical centring) and keeps demo bottom room. */
+html[data-theme="wa"] .wa-main {
+  max-width: 480px;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+html[data-theme="wa"] .wa-main-home {
+  padding-top: 28px;
+  padding-bottom: calc(112px + env(safe-area-inset-bottom));
+  gap: 0;
+}
+html[data-theme="wa"] .wa-footer {
+  max-width: 480px;
+  padding-left: 24px;
+  padding-right: 24px;
+}
+html[data-theme="wa"] .wa-home {
+  justify-content: flex-start;
+  align-items: stretch;
+  text-align: left;
+  gap: 0;
+  width: 100%;
+}
+
+/* Header: name at the top left, date under it; 44px round hamburger right,
+   aligned to the same 480px column. */
 .wa-home-title {
   width: 100%;
   text-align: left;
@@ -110,94 +140,271 @@ html[data-theme="wa"] .wa-launch {
   color: #a08c62;
 }
 .wa-home-title .wa-home-name {
+  margin-top: 4px;
   font-size: 27px;
-  line-height: 1.35;
-  letter-spacing: 0.08em;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.14em;
   color: #2e2a24;
 }
 .wa-home-title .wa-home-date {
-  font-size: 12px;
+  margin-top: 9px;
+  font-size: 12.5px;
   letter-spacing: 0.18em;
-  color: #8a7a5c;
+  color: #6f675a;
+}
+html[data-theme="wa"] .wa-home-menu {
+  top: calc(28px + env(safe-area-inset-top));
+  right: max(24px, calc((100% - 480px) / 2 + 24px));
+  width: 44px;
+  height: 44px;
+  color: #6f675a;
+}
+html[data-theme="wa"] .wa-home-menu-circle {
+  width: 44px;
+  height: 44px;
+  border: 1px solid #e2d7bf;
+  background: rgba(255, 255, 255, 0.62);
+}
+html[data-theme="wa"] .wa-home-menu-circle svg {
+  width: 16px;
+  height: 16px;
 }
 
 html[data-theme="wa"] .wa-home-question {
-  align-self: flex-start;
-  font-size: 17px;
-  letter-spacing: 0.18em;
-  color: #574b39;
+  margin: 38px 0 16px;
+  font-size: 19px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  color: #2e2a24;
+}
+html[data-theme="wa"] .wa-home-question-block {
+  border-bottom: 1px solid #ece2cb;
 }
 
-/* Entries: 話す deep green, 書き留める muted sumi, diary full-width outline.
-   Two across on the top row at every width in the trial. */
+/* Entries: two cards side by side (title top, sub-line bottom), diary as a
+   full-width outline under them. Demo measure throughout. */
 html[data-theme="wa"] .wa-entries {
+  display: block;
   width: 100%;
-  flex-direction: column;
-  align-items: stretch;
 }
 html[data-theme="wa"] .wa-entries-row {
-  display: flex;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
 }
 html[data-theme="wa"] .wa-entry {
-  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+  text-align: left;
+  min-height: 104px;
+  padding: 20px 18px 18px;
   border: none;
   border-radius: 18px;
-  padding: 20px 12px;
+  box-shadow: 0 10px 24px rgba(74, 64, 44, 0.14);
   color: #fff;
+}
+html[data-theme="wa"] .wa-entry-title {
+  font-size: 19px;
+  font-weight: 600;
   letter-spacing: 0.22em;
 }
+html[data-theme="wa"] .wa-entry-sub {
+  display: block;
+  margin-top: 14px;
+  font-size: 11.5px;
+  letter-spacing: 0.12em;
+  line-height: 1.7;
+  opacity: 0.82;
+}
 html[data-theme="wa"] .wa-entry-talk {
-  background: linear-gradient(160deg, #67795a 0%, #42543a 100%);
+  background: linear-gradient(150deg, #67795a 0%, #42543a 100%);
 }
 html[data-theme="wa"] .wa-entry-note {
-  background: linear-gradient(160deg, #7a7a7a 0%, #5c5c5c 100%);
+  background: linear-gradient(150deg, #7a7a7a 0%, #5c5c5c 100%);
 }
 html[data-theme="wa"] .wa-entry-diary {
   width: 100%;
-  border: 1px solid #cdbd97;
+  margin-top: 12px;
+  padding: 15px;
+  border: 1px solid #e2d7bf;
   border-radius: 18px;
   background: rgba(255, 255, 255, 0.35);
-  color: #574b39;
-  letter-spacing: 0.22em;
+  color: #6f675a;
+  font-size: 14.5px;
+  letter-spacing: 0.24em;
+  text-align: center;
 }
 html[data-theme="wa"] .wa-entry:hover,
 html[data-theme="wa"] .wa-entry-diary:hover {
   filter: brightness(1.05);
 }
 
-/* Rules: divider + wide-tracked heading, translucent white buttons.
-   A done rule is greyed only (no 「今日済み」 label). */
-.wa-rules-heading {
+/* Rules: divider, heading row with a quiet calendar link, then full-width
+   cards in a vertical list (dot, title + sub, chevron). A done rule is
+   faded only (no 「今日済み」 label) and stays pressable. */
+html[data-theme="wa"] .wa-rules-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   width: 100%;
+  margin-top: 28px;
+  padding-top: 20px;
+  margin-bottom: 12px;
   border-top: 1px solid #e2d7bf;
-  padding-top: 18px;
-  text-align: left;
+}
+html[data-theme="wa"] .wa-rules-heading {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.42em;
+  color: #6f675a;
+}
+html[data-theme="wa"] .wa-rules-calendar-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
   font-size: 12px;
-  letter-spacing: 0.5em;
+  letter-spacing: 0.14em;
   color: #a08c62;
+  cursor: pointer;
 }
 html[data-theme="wa"] .wa-rule-buttons {
-  justify-content: flex-start;
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  gap: 10px;
   width: 100%;
 }
 html[data-theme="wa"] .wa-rule-button {
-  border: 1px solid #e2d7bf;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 14px 18px;
+  border: 1px solid #ece2cb;
   border-radius: 15px;
-  background: rgba(255, 255, 255, 0.55);
-  color: #40372a;
-  letter-spacing: 0.08em;
+  background: rgba(255, 255, 255, 0.62);
+  color: #2e2a24;
+  text-align: left;
+}
+html[data-theme="wa"] .wa-rule-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #67795a;
+}
+html[data-theme="wa"] .wa-rule-text {
+  flex: 1;
+  min-width: 0;
+}
+html[data-theme="wa"] .wa-rule-title {
+  display: block;
+  font-size: 14px;
+  letter-spacing: 0.05em;
+}
+html[data-theme="wa"] span.wa-only.wa-rule-sub {
+  display: block;
+  margin-top: 3px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  letter-spacing: 0.1em;
+  color: #6f675a;
+}
+html[data-theme="wa"] .wa-rule-chevron {
+  flex-shrink: 0;
+  font-size: 15px;
+  color: #a3977f;
 }
 html[data-theme="wa"] .wa-rule-button[data-done-today] {
-  opacity: 0.45;
-  filter: grayscale(0.6);
+  opacity: 0.42;
+}
+html[data-theme="wa"] .wa-rule-button[data-done-today] .wa-rule-dot {
+  background: #a3977f;
 }
 
-/* Bottom navigation: ＋ stays quiet, same rank as the other items. */
-html[data-theme="wa"] .wa-import-button {
-  border: 1px solid #d8c9a8;
-  background: rgba(255, 255, 255, 0.4);
-  color: #8a7a5c;
+html[data-theme="wa"] .wa-about-link {
+  align-self: center;
+  margin-top: 32px;
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  color: #a3977f;
+}
+
+/* Bottom navigation: full-width bar flush with the bottom edge, four equal
+   items (home / calendar / import / settings), line icons + small labels.
+   ＋ is a quiet circled mark, never a FAB. */
+html[data-theme="wa"] .wa-bottom-ui {
+  gap: 0;
+  padding-bottom: 0;
+}
+html[data-theme="wa"] .wa-nav {
+  max-width: none;
+  width: 100%;
+  padding: 0;
+  border-top: 1px solid #ece2cb;
+  background: rgba(250, 246, 238, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+html[data-theme="wa"] .wa-nav-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+  gap: 0;
+}
+html[data-theme="wa"] .wa-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: auto;
+  min-width: 0;
+  padding: 2px 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #a3977f;
+  font: inherit;
+  cursor: pointer;
+}
+html[data-theme="wa"] .wa-nav-item[data-wa-active] {
+  color: #42543a;
+}
+html[data-theme="wa"] .wa-nav-item svg {
+  width: 21px;
+  height: 21px;
+  stroke-width: 1.5;
+}
+html[data-theme="wa"] .wa-nav-label {
+  display: block;
+  font-size: 10.5px;
+  letter-spacing: 0.18em;
+  line-height: 1.4;
+}
+html[data-theme="wa"] .wa-import-plus {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 21px;
+  border: 1px solid #c9b992;
+  border-radius: 9999px;
+  color: #a08c62;
+  font-size: 13px;
+  line-height: 1;
+}
+html[data-theme="wa"] .wa-nav-meta {
+  display: none;
 }
 
 /* Calendar dots: deep green for 話す, sumi for 書き留める・日記. */
