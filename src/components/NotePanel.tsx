@@ -68,8 +68,10 @@ export interface NotePanelProps {
   onHome?: () => void;
   /**
    * カレンダーへ行く（waの下部バー中央）。この画面は閉じず、カレンダーを上に
-   * 重ねて開くため、入力途中の本文はそのまま残り、保存・Captureも走らない
-   * （自動保存は従来どおり）。カレンダーの×でこの画面へ戻る。
+   * 重ねて開くため、入力途中の本文はそのまま残り、Captureも走らない。
+   * 開く前に未保存分をflushする（自動保存の800ms待ちだと、保存されたメモが
+   * カレンダーを開き直すまで表示されないため。PR #200レビュー）。
+   * カレンダーの×でこの画面へ戻る。
    */
   onCalendar?: () => void;
   /**
@@ -1095,7 +1097,7 @@ export default function NotePanel({ onClose, onHome, onCalendar, calendarUnderne
           )}
         </div>
       </div>
-      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} onCalendar={onCalendar ? () => (calendarUnderneath ? void closePanel() : onCalendar()) : undefined} />
+      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} onCalendar={onCalendar ? () => (calendarUnderneath ? void closePanel() : void flushSave().then(() => onCalendar())) : undefined} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}

@@ -356,6 +356,9 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await noteEditor.fill("書きかけの架空のメモ");
   await page.locator(".wa-panel-note").getByTestId("panel-calendar").click();
   await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  // opened before the 800ms autosave: the save is flushed first, so the
+  // just-written note is already in the calendar (PR #200 review)
+  await expect(page.locator(".wa-panel-calendar").getByText("書きかけの架空のメモ")).toBeVisible();
   await page.locator(".wa-panel-calendar").getByTestId("panel-close").click();
   await expect(noteEditor).toHaveValue("書きかけの架空のメモ");
   await page.getByTestId("panel-home").click();
