@@ -59,7 +59,13 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await seed(page);
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  // the start prompt is a real button: keyboard users can focus and press
+  // Enter on it (the logo button is hidden in wa; PR #196 review)
+  const launchTap = page.getByRole("button", { name: "タップして始める" });
+  await expect(launchTap).toBeVisible();
+  await launchTap.focus();
+  await page.keyboard.press("Enter");
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // name at the top left with the date; the centred logo is gone
@@ -156,8 +162,18 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(navBox.width).toBeGreaterThanOrEqual(388);
   const navItems = nav.getByRole("button");
   await expect(navItems).toHaveCount(4);
-  await page.getByTestId("about-open-home-wa").click();
-  await expect(page.getByText(/Tsumugiについて|ベータ版のご案内/).first()).toBeVisible();
+  // About lives only on the launch screen (demo); home has no about link
+  await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
+  // talk screen: sub bar (home / 話す / ×), no calendar/import/settings items
+  await talk.click();
+  await expect(page.locator(".wa-chat-title")).toBeVisible();
+  await expect(page.locator(".wa-fade-overlay")).toBeHidden();
+  const subNav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
+  await expect(subNav.getByText("カレンダー")).toBeHidden();
+  await expect(page.getByPlaceholder("思っていることを、そのまま")).toBeVisible();
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
 
 test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
@@ -169,7 +185,7 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   await expect(page.getByTestId("wa-home-title")).toBeHidden();
-  await expect(page.getByTestId("about-open-home-wa")).toBeHidden();
+  await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
   await expect(page.getByText("思っていることを、")).toBeHidden();
   await expect(page.getByRole("button", { name: "カレンダーを見る" })).toBeHidden();
   const talk = page.getByRole("button", { name: "話す", exact: true });
@@ -184,7 +200,8 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   await seed(page); // conversation on 2026-12-28
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  await page.locator(".wa-launch-tap").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // a note today (2026-12-29), no conversation today
@@ -198,7 +215,26 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
 
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await expect(page.locator(".wa-cal-chips")).toBeHidden();
+  await expect(page.getByPlaceholder("記録を検索")).toBeVisible();
+  // the floating sub-nav bar must not cover the scroll area's end: after
+  // scrolling the whole calendar frame to its end, the day detail finishes
+  // above the bar (PR #196 review; short screens scroll as a whole)
+  const calGeometry = await page.evaluate(() => {
+    const frame = document.querySelector(".wa-cal-frame")!;
+    frame.scrollTop = frame.scrollHeight;
+    const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
+    const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!;
+    return {
+      framePaddingBottom: parseFloat(getComputedStyle(frame).paddingBottom),
+      scrollBottom: scroll.getBoundingClientRect().bottom,
+      barTop: bar.getBoundingClientRect().top,
+      barHeight: bar.getBoundingClientRect().height,
+    };
+  });
+  expect(calGeometry.framePaddingBottom).toBeGreaterThanOrEqual(calGeometry.barHeight);
+  expect(calGeometry.scrollBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 
   // move selection off today so the 29th shows its unselected dot colours
   await page.evaluate(() => {
@@ -232,4 +268,56 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   const empty = await dots("20");
   expect(empty?.talk?.display).toBe("none");
   expect(empty?.note).toBeNull();
+});
+
+test("wa theme: short screens scroll as a whole instead of crushing content (PR #196)", async ({ page }) => {
+  // 320x568: launch content and the 300px note editor + foot stay reachable
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.clock.setFixedTime(new Date("2026-08-29T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(`${BASE}/?theme=wa`);
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  const launchTap = page.getByRole("button", { name: "タップして始める" });
+  await launchTap.scrollIntoViewIfNeeded();
+  await expect(launchTap).toBeVisible();
+  await launchTap.click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  await page.getByRole("button", { name: /^書き留める/ }).click();
+  const editor = page.getByTestId("note-editor");
+  await expect(editor).toBeVisible();
+  expect((await editor.boundingBox())!.height).toBeGreaterThanOrEqual(300);
+  const noteGeometry = await page.evaluate(() => {
+    const inner = document.querySelector(".wa-note-inner")!;
+    inner.scrollTop = inner.scrollHeight;
+    const save = document.querySelector("[data-testid='note-save']")!.getBoundingClientRect();
+    const bar = document.querySelector(".wa-panel-note .wa-subnav")!.getBoundingClientRect();
+    return { scrollable: inner.scrollHeight > inner.clientHeight, saveBottom: save.bottom, barTop: bar.top };
+  });
+  expect(noteGeometry.scrollable).toBe(true);
+  expect(noteGeometry.saveBottom).toBeLessThanOrEqual(noteGeometry.barTop + 1);
+  await page.getByTestId("panel-home").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // 360x640 with a six-week month (2026-08): the day detail keeps a visible
+  // region and the whole calendar frame scrolls to it
+  await page.setViewportSize({ width: 360, height: 640 });
+  const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  const calGeometry = await page.evaluate(() => {
+    const frame = document.querySelector(".wa-cal-frame")!;
+    const scroll = document.querySelector("[data-testid='history-day-scroll']")!;
+    const before = {
+      dayHeight: scroll.getBoundingClientRect().height,
+      scrollable: frame.scrollHeight > frame.clientHeight,
+    };
+    frame.scrollTop = frame.scrollHeight;
+    const bar = document.querySelector(".wa-panel-calendar .wa-subnav")!.getBoundingClientRect();
+    return { ...before, dayBottom: scroll.getBoundingClientRect().bottom, barTop: bar.top };
+  });
+  expect(calGeometry.dayHeight).toBeGreaterThanOrEqual(160);
+  expect(calGeometry.scrollable).toBe(true);
+  expect(calGeometry.dayBottom).toBeLessThanOrEqual(calGeometry.barTop + 1);
 });

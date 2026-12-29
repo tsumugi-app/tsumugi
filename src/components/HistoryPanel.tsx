@@ -361,6 +361,7 @@ export default function HistoryPanel({
   /** Vault projectionの駆動依頼（メモ詳細の削除・スイッチ切替後）。 */
   onRequestVaultFlush?: () => void;
 }) {
+  const [waTheme] = useState(() => typeof document !== "undefined" && document.documentElement.dataset.theme === "wa");
   const [viewYear, setViewYear] = useState(() => getJstYearMonth().year);
   const [viewMonth, setViewMonth] = useState(() => getJstYearMonth().month);
   const [selectedDay, setSelectedDay] = useState<string | null>(todayKey());
@@ -1606,8 +1607,8 @@ export default function HistoryPanel({
   }
 
   return (
-    <div ref={panelRootRef} onPointerDownCapture={() => { pointerInsidePanelAtRef.current = Date.now(); }} className="relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
-      <div className="flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
+    <div ref={panelRootRef} onPointerDownCapture={() => { pointerInsidePanelAtRef.current = Date.now(); }} className="wa-panel wa-panel-calendar relative flex h-dvh flex-col items-center justify-center bg-[var(--background)] px-5 py-8 text-[var(--foreground)]">
+      <div className="wa-cal-frame flex h-[85dvh] w-full max-w-md flex-col overflow-hidden">
         {/*
           レイアウト安定化（案B）：外枠の高さを固定（h-[85dvh]）＋overflow-hiddenにした
           上で、内部をflex columnで「上段＝見出し・月移動・曜日・カレンダーグリッド
@@ -1616,9 +1617,9 @@ export default function HistoryPanel({
           カレンダー本体は一切スクロールせず、外枠の高さも履歴の長さに関わらず常に
           一定のため、カレンダー位置が画面内で動かない。
         */}
-        <div className="flex shrink-0 flex-col gap-2">
-          <div className="flex items-center justify-between">
-            <p className="text-lg text-stone-800 dark:text-stone-100">これまでの記憶</p>
+        <div className="wa-cal-top flex shrink-0 flex-col gap-2">
+          <div className="wa-cal-title-row flex items-center justify-between">
+            <p className="wa-cal-title text-lg text-stone-800 dark:text-stone-100"><span className="wa-hide">これまでの記憶</span><span className="wa-only">カレンダー</span></p>
           </div>
 
           {!vaultHandle && (
@@ -1627,36 +1628,38 @@ export default function HistoryPanel({
             </p>
           )}
           {!calendarCollapsed && (
-          <div className="flex flex-col gap-2" data-testid="history-calendar">
-              <div className="flex items-center justify-between">
+          <div className="wa-cal-month flex flex-col gap-2" data-testid="history-calendar">
+              <div className="wa-cal-month-head flex items-center justify-between">
                 <button
                   type="button"
+                  aria-label="前月"
                   onClick={() => goToMonth(-1)}
-                  className="rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                  className="wa-cal-month-btn rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
                 >
-                  前月
+                  <span className="wa-hide">前月</span><span aria-hidden="true" className="wa-only">‹</span>
                 </button>
-                <p className="text-sm text-stone-700 dark:text-stone-300">
+                <p className="wa-cal-month-label text-sm text-stone-700 dark:text-stone-300">
                   {viewYear}年{viewMonth}月
                 </p>
                 <button
                   type="button"
+                  aria-label="翌月"
                   onClick={() => goToMonth(1)}
-                  className="rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
+                  className="wa-cal-month-btn rounded-full border border-stone-300/60 px-3 py-1 text-xs text-stone-500 transition hover:bg-stone-900/5 dark:border-stone-600/60 dark:text-stone-400 dark:hover:bg-white/5"
                 >
-                  翌月
+                  <span className="wa-hide">翌月</span><span aria-hidden="true" className="wa-only">›</span>
                 </button>
               </div>
 
-              <div className="grid grid-cols-7 gap-1 text-center text-[11px] leading-3 text-stone-400 dark:text-stone-500">
+              <div className="wa-cal-weekdays grid grid-cols-7 gap-1 text-center text-[11px] leading-3 text-stone-400 dark:text-stone-500">
                 {WEEKDAY_LABELS.map((label) => (
                   <span key={label}>{label}</span>
                 ))}
               </div>
 
-              <div className="flex flex-col gap-0">
+              <div className="wa-cal-grid flex flex-col gap-0">
                 {monthGrid.map((week, weekIndex) => (
-                  <div key={weekIndex} className="grid grid-cols-7 gap-x-1 gap-y-0">
+                  <div key={weekIndex} className="wa-cal-week grid grid-cols-7 gap-x-1 gap-y-0">
                     {week.map((day, dayIndex) => {
                       if (!day) {
                         return <div key={dayIndex} />;
@@ -1671,14 +1674,16 @@ export default function HistoryPanel({
                           key={day}
                           type="button"
                           onClick={() => selectDay(day)}
-                          className={`flex flex-col items-center gap-0.5 rounded-xl border px-1 py-1 text-xs transition ${
+                          data-selected-day={isSelected || undefined}
+                          data-today={day === todayKey() || undefined}
+                          className={`wa-cal-day flex flex-col items-center gap-0.5 rounded-xl border px-1 py-1 text-xs transition ${
                             isSelected
                               ? "border-stone-800 bg-stone-800 text-stone-50 dark:border-stone-200 dark:bg-stone-200 dark:text-stone-900"
                               : "border-transparent text-stone-600 hover:bg-stone-900/5 dark:text-stone-300 dark:hover:bg-white/5"
                           }`}
                         >
-                          <span>{dayNumber}</span>
-                          <span className="flex h-1 items-center gap-0.5">
+                          <span className="wa-cal-day-num">{dayNumber}</span>
+                          <span className="wa-cal-dots flex h-1 items-center gap-0.5">
                             <span
                               data-has-talk={hasConversation || undefined}
                               data-selected={isSelected || undefined}
@@ -1698,7 +1703,8 @@ export default function HistoryPanel({
           )}
         </div>
 
-        <div className="mt-3 flex shrink-0 flex-col gap-2">
+        <p aria-hidden="true" className="wa-only wa-cal-legend"><span className="wa-legend-dot wa-legend-talk" />話す<span className="wa-legend-dot wa-legend-note" />書き留める・日記</p>
+        <div className="wa-cal-search mt-3 flex shrink-0 flex-col gap-2">
           <input
             type="search"
             data-testid="history-search-input"
@@ -1715,10 +1721,10 @@ export default function HistoryPanel({
                 setSearchMode(false);
               }
             }}
-            placeholder="キーワードで検索"
-            className="w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
+            placeholder={waTheme ? "記録を検索" : "キーワードで検索"}
+            className="wa-cal-search-input w-full rounded-full border border-stone-300/70 bg-white/70 px-4 py-2 text-sm text-stone-800 outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:text-stone-100 dark:focus:border-stone-400"
           />
-          <div className="flex flex-wrap gap-1.5">
+          <div className="wa-cal-chips flex flex-wrap gap-1.5">
             {HISTORY_SEARCH_KINDS.map((kind) => {
               const active = searchKinds.has(kind);
               return (
@@ -2203,6 +2209,7 @@ export default function HistoryPanel({
       {/* 下部バーは中央寄せボックスの下端ではなく、下部ナビと同じライン（画面下端）に置く。
           ×は一つ戻る：全文→詳細→一覧の順に一段ずつ戻り、一覧では閉じる。ホームは直接ホームへ */}
       <PanelCloseButton
+        label="カレンダー"
         floating
         onHome={onHome}
         onClick={() => {

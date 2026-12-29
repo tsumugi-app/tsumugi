@@ -901,10 +901,12 @@ export default function ChatScreen() {
   // the flag the attribute is removed and the current design is untouched;
   // removing the flag from the URL is the whole rollback. Appearance only:
   // no function, storage, conversation or memory logic reads this.
+  const [waTheme, setWaTheme] = useState(false);
   useLayoutEffect(() => {
     try {
       if (new URLSearchParams(window.location.search).get("theme") === "wa") {
         document.documentElement.dataset.theme = "wa";
+        setWaTheme(true);
       } else {
         delete document.documentElement.dataset.theme;
       }
@@ -6341,7 +6343,7 @@ export default function ChatScreen() {
   const lastUserTurnIndex = conversation.turns.reduce((acc, turn, i) => (turn.role === "user" ? i : acc), -1);
 
   return (
-    <div className="wa-root relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+    <div data-wa-screen={showEntryScreen ? "home" : conversation.realtimeDiary ? "diary" : "talk"} className="wa-root relative flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       {/* ホーム右上の静かな入口（2026-12-24 オーナー決定）：丸い透かしの中に三本線。
           開くと前提・希望ルール・これからの予定の管理と確認の場所。目立たせない。 */}
       {showEntryScreen && (
@@ -6514,7 +6516,7 @@ export default function ChatScreen() {
           </button>
         </header>
       )}
-      <main className={`wa-main mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? `wa-main-home ${homeQuestion ? "pt-4" : "pt-8"}` : "pt-2 sm:pt-0"}`}>
+      <main className={`wa-main mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col gap-6 overflow-y-auto px-5 pb-12 sm:pb-8 ${showEntryScreen ? `wa-main-home ${homeQuestion ? "pt-4" : "pt-8"}` : "wa-main-chat pt-2 sm:pt-0"}`}>
         {/*
           ロゴ（header）とneeds-permissionカードは、以前はroot直下・main（スクロール
           コンテナ）の外にあり、会話をスクロールしても画面上部に残り続けていた。
@@ -6750,21 +6752,11 @@ export default function ChatScreen() {
                 ))}
               </div>
             )}
-            {/* ホーム入口の下は希望ルールのボタンが入る場所（オーナー指摘 2026-12-19）。
-                「Tsumugiについて」は起動画面の木とロゴの下のみに置く。wa試行では
-                ホーム到達後も開けるよう静かなリンクを1つ置く（2026-12-29）。 */}
-            <button
-              type="button"
-              onClick={() => setAboutOpen(true)}
-              data-testid="about-open-home-wa"
-              className="wa-only wa-about-link text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600"
-            >
-              Tsumugiについて
-            </button>
           </div>
         ) : (
           <>
-            <div className="flex flex-col gap-1 text-stone-500 dark:text-stone-400">
+            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</p>
+            <div className="wa-hide flex flex-col gap-1 text-stone-500 dark:text-stone-400">
               <p className="text-lg">{greeting}</p>
               <p className="text-lg">
                 {PERSONAS.find((p) => p.value === persona)?.openingMessage ?? "今日はどんな一日でしたか？"}
@@ -6779,7 +6771,7 @@ export default function ChatScreen() {
               >
                 {conversation.realtimeDiary && (() => {
                   const label = diaryTimeLabelAt(conversation.turns, index, conversation.realtimeDiary.date);
-                  return label && <p data-testid="diary-time" className="pb-2 text-center text-xs text-stone-400 dark:text-stone-500">{label}</p>;
+                  return label && <p data-testid="diary-time" className="wa-diary-time pb-2 text-center text-xs text-stone-400 dark:text-stone-500">{label}</p>;
                 })()}
                 <TurnBubble turn={turn} superseded={isSupersededTurn(conversation.turns, index)} />
                 {turn.role === "ai" && <GenerationDebugBadge turnTimestamp={turn.timestamp} question={conversation.turns.slice(0, index).reverse().find((t) => t.role === "user")?.content ?? ""} answer={turn.content} />}
@@ -6872,11 +6864,11 @@ export default function ChatScreen() {
         {!conversation.realtimeDiary &&
           conversation.turns[conversation.turns.length - 1]?.role === "ai" &&
           !conversation.endedAt && (
-          <div className="flex flex-col items-center gap-2 pt-4 text-center">
+          <div className="wa-end-row flex flex-col items-center gap-2 pt-4 text-center">
             <button
               onClick={() => void handleEndConversation()}
               disabled={endingConversation || isVaultSwitching || crossTabStale}
-              className="text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
+              className="wa-end-button text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 disabled:opacity-50 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300"
             >
               会話を終える
             </button>
@@ -7070,7 +7062,7 @@ export default function ChatScreen() {
           会話本文・scrollAnchorRef・streamingText・main pb-12/gap-6・bottomUI・
           textarea・40×40pxボタン・keyboardVisibleロジックには一切変更なし。
         */}
-        <div className="sticky bottom-0 -mt-6 h-0 sm:hidden">
+        <div className="wa-fade-overlay sticky bottom-0 -mt-6 h-0 sm:hidden">
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-0 -bottom-12 h-6 bg-[var(--background)]"
@@ -7132,7 +7124,7 @@ export default function ChatScreen() {
             </div>
           );
         })()}
-        <div className="flex items-end gap-2 rounded-2xl border border-stone-300/70 bg-white/70 p-2 shadow-sm dark:border-stone-700/70 dark:bg-stone-900/60">
+        <div className="wa-input-box flex items-end gap-2 rounded-2xl border border-stone-300/70 bg-white/70 p-2 shadow-sm dark:border-stone-700/70 dark:bg-stone-900/60">
           {/*
             入力欄（textarea・自動リサイズ・↺/＋/送るボタン）はChatInputへ切り出して
             いる。理由・詳細はChatInpu本体のコメントを参照（iPad ChromeでBackspace
@@ -7147,8 +7139,11 @@ export default function ChatScreen() {
             key={inputResetKey}
             disabled={busy || isVaultSwitching || crossTabStale}
             placeholder={
-              PERSONAS.find((p) => p.value === persona)?.placeholder ?? "話しかけてみてください"
+              waTheme && !conversation.realtimeDiary
+                ? "思っていることを、そのまま"
+                : PERSONAS.find((p) => p.value === persona)?.placeholder ?? "話しかけてみてください"
             }
+            diary={!!conversation.realtimeDiary}
             onSend={(text) => {
               // 書きかけの日記の対象日が過ぎていたら（午前4時を越えた）、送らずに切り替えを案内する。発言を勝手に別の日記へ移さない
               const open = latestConversationRef.current;
@@ -7272,7 +7267,7 @@ export default function ChatScreen() {
         ホームをフローから外すことで、中央グループの位置はホームの有無で動かない。
         PC（sm以上）はホームが sm:hidden のため見た目・配置は従来どおり。
       */}
-      <nav aria-label="メインナビゲーション" className="wa-nav mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500">
+      <nav aria-label="メインナビゲーション" className={`wa-nav ${showEntryScreen ? "wa-nav-home" : "wa-nav-sub"} mx-auto flex w-full max-w-2xl flex-col items-center px-5 text-xs text-stone-400 dark:text-stone-500`}>
         <div className="wa-nav-row relative -mt-3 -mb-2 flex w-full items-center justify-center gap-1.5 sm:my-0 sm:gap-3">
           {!showEntryScreen && (
             <button
@@ -7289,7 +7284,7 @@ export default function ChatScreen() {
             onClick={handleGoToTop}
             aria-label="ホームへ戻る"
             data-wa-active={showEntryScreen || undefined}
-            className="wa-only wa-nav-item"
+            className="wa-only wa-nav-item wa-nav-home-item"
           >
             <HomeIcon />
             <span className="wa-nav-label">ホーム</span>
@@ -7328,10 +7323,13 @@ export default function ChatScreen() {
             <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
+            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</span>
+          )}
+          {!showEntryScreen && (
             <CircledBackButton
               onClick={handleGoToTop}
               testId="conversation-close"
-              className="wa-hide absolute top-1/2 right-0 -translate-y-1/2"
+              className="wa-sub-close absolute top-1/2 right-0 -translate-y-1/2"
             />
           )}
         </div>
@@ -7660,6 +7658,8 @@ function LaunchTreeScreen({
       onClick={onProceed}
       className="wa-launch flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
     >
+      <p aria-hidden="true" className="wa-only wa-launch-kana">つむぎ</p>
+      <p aria-hidden="true" className="wa-only wa-launch-name">Tsumugi</p>
       {imagePath && !imageFailed && (
         /*
           6段階の画像は「同じ一本の木」に見える必要があるため、実際の画像ファイルの
@@ -7677,7 +7677,7 @@ function LaunchTreeScreen({
           max-h-[50dvh]は、横幅の狭い低い画面（横向きスマホ等）でロゴが画面外に
           押し出されないための保険（通常の縦持ちスマホ/PCでは効かない）。
         */
-        <div className="relative aspect-[1205/1054] w-full max-w-xs max-h-[50dvh]">
+        <div className="wa-launch-tree relative aspect-[1205/1054] w-full max-w-xs max-h-[50dvh]">
           <img
             src={imagePath}
             alt=""
@@ -7720,8 +7720,9 @@ function LaunchTreeScreen({
           })}
         </div>
       )}
-      <div className="flex flex-col items-center gap-3">
-        <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="w-[min(220px,60%)] rounded-lg">
+      <div className="wa-launch-foot flex flex-col items-center gap-3">
+        <p aria-hidden="true" className="wa-only wa-launch-tagline">もう一人の自分と、話せる。</p>
+        <button type="button" onClick={onProceed} aria-label="tsumugiを開く" className="wa-launch-logo w-[min(220px,60%)] rounded-lg">
           <img src="/logo.svg" alt="Tsumugi" className="h-auto w-full dark:invert" />
         </button>
         {/* できること要約への入口（オーナー提案 2026-12-18）：木とロゴの下に静かなリンク。
@@ -7735,10 +7736,11 @@ function LaunchTreeScreen({
             onAbout();
           }}
           data-testid="about-open-launch"
-          className="mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
+          className="wa-launch-about mt-14 text-xs text-stone-400 underline decoration-stone-300 underline-offset-4 transition hover:text-stone-600 dark:text-stone-500 dark:decoration-stone-700 dark:hover:text-stone-300 sm:mt-2"
         >
           Tsumugiについて
         </button>
+        <button type="button" onClick={onProceed} className="wa-only wa-launch-tap">タップして始める</button>
       </div>
     </div>
   );
@@ -7786,9 +7788,11 @@ function ChatInput({
   disabled,
   placeholder,
   onSend,
+  diary = false,
 }: {
   disabled: boolean;
   placeholder: string;
+  diary?: boolean;
   /** falseを返したら送らなかった：入力中の文章を消さない（リアルタイム日記の日付の切り替えの案内など） */
   onSend: (text: string) => boolean | void;
 }) {
@@ -7830,14 +7834,16 @@ function ChatInput({
         onChange={(event) => setValue(event.target.value)}
         placeholder={placeholder}
         disabled={disabled}
-        className="min-h-10 max-h-24 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-base outline-none placeholder:text-stone-400 disabled:opacity-60 sm:min-h-24 sm:max-h-64 sm:text-sm"
+        className="wa-chat-textarea min-h-10 max-h-24 flex-1 resize-none overflow-y-auto bg-transparent px-2 py-2 text-base outline-none placeholder:text-stone-400 disabled:opacity-60 sm:min-h-24 sm:max-h-64 sm:text-sm"
       />
       <button
         onClick={handleSendClick}
         disabled={disabled || !value.trim()}
-        className="shrink-0 rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900"
+        aria-label={diary ? "残す" : "送る"}
+        className={`wa-send-button shrink-0 rounded-xl bg-stone-800 px-4 py-2 text-sm text-stone-50 transition disabled:opacity-40 dark:bg-stone-200 dark:text-stone-900 ${diary ? "wa-send-diary" : ""}`}
       >
-        送る
+        <span className="wa-hide">送る</span>
+        <span aria-hidden="true" className="wa-only">{diary ? "残す" : "↑"}</span>
       </button>
     </>
   );
@@ -7868,7 +7874,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   if (turn.role === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
+        <div className="wa-bubble wa-bubble-user max-w-[80%] whitespace-pre-wrap break-words rounded-2xl bg-stone-800 px-4 py-2 text-sm text-stone-50 dark:bg-stone-200 dark:text-stone-900">
           {turn.content}
         </div>
       </div>
@@ -7879,7 +7885,7 @@ function TurnBubble({ turn, superseded }: { turn: ConversationTurn; superseded?:
   // link but search citations exist (owner decision 2026-12-15).
   const citations = shouldShowSearchCitationList(turn.content, turn.webSearchActivity);
   return (
-    <div className="max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
+    <div className="wa-bubble wa-bubble-ai max-w-[85%] whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
       <ReplyText content={turn.content} />
       {citations && (
         <div className="mt-2 text-xs leading-relaxed text-stone-500 dark:text-stone-400">

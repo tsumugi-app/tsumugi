@@ -851,8 +851,8 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
   })();
 
   return (
-    <div data-testid="note-panel" className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
-      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+    <div data-testid="note-panel" className="wa-panel wa-panel-note flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="wa-panel-head mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
         <div className="flex items-baseline gap-3">
           <p className="text-lg text-stone-800 dark:text-stone-100">書き留める</p>
           <p className="text-xs text-stone-400 dark:text-stone-500">
@@ -861,13 +861,13 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
         </div>
       </div>
 
-      <div className="mx-auto flex w-full max-w-md min-h-0 flex-1 flex-col px-5 pb-2">
-        <p className="pb-3 text-xs leading-relaxed text-stone-500 dark:text-stone-400">
+      <div className="wa-panel-inner wa-note-inner mx-auto flex w-full max-w-md min-h-0 flex-1 flex-col px-5 pb-2">
+        <p className="wa-note-desc pb-3 text-xs leading-relaxed text-stone-500 dark:text-stone-400">
           返事はしません。書いた内容は自動で保存され、「保存」を押すか閉じたときに、
           「記憶する」がオンなら利用するAI{aiLabel ? `（いまは${aiLabel}）` : ""}へ送って記憶を作成します。
           書いたものはカレンダーから見返せます。
         </p>
-        <div className="relative flex min-h-0 flex-1">
+        <div className="wa-note-card relative flex min-h-0 flex-1">
           <textarea
             ref={editorRef}
             data-testid="note-editor"
@@ -878,7 +878,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
             disabled={initialLoading}
             autoFocus={!stale && !initialLoading}
             placeholder={savedConfirmation ? "" : initialLoading ? "読み込み中…" : "自由に書いてください"}
-            className={`min-h-0 w-full flex-1 resize-none rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-base leading-relaxed outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:focus:border-stone-400 ${savedConfirmation ? "text-transparent caret-transparent" : "text-stone-800 dark:text-stone-100"}`}
+            className={`wa-note-editor min-h-0 w-full flex-1 resize-none rounded-2xl border border-stone-300/70 bg-white/70 px-4 py-3 text-base leading-relaxed outline-none placeholder:text-stone-400 focus:border-stone-500 dark:border-stone-700/70 dark:bg-stone-900/60 dark:focus:border-stone-400 ${savedConfirmation ? "text-transparent caret-transparent" : "text-stone-800 dark:text-stone-100"}`}
           />
           {savedConfirmation && (
             <div
@@ -890,9 +890,10 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
             </div>
           )}
         </div>
-        <div className="flex flex-col gap-2 pt-3">
+        <div className="wa-note-foot flex flex-col gap-2 pt-3">
           <div className="flex items-center justify-between gap-3">
-            <label className="flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">
+            <span aria-hidden="true" className="wa-only wa-note-count">{content.length}字</span>
+            <label className="wa-note-memorize flex items-center gap-2 text-sm text-stone-600 dark:text-stone-300">
               <button
                 type="button"
                 role="switch"
@@ -901,7 +902,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
                 data-testid="note-memorize-switch"
                 disabled={stale || initialLoading || editingDeletedOverlay || savedConfirmation}
                 onClick={() => void toggleMemorize(!memorize)}
-                className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${memorize ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
+                className={`wa-toggle relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${memorize ? "bg-stone-700 dark:bg-stone-300" : "bg-stone-300 dark:bg-stone-600"}`}
               >
                 <span
                   className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${memorize ? "left-[22px]" : "left-0.5"}`}
@@ -914,7 +915,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
               data-testid="note-save"
               disabled={stale || initialLoading || savedConfirmation}
               onClick={() => void saveAndStartNew()}
-              className="rounded-full bg-stone-800 px-6 py-2 text-sm text-stone-50 transition hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-200 dark:text-stone-900 dark:hover:bg-stone-100"
+              className="wa-note-save rounded-full bg-stone-800 px-6 py-2 text-sm text-stone-50 transition hover:bg-stone-700 disabled:opacity-50 dark:bg-stone-200 dark:text-stone-900 dark:hover:bg-stone-100"
             >
               保存
             </button>
@@ -970,7 +971,7 @@ export default function NotePanel({ onClose, onHome, initialNoteId, saveBlocked 
           )}
         </div>
       </div>
-      <PanelCloseButton testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} />
+      <PanelCloseButton label="書き留める" testId="note-close" onClick={() => void closePanel()} onHome={onHome ? () => void closePanel("home") : undefined} />
       {deleteDialog && (
         <DeleteNoteDialog noteId={deleteDialog.noteId} emptied={deleteDialog.emptied} onClose={handleDeleteDialogClose} />
       )}
