@@ -59,7 +59,8 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await seed(page);
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  await page.locator(".wa-launch-tap").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // name at the top left with the date; the centred logo is gone
@@ -156,8 +157,18 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(navBox.width).toBeGreaterThanOrEqual(388);
   const navItems = nav.getByRole("button");
   await expect(navItems).toHaveCount(4);
-  await page.getByTestId("about-open-home-wa").click();
-  await expect(page.getByText(/Tsumugiについて|ベータ版のご案内/).first()).toBeVisible();
+  // About lives only on the launch screen (demo); home has no about link
+  await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
+  // talk screen: sub bar (home / 話す / ×), no calendar/import/settings items
+  await talk.click();
+  await expect(page.locator(".wa-chat-title")).toBeVisible();
+  await expect(page.locator(".wa-fade-overlay")).toBeHidden();
+  const subNav = page.getByRole("navigation", { name: "メインナビゲーション" });
+  await expect(subNav.locator(".wa-subnav-title")).toHaveText("話す");
+  await expect(subNav.getByText("カレンダー")).toBeHidden();
+  await expect(page.getByPlaceholder("思っていることを、そのまま")).toBeVisible();
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
 
 test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
@@ -169,7 +180,7 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   await expect(page.getByTestId("wa-home-title")).toBeHidden();
-  await expect(page.getByTestId("about-open-home-wa")).toBeHidden();
+  await expect(page.getByTestId("about-open-home-wa")).toHaveCount(0);
   await expect(page.getByText("思っていることを、")).toBeHidden();
   await expect(page.getByRole("button", { name: "カレンダーを見る" })).toBeHidden();
   const talk = page.getByRole("button", { name: "話す", exact: true });
@@ -184,7 +195,8 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
   await seed(page); // conversation on 2026-12-28
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  await page.locator(".wa-launch-tap").click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // a note today (2026-12-29), no conversation today
@@ -198,7 +210,9 @@ test("wa theme: calendar dots only where records are (talk green, note-only sumi
 
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await expect(page.locator(".wa-cal-chips")).toBeHidden();
+  await expect(page.getByPlaceholder("記録を検索")).toBeVisible();
 
   // move selection off today so the 29th shows its unselected dot colours
   await page.evaluate(() => {

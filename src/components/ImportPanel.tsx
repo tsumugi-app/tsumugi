@@ -122,15 +122,15 @@ export default function ImportPanel({
   // 内容が短いとき縦中央に寄っていたが、新構造では上寄せになる（メニュー表示時の
   // 見え方が少し変わる。スクロール可能な構造を優先した）。
   return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
-      <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
-        <p className="text-lg text-stone-800 dark:text-stone-100">Import</p>
+    <div className="wa-panel wa-panel-import flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+      <div className="wa-panel-head mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
+        <p className="text-lg text-stone-800 dark:text-stone-100"><span className="wa-hide">Import</span><span className="wa-only">取り込む</span></p>
       </div>
-      <div className="flex-1 overflow-y-auto px-5 pb-8">
-        <div className="mx-auto flex w-full max-w-md flex-col gap-6">
+      <div className="wa-panel-scroll flex-1 overflow-y-auto px-5 pb-8">
+        <div className="wa-panel-inner mx-auto flex w-full max-w-md flex-col gap-6">
 
         {view === "menu" && (
-          <div className="flex flex-col gap-3">
+          <div className="wa-import-menu flex flex-col gap-3">
             <button
               type="button"
               onClick={() => goToView("text")}
@@ -218,7 +218,8 @@ export default function ImportPanel({
         )}
         </div>
       </div>
-      <PanelCloseButton onClick={() => (view === "menu" ? onClose() : goToView("menu"))} onHome={onHome} />
+      <button type="button" onClick={onClose} className="wa-only wa-import-close">閉じる</button>
+      <PanelCloseButton onClick={() => (view === "menu" ? onClose() : goToView("menu"))} onHome={onHome} label="取り込む" />
     </div>
   );
 }

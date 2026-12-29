@@ -195,14 +195,14 @@ export function ProfileWillPanel({ onClose, onHome, embedded = false }: { onClos
     );
   }
   return (
-    <div className="flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
+    <div className="wa-panel flex h-dvh flex-col bg-[var(--background)] text-[var(--foreground)]">
       <div className="mx-auto flex w-full max-w-md shrink-0 items-center justify-between px-5 pt-8 pb-4">
         <p className="text-lg text-stone-800 dark:text-stone-100">前提と記憶の意思</p>
       </div>
       <div className="flex-1 overflow-y-auto px-5 pb-8">
         <div className="mx-auto w-full max-w-md">{content}</div>
       </div>
-      <PanelCloseButton onClick={() => onClose?.()} onHome={onHome} />
+      <PanelCloseButton onClick={() => onClose?.()} onHome={onHome} label="前提と意思" />
     </div>
   );
 }
