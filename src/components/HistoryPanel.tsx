@@ -1466,6 +1466,11 @@ export default function HistoryPanel({
   // wa試行テーマ（2026-12-29）：カレンダーの点を話す（深緑）と
   // 書き留める・日記（墨）で色分けするため、由来を分けて判定する。
   // 表示のみで、記録の読み方・絞り込みは変えない。
+  function dayHasRecord(day: string): boolean {
+    // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
+    // メモだけの日も見つけられるようにする）。
+    return dayHasNoteRecord(day) || dayHasConversationRecord(day);
+  }
   function dayHasNoteRecord(day: string): boolean {
     return noteDays.has(day);
   }
@@ -1487,11 +1492,6 @@ export default function HistoryPanel({
       if (entry && indexEntryHasConversationOnDay(entry, bucketDay, day)) return true;
     }
     return false;
-  }
-  function dayHasRecord(day: string): boolean {
-    // 単位5：その日にメモがあればドットを付ける（カレンダーは記録を振り返る共通の場所。
-    // メモだけの日も見つけられるようにする）。
-    return dayHasNoteRecord(day) || dayHasConversationRecord(day);
   }
 
   // Memoryの由来会話（日時・モード）を一言添えるための索引。既に本体を読み終えている
