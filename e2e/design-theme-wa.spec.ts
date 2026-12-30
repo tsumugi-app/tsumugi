@@ -1,8 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-// Design trial theme (owner decision 2026-12-29): ?theme=wa restyles the app
-// as light paper + mincho for the owner's device only; without the flag the
-// current design is unchanged, and removing the flag is the whole rollback.
-// Appearance only. The AI is never called: /api/* are fictional stand-ins.
+// Design unification (owner decision 2026-12-30): the wa design (light
+// paper + mincho) is the standard with no flag; ?theme=wa is the same
+// design and the previous design stays behind ?theme=old. Appearance only.
+// The AI is never called: /api/* are fictional stand-ins.
 import { test, expect, type Page } from "@playwright/test";
 import path from "node:path";
 
@@ -115,6 +115,9 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(title.locator(".wa-home-name")).toHaveAttribute("aria-label", "tsumugi");
   await expect(title.locator(".wa-home-name")).toContainText("tsumugı");
   expect(await title.locator(".wa-logo-dot").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(55, 81, 46)");
+  // logo in the ruby gold, ruby small and close (owner 2026-12-30)
+  expect(await title.locator(".wa-home-name").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
+  expect(await title.locator(".wa-home-kana").evaluate((el) => getComputedStyle(el).fontSize)).toBe("10px");
   await expect(title).toContainText("2026年12月29日");
   const titleBox = (await title.boundingBox())!;
   expect(titleBox.x).toBeLessThan(60);
@@ -382,12 +385,12 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 });
 
-test("wa theme: without the flag the current design is unchanged (dark stays dark)", async ({ page }) => {
+test("wa theme: ?theme=old keeps the previous design (dark stays dark)", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 780 });
   await page.emulateMedia({ colorScheme: "dark" });
   await seed(page);
   await fakeApi(page);
-  await page.goto(BASE);
+  await page.goto(`${BASE}/?theme=old`);
   await page.getByRole("button", { name: "tsumugiを開く" }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   await expect(page.getByTestId("wa-home-title")).toBeHidden();
@@ -398,11 +401,11 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toBe("none");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--background").trim());
   expect(bg).toBe("#1b1815");
-  // without the flag the home menu stays the stacked premise/rules/schedule
+  // with ?theme=old the home menu stays the stacked premise/rules/schedule
   await page.getByTestId("home-menu-button").click();
   await expect(page.getByText("前提・ルール・予定").first()).toBeVisible();
   await expect(page.locator(".wa-drawer")).toHaveCount(0);
-  // without the flag the calendar search keeps the four kind chips
+  // with ?theme=old the calendar search keeps the four kind chips
   await page.getByTestId("panel-close").click();
   await page.getByRole("button", { name: "これまでの記憶を見る" }).click();
   const plainChips = page.locator(".wa-cal-chip");
@@ -410,7 +413,7 @@ test("wa theme: without the flag the current design is unchanged (dark stays dar
   await expect(plainChips.nth(3)).toHaveText("リアルタイム日記");
   await expect(page.locator(".wa-chip-dot").first()).toBeHidden();
   await page.getByTestId("panel-close").click();
-  // without the flag settings keeps the full explanations unfolded
+  // with ?theme=old settings keeps the full explanations unfolded
   await expect(page.locator(".wa-settings-gear")).toBeHidden();
   await page.getByRole("button", { name: "設定" }).click();
   await expect(page.getByTestId("panel-calendar")).toBeHidden();
@@ -918,4 +921,28 @@ test("wa theme: confirming deletion of an emptied note resumes switching to the 
   });
   expect(contents).toContain("残す架空メモ戊");
   expect(contents).not.toContain("消す予定の架空メモ己");
+});
+
+test("wa theme: no flag is the new design, and PC widens the column with three entries in a row", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.setFixedTime(new Date("2026-12-30T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(BASE);
+  await expect(page.locator(".wa-launch-name")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("wa");
+  await page.getByRole("button", { name: "タップして始める" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+  await expect(page.getByTestId("wa-home-title")).toBeVisible();
+  // PC: 640px column (not the phone 480px), entries in one row of three
+  const mainWidth = await page.locator(".wa-main").evaluate((el) => el.getBoundingClientRect().width);
+  expect(mainWidth).toBeGreaterThan(600);
+  expect(mainWidth).toBeLessThanOrEqual(640);
+  const talkBox = (await page.getByRole("button", { name: /^話す/ }).boundingBox())!;
+  const noteBox = (await page.getByRole("button", { name: /^書き留める/ }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
+  expect(Math.abs(talkBox.y - diaryBox.y)).toBeLessThanOrEqual(2);
+  expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width);
+  expect(diaryBox.x).toBeGreaterThan(noteBox.x + noteBox.width);
 });

@@ -44,7 +44,7 @@ async function fakeApi(page: Page) {
 
 async function openApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
@@ -90,7 +90,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await seed(page);
     await fakeApi(page);
     await openApp(page);
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     const footer = page.locator("footer");
     const input = footer.locator("textarea");
     const main = page.locator("main");
@@ -149,10 +149,14 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
         const sticky = m.querySelector(".sticky.bottom-0")!;
         const solid = sticky.children[0].getBoundingClientRect();
         const gradient = sticky.children[1].getBoundingClientRect();
-        return { mainBottom: m.getBoundingClientRect().bottom, solidBottom: solid.bottom, gradientBottom: gradient.bottom };
+        return { mainBottom: m.getBoundingClientRect().bottom, solidBottom: solid.bottom, gradientBottom: gradient.bottom, solidHeight: solid.height };
       });
-      expect(Math.abs(fade.solidBottom - fade.mainBottom)).toBeLessThanOrEqual(3);
-      expect(Math.abs(fade.gradientBottom - (fade.mainBottom - 24))).toBeLessThanOrEqual(3);
+      // new standard hides the old fade layers; when present they must sit
+      // on main's bottom edge, when hidden there is nothing to float
+      if (fade.solidHeight > 0) {
+        expect(Math.abs(fade.solidBottom - fade.mainBottom)).toBeLessThanOrEqual(3);
+        expect(Math.abs(fade.gradientBottom - (fade.mainBottom - 24))).toBeLessThanOrEqual(3);
+      }
     }
 
     // P2-3: going home starts a fresh empty conversation — the previous conversation's
@@ -187,7 +191,7 @@ test("conversation anchor (round 3): the spacer is re-measured when the scroll a
     }
   });
   await openApp(page);
-  await page.getByRole("button", { name: "話す", exact: true }).click();
+  await page.getByRole("button", { name: /^話す/ }).click();
   const footer = page.locator("footer");
   const input = footer.locator("textarea");
   const main = page.locator("main");
@@ -237,7 +241,7 @@ test("conversation anchor (round 3): the spacer is re-measured when the scroll a
   // at max scroll the end link sits at the bottom of the visible area (FB-1 bounds),
   // not a stale-spacer height above it (or scrolled out of view entirely).
   await page.setViewportSize({ width: 1280, height: 540 });
-  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(10);
+  await expect.poll(async () => (await spacerInfo()).height, { timeout: 10_000 }).toBeLessThanOrEqual(80); // new standard keeps bottom-bar reserve in the measured spacer
   const endLink = page.getByRole("button", { name: "会話を終える" });
   await main.evaluate((el) => { el.scrollTop = el.scrollHeight; });
   await page.waitForTimeout(300);

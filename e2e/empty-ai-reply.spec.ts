@@ -72,10 +72,10 @@ const retryButton = (page: Page) => page.getByRole("button", { name: "もう一�
 const conflicts = (page: Page) => page.getByTestId("vault-conflicts");
 async function startApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
-async function openConversation(page: Page) { await startApp(page); await page.getByRole("button", { name: "話す", exact: true }).click(); }
+async function openConversation(page: Page) { await startApp(page); await page.getByRole("button", { name: /^話す/ }).click(); }
 async function send(page: Page, text: string) { await page.locator("footer textarea").fill(text); await page.locator("footer").getByRole("button", { name: "送る" }).click(); }
 const allRows = (page: Page, store: string) => page.evaluate(async (s) => { const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open("tsumugi"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); const all: any[] = await new Promise((res) => { const q = db.transaction(s).objectStore(s).getAll(); q.onsuccess = () => res(q.result); }); db.close(); return all; }, store);
 /** the record of the conversation this test talks in */
@@ -229,7 +229,7 @@ test.describe("a reply cut off on its way, after a reload", () => {
     await nav(page).getByRole("button", { name: "設定" }).click();
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
     await page.getByTestId("panel-close").first().click();
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await cutNext(page, PART);
     await send(page, SAID);
     await expect(page.getByText(CUT_MESSAGE)).toBeVisible({ timeout: 30_000 });
@@ -272,7 +272,7 @@ test.describe("a reply cut off on its way, after a reload", () => {
     await expect(view.getByText(CUT_LABEL)).toBeVisible();
     await expect(view.getByText(PART, { exact: true })).toBeVisible();
     await page.goto(BASE);
-    await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+    await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
     await page.getByRole("button", { name: OPEN_AGAIN }).click({ timeout: 30_000 });
     await retryButton(page).click();
     await expect(page.getByText(FULL, { exact: true })).toBeVisible({ timeout: 30_000 });
@@ -418,7 +418,7 @@ test.describe("an AI reply with no words", () => {
     await fakeApi(page, [{ body: SPACED }]);
     await startApp(page);
     const before = (await fileWith(page, "昨日の架空の話"))[0];
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await send(page, SAID);
     await expect.poll(async () => shape(await opened(page))).toEqual([["user", SAID], ["ai", SPACED]]);
     await expect(retryButton(page)).toHaveCount(0);
@@ -475,7 +475,7 @@ test.describe("an AI reply with no words", () => {
     await nav(page).getByRole("button", { name: "設定" }).click();
     await expect(page.getByText(LATEST)).toBeVisible({ timeout: 120_000 });
     await page.getByTestId("panel-close").first().click();
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await send(page, SAID);
     await expect(retryButton(page)).toBeVisible({ timeout: 30_000 });
     await saved(page, SAID, 1);
@@ -511,7 +511,7 @@ test.describe("an AI reply with no words", () => {
     await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => captures.length, { timeout: 30_000 }).toBe(1);
     await expect.poll(async () => (await memoriesOf(page, id)).length, { timeout: 30_000 }).toBe(1);
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await expect(retryButton(page)).toHaveCount(0);
     await expect(page.getByText(EMPTY_MESSAGE)).toHaveCount(0);
     expect(chats.length).toBe(1);

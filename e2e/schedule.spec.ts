@@ -46,18 +46,19 @@ test("schedule: upcoming promises are listed from the home menu button in date o
     await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
   });
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   await page.getByTestId("home-menu-button").click();
 
-  // premises and rules live in the same place (management moved out of Settings)
-  await expect(page.getByText("前提と記憶の意思", { exact: true })).toBeVisible();
-  await expect(page.getByText("希望ルール", { exact: true })).toBeVisible();
+  // wa drawer: premise / rules / schedule are separate pages
+  await expect(page.locator(".wa-drawer-row-label", { hasText: "前提と意思" })).toBeVisible();
+  await expect(page.locator(".wa-drawer-row-label", { hasText: "ルール" })).toBeVisible();
+  await page.locator(".wa-drawer-row", { hasText: "予定" }).click();
 
   const schedule = page.getByTestId("home-menu-schedule");
   await expect(schedule).toBeVisible();
-  await expect(schedule.getByText("これからの予定", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("予定");
   await expect(schedule.getByText("打ち合わせ", { exact: true })).toBeVisible();
   await expect(schedule.getByText("衣装合わせの約束", { exact: true })).toBeVisible();
   await expect(schedule.getByText("昨日の出来事", { exact: true })).toHaveCount(0);
@@ -72,7 +73,7 @@ test("home menu: Settings no longer carries premise/rule entries", async ({ page
     await route.fulfill({ status: 503, contentType: "application/json", body: "{}" });
   });
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "設定" }).click();
@@ -91,8 +92,9 @@ test("schedule: remove button has a large tap target and removes immediately", a
     await dialog.accept();
   });
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer-row", { hasText: "予定" }).click();
   const schedule = page.getByTestId("home-menu-schedule");
   const remove = schedule.getByRole("button", { name: "明日の打ち合わせを予定から外す" });
   await expect(schedule.getByText("打ち合わせ", { exact: true })).toBeVisible();

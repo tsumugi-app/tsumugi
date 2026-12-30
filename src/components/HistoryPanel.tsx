@@ -361,7 +361,7 @@ export default function HistoryPanel({
   /** Vault projectionの駆動依頼（メモ詳細の削除・スイッチ切替後）。 */
   onRequestVaultFlush?: () => void;
 }) {
-  const [waTheme] = useState(() => typeof document !== "undefined" && document.documentElement.dataset.theme === "wa");
+  const [waTheme] = useState(() => typeof document !== "undefined" && document.documentElement.dataset.theme !== "old");
   const [viewYear, setViewYear] = useState(() => getJstYearMonth().year);
   const [viewMonth, setViewMonth] = useState(() => getJstYearMonth().month);
   const [selectedDay, setSelectedDay] = useState<string | null>(todayKey());

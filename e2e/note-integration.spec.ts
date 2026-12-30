@@ -62,29 +62,29 @@ async function fakeAi(page: Page, rules: CaptureRule[]): Promise<FakeAi> {
 
 async function openApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 
 async function openNotes(page: Page) {
-  await page.getByRole("button", { name: "書き留める", exact: true }).click();
+  await page.getByRole("button", { name: /^書き留める/ }).click();
   await expect(page.getByTestId("note-panel")).toBeVisible();
   await expect(page.getByTestId("note-editor")).toBeVisible();
 }
 
 async function openHistory(page: Page) {
   await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator(".wa-cal-title")).toBeVisible({ timeout: 30_000 });
 }
 
 async function closeHistory(page: Page) {
   // × goes one step back (detail -> list -> closed), so click until the panel is gone
   for (let i = 0; i < 3; i++) {
-    if ((await page.getByText("これまでの記憶", { exact: true }).count()) === 0) break;
+    if ((await page.locator(".wa-cal-title").count()) === 0) break;
     await page.getByTestId("panel-close").first().click();
     await page.waitForTimeout(200);
   }
-  await expect(page.getByText("これまでの記憶", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".wa-cal-title")).toHaveCount(0);
 }
 
 /** confirm deletion, ticking the "other editors stopped" checkbox when the dialog shows it */
@@ -193,7 +193,7 @@ async function waitNoteSynced(page: Page, noteId: string, bodyMarker: string, su
 
 /** start (or continue) a conversation and send one message; returns the /api/chat payload */
 async function sendChat(page: Page, ai: FakeAi, text: string, startEntry = false): Promise<any> {
-  if (startEntry) await page.getByRole("button", { name: "話す", exact: true }).click();
+  if (startEntry) await page.getByRole("button", { name: /^話す/ }).click();
   const before = ai.chatBodies.length;
   await page.locator("footer textarea").fill(text);
   await page.locator("footer").getByRole("button", { name: "送る" }).click();

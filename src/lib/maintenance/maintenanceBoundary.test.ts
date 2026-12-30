@@ -221,12 +221,14 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Exact added / removed lines of ChatScreen.tsx only (never a pattern).
   const homeEntryPcRowLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedHomeEntryPcRowLines.json"), "utf8")).lines);
   const homeEntryPcRow = (l: string) => homeEntryPcRowLines.has(l[0] + l.slice(1).trim());
-  // Reviewed (design trial theme, owner decision 2026-12-29): ?theme=wa sets
-  // data-theme="wa" on <html> and globals.css restyles appearance only (light
-  // paper + mincho, home title/entries/rules/nav labels, calendar dot colours).
-  // Without the flag the current design is unchanged; no function, storage,
-  // conversation or memory logic reads the flag. Exact added / removed lines
-  // of ChatScreen.tsx and HistoryPanel.tsx only (never a pattern).
+  // Reviewed (design trial theme 2026-12-29, unified as the standard
+  // 2026-12-30): the wa design (light paper + mincho, home
+  // title/entries/rules/nav labels, calendar dot colours) is the default;
+  // globals.css keys on html:not([data-theme="old"]) and only ?theme=old
+  // sets data-theme="old" to keep the previous design. Appearance only; no
+  // function, storage, conversation or memory logic reads the flag. Exact
+  // added / removed lines of ChatScreen.tsx and HistoryPanel.tsx only
+  // (never a pattern).
   const designThemeLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedDesignThemeLines.json"), "utf8")).lines);
   const designTheme = (l: string) => designThemeLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts

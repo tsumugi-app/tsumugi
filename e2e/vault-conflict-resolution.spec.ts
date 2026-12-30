@@ -596,7 +596,7 @@ test.describe("the app (Settings)", () => {
           await bootstrap.runSaveFoundationBootstrap({ root });
         });
         await page.goto(BASE);
-        await page.getByRole("button", { name: "tsumugiを開く" }).click();
+        await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
         await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "設定" }).click();
         await expect(page.getByTestId("vault-conflicts")).toBeVisible({ timeout: 90_000 });
         await expect(page.getByText("✓ 最新の状態です")).toHaveCount(0);
@@ -677,7 +677,7 @@ test.describe("the app (Settings)", () => {
           if (list.versions.length !== 1) throw new Error("the interrupted resolution left no kept version");
         });
         await page.goto(BASE);
-        await page.getByRole("button", { name: "tsumugiを開く" }).click();
+        await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
         await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "設定" }).click();
         await page.getByTestId("vault-management-open").click();
         await expect(page.getByTestId("vault-kept-version")).toHaveCount(1);

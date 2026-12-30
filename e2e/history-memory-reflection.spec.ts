@@ -53,9 +53,9 @@ test("history: list shows title + reflection summary; detail folds the memories 
   await page.setViewportSize({ width: 375, height: 812 });
   await seed(page);
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   const history = page.getByRole("button", { name: "これまでの記憶を見る" });
-  if (!(await history.isVisible())) await page.getByRole("button", { name: "話す", exact: true }).click();
+  if (!(await history.isVisible())) await page.getByRole("button", { name: /^話す/ }).click();
   await history.click();
 
   // 一覧：題と振り返りの要約だけ。個別の記憶は出ない

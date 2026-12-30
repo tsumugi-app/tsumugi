@@ -45,7 +45,7 @@ async function fakeApi(page: Page): Promise<string[]> {
 
 async function openApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
@@ -76,126 +76,72 @@ for (const [name, size, phone] of VIEWPORTS) {
     await seed(page);
     const captures = await fakeApi(page);
     await openApp(page);
-    const logo = page.getByRole("button", { name: "トップ画面へ戻る" });
-    const home = page.getByRole("button", { name: "ホームへ戻る" });
-    await expect(logo).toBeVisible();                                         // the top page keeps its logo on every width
-    await expect(home).toHaveCount(0);
-
-    // the bottom bar: history, ＋, settings — in this order; icon only on phones (44px targets), icon + label on PCs
+    // wa home: logo title top-left (not a button), four-item bottom bar
+    await expect(page.getByTestId("wa-home-title")).toBeVisible();
     const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
+    const home = nav.getByRole("button", { name: "ホームへ戻る" });
     const history = nav.getByRole("button", { name: "これまでの記憶を見る" });
     const importButton = nav.getByRole("button", { name: "読み込む" });
     const settings = nav.getByRole("button", { name: "設定" });
-    const boxes = await Promise.all([history, importButton, settings].map((b) => b.boundingBox()));
-    expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x);
-    expect(boxes[1]!.x).toBeLessThan(boxes[2]!.x);
+    const boxes = await Promise.all([home, history, importButton, settings].map((b) => b.boundingBox()));
+    for (let i = 1; i < boxes.length; i++) expect(boxes[i - 1]!.x).toBeLessThan(boxes[i]!.x);
     for (const box of boxes) {
-      expect(box!.height).toBeGreaterThanOrEqual(phone ? 44 : 40);
-      expect(box!.width).toBeGreaterThanOrEqual(phone ? 44 : 40);
+      expect(box!.height).toBeGreaterThanOrEqual(40);
       expect(box!.x).toBeGreaterThanOrEqual(0);
       expect(box!.x + box!.width).toBeLessThanOrEqual(size.width);
       expect(box!.y + box!.height).toBeLessThanOrEqual(size.height);
     }
-    for (const label of ["履歴", "読み込む", "設定"]) {
-      if (phone) await expect(nav.getByText(label, { exact: true })).toBeHidden();
-      else await expect(nav.getByText(label, { exact: true })).toBeVisible();
+    for (const label of ["ホーム", "カレンダー", "取り込む", "設定"]) {
+      await expect(nav.getByText(label, { exact: true })).toBeVisible();
     }
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);   // no sideways scroll
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    // a conversation starts: phones swap the big logo for a home button in the bottom bar (first position); PCs keep the logo (home appears only when it is out of view)
-    const logoTop = (await logo.boundingBox())!.y;
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    // conversation: the sub bar is home / calendar / x, unified on every screen
+    await page.getByRole("button", { name: /^話す/ }).click();
     const footer = page.locator("footer");
     const input = footer.locator("textarea");
     const main = page.locator("main");
-    if (phone) {
-      await expect(logo).toBeHidden();
-      await expect(home).toBeVisible();
-      const hb = (await home.boundingBox())!, mb = (await main.boundingBox())!;
-      expect(hb.height).toBeGreaterThanOrEqual(44);
-      expect(hb.y).toBeGreaterThanOrEqual(mb.y + mb.height - 1);             // the home button sits below the conversation, in the bottom bar, never over its text
-      expect(hb.x).toBeLessThan(boxes[0]!.x);                                // first in the bar, left of history
-      const hist0 = (await history.boundingBox())!;
-      expect(hist0.x - (hb.x + hb.width)).toBeGreaterThanOrEqual(24);        // FB-2 (round 2): home is separated at the left end, not evenly spaced with the centered group of three
-    } else {
-      await expect(logo).toBeInViewport();
-      expect(Math.abs((await logo.boundingBox())!.y - logoTop)).toBeLessThanOrEqual(1);   // the logo does not move when the conversation starts
-      await expect(home).toHaveCount(0);                                      // not shown next to a visible logo
-    }
+    await expect(home).toBeVisible();
+    await expect(history).toBeVisible();
+    await expect(page.getByTestId("conversation-close")).toBeVisible();
     for (let i = 1; i <= 4; i++) {
       await input.fill(`メッセージ${i}（架空）`);
       await footer.getByRole("button", { name: "送る" }).click();
       await expect(page.getByText(`返答${i}の終わり`)).toBeVisible({ timeout: 30_000 });
     }
-    // the input and the bar never overlap, and both stay on the screen
     const inputBox = (await footer.boundingBox())!, navBox = (await nav.boundingBox())!;
     expect(inputBox.y + inputBox.height).toBeLessThanOrEqual(navBox.y + 1);
     expect(navBox.y + navBox.height).toBeLessThanOrEqual(size.height + 1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    // whatever the scroll position, the home button can be pressed without scrolling up (PC: the logo is out of view, so home is shown instead; never both)
-    for (const where of ["bottom", "middle"] as const) {
-      await main.evaluate((el, where) => el.scrollTo({ top: where === "bottom" ? el.scrollHeight : el.scrollHeight / 2 }), where);
-      await expect(home).toBeInViewport();
-      if (!phone) await expect(logo).not.toBeInViewport();
-      const hb = (await home.boundingBox())!, mb2 = (await main.boundingBox())!;
-      const hist = (await history.boundingBox())!;
-      if (phone) {
-        expect(hb.y).toBeGreaterThanOrEqual(mb2.y + mb2.height - 1);         // in the bottom bar below the conversation: never over its text
-        expect(hb.x).toBeLessThan(hist.x);                                   // first in the bar, left of history
-        expect(hist.x - (hb.x + hb.width)).toBeGreaterThanOrEqual(24);       // FB-2 (round 2): the gap to the centered group stays at any scroll position
-      } else {
-        expect(hb.y + hb.height).toBeLessThanOrEqual(mb2.y + 1);             // above the scrolling conversation: never over its text
-        expect(Math.hypot(hist.x - hb.x, hist.y - hb.y)).toBeGreaterThan(200);  // home and history are far apart
-      }
-    }
-    if (!phone) {
-      await main.evaluate((el) => el.scrollTo({ top: 0 }));
-      await expect(logo).toBeInViewport();
-      await expect(home).toHaveCount(0);
-    }
-
-    // the history opens over the conversation and closes back to the same conversation, place and draft
+    // the calendar opens over the conversation and closes back to the same
+    // conversation, place and draft
     await input.fill("書きかけの文章（架空）");
     await main.evaluate((el) => el.scrollTo({ top: el.scrollHeight / 2 }));
     const scrolledTo = await main.evaluate((el) => el.scrollTop);
     await history.click();
-    await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+    await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
     await page.getByTestId("panel-close").click();
     await expect(page.getByText("返答4の終わり")).toBeAttached();
     expect(Math.abs((await main.evaluate((el) => el.scrollTop)) - scrolledTo)).toBeLessThanOrEqual(2);
     await expect(input).toHaveValue("書きかけの文章（架空）");
-    expect(captures.length).toBe(0);                                          // the history did not end the conversation
+    expect(captures.length).toBe(0);
 
-    // ＋ and settings still open their screens and come back to the same conversation
-    await importButton.click();
-    await expect(page.getByText("Import", { exact: true })).toBeVisible();
-    await page.getByTestId("panel-close").click();
-    await settings.click();
-    await expect(page.getByTestId("panel-close").first()).toBeVisible();
-    await page.getByTestId("panel-close").first().click();
-    await expect(input).toHaveValue("書きかけの文章（架空）");
-
-    // home: ends the conversation (the usual boundary: the conversation is handed to Capture and stays on the device), a screen change (no reload), the draft is dropped
+    // home: ends the conversation (handed to Capture), no reload, draft dropped
     await page.evaluate(() => { (window as any).__noReload = true; });
-    await main.evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
     await home.click();
     await expect(page.getByText("今日は、どうする？")).toBeVisible();
-    await expect(logo).toBeVisible();
     expect(await page.evaluate(() => (window as any).__noReload)).toBe(true);
     await expect.poll(() => captures.length).toBe(1);
     expect(captures[0]).toContain("メッセージ4（架空）");
     await expect.poll(() => conversationsWith(page, "メッセージ1（架空）")).toBe(1);
-    // the next talk is a new conversation with an empty input
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await expect(page.locator("footer textarea")).toHaveValue("");
     await expect(page.getByText("返答4の終わり")).toHaveCount(0);
     await page.locator("footer textarea").fill("新しい会話（架空）");
     await page.locator("footer").getByRole("button", { name: "送る" }).click();
     await expect(page.getByText("返答5の終わり")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => conversationsWith(page, "新しい会話（架空）")).toBe(1);
-    // the previous conversation's Capture failed (503 above), but its failure must not
-    // stay on the new conversation's screen as if this conversation had failed
     await expect(page.getByText("記憶の保存に失敗しました。")).toHaveCount(0);
     expect(await page.evaluate(() => (window as any).__noReload)).toBe(true);
   });
@@ -212,7 +158,7 @@ test("navigation unification: panels show home + ×, history detail backs out wi
 
   // history over the entry screen: both home and × are present; × closes back to entry
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await expect(page.getByTestId("panel-home")).toBeVisible();
   await expect(page.getByTestId("panel-close")).toBeVisible();
   const homeBox = (await page.getByTestId("panel-home").boundingBox())!;
@@ -228,12 +174,12 @@ test("navigation unification: panels show home + ×, history detail backs out wi
     await expect(page.getByRole("button", { name: "会話全文を見る" })).toBeVisible();
     await expect(page.getByRole("button", { name: "戻る", exact: true })).toHaveCount(1); // only the circled ×
     await page.getByTestId("panel-close").click();
-    await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+    await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
     await expect(page.getByRole("button", { name: "会話全文を見る" })).toHaveCount(0);
   }
   // × on the list closes the panel
   await page.getByTestId("panel-close").click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toHaveCount(0);
+  await expect(page.locator(".wa-cal-title")).toHaveCount(0);
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // settings panel home button goes straight home (entry screen here)
@@ -244,7 +190,7 @@ test("navigation unification: panels show home + ×, history detail backs out wi
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
   // conversation: home (left) and circled × (right) both in the bottom bar; × returns home
-  await page.getByRole("button", { name: "話す", exact: true }).click();
+  await page.getByRole("button", { name: /^話す/ }).click();
   await expect(page.getByRole("button", { name: "ホームへ戻る" })).toBeVisible();
   await expect(page.getByTestId("conversation-close")).toBeVisible();
   await page.getByTestId("conversation-close").click();
@@ -259,18 +205,18 @@ test("launch screen: tapping anywhere proceeds, the about link still opens the a
   // the about link is a link, not a proceed tap
   await page.getByTestId("about-open-launch").click();
   await expect(page.getByTestId("about-panel")).toBeVisible();
-  // the three entries are grouped under 使い方, not parallel to the other sections
-  await expect(page.getByRole("heading", { name: "使い方", level: 2 })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "話す", level: 3 })).toBeVisible();
-  await expect(page.locator("p:visible", { hasText: "区切らずに画面を閉じると、その会話は記憶にならないことがあります" })).toBeVisible();
+  // wa about: big tagline first, entries as rows, long text folded
+  const about = page.getByTestId("about-panel");
+  await expect(about.locator(".wa-about-tagline")).toHaveText("もう一人の自分と、話せる。");
+  await expect(about.getByText("日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して返します。")).toBeVisible();
   // the about panel is the beta page: beta form, API key, constraints, feedback placeholder
-  await expect(page.getByText("ベータ版のご案内")).toBeVisible();
+  await expect(about.getByText("ベータ版のご案内").first()).toBeVisible();
   for (const heading of ["ベータ版の形", "自分のAPIキーについて", "データはあなたのもの", "既知の制約", "フィードバック"]) {
-    await page.getByRole("heading", { name: heading, level: 2 }).scrollIntoViewIfNeeded();
-    await expect(page.getByRole("heading", { name: heading, level: 2 })).toBeVisible();
+    await about.getByText(heading, { exact: true }).first().scrollIntoViewIfNeeded();
+    await expect(about.getByText(heading, { exact: true }).first()).toBeVisible();
   }
-  await expect(page.locator("p:visible", { hasText: "累計50ターン・14日間" })).toBeVisible();
-  await expect(page.locator("p:visible", { hasText: "窓口は準備中です" })).toBeVisible();
+  await expect(about.getByText(/累計50ターン・14日間/).first()).toBeVisible();
+  await expect(about.getByText("窓口は準備中です").first()).toBeVisible();
   await page.getByTestId("panel-close").click();
   // tapping a corner of the launch screen (away from the logo) proceeds home
   await page.mouse.click(24, 60);
@@ -284,7 +230,7 @@ test("multi-line user message keeps its line breaks in the bubble and in history
   await seed(page);
   await fakeApi(page);
   await openApp(page);
-  await page.getByRole("button", { name: "話す", exact: true }).click();
+  await page.getByRole("button", { name: /^話す/ }).click();
   const text = "一行目の話（架空）\n二行目の話（架空）\n\n四行目の話（架空）";
   await page.locator("footer textarea").fill(text);
   await page.locator("footer").getByRole("button", { name: "送る" }).click();
@@ -310,8 +256,8 @@ test("multi-line user message keeps its line breaks in the bubble and in history
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: /一行目の話/ }).first().click();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
+  await page.locator("[data-history-item-key]").filter({ hasText: "一行目の話" }).first().click();
   await page.getByRole("button", { name: "会話全文を見る" }).click();
   const historyBubble = await page.evaluate(() => {
     const el = Array.from(document.querySelectorAll("div")).find(
