@@ -30,7 +30,7 @@ mod._load = function (request, parent, isMain) {
 };
 
 const dbMod = require(path.join(OUT, "lib/db.js")) as typeof import("./db");
-const ev = async (id: string) => ({ vaultCopyVerified: true as const, seenOutboxUpdatedAt: (await dbMod.getVaultOutboxEntry(id))!.updatedAt });
+const ev = async (id: string) => { const e = (await dbMod.getVaultOutboxEntry(id))!; const rec = e.recordType === "conversation" ? await dbMod.getConversation(e.recordId) : e.recordType === "source" ? await dbMod.getSource(e.recordId) : await dbMod.getMemoryObject(e.recordId); return { vaultCopyVerified: true as const, seenOutboxUpdatedAt: e.updatedAt, seenRecordUpdatedAt: rec?.updatedAt ?? e.recordUpdatedAt }; };
 const fakeIdbMod = require(path.join(OUT, "lib/fakeIdb.js")) as { __failNextPutOn: (dbName: string, storeName: string) => void };
 
 type Conversation = import("./types").Conversation;

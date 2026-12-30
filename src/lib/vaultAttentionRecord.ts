@@ -85,6 +85,8 @@ export interface AttentionRecordDeleteInspection {
   outboxEntryId?: string;
   outboxEntryType?: string;
   outboxUpdatedAt?: string;
+  /** 確認画面で見た端末記録の版。見送り確定の証拠として実行時に照合する（outbox時刻だけでは別タブ編集を検出できない） */
+  deviceRecordUpdatedAt?: string;
   files: AttentionRecordFileCandidate[];
   /** いま自動で直せる記録が他にあるか（削除後の「直す」の案内材料） */
   hadRepairTargets: boolean;
@@ -617,6 +619,8 @@ export async function inspectAttentionRecordDelete(
       outboxEntryType: entry.id.slice(0, entry.id.indexOf(":")),
       outboxUpdatedAt: entry.updatedAt,
     } : {}),
+    ...(deviceRecordExists && typeof (deviceRecord as { updatedAt?: unknown }).updatedAt === "string"
+      ? { deviceRecordUpdatedAt: (deviceRecord as { updatedAt: string }).updatedAt } : {}),
   };
 
   if (ref.recordType === "file") {
@@ -794,6 +798,7 @@ export async function executeAttentionRecordSaveExit(
   kind: AttentionRecordSaveExitKind,
 ): Promise<{ entryId: string; entryType: string; result: "retried" | "held" | "given-up" }> {
   if (ref.recordId === undefined || !inspection.outboxEntryId || !inspection.outboxUpdatedAt) fail("not-inspected");
+  if (kind === "give-up-save" && !inspection.deviceRecordUpdatedAt) fail("not-inspected");
   if (kind === "retry-save" && !inspection.canRetrySave) fail("not-deletable");
   if (kind === "give-up-save" && !inspection.canGiveUpSave) fail("not-deletable");
   const recordId = ref.recordId;
@@ -805,6 +810,7 @@ export async function executeAttentionRecordSaveExit(
   if (!entry || entry.id !== inspection.outboxEntryId) fail("issue-gone");
   if (entry.updatedAt !== inspection.outboxUpdatedAt) fail("record-changed");
   const deviceRecord = await deviceRecordOf(ref);
+  if (kind === "give-up-save" && (deviceRecord as { updatedAt?: unknown } | null | undefined)?.updatedAt !== inspection.deviceRecordUpdatedAt) fail("record-changed");
   const decision = decideAttentionRecordExits(finding, report.state, {
     repeated: ref.repeated, entry,
     deviceRecordExists: deviceRecord !== undefined && deviceRecord !== null,
@@ -834,7 +840,7 @@ export async function executeAttentionRecordSaveExit(
       if (error instanceof DetachedVaultWriteInFlightError) fail("detached-write-in-flight");
       throw error;
     }
-    const result = await giveUpVaultSave(entry.id, { seenOutboxUpdatedAt });
+    const result = await giveUpVaultSave(entry.id, { seenOutboxUpdatedAt, seenRecordUpdatedAt: inspection.deviceRecordUpdatedAt! });
     if (result === "changed") fail("record-changed");
     if (result !== "given-up") fail("issue-gone");
     return { entryId: entry.id, entryType, result };
@@ -848,11 +854,11 @@ export async function executeAttentionRecordSaveExit(
  * 残り処理の着地で変わり得る間は確定せず、未反映を反映済みに見せない。
  * パネルから db を直接呼ばず、必ずここを通す。
  */
-export async function confirmAcceptOutboxDivergence(id: string, seenOutboxUpdatedAt: string): Promise<"accepted" | "not-found" | "record-missing" | "changed" | "detached-write-in-flight"> {
+export async function confirmAcceptOutboxDivergence(id: string, seenOutboxUpdatedAt: string, seenRecordUpdatedAt: string): Promise<"accepted" | "not-found" | "record-missing" | "changed" | "detached-write-in-flight"> {
   return withVaultSaveLock(async () => {
     try { await assertNoDetachedVaultWriteInFlight(); }
     catch (error) { if (error instanceof DetachedVaultWriteInFlightError) return "detached-write-in-flight" as const; throw error; }
-    return acceptOutboxDivergence(id, { vaultCopyVerified: true, seenOutboxUpdatedAt });
+    return acceptOutboxDivergence(id, { vaultCopyVerified: true, seenOutboxUpdatedAt, seenRecordUpdatedAt });
   });
 }
 

@@ -114,7 +114,7 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
                   const root = await vaultRoot();
                   if (!root) return "保存先（Vault）を読めないため、この操作はできません。保存先に記録があることを確認できないと、同期を終了できません。";
                   if ((await findRecordInVault(root, e.recordId)) !== "present") return "保存先に、この記録のコピーが見つかりません。このまま同期を終了すると、この端末の記録が保存先に残らなくなるため、できません。「もう一度試す」を使ってください。";
-                  const r = await confirmAcceptOutboxDivergence(e.id, e.updatedAt);
+                  const r = e.recordUpdatedAt === null ? "changed" : await confirmAcceptOutboxDivergence(e.id, e.updatedAt, e.recordUpdatedAt);
                   return r === "accepted" ? "この端末と保存先をそのままにして、同期を終了しました。" : r === "detached-write-in-flight" ? "保存中の書き込みがまだ終わっていないため、いまは確定できません。何も変更していません。記録自体は端末に残っています。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。" : r === "changed" ? "確認している間に、この項目が更新されました。もう一度内容を確認してください。" : "できませんでした。";
                 })}>両方そのままにする</button>}
                 {e.recordExists && e.recordType !== "source" && confirming !== `del:${e.id}` && <button disabled={busy || blocked} className={BTN} onClick={() => setConfirming(`del:${e.id}`)}>この端末から削除…</button>}

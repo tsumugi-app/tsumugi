@@ -2070,6 +2070,8 @@ export async function sweepRestoredNoteInvalidations(now: string = new Date().to
 export interface AttentionEntry {
   id: string; recordType: string; recordId: string; status: "pending" | "held"; heldReason: string | null;
   attempts: number; lastError: string | null; recordExists: boolean; tombstoned: boolean; updatedAt: string;
+  /** canonical record version seen in this listing; confirm actions must pass it back as evidence (null when record missing) */
+  recordUpdatedAt: string | null;
   /** source entries only: the canonical Source type, for the display label （メモ/素材） */
   sourceType?: string;
 }
@@ -2087,8 +2089,11 @@ export async function listOutboxNeedingAttention(minAttempts: number = 10): Prom
       : e.recordType === "source" ? (await db.get("sources", e.recordId)) !== undefined : false;
     const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : e.recordType === "source" ? "source" : null;
     const sourceType = e.recordType === "source" ? ((await db.get("sources", e.recordId)) as Source | undefined)?.sourceType : undefined;
+    const recordUpdatedAt = memoryLike ? ((await db.get("memoryObjects", e.recordId)) as MemoryObject | undefined)?.updatedAt ?? null
+      : e.recordType === "conversation" ? ((await db.get("conversations", e.recordId)) as Conversation | undefined)?.updatedAt ?? null
+      : e.recordType === "source" ? ((await db.get("sources", e.recordId)) as Source | undefined)?.updatedAt ?? null : null;
     out.push({ id: e.id, recordType: e.recordType, recordId: e.recordId, status: e.status as "pending" | "held", heldReason: e.heldReason, attempts: e.attempt.count, lastError: e.attempt.lastError,
-      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt, sourceType });
+      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt, recordUpdatedAt, sourceType });
   }
   return out.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
 }
@@ -2131,8 +2136,8 @@ export async function retryOutboxEntry(id: string, now: string = new Date().toIS
  * Closing the entry means this device stops trying to write the record to the Vault, so it is allowed ONLY when the caller has just verified that the Vault really holds a copy
  * (`vaultCopyVerified: true`, obtained from dataLifecycle.findRecordInVault === "present"); otherwise the local record could be the only copy and would never be saved.
  */
-export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVerified: true; seenOutboxUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"accepted" | "not-found" | "record-missing" | "changed"> {
-  if (evidence?.vaultCopyVerified !== true || typeof evidence.seenOutboxUpdatedAt !== "string") throw new Error("vault-copy-not-verified");
+export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVerified: true; seenOutboxUpdatedAt: string; seenRecordUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"accepted" | "not-found" | "record-missing" | "changed"> {
+  if (evidence?.vaultCopyVerified !== true || typeof evidence.seenOutboxUpdatedAt !== "string" || typeof evidence.seenRecordUpdatedAt !== "string") throw new Error("vault-copy-not-verified");
   const db = await getDB();
   const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "vaultSyncState", "settings", "vaultIdentity"], "readwrite");
   let result: "accepted" | "not-found" | "record-missing" | "changed" = "not-found";
@@ -2152,6 +2157,7 @@ export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVe
         : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
         : blockedByTombstone(tombs, "conversation", e.recordId);
       if (!rec) result = "record-missing";
+      else if (rec.updatedAt !== evidence.seenRecordUpdatedAt) result = "changed";   // canonical edited since confirmation (outbox time alone does not move): unconfirmed version is never closed
       else if (blocked) result = "changed";   // deleted / marker / suspended note Memory: never closed as accepted divergence
       else {
         const accepted = requireDivergence(await tx.objectStore("settings").get(ACCEPTED_DIVERGENCE_KEY), ACCEPTED_DIVERGENCE_KEY);
@@ -2178,8 +2184,8 @@ export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVe
  * 保留（blocked。保存先の食い違いは保存先の選び直しが出口であり、ここで閉じると別の保存先へ書き出す
  * 「直す」を招くため対象にしない）。
  */
-export async function giveUpVaultSave(id: string, evidence: { seenOutboxUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"given-up" | "not-found" | "record-missing" | "changed" | "blocked"> {
-  if (typeof evidence?.seenOutboxUpdatedAt !== "string") throw new Error("seen-outbox-updated-at-required");
+export async function giveUpVaultSave(id: string, evidence: { seenOutboxUpdatedAt: string; seenRecordUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"given-up" | "not-found" | "record-missing" | "changed" | "blocked"> {
+  if (typeof evidence?.seenOutboxUpdatedAt !== "string" || typeof evidence.seenRecordUpdatedAt !== "string") throw new Error("seen-version-evidence-required");
   const db = await getDB();
   const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "settings", "vaultIdentity"], "readwrite");
   let result: "given-up" | "not-found" | "record-missing" | "changed" | "blocked" = "not-found";
@@ -2203,6 +2209,7 @@ export async function giveUpVaultSave(id: string, evidence: { seenOutboxUpdatedA
         : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
         : blockedByTombstone(tombs, "conversation", e.recordId);
       if (!rec) result = "record-missing";
+      else if (rec.updatedAt !== evidence.seenRecordUpdatedAt) result = "changed";   // canonical edited since confirmation: unconfirmed version is never given up
       else if (blocked) result = "blocked";
       else {
         const givenUp = requireDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY), GIVEN_UP_SAVE_KEY);

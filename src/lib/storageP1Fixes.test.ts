@@ -2232,7 +2232,7 @@ test("unit5 fix: flushPendingToVault does not write a version whose save the use
   await db.putMemoryObject(memory("u5-normal"));
   const entry = await db.getVaultOutboxEntry("memory:u5-given-up");
   assert.ok(entry, "outbox entry exists");
-  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt }), "given-up");
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
   const result = await vault.flushPendingToVault(v.dir());
   assert.equal(result.failedCount, 0, JSON.stringify(result));
   const dayFiles = [...v.files.keys()].filter((p) => p.startsWith("Memories/"));
@@ -2248,7 +2248,7 @@ test("unit5 fix: stale projection outcome does not overwrite the given-up done e
   await db.putMemoryObjectWithOutbox(memory("u5-stale"));
   const entry = await db.getVaultOutboxEntry("memory:u5-stale");
   assert.ok(entry);
-  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt }), "given-up");
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
   // projection が「やめる」前に読んだ entry で outcome を書こうとする形
   await db.putMemoryProjectionOutcome({ ...entry, status: "pending", heldReason: "write-failed", updatedAt: T2 });
   await db.putVaultOutboxEntry({ ...entry, status: "held", heldReason: "write-failed", updatedAt: T2 });
@@ -2273,7 +2273,7 @@ const reflection = (id: string): MemoryObject => ({ ...memory(id), metadata: { .
 async function giveUp(entryId: string) {
   const entry = await db.getVaultOutboxEntry(entryId);
   assert.ok(entry, `outbox entry ${entryId} exists`);
-  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt }), "given-up");
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
   return entry;
 }
 
@@ -2548,7 +2548,7 @@ test("stage1 integration: a corrupt given-up marker stops automatic writers (not
   await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), conv),
     (e: unknown) => e instanceof vault.VaultIntentMarkerCorruptError, "corrupt intent must not fail open");
   const flushed = await vault.flushPendingToVault(v.dir());
-  assert.equal(flushed.failedCount, 0, "corrupt marker abort is not counted as failure");
+  assert.equal(flushed.failedCount, 1, "intent unknown is unreflected: counted so a vault switch stops instead of clearing the only copy");
   assert.equal(flushed.heldCount, 0);
   assert.equal((await db.readVaultSaveProgress()).intentMarkersCorrupt, true, "corruption itself is surfaced, not hidden");
   // 明示1回限りは止めない（出口を塞がない）。ただし版一致が前提。
@@ -2559,6 +2559,37 @@ test("stage1 integration: a corrupt given-up marker stops automatic writers (not
   assert.deepEqual(await db.clearCorruptIntentMarkers(), [db.GIVEN_UP_SAVE_KEY]);
   assert.equal((await db.readVaultSaveProgress()).intentMarkersCorrupt, false);
   await vault.writeConversationMarkdown(v.dir(), conv); // 自動保存が再開する
+});
+
+test("PR201 structural: corrupt intent marker counts every record type unreflected in flush (switch must stop), never as given-up", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  await db.putConversationWithOutbox(conversation("i-corrupt-conv"));
+  await db.putMemoryObjectWithOutbox(memory("i-corrupt-mem"));
+  await db.putSourceWithOutbox(source("i-corrupt-src"));
+  const rawDb = await fakeIdb.openDB("tsumugi", 6);
+  await rawDb.put("settings", "{broken-json", db.GIVEN_UP_SAVE_KEY);
+  const flushed = await vault.flushPendingToVault(v.dir());
+  assert.equal(flushed.writtenCount, 0, JSON.stringify(flushed));
+  assert.equal(flushed.failedCount, 3, "conversation/memory/source all unreflected while intent is unknown");
+  assert.ok(!(vault.VaultIntentMarkerCorruptError.prototype instanceof vault.VaultSaveGivenUpError),
+    "intent-unknown is not a subclass of given-up-confirmed");
+  await db.clearCorruptIntentMarkers();
+});
+
+test("PR201 structural: give-up and accept-divergence refuse a canonical version edited after confirmation", async () => {
+  await prepareResyncWorld();
+  await db.putMemoryObjectWithOutbox(memory("i-seen-version"));
+  const entry = await db.getVaultOutboxEntry("memory:i-seen-version");
+  assert.ok(entry);
+  // 別タブ編集：canonicalだけが進み、outbox時刻は確認時点のまま
+  await db.putMemoryObject({ ...memory("i-seen-version"), updatedAt: T2 });
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: T }),
+    "changed", "unconfirmed newer version is never given up");
+  assert.equal(await db.acceptOutboxDivergence(entry.id, { vaultCopyVerified: true, seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: T }),
+    "changed", "unconfirmed newer version is never closed as accepted divergence");
+  const after = await db.getVaultOutboxEntry(entry.id);
+  assert.notEqual(after?.status, "done", "entry stays open for the unconfirmed version");
 });
 
 test("stage1 integration: wipe marker committed while queued stops the write at execution time; the common gate also refuses", async () => {
@@ -2612,7 +2643,7 @@ test("stage1 integration: accept-divergence confirmation is refused while a deta
   }
   const current = await db.getVaultOutboxEntry("conversation:i-accept-tail");
   assert.ok(current);
-  assert.equal(await attentionRecord.confirmAcceptOutboxDivergence(current.id, current.updatedAt), "detached-write-in-flight",
+  assert.equal(await attentionRecord.confirmAcceptOutboxDivergence(current.id, current.updatedAt, T2), "detached-write-in-flight",
     "confirmation premise could change when the tail lands, so it must not confirm");
   assert.equal(await attentionRecord.confirmRemoveOrphanOutboxEntry(current.id, { seenOutboxUpdatedAt: current.updatedAt }), "detached-write-in-flight");
   release();

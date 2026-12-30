@@ -2532,9 +2532,14 @@ export class VaultSaveGivenUpError extends Error {
  * 「保存をやめる」を確定しても、ここで読み直すためその版は書かれない。
  * 明示的な1回限りの書き込みと、shadow Vault への dry-run（skipLedger）は対象外。
  */
-/** 意思marker破損で自動書き込みを止めた（失敗でも保留でもない中止。出口は内容確認のうえでの明示削除）。 */
-export class VaultIntentMarkerCorruptError extends VaultSaveGivenUpError {
-  constructor() { super(); this.name = "VaultIntentMarkerCorruptError"; this.message = "intent-marker-corrupt"; }
+/**
+ * 意思marker破損で意思が不明なため自動書き込みを止めた（出口は内容確認のうえでの明示削除）。
+ * VaultSaveGivenUpError（見送り確定）のサブクラスにはしない：見送り確定は失敗にも保留にも
+ * 数えないが、意思不明は未反映として数えなければ、保存先切替が未保存記録の唯一のコピーを
+ * 消し得る（PR #201 Codex P1）。型で区別し、握り潰しを構造的に防ぐ。
+ */
+export class VaultIntentMarkerCorruptError extends Error {
+  constructor() { super("intent-marker-corrupt"); this.name = "VaultIntentMarkerCorruptError"; }
 }
 async function assertSaveNotGivenUp(outboxIds: readonly string[], updatedAt: string, options?: VaultWriteOptions): Promise<void> {
   if (options?.userConfirmedWrite || options?.skipLedger) return;
@@ -3327,7 +3332,11 @@ export async function flushPendingToVault(
   // recordは「失敗（未反映のまま残る）」として数える（Vault切替等が「全件同期済み」と誤認しないため）。
   // Recoveryが完了・破棄されれば、次のflushで通常どおり再試行される。journalが無い通常状態では何も変わらない。
   if (await isRecoveryBlockingNormalWrites()) {
-    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
+    // 意思marker破損（意思不明）では見送り確定として扱わない：未同期の記録は未反映として数え、切替を止める。
+    const givenUp = await getGivenUpSaves().catch((error) => {
+      if (error instanceof IntentMarkerCorruptError) return {} as Record<string, string>;
+      throw error;
+    });
     let unsynced = 0;
     for (const conversation of conversations) if (givenUp[`conversation:${conversation.id}`] !== conversation.updatedAt && !(await isAlreadySyncedToVault("conversation", conversation.id, conversation.updatedAt))) unsynced += 1;
     for (const memoryObject of memoryObjects) if (givenUp[`memory:${memoryObject.id}`] !== memoryObject.updatedAt && givenUp[`reflection:${memoryObject.id}`] !== memoryObject.updatedAt && !(await isAlreadySyncedToVault("memory", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;
@@ -3359,9 +3368,22 @@ export async function flushPendingToVault(
   // （台帳に無い版でも同じ。同期済みの印付けはしない。記録を書き換えれば新しい版として保存再開）。
   // これは件数判定のための事前確認であり、安全性の根拠ではない（キュー待機中に確定した
   // 「やめる」は、各書き手の実行時点ガード assertSaveNotGivenUp が止める）。
-  const givenUpVersion = async (keys: string[], updatedAt: string): Promise<boolean> => {
-    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
-    return keys.some((k) => givenUp[k] === updatedAt);
+  // 意思の三状態：true＝見送り確定（その版）／false＝見送りでない／null＝意思不明（marker破損）。
+  // 意思不明を「見送りでない」にも「見送り確定」にも倒さない。呼び出し側は未反映（失敗）として数える。
+  const givenUpVersion = async (keys: string[], updatedAt: string): Promise<boolean | null> => {
+    try {
+      const givenUp = await getGivenUpSaves();
+      return keys.some((k) => givenUp[k] === updatedAt);
+    } catch (error) {
+      if (error instanceof IntentMarkerCorruptError) return null;
+      throw error;
+    }
+  };
+  const countIntentUnknown = (recordType: string) => {
+    pendingCount += 1;
+    failedCount += 1;
+    console.error(`[Tsumugi] flush: ${recordType} intent marker corrupt; counted unreflected so vault switch stops`);
+    logTimingEvent("Vault flush:intent-unknown", { recordType });
   };
   // 台帳の既存値が順序判定できない不正値の記録は、自動flushで書き直しを繰り返さない
   // （第1段階・残存判断点）：通常前進（advanceVaultSyncState）は不正値を上書きしないため、
@@ -3378,7 +3400,9 @@ export async function flushPendingToVault(
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("conversation", conversation.id, conversation.updatedAt)) continue;
-    if (await givenUpVersion([`conversation:${conversation.id}`], conversation.updatedAt)) continue;
+    const conversationGivenUp = await givenUpVersion([`conversation:${conversation.id}`], conversation.updatedAt);
+    if (conversationGivenUp === true) continue;
+    if (conversationGivenUp === null) { countIntentUnknown("conversation"); continue; }
     pendingCount += 1;
     if (ledgerOrderUndecidable("conversation", conversation.id, conversation.updatedAt)) {
       heldCount += 1;
@@ -3396,6 +3420,10 @@ export async function flushPendingToVault(
       } else if (error instanceof VaultSaveGivenUpError) {
         // キュー待機中に本人が保存をやめた版：失敗でも保留でもない。台帳も進めない。
         pendingCount -= 1;
+      } else if (error instanceof VaultIntentMarkerCorruptError) {
+        // 意思不明：見送り確定ではない。未反映（失敗）として数え、保存先切替を止める。
+        failedCount += 1;
+        console.error("[Tsumugi] flush: conversation intent marker corrupt; counted unreflected so vault switch stops");
       } else if (error instanceof VaultRecordNeedsResyncError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
@@ -3415,7 +3443,9 @@ export async function flushPendingToVault(
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("memory", memoryObject.id, memoryObject.updatedAt)) continue;
-    if (await givenUpVersion([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt)) continue;
+    const memoryGivenUp = await givenUpVersion([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt);
+    if (memoryGivenUp === true) continue;
+    if (memoryGivenUp === null) { countIntentUnknown("memory"); continue; }
     pendingCount += 1;
     if (ledgerOrderUndecidable("memory", memoryObject.id, memoryObject.updatedAt)) {
       heldCount += 1;
@@ -3439,6 +3469,9 @@ export async function flushPendingToVault(
         supersededUnreflectedCount += await supersededUnreflected("memory", memoryObject.id);
       } else if (error instanceof VaultSaveGivenUpError) {
         pendingCount -= 1;
+      } else if (error instanceof VaultIntentMarkerCorruptError) {
+        failedCount += 1;
+        console.error("[Tsumugi] flush: memory intent marker corrupt; counted unreflected so vault switch stops");
       } else if (error instanceof VaultNoteWriteBackHeldError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
@@ -3460,7 +3493,9 @@ export async function flushPendingToVault(
       return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("source", source.id, source.updatedAt)) continue;
-    if (await givenUpVersion([`source:${source.id}`], source.updatedAt)) continue;
+    const sourceGivenUp = await givenUpVersion([`source:${source.id}`], source.updatedAt);
+    if (sourceGivenUp === true) continue;
+    if (sourceGivenUp === null) { countIntentUnknown("source"); continue; }
     pendingCount += 1;
     if (ledgerOrderUndecidable("source", source.id, source.updatedAt)) {
       heldCount += 1;
@@ -3487,6 +3522,10 @@ export async function flushPendingToVault(
       } else if (error instanceof VaultSaveGivenUpError) {
         // キュー待機中に本人が保存をやめた版：失敗でも保留でもない。台帳も進めない。
         pendingCount -= 1;
+      } else if (error instanceof VaultIntentMarkerCorruptError) {
+        // 意思不明：見送り確定ではない。未反映（失敗）として数え、保存先切替を止める。
+        failedCount += 1;
+        console.error("[Tsumugi] flush: conversation intent marker corrupt; counted unreflected so vault switch stops");
       } else if (error instanceof VaultRecordNeedsResyncError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
