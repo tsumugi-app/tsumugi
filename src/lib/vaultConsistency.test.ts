@@ -635,15 +635,35 @@ test("単位5：保存をやめた版の警告は出さない。版が変われ�
   };
   // 管理情報の食い違い（held）と書き出し対象（op）は、その版の間だけ出ない
   const heldPlan = plan({
-    records: [rec("memory", "m1", "equivalent-existing")],
+    records: [rec("memory", "m1", "equivalent-existing", { updatedAt: T })],
     held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
   });
   assert.equal(classifyConsistency(heldPlan, givenUp, givenUp).state, "clean");
   const opPlan = plan({
-    records: [rec("memory", "m1", "local-only-safe")],
-    ops: [{ kind: "create", members: [{ id: "m1" }] }],
+    records: [rec("memory", "m1", "local-only-safe", { updatedAt: T })],
+    ops: [{ kind: "create", members: [{ id: "m1", updatedAt: T }] }],
   });
   assert.equal(classifyConsistency(opPlan, givenUp, givenUp).state, "clean");
+  // 見送り後に編集した新版：Outbox entryが旧版のまま閉じていても、新版の不整合は抑制しない
+  const T2 = "2026-10-03T00:00:00.000Z";
+  const editedHeld = plan({
+    records: [rec("memory", "m1", "equivalent-existing", { updatedAt: T2 })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
+  });
+  assert.equal(classifyConsistency(editedHeld, givenUp, givenUp).counts.repairLater, 1, "新版のheldは出る");
+  const editedOp = plan({
+    records: [rec("memory", "m1", "local-only-safe", { updatedAt: T2 })],
+    ops: [{ kind: "create", members: [{ id: "m1", updatedAt: T2 }] }],
+  });
+  const editedOpReport = classifyConsistency(editedOp, givenUp, givenUp);
+  assert.equal(editedOpReport.counts.repairable, 1, "新版は修復対象に戻る");
+  assert.deepEqual(editedOpReport.repairableIds, ["m1"]);
+  // 現在の版が分からない場合は抑制しない（未反映を「問題なし」にしない）
+  const unknownVersion = plan({
+    records: [rec("memory", "m1", "equivalent-existing")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
+  });
+  assert.equal(classifyConsistency(unknownVersion, givenUp, givenUp).counts.repairLater, 1);
   // 版が変わった（記録を書き換えた）ら通常どおり出る
   const newer: SaveProgress = { ...givenUp, outbox: [entry("memory:m1", "done", { recordUpdatedAt: "2026-10-02T00:00:00.000Z" })] };
   assert.equal(classifyConsistency(heldPlan, newer, newer).counts.repairLater, 1);
@@ -653,7 +673,7 @@ test("単位5：保存をやめた版の警告は出さない。版が変われ�
   // 壊れた記録・重複は、本人の選択の範囲を超えるため隠さない
   for (const reason of ["invalid-local-record", "duplicate-or-cross-type-id", "multiple-memory-files-for-day"]) {
     const broken = plan({
-      records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: [reason] })],
+      records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: [reason], updatedAt: T })],
       held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
     });
     const r = classifyConsistency(broken, givenUp, givenUp);

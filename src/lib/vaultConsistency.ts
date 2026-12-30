@@ -58,6 +58,8 @@ export interface ConsistencyPlanLike {
     records: readonly {
       recordType: string;
       recordId: string;
+      /** 現在の記録の版（canonical、無ければ保存先の版）。見送り版との比較に使う。 */
+      updatedAt?: string;
       /** 記録の日付（Memoryのday-fileの日）。 */
       date?: string;
       /** 走査で実際に見つかった、この記録を含むファイルの場所。 */
@@ -292,15 +294,20 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   const stateOf = (type: string, id: string) => saveStateOf(recordOf(type, id), type, id, ob, oa, before.ledger, after.ledger);
   // 本人が「この記録の保存をやめて、警告を消す」を選んだ版（entry が閉じていて、版が一致する間だけ）。
   // その記録の警告は出さない。ただし壊れた記録・重複は、本人の選択の範囲を超えるため隠さない（held ループ）。
-  const givenUpKeys = new Set<string>();
+  // 見送り後に編集された新版は、Outbox entryが旧版のまま閉じていても抑制しない：抑制前に
+  // 現在の版（plan record / op member の updatedAt）が見送り版と一致することを必須にする。
+  // 現在の版が分からない場合は抑制しない（未反映を「問題なし」にしない）。
+  const givenUpVersions = new Map<string, string>();
   for (const e of after.outbox) {
     if (e.status !== "done" || after.givenUpSaves?.[e.id] !== e.recordUpdatedAt) continue;
     const sep = e.id.indexOf(":");
     if (sep <= 0) continue;
     const t = e.id.slice(0, sep);
-    givenUpKeys.add(`${t === "reflection" ? "memory" : t}:${e.id.slice(sep + 1)}`);
+    givenUpVersions.set(`${t === "reflection" ? "memory" : t}:${e.id.slice(sep + 1)}`, e.recordUpdatedAt);
   }
-  const isGivenUp = (type: string, id: string) => givenUpKeys.has(`${type === "reflection" ? "memory" : type}:${id}`);
+  const isGivenUp = (type: string, id: string, currentVersion: string | undefined) =>
+    currentVersion !== undefined
+    && givenUpVersions.get(`${type === "reflection" ? "memory" : type}:${id}`) === currentVersion;
   // Note write-back holds are never repair targets while suspended /
   // unconfirmed / under a deleted overlay, so the plan loops below skip
   // them. A deleted-overlay note body still needs the user's choice; that
@@ -368,7 +375,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
       if (noteHeldIds.has(m.id)) continue;
       const r = recordById.get(m.id);
       const type = asRecordType(r?.recordType ?? "memory");
-      if (isGivenUp(type, m.id)) continue;
+      if (isGivenUp(type, m.id, m.updatedAt ?? r?.updatedAt)) continue;
       const historyStepNeeded = op.kind === "repair" && !!op.steps && op.steps.history !== undefined && op.steps.history !== "not-needed";
       add(bySave(stateOf(type, m.id), type, m.id, { historyStepNeeded }) ?? { category: "repairable", reason: op.kind === "repair" ? "metadata" : "local-only", recordType: type, recordId: m.id, action: "apply" });
     }
@@ -383,7 +390,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     const own = (r?.reasons ?? []).filter((x) => !GLOBAL_REASONS.has(x));
     if (h.reason === "unreadable-or-indeterminate" && own.length === 0) continue;
     // 保存をやめた版の警告は出さない。ただし壊れた記録・重複は隠さない
-    if (isGivenUp(type, h.recordId)
+    if (isGivenUp(type, h.recordId, r?.updatedAt)
       && !own.includes("invalid-local-record")
       && !own.includes("duplicate-or-cross-type-id")
       && !own.includes("multiple-memory-files-for-day")) continue;
