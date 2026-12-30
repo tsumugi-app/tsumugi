@@ -825,7 +825,8 @@ export async function executeAttentionRecordSaveExit(
   // retryOutboxEntry 側の再検証で止まる（古い確認材料では書かない）。
   return withVaultSaveLock(async () => {
     if (kind === "retry-save") {
-      const result = await retryOutboxEntry(entry.id);
+      const result = await retryOutboxEntry(entry.id, undefined, { seenRecordUpdatedAt: inspection.deviceRecordUpdatedAt });
+      if (result === "changed") fail("record-changed");
       if (result === "not-found") fail("issue-gone");
       return { entryId: entry.id, entryType, result };
     }

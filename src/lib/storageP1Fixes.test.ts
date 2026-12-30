@@ -2609,6 +2609,20 @@ test("PR201 structural: stale pending outcome preserves retry accounting without
   assert.equal(after?.status, "pending", "entry is not closed");
 });
 
+test("PR201 structural: retrying a stale save queues the current canonical version atomically", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("i-stale-retry");
+  await db.putConversationWithOutbox(conv);
+  await db.putConversation({ ...conv, updatedAt: T2, turns: [{ role: "user", content: "新しい版", timestamp: T2 }] } as Conversation);
+  assert.equal(await db.retryOutboxEntry("conversation:i-stale-retry", T2, { seenRecordUpdatedAt: T }), "changed",
+    "a version beyond the confirmed one is not queued under the old confirmation");
+  assert.equal(await db.retryOutboxEntry("conversation:i-stale-retry", T2, { seenRecordUpdatedAt: T2 }), "retried");
+  const after = await db.getVaultOutboxEntry("conversation:i-stale-retry");
+  assert.equal(after?.recordUpdatedAt, T2, "current canonical version is queued");
+  assert.equal(after?.status, "pending");
+  assert.equal(after?.attempt.count, 0);
+});
+
 test("stage1 integration: wipe marker committed while queued stops the write at execution time; the common gate also refuses", async () => {
   await prepareResyncWorld();
   const v = new MemVault({ ...U4_BASELINE });
