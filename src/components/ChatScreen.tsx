@@ -909,21 +909,22 @@ export default function ChatScreen() {
   const [historyOverNote, setHistoryOverNote] = useState(false);
   /** 「Tsumugiについて」リンク（起動画面の木とロゴの下のみ。ホーム入口の下は希望ルール用）で開閉するAboutPanelの開閉状態。 */
   const [aboutOpen, setAboutOpen] = useState(false);
-  // Design trial theme (owner decision 2026-12-29): ?theme=wa puts
-  // data-theme="wa" on <html> and globals.css restyles from there. Without
-  // the flag the attribute is removed and the current design is untouched;
-  // removing the flag from the URL is the whole rollback. Appearance only:
-  // no function, storage, conversation or memory logic reads this.
-  const [waTheme, setWaTheme] = useState(false);
+  // Design unification (owner decision 2026-12-30): the wa design is the
+  // standard. globals.css keys on html:not([data-theme="old"]), so the new
+  // design applies from the first paint with no flag (and ?theme=wa is the
+  // same design); only ?theme=old switches back to the previous design,
+  // which stays available behind that flag. Appearance only: no function,
+  // storage, conversation or memory logic reads this.
+  const [waTheme, setWaTheme] = useState(true);
   useLayoutEffect(() => {
     try {
-      if (new URLSearchParams(window.location.search).get("theme") === "wa") {
-        document.documentElement.dataset.theme = "wa";
-        setWaTheme(true);
+      if (new URLSearchParams(window.location.search).get("theme") === "old") {
+        document.documentElement.dataset.theme = "old";
+        setWaTheme(false);
       } else {
-        delete document.documentElement.dataset.theme;
+        document.documentElement.dataset.theme = "wa";
       }
-    } catch { /* a malformed URL keeps the current design */ }
+    } catch { /* a malformed URL keeps the standard design */ }
   }, []);
   /** カレンダー・履歴のメモ詳細「編集する」から開いた場合だけ、そのメモのエディタを開く（単位5）。 */
   const [noteInitialId, setNoteInitialId] = useState<string | undefined>(undefined);

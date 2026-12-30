@@ -31,7 +31,7 @@ async function fakeApi(page: Page) {
 
 async function openApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
@@ -50,11 +50,14 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
     await page.getByTestId("home-menu-button").click();
-    await expect(page.getByText("前提と記憶の意思", { exact: true })).toBeVisible();
+    // new standard: premise / rules / schedule are separate drawer pages
+    await expect(page.locator(".wa-drawer-row-label", { hasText: "前提と意思" })).toBeVisible();
+    await expect(page.locator(".wa-drawer-row-label", { hasText: "ルール" })).toBeVisible();
+    await expect(page.locator(".wa-drawer-row-label", { hasText: "予定" })).toBeVisible();
+    await page.locator(".wa-drawer-row", { hasText: "前提と意思" }).click();
+    await expect(page.locator(".wa-menu-page-title")).toHaveText("前提と意思");
     await expect(page.getByText("現在の前提はありません。")).toBeVisible();
-    await expect(page.locator("p:visible", { hasText: /前提は、会話や「書き留める」であなた自身が述べた事実です/ })).toBeVisible();
-    await expect(page.getByText("希望ルール", { exact: true })).toBeVisible();
-    await expect(page.getByText("これからの予定", { exact: true })).toBeVisible();
+    await expect(page.locator(".wa-premise-desc > p")).toContainText("あなた自身が述べた事実です");
 
     await page.getByTestId("panel-close").last().click();
     await expect(page.getByText("今日は、どうする？")).toBeVisible();
@@ -88,6 +91,7 @@ test("profile panel: wife, elder son and younger son premises stand side by side
   await openApp(page);
 
   await page.getByTestId("home-menu-button").click();
+  await page.locator(".wa-drawer-row", { hasText: "前提と意思" }).click();
 
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();

@@ -36,25 +36,25 @@ select {
   font-size: 16px;
 }
 
-/* Design trial theme (owner decision 2026-12-29): ?theme=wa only.
-   ChatScreen sets data-theme="wa" on <html> from the URL flag; without the
-   flag nothing here applies and the current design is unchanged. Removing
-   the flag is the whole rollback. The wa theme is the design demo itself
-   (Space tsumugi-dezaindemo), measured values, not a recolour: single
-   480px column, entry cards with sub-lines, rule cards in a vertical list,
-   and a four-item bottom bar. dark: utilities must not fire on a dark-mode
-   phone, so the dark variant keeps prefers-color-scheme but excludes the
-   wa subtree, preserving the current dark behaviour exactly while letting
-   wa stay light. */
+/* Design unification (owner decision 2026-12-30): the wa design (the design
+   demo itself, Space tsumugi-dezaindemo, measured values, not a recolour)
+   is the standard. Every rule below keys on html:not([data-theme="old"]),
+   so the new design applies from the first paint with no flag and no
+   hydration flicker; ?theme=wa keeps working as the same design, and the
+   previous design stays available behind ?theme=old (ChatScreen sets
+   data-theme="old" on <html> only for that flag). dark: utilities must not
+   fire on a dark-mode phone in the new design, so the dark variant keeps
+   prefers-color-scheme but only inside the old design, preserving its dark
+   behaviour exactly while the new design stays light. */
 @custom-variant dark {
   @media (prefers-color-scheme: dark) {
-    &:where(:root:not([data-theme="wa"]) *) {
+    &:where(:root[data-theme="old"] *) {
       @slot;
     }
   }
 }
 
-html[data-theme="wa"] {
+html:not([data-theme="old"]) {
   --background: #f3ecdd;
   --foreground: #2e2a24;
   /* Warm paper remap of the stone palette every surface already uses, so
@@ -73,7 +73,7 @@ html[data-theme="wa"] {
   color-scheme: light;
 }
 
-html[data-theme="wa"] body {
+html:not([data-theme="old"]) body {
   background: linear-gradient(180deg, #fbf8f2 0%, #f7f1e4 55%, #f3ecdd 100%);
   /* Mincho for the whole body. Overriding --font-sans would not reach the
      text: Tailwind's font-sans utility resolves --font-geist-sans directly
@@ -91,42 +91,42 @@ html[data-theme="wa"] body {
 
 /* wa-only elements (home title, entry sub-lines, rule card parts, nav items)
    stay hidden in the current design; wa-hide elements are the reverse. */
-.wa-only {
+html[data-theme="old"] .wa-only {
   display: none;
 }
-html[data-theme="wa"] .wa-only {
+html:not([data-theme="old"]) .wa-only {
   display: block;
 }
-html[data-theme="wa"] span.wa-only {
+html:not([data-theme="old"]) span.wa-only {
   display: inline;
 }
-html[data-theme="wa"] .wa-hide {
+html:not([data-theme="old"]) .wa-hide {
   display: none;
 }
 
-html[data-theme="wa"] .wa-root,
-html[data-theme="wa"] .wa-launch {
+html:not([data-theme="old"]) .wa-root,
+html:not([data-theme="old"]) .wa-launch {
   background: linear-gradient(180deg, #fbf8f2 0%, #f7f1e4 55%, #f3ecdd 100%);
 }
 
 /* Single column, demo measure: max 480px, 24px sides. The home scroll area
    starts at the top (no vertical centring) and keeps demo bottom room. */
-html[data-theme="wa"] .wa-main {
+html:not([data-theme="old"]) .wa-main {
   max-width: 480px;
   padding-left: 24px;
   padding-right: 24px;
 }
-html[data-theme="wa"] .wa-main-home {
+html:not([data-theme="old"]) .wa-main-home {
   padding-top: 28px;
   padding-bottom: calc(112px + env(safe-area-inset-bottom));
   gap: 0;
 }
-html[data-theme="wa"] .wa-footer {
+html:not([data-theme="old"]) .wa-footer {
   max-width: 480px;
   padding-left: 24px;
   padding-right: 24px;
 }
-html[data-theme="wa"] .wa-home {
+html:not([data-theme="old"]) .wa-home {
   justify-content: flex-start;
   align-items: stretch;
   text-align: left;
@@ -141,8 +141,9 @@ html[data-theme="wa"] .wa-home {
   text-align: left;
 }
 .wa-home-title .wa-home-kana {
-  margin: 2px 0 4px 2px;
-  font-size: 11px;
+  margin: 2px 0 0 2px;
+  font-size: 10px;
+  line-height: 1.2;
   letter-spacing: 0.5em;
   color: #a08c62;
 }
@@ -154,14 +155,15 @@ html[data-theme="wa"] .wa-home {
 /* New logo (owner decision 2026-12-29, demo tsumugi-dezaindemo): lowercase
    tsumugi in a thin soft serif, ruby つ む ぎ above, and only the i dot is a
    deep-green leaf ellipse (dotless ı + CSS dot). Launch + home only. */
-html[data-theme="wa"] .wa-logo {
+html:not([data-theme="old"]) .wa-logo {
   font-family: "Cormorant Garamond", "Hiragino Mincho ProN", "Hiragino Mincho Pro", YuMincho, "Yu Mincho", "Noto Serif JP", serif;
   font-weight: 500;
   letter-spacing: 0.15em;
-  color: #2e2a24;
+  /* owner 2026-12-30: logo in the ruby gold, i dot stays deep green */
+  color: #a08c62;
 }
-html[data-theme="wa"] .wa-logo-i { position: relative; display: inline-block; letter-spacing: 0; }
-html[data-theme="wa"] .wa-logo-dot {
+html:not([data-theme="old"]) .wa-logo-i { position: relative; display: inline-block; letter-spacing: 0; }
+html:not([data-theme="old"]) .wa-logo-dot {
   position: absolute; left: 50%; top: 0.17em; width: 0.175em; height: 0.12em;
   border-radius: 50%; background: #37512e; transform: translateX(-50%) rotate(-24deg);
 }
@@ -171,47 +173,47 @@ html[data-theme="wa"] .wa-logo-dot {
   letter-spacing: 0.18em;
   color: #6f675a;
 }
-html[data-theme="wa"] .wa-home-menu {
+html:not([data-theme="old"]) .wa-home-menu {
   top: calc(28px + env(safe-area-inset-top));
   right: max(24px, calc((100% - 480px) / 2 + 24px));
   width: 44px;
   height: 44px;
   color: #6f675a;
 }
-html[data-theme="wa"] .wa-home-menu-circle {
+html:not([data-theme="old"]) .wa-home-menu-circle {
   width: 44px;
   height: 44px;
   border: 1px solid #e2d7bf;
   background: rgba(255, 255, 255, 0.62);
 }
-html[data-theme="wa"] .wa-home-menu-circle svg {
+html:not([data-theme="old"]) .wa-home-menu-circle svg {
   width: 16px;
   height: 16px;
 }
 
-html[data-theme="wa"] .wa-home-question {
+html:not([data-theme="old"]) .wa-home-question {
   margin: 38px 0 16px;
   font-size: 19px;
   font-weight: 500;
   letter-spacing: 0.14em;
   color: #2e2a24;
 }
-html[data-theme="wa"] .wa-home-question-block {
+html:not([data-theme="old"]) .wa-home-question-block {
   border-bottom: 1px solid #ece2cb;
 }
 
 /* Entries: two cards side by side (title top, sub-line bottom), diary as a
    full-width outline under them. Demo measure throughout. */
-html[data-theme="wa"] .wa-entries {
+html:not([data-theme="old"]) .wa-entries {
   display: block;
   width: 100%;
 }
-html[data-theme="wa"] .wa-entries-row {
+html:not([data-theme="old"]) .wa-entries-row {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 14px;
 }
-html[data-theme="wa"] .wa-entry {
+html:not([data-theme="old"]) .wa-entry {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -224,12 +226,12 @@ html[data-theme="wa"] .wa-entry {
   box-shadow: 0 10px 24px rgba(74, 64, 44, 0.14);
   color: #fff;
 }
-html[data-theme="wa"] .wa-entry-title {
+html:not([data-theme="old"]) .wa-entry-title {
   font-size: 19px;
   font-weight: 600;
   letter-spacing: 0.22em;
 }
-html[data-theme="wa"] .wa-entry-sub {
+html:not([data-theme="old"]) .wa-entry-sub {
   display: block;
   margin-top: 14px;
   font-size: 11.5px;
@@ -237,13 +239,13 @@ html[data-theme="wa"] .wa-entry-sub {
   line-height: 1.7;
   opacity: 0.82;
 }
-html[data-theme="wa"] .wa-entry-talk {
+html:not([data-theme="old"]) .wa-entry-talk {
   background: linear-gradient(150deg, #67795a 0%, #42543a 100%);
 }
-html[data-theme="wa"] .wa-entry-note {
+html:not([data-theme="old"]) .wa-entry-note {
   background: linear-gradient(150deg, #7a7a7a 0%, #5c5c5c 100%);
 }
-html[data-theme="wa"] .wa-entry-diary {
+html:not([data-theme="old"]) .wa-entry-diary {
   width: 100%;
   margin-top: 12px;
   padding: 15px;
@@ -255,15 +257,15 @@ html[data-theme="wa"] .wa-entry-diary {
   letter-spacing: 0.24em;
   text-align: center;
 }
-html[data-theme="wa"] .wa-entry:hover,
-html[data-theme="wa"] .wa-entry-diary:hover {
+html:not([data-theme="old"]) .wa-entry:hover,
+html:not([data-theme="old"]) .wa-entry-diary:hover {
   filter: brightness(1.05);
 }
 
 /* Rules: divider, heading row with a quiet calendar link, then full-width
    cards in a vertical list (dot, title + sub, chevron). A done rule is
    faded only (no 「今日済み」 label) and stays pressable. */
-html[data-theme="wa"] .wa-rules-head {
+html:not([data-theme="old"]) .wa-rules-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -273,13 +275,13 @@ html[data-theme="wa"] .wa-rules-head {
   margin-bottom: 12px;
   border-top: 1px solid #e2d7bf;
 }
-html[data-theme="wa"] .wa-rules-heading {
+html:not([data-theme="old"]) .wa-rules-heading {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.42em;
   color: #6f675a;
 }
-html[data-theme="wa"] .wa-rules-calendar-link {
+html:not([data-theme="old"]) .wa-rules-calendar-link {
   padding: 0;
   border: none;
   background: none;
@@ -289,14 +291,14 @@ html[data-theme="wa"] .wa-rules-calendar-link {
   color: #a08c62;
   cursor: pointer;
 }
-html[data-theme="wa"] .wa-rule-buttons {
+html:not([data-theme="old"]) .wa-rule-buttons {
   display: flex;
   flex-direction: column;
   flex-wrap: nowrap;
   gap: 10px;
   width: 100%;
 }
-html[data-theme="wa"] .wa-rule-button {
+html:not([data-theme="old"]) .wa-rule-button {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -308,23 +310,23 @@ html[data-theme="wa"] .wa-rule-button {
   color: #2e2a24;
   text-align: left;
 }
-html[data-theme="wa"] .wa-rule-dot {
+html:not([data-theme="old"]) .wa-rule-dot {
   flex-shrink: 0;
   width: 7px;
   height: 7px;
   border-radius: 9999px;
   background: #67795a;
 }
-html[data-theme="wa"] .wa-rule-text {
+html:not([data-theme="old"]) .wa-rule-text {
   flex: 1;
   min-width: 0;
 }
-html[data-theme="wa"] .wa-rule-title {
+html:not([data-theme="old"]) .wa-rule-title {
   display: block;
   font-size: 14px;
   letter-spacing: 0.05em;
 }
-html[data-theme="wa"] span.wa-only.wa-rule-sub {
+html:not([data-theme="old"]) span.wa-only.wa-rule-sub {
   display: block;
   margin-top: 3px;
   overflow: hidden;
@@ -334,19 +336,19 @@ html[data-theme="wa"] span.wa-only.wa-rule-sub {
   letter-spacing: 0.1em;
   color: #6f675a;
 }
-html[data-theme="wa"] .wa-rule-chevron {
+html:not([data-theme="old"]) .wa-rule-chevron {
   flex-shrink: 0;
   font-size: 15px;
   color: #a3977f;
 }
-html[data-theme="wa"] .wa-rule-button[data-done-today] {
+html:not([data-theme="old"]) .wa-rule-button[data-done-today] {
   opacity: 0.42;
 }
-html[data-theme="wa"] .wa-rule-button[data-done-today] .wa-rule-dot {
+html:not([data-theme="old"]) .wa-rule-button[data-done-today] .wa-rule-dot {
   background: #a3977f;
 }
 
-html[data-theme="wa"] .wa-about-link {
+html:not([data-theme="old"]) .wa-about-link {
   align-self: center;
   margin-top: 32px;
   font-size: 12px;
@@ -357,11 +359,11 @@ html[data-theme="wa"] .wa-about-link {
 /* Bottom navigation: full-width bar flush with the bottom edge, four equal
    items (home / calendar / import / settings), line icons + small labels.
    ＋ is a quiet circled mark, never a FAB. */
-html[data-theme="wa"] .wa-bottom-ui {
+html:not([data-theme="old"]) .wa-bottom-ui {
   gap: 0;
   padding-bottom: 0;
 }
-html[data-theme="wa"] .wa-nav {
+html:not([data-theme="old"]) .wa-nav {
   max-width: none;
   width: 100%;
   padding: 0;
@@ -370,7 +372,7 @@ html[data-theme="wa"] .wa-nav {
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
 }
-html[data-theme="wa"] .wa-nav-row {
+html:not([data-theme="old"]) .wa-nav-row {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   width: 100%;
@@ -379,7 +381,7 @@ html[data-theme="wa"] .wa-nav-row {
   padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
   gap: 0;
 }
-html[data-theme="wa"] .wa-nav-item {
+html:not([data-theme="old"]) .wa-nav-item {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -395,15 +397,15 @@ html[data-theme="wa"] .wa-nav-item {
   font: inherit;
   cursor: pointer;
 }
-html[data-theme="wa"] .wa-nav-item[data-wa-active] {
+html:not([data-theme="old"]) .wa-nav-item[data-wa-active] {
   color: #42543a;
 }
-html[data-theme="wa"] .wa-nav-item svg {
+html:not([data-theme="old"]) .wa-nav-item svg {
   width: 21px;
   height: 21px;
   stroke-width: 1.5;
 }
-html[data-theme="wa"] .wa-nav-label {
+html:not([data-theme="old"]) .wa-nav-label {
   display: block;
   font-size: 10.5px;
   letter-spacing: 0.18em;
@@ -413,7 +415,7 @@ html[data-theme="wa"] .wa-nav-label {
    the glyph sits off-centre in the circle (owner report 2026-12-29). Bars
    are centred on the circle by construction, same 21px box as the other
    nav icons so the row stays aligned. */
-html[data-theme="wa"] .wa-import-plus {
+html:not([data-theme="old"]) .wa-import-plus {
   position: relative;
   display: block;
   width: 21px;
@@ -424,25 +426,25 @@ html[data-theme="wa"] .wa-import-plus {
   font-size: 0;
   line-height: 1;
 }
-html[data-theme="wa"] .wa-import-plus::before,
-html[data-theme="wa"] .wa-import-plus::after {
+html:not([data-theme="old"]) .wa-import-plus::before,
+html:not([data-theme="old"]) .wa-import-plus::after {
   content: "";
   position: absolute;
   top: 50%;
   left: 50%;
   background: #a08c62;
 }
-html[data-theme="wa"] .wa-import-plus::before { width: 11px; height: 1.5px; transform: translate(-50%, -50%); }
-html[data-theme="wa"] .wa-import-plus::after { width: 1.5px; height: 11px; transform: translate(-50%, -50%); }
-html[data-theme="wa"] .wa-nav-meta {
+html:not([data-theme="old"]) .wa-import-plus::before { width: 11px; height: 1.5px; transform: translate(-50%, -50%); }
+html:not([data-theme="old"]) .wa-import-plus::after { width: 1.5px; height: 11px; transform: translate(-50%, -50%); }
+html:not([data-theme="old"]) .wa-nav-meta {
   display: none;
 }
 
 /* Calendar dots: deep green for 話す, sumi for 書き留める・日記. */
-.wa-dot-note {
+html[data-theme="old"] .wa-dot-note {
   display: none;
 }
-html[data-theme="wa"] .wa-dot-note {
+html:not([data-theme="old"]) .wa-dot-note {
   display: block;
   background: #5c5c5c;
 }
@@ -450,10 +452,10 @@ html[data-theme="wa"] .wa-dot-note {
    (data-has-talk); a note-only day shows the sumi dot alone and an empty
    day shows nothing (Codex review on PR #194). Without the flag the stone
    dot classes apply exactly as before. */
-html[data-theme="wa"] .wa-dot-talk[data-has-talk] {
+html:not([data-theme="old"]) .wa-dot-talk[data-has-talk] {
   background: #42543a;
 }
-html[data-theme="wa"] .wa-dot-talk:not([data-has-talk]) {
+html:not([data-theme="old"]) .wa-dot-talk:not([data-has-talk]) {
   display: none;
 }
 /* Selected day in wa is only a gold ring on paper, so the dots keep their
@@ -463,21 +465,21 @@ html[data-theme="wa"] .wa-dot-talk:not([data-has-talk]) {
 /* ==== wa full-demo pass (owner 2026-12-29: 完全に寄せて当てはめて) ====
    Every screen follows the demo measure, not only home. Blur exists only
    on the bottom bar; the chat fade overlay (変なぼかし) is removed in wa. */
-html[data-theme="wa"] .wa-fade-overlay { display: none; }
-html[data-theme="wa"] .wa-about-link { display: none; }
+html:not([data-theme="old"]) .wa-fade-overlay { display: none; }
+html:not([data-theme="old"]) .wa-about-link { display: none; }
 
 /* Launch: kana / name / tree / tagline / about / tap, no nav, no hamburger */
-html[data-theme="wa"] .wa-launch { gap: 0; padding: 28px 24px calc(28px + env(safe-area-inset-bottom)); max-width: 480px; margin: 0 auto; }
-html[data-theme="wa"] .wa-launch-kana { margin: 0 0 10px; padding-left: 0.55em; font-size: 12px; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
-html[data-theme="wa"] .wa-launch-name { margin: 0; font-size: 36px; line-height: 1.15; text-align: center; }
-html[data-theme="wa"] .wa-launch-tree { width: min(94%, 392px); max-width: 392px; margin-top: 24px; }
-html[data-theme="wa"] .wa-launch-logo { display: none; }
-html[data-theme="wa"] .wa-launch-tagline { font-size: 14px; letter-spacing: 0.24em; color: #6f675a; text-align: center; }
-html[data-theme="wa"] .wa-launch-about { margin-top: 18px; font-size: 13px; color: #a08c62; text-decoration: underline; text-underline-offset: 4px; }
-html[data-theme="wa"] .wa-launch-tap { margin-top: 40px; font-size: 12px; letter-spacing: 0.36em; color: #a08c62; text-align: center; background: none; border: none; cursor: pointer; font-family: inherit; padding: 8px 4px 8px calc(4px + 0.36em); }
+html:not([data-theme="old"]) .wa-launch { gap: 0; padding: 28px 24px calc(28px + env(safe-area-inset-bottom)); max-width: 480px; margin: 0 auto; }
+html:not([data-theme="old"]) .wa-launch-kana { margin: 0 0 1px; padding-left: 0.55em; font-size: 10.5px; line-height: 1.2; letter-spacing: 0.55em; color: #a08c62; text-align: center; }
+html:not([data-theme="old"]) .wa-launch-name { margin: 0; font-size: 36px; line-height: 1.15; text-align: center; }
+html:not([data-theme="old"]) .wa-launch-tree { width: min(94%, 392px); max-width: 392px; margin-top: 24px; }
+html:not([data-theme="old"]) .wa-launch-logo { display: none; }
+html:not([data-theme="old"]) .wa-launch-tagline { font-size: 14px; letter-spacing: 0.24em; color: #6f675a; text-align: center; }
+html:not([data-theme="old"]) .wa-launch-about { margin-top: 18px; font-size: 13px; color: #a08c62; text-decoration: underline; text-underline-offset: 4px; }
+html:not([data-theme="old"]) .wa-launch-tap { margin-top: 40px; font-size: 12px; letter-spacing: 0.36em; color: #a08c62; text-align: center; background: none; border: none; cursor: pointer; font-family: inherit; padding: 8px 4px 8px calc(4px + 0.36em); }
 
 /* Home header clears the hamburger */
-html[data-theme="wa"] .wa-home-title { width: calc(100% - 60px); }
+html:not([data-theme="old"]) .wa-home-title { width: calc(100% - 60px); }
 
 /* Sub-screen bottom bar, unified on every sub screen (owner 2026-12-29:
    ここ、下に話すっていらない気もするし、書き留めるにもカレンダー欲しいし。
@@ -492,78 +494,78 @@ html[data-theme="wa"] .wa-home-title { width: calc(100% - 60px); }
    trip and the calendar's × returns to it. On the calendar itself the
    centre stays empty (no current-place button), keeping home and × in
    their usual columns. */
-html[data-theme="wa"] .wa-subnav,
-html[data-theme="wa"] .wa-nav-sub .wa-nav-row {
+html:not([data-theme="old"]) .wa-subnav,
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-row {
   display: grid; grid-template-columns: repeat(3, 1fr); align-items: center;
   width: 100%; max-width: 480px; margin: 0 auto;
   padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
   border-top: 1px solid #ece2cb; background: rgba(250, 246, 238, 0.86);
   backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
 }
-html[data-theme="wa"] .wa-subnav { max-width: none; }
-html[data-theme="wa"] .wa-subnav > .wa-subnav-home,
-html[data-theme="wa"] .wa-nav-sub .wa-nav-home-item { grid-column: 1; justify-self: center; width: auto; height: auto; padding: 2px 0; display: flex; flex-direction: column; align-items: center; gap: 3px; color: #42543a; }
-html[data-theme="wa"] .wa-subnav > .wa-subnav-calendar,
-html[data-theme="wa"] .wa-nav-sub .wa-nav-calendar-item { grid-column: 2; display: flex; flex-direction: column; align-items: center; gap: 3px; color: #42543a; }
-html[data-theme="wa"] .wa-subnav-home svg,
-html[data-theme="wa"] .wa-subnav-calendar svg { width: 21px; height: 21px; stroke-width: 1.5; }
-html[data-theme="wa"] .wa-subnav-calendar { background: none; border: none; padding: 2px 0; font: inherit; cursor: pointer; }
-html[data-theme="wa"] span.wa-subnav-title { display: none; }
-html[data-theme="wa"] .wa-subnav-close,
-html[data-theme="wa"] .wa-nav-sub .wa-sub-close { grid-column: 3; justify-self: center; display: flex; justify-content: center; position: static; transform: none; }
-html[data-theme="wa"] .wa-close-circle { width: 48px; height: 48px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); box-shadow: 0 6px 18px rgba(74,64,44,.12); font-size: 19px; font-weight: 300; color: #6f675a; }
-html[data-theme="wa"] .wa-nav-sub { padding: 0; }
-html[data-theme="wa"] .wa-nav-sub .wa-nav-item:not(.wa-nav-home-item):not(.wa-nav-calendar-item) { display: none; }
-html[data-theme="wa"] .wa-subnav .wa-nav-label,
-html[data-theme="wa"] .wa-nav-sub .wa-nav-label { font-size: 10.5px; letter-spacing: .18em; }
+html:not([data-theme="old"]) .wa-subnav { max-width: none; }
+html:not([data-theme="old"]) .wa-subnav > .wa-subnav-home,
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-home-item { grid-column: 1; justify-self: center; width: auto; height: auto; padding: 2px 0; display: flex; flex-direction: column; align-items: center; gap: 3px; color: #42543a; }
+html:not([data-theme="old"]) .wa-subnav > .wa-subnav-calendar,
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-calendar-item { grid-column: 2; display: flex; flex-direction: column; align-items: center; gap: 3px; color: #42543a; }
+html:not([data-theme="old"]) .wa-subnav-home svg,
+html:not([data-theme="old"]) .wa-subnav-calendar svg { width: 21px; height: 21px; stroke-width: 1.5; }
+html:not([data-theme="old"]) .wa-subnav-calendar { background: none; border: none; padding: 2px 0; font: inherit; cursor: pointer; }
+html:not([data-theme="old"]) span.wa-subnav-title { display: none; }
+html:not([data-theme="old"]) .wa-subnav-close,
+html:not([data-theme="old"]) .wa-nav-sub .wa-sub-close { grid-column: 3; justify-self: center; display: flex; justify-content: center; position: static; transform: none; }
+html:not([data-theme="old"]) .wa-close-circle { width: 48px; height: 48px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); box-shadow: 0 6px 18px rgba(74,64,44,.12); font-size: 19px; font-weight: 300; color: #6f675a; }
+html:not([data-theme="old"]) .wa-nav-sub { padding: 0; }
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-item:not(.wa-nav-home-item):not(.wa-nav-calendar-item) { display: none; }
+html:not([data-theme="old"]) .wa-subnav .wa-nav-label,
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-label { font-size: 10.5px; letter-spacing: .18em; }
 
 /* Panels: 480 column, 28/24 padding, paper gradient, title only at top */
-html[data-theme="wa"] .wa-panel { background: linear-gradient(180deg,#fbf8f2 0%,#f7f1e4 55%,#f3ecdd 100%); }
-html[data-theme="wa"] .wa-panel-head { max-width: 480px; padding: 28px 24px 4px; }
-html[data-theme="wa"] .wa-panel-head p:first-child { font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
-html[data-theme="wa"] .wa-panel-scroll { padding: 12px 24px calc(112px + env(safe-area-inset-bottom)); }
-html[data-theme="wa"] .wa-panel-inner { max-width: 480px; }
-html[data-theme="wa"] .wa-panel section > p:first-child,
-html[data-theme="wa"] .wa-settings-heading { font-size: 12px; letter-spacing: .4em; color: #6f675a; }
+html:not([data-theme="old"]) .wa-panel { background: linear-gradient(180deg,#fbf8f2 0%,#f7f1e4 55%,#f3ecdd 100%); }
+html:not([data-theme="old"]) .wa-panel-head { max-width: 480px; padding: 28px 24px 4px; }
+html:not([data-theme="old"]) .wa-panel-head p:first-child { font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-panel-scroll { padding: 12px 24px calc(112px + env(safe-area-inset-bottom)); }
+html:not([data-theme="old"]) .wa-panel-inner { max-width: 480px; }
+html:not([data-theme="old"]) .wa-panel section > p:first-child,
+html:not([data-theme="old"]) .wa-settings-heading { font-size: 12px; letter-spacing: .4em; color: #6f675a; }
 
 /* Home menu as right drawer */
-html[data-theme="wa"] .wa-panel-home-menu { width: min(300px, 82%); margin-left: auto; background: #fdfaf3; box-shadow: -12px 0 32px rgba(74,64,44,.16); }
-html[data-theme="wa"] .wa-panel-home-menu .wa-panel-head,
-html[data-theme="wa"] .wa-panel-home-menu .wa-panel-inner { padding-left: 20px; padding-right: 20px; }
+html:not([data-theme="old"]) .wa-panel-home-menu { width: min(300px, 82%); margin-left: auto; background: #fdfaf3; box-shadow: -12px 0 32px rgba(74,64,44,.16); }
+html:not([data-theme="old"]) .wa-panel-home-menu .wa-panel-head,
+html:not([data-theme="old"]) .wa-panel-home-menu .wa-panel-inner { padding-left: 20px; padding-right: 20px; }
 
 /* Talk */
-html[data-theme="wa"] .wa-main-chat { padding: 28px 24px 24px; gap: 14px; }
-html[data-theme="wa"] .wa-chat-title { font-size: 19px; font-weight: 500; letter-spacing: .14em; }
-html[data-theme="wa"] .wa-bubble { max-width: 86%; font-size: 14px; line-height: 1.8; padding: 11px 15px; border-radius: 18px; }
-html[data-theme="wa"] .wa-bubble-ai { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-bottom-left-radius: 6px; color: #2e2a24; }
-html[data-theme="wa"] .wa-bubble-user { background: linear-gradient(150deg,#67795a,#42543a); color: #fff; border-bottom-right-radius: 6px; }
-html[data-theme="wa"] .wa-end-row { align-items: flex-start; padding-top: 8px; }
-html[data-theme="wa"] .wa-end-button { font-size: 12px; letter-spacing: .2em; color: #a08c62; text-decoration: none; }
-html[data-theme="wa"] .wa-footer { max-width: 480px; padding: 0 24px; }
-html[data-theme="wa"] .wa-input-box { border: none; border-top: 1px solid #ece2cb; border-radius: 0; background: none; box-shadow: none; padding: 12px 0 calc(84px + env(safe-area-inset-bottom)) 0; align-items: flex-end; gap: 10px; }
-html[data-theme="wa"] .wa-chat-textarea { border: 1px solid #e2d7bf; border-radius: 16px; background: rgba(255,255,255,.82); padding: 12px 15px; min-height: 48px; }
-html[data-theme="wa"] .wa-send-button { width: 48px; height: 48px; border-radius: 9999px; padding: 0; background: linear-gradient(150deg,#67795a,#42543a); color: #fff; font-size: 18px; flex-shrink: 0; }
-html[data-theme="wa"] .wa-send-diary { width: auto; height: auto; border-radius: 14px; padding: 12px 18px; background: linear-gradient(150deg,#7a7a7a,#5c5c5c); font-size: 14px; letter-spacing: .14em; }
-html[data-theme="wa"] [data-wa-screen="diary"] .wa-bubble-user,
-html[data-theme="wa"] [data-wa-screen="diary"] .wa-bubble-ai { background: none; border: none; color: #2e2a24; max-width: 100%; padding: 0 0 12px; border-bottom: 1px solid #ece2cb; border-radius: 0; font-size: 14px; line-height: 1.8; }
-html[data-theme="wa"] .wa-diary-time { text-align: left; font-size: 12px; color: #a08c62; width: 48px; padding-bottom: 4px; }
+html:not([data-theme="old"]) .wa-main-chat { padding: 28px 24px 24px; gap: 14px; }
+html:not([data-theme="old"]) .wa-chat-title { font-size: 19px; font-weight: 500; letter-spacing: .14em; }
+html:not([data-theme="old"]) .wa-bubble { max-width: 86%; font-size: 14px; line-height: 1.8; padding: 11px 15px; border-radius: 18px; }
+html:not([data-theme="old"]) .wa-bubble-ai { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-bottom-left-radius: 6px; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-bubble-user { background: linear-gradient(150deg,#67795a,#42543a); color: #fff; border-bottom-right-radius: 6px; }
+html:not([data-theme="old"]) .wa-end-row { align-items: flex-start; padding-top: 8px; }
+html:not([data-theme="old"]) .wa-end-button { font-size: 12px; letter-spacing: .2em; color: #a08c62; text-decoration: none; }
+html:not([data-theme="old"]) .wa-footer { max-width: 480px; padding: 0 24px; }
+html:not([data-theme="old"]) .wa-input-box { border: none; border-top: 1px solid #ece2cb; border-radius: 0; background: none; box-shadow: none; padding: 12px 0 calc(84px + env(safe-area-inset-bottom)) 0; align-items: flex-end; gap: 10px; }
+html:not([data-theme="old"]) .wa-chat-textarea { border: 1px solid #e2d7bf; border-radius: 16px; background: rgba(255,255,255,.82); padding: 12px 15px; min-height: 48px; }
+html:not([data-theme="old"]) .wa-send-button { width: 48px; height: 48px; border-radius: 9999px; padding: 0; background: linear-gradient(150deg,#67795a,#42543a); color: #fff; font-size: 18px; flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-send-diary { width: auto; height: auto; border-radius: 14px; padding: 12px 18px; background: linear-gradient(150deg,#7a7a7a,#5c5c5c); font-size: 14px; letter-spacing: .14em; }
+html:not([data-theme="old"]) [data-wa-screen="diary"] .wa-bubble-user,
+html:not([data-theme="old"]) [data-wa-screen="diary"] .wa-bubble-ai { background: none; border: none; color: #2e2a24; max-width: 100%; padding: 0 0 12px; border-bottom: 1px solid #ece2cb; border-radius: 0; font-size: 14px; line-height: 1.8; }
+html:not([data-theme="old"]) .wa-diary-time { text-align: left; font-size: 12px; color: #a08c62; width: 48px; padding-bottom: 4px; }
 
 /* Note */
-html[data-theme="wa"] .wa-note-inner { padding: 12px 24px 12px; }
-html[data-theme="wa"] .wa-note-desc { font-size: 12px; line-height: 1.75; color: #574b39; }
-html[data-theme="wa"] .wa-note-card { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-radius: 18px; overflow: hidden; }
-html[data-theme="wa"] .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: transparent; line-height: 1.8; padding: 14px 16px; }
-html[data-theme="wa"] .wa-note-foot { padding-top: 14px; }
-html[data-theme="wa"] .wa-note-count { font-size: 11.5px; color: #a3977f; }
-html[data-theme="wa"] .wa-toggle { width: 50px; height: 30px; }
-html[data-theme="wa"] .wa-toggle[aria-checked="true"] { background: #5c5c5c; }
-html[data-theme="wa"] .wa-toggle[aria-checked="false"] { background: #d8cdb2; }
-html[data-theme="wa"] .wa-toggle > span { top: 3px; left: 3px; width: 24px; height: 24px; }
-html[data-theme="wa"] .wa-toggle[aria-checked="true"] > span { left: 23px; }
-html[data-theme="wa"] .wa-note-save { background: linear-gradient(150deg,#7a7a7a,#5c5c5c); color: #fff; border-radius: 9999px; padding: 8px 22px; }
+html:not([data-theme="old"]) .wa-note-inner { padding: 12px 24px 12px; }
+html:not([data-theme="old"]) .wa-note-desc { font-size: 12px; line-height: 1.75; color: #574b39; }
+html:not([data-theme="old"]) .wa-note-card { background: rgba(255,255,255,.82); border: 1px solid #ece2cb; border-radius: 18px; overflow: hidden; }
+html:not([data-theme="old"]) .wa-note-editor { min-height: 300px; border: none; border-radius: 18px; background: transparent; line-height: 1.8; padding: 14px 16px; }
+html:not([data-theme="old"]) .wa-note-foot { padding-top: 14px; }
+html:not([data-theme="old"]) .wa-note-count { font-size: 11.5px; color: #a3977f; }
+html:not([data-theme="old"]) .wa-toggle { width: 50px; height: 30px; }
+html:not([data-theme="old"]) .wa-toggle[aria-checked="true"] { background: #5c5c5c; }
+html:not([data-theme="old"]) .wa-toggle[aria-checked="false"] { background: #d8cdb2; }
+html:not([data-theme="old"]) .wa-toggle > span { top: 3px; left: 3px; width: 24px; height: 24px; }
+html:not([data-theme="old"]) .wa-toggle[aria-checked="true"] > span { left: 23px; }
+html:not([data-theme="old"]) .wa-note-save { background: linear-gradient(150deg,#7a7a7a,#5c5c5c); color: #fff; border-radius: 9999px; padding: 8px 22px; }
 
 /* Calendar: search pill first, kind chips, month head, grid */
-html[data-theme="wa"] .wa-panel-calendar { padding: 0; justify-content: flex-start; align-items: stretch; }
+html:not([data-theme="old"]) .wa-panel-calendar { padding: 0; justify-content: flex-start; align-items: stretch; }
 /* Compact calendar (owner 2026-12-29: 読みにくいのは、読むために表示されて
    いる部分が狭いから): the grid / search / chips / month head / margins
    give their height to the record area below, which is the part actually
@@ -571,50 +573,50 @@ html[data-theme="wa"] .wa-panel-calendar { padding: 0; justify-content: flex-sta
    frame's bottom margin so the scroll viewport ends above the bar instead
    of history showing through its blur. Day cells are 34px tall (width is
    still a full column); the trade is deliberate — record height first. */
-html[data-theme="wa"] .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto calc(72px + env(safe-area-inset-bottom)); padding: 10px 20px 8px; }
-html[data-theme="wa"] .wa-cal-top { order: 1; }
-html[data-theme="wa"] .wa-cal-search { order: 2; margin-top: 6px; gap: 6px; }
-html[data-theme="wa"] .wa-cal-month { margin-top: 6px; gap: 0; }
-html[data-theme="wa"] .wa-cal-title { font-size: 15px; line-height: 1.35; font-weight: 500; letter-spacing: .14em; }
-html[data-theme="wa"] .wa-cal-search-input { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); padding: 7px 16px 7px 38px; font-size: 13.5px; background-image: radial-gradient(circle at 20px 50%, transparent 5px, #8a7d63 5px, #8a7d63 6px, transparent 7px); }
-html[data-theme="wa"] .wa-cal-search-input::placeholder { color: #8a7d63; }
+html:not([data-theme="old"]) .wa-cal-frame { height: auto; flex: 1; min-height: 0; max-width: 480px; width: 100%; margin: 0 auto calc(72px + env(safe-area-inset-bottom)); padding: 10px 20px 8px; }
+html:not([data-theme="old"]) .wa-cal-top { order: 1; }
+html:not([data-theme="old"]) .wa-cal-search { order: 2; margin-top: 6px; gap: 6px; }
+html:not([data-theme="old"]) .wa-cal-month { margin-top: 6px; gap: 0; }
+html:not([data-theme="old"]) .wa-cal-title { font-size: 15px; line-height: 1.35; font-weight: 500; letter-spacing: .14em; }
+html:not([data-theme="old"]) .wa-cal-search-input { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.82); padding: 7px 16px 7px 38px; font-size: 13.5px; background-image: radial-gradient(circle at 20px 50%, transparent 5px, #8a7d63 5px, #8a7d63 6px, transparent 7px); }
+html:not([data-theme="old"]) .wa-cal-search-input::placeholder { color: #8a7d63; }
 /* Kind chips under the search pill (owner 2026-12-29: 検索の下の項目は
    話す／書き留める／日記で項目別にボタンになっていたはず): the existing
    search-kind filter in demo form, each chip carrying its calendar dot
    colour (talk deep green, note / diary sumi) so the dots stay readable
    without a separate legend. Pressed chips fill with their kind colour. */
-html[data-theme="wa"] .wa-cal-chips { display: flex; gap: 8px; margin-top: 2px; }
-html[data-theme="wa"] .wa-cal-chip { display: inline-flex; align-items: center; gap: 7px; padding: 5px 13px; border: 1px solid #e2d7bf; border-radius: 9999px; background: rgba(255,255,255,.62); color: #574b39; font-size: 11.5px; letter-spacing: .1em; font-family: inherit; cursor: pointer; }
-html[data-theme="wa"] .wa-chip-dot { width: 6px; height: 6px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
-html[data-theme="wa"] .wa-chip-dot-conversation { background: #42543a; }
-html[data-theme="wa"] .wa-chip-dot-note, html[data-theme="wa"] .wa-chip-dot-diary { background: #5c5c5c; }
-html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] { color: #fff; border-color: transparent; }
-html[data-theme="wa"] .wa-cal-chip[data-wa-chip="conversation"][aria-pressed="true"] { background: #42543a; }
-html[data-theme="wa"] .wa-cal-chip[data-wa-chip="note"][aria-pressed="true"],
-html[data-theme="wa"] .wa-cal-chip[data-wa-chip="diary"][aria-pressed="true"] { background: #5c5c5c; }
-html[data-theme="wa"] .wa-cal-chip[aria-pressed="true"] .wa-chip-dot { background: #fbf8f2; }
-html[data-theme="wa"] .wa-cal-month-head { margin-top: 0; }
-html[data-theme="wa"] .wa-cal-month-label { order: -1; font-size: 16px; letter-spacing: .08em; color: #2e2a24; }
-html[data-theme="wa"] .wa-cal-month-btn { width: 30px; height: 30px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
-html[data-theme="wa"] .wa-cal-weekdays { border-top: 1px solid #ece2cb; padding-top: 4px; margin-top: 4px; font-size: 11px; color: #8a7d63; }
-html[data-theme="wa"] .wa-cal-week { border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-cal-day { min-height: 34px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 1px 0; gap: 1px; }
-html[data-theme="wa"] .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 9999px; font-size: 12px; }
-html[data-theme="wa"] .wa-cal-day[data-today] .wa-cal-day-num { background: #42543a; color: #fff; font-weight: 700; }
-html[data-theme="wa"] .wa-cal-day[data-selected-day] .wa-cal-day-num { box-shadow: 0 0 0 1.5px #a08c62; }
-html[data-theme="wa"] .wa-cal-day[data-today][data-selected-day] .wa-cal-day-num { background: #42543a; color: #fff; }
-html[data-theme="wa"] .wa-cal-dots { height: 4px; gap: 3px; }
-html[data-theme="wa"] .wa-dot-talk, html[data-theme="wa"] .wa-dot-note { width: 5px; height: 5px; }
+html:not([data-theme="old"]) .wa-cal-chips { display: flex; gap: 8px; margin-top: 2px; }
+html:not([data-theme="old"]) .wa-cal-chip { display: inline-flex; align-items: center; gap: 7px; padding: 5px 13px; border: 1px solid #e2d7bf; border-radius: 9999px; background: rgba(255,255,255,.62); color: #574b39; font-size: 11.5px; letter-spacing: .1em; font-family: inherit; cursor: pointer; }
+html:not([data-theme="old"]) .wa-chip-dot { width: 6px; height: 6px; border-radius: 9999px; display: inline-block; flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-chip-dot-conversation { background: #42543a; }
+html:not([data-theme="old"]) .wa-chip-dot-note, html:not([data-theme="old"]) .wa-chip-dot-diary { background: #5c5c5c; }
+html:not([data-theme="old"]) .wa-cal-chip[aria-pressed="true"] { color: #fff; border-color: transparent; }
+html:not([data-theme="old"]) .wa-cal-chip[data-wa-chip="conversation"][aria-pressed="true"] { background: #42543a; }
+html:not([data-theme="old"]) .wa-cal-chip[data-wa-chip="note"][aria-pressed="true"],
+html:not([data-theme="old"]) .wa-cal-chip[data-wa-chip="diary"][aria-pressed="true"] { background: #5c5c5c; }
+html:not([data-theme="old"]) .wa-cal-chip[aria-pressed="true"] .wa-chip-dot { background: #fbf8f2; }
+html:not([data-theme="old"]) .wa-cal-month-head { margin-top: 0; }
+html:not([data-theme="old"]) .wa-cal-month-label { order: -1; font-size: 16px; letter-spacing: .08em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-cal-month-btn { width: 30px; height: 30px; border-radius: 9999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 0; font-size: 16px; color: #6f675a; }
+html:not([data-theme="old"]) .wa-cal-weekdays { border-top: 1px solid #ece2cb; padding-top: 4px; margin-top: 4px; font-size: 11px; color: #8a7d63; }
+html:not([data-theme="old"]) .wa-cal-week { border-bottom: 1px solid #ece2cb; }
+html:not([data-theme="old"]) .wa-cal-day { min-height: 34px; border: none; border-radius: 0; background: none; color: #2e2a24; padding: 1px 0; gap: 1px; }
+html:not([data-theme="old"]) .wa-cal-day-num { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 9999px; font-size: 12px; }
+html:not([data-theme="old"]) .wa-cal-day[data-today] .wa-cal-day-num { background: #42543a; color: #fff; font-weight: 700; }
+html:not([data-theme="old"]) .wa-cal-day[data-selected-day] .wa-cal-day-num { box-shadow: 0 0 0 1.5px #a08c62; }
+html:not([data-theme="old"]) .wa-cal-day[data-today][data-selected-day] .wa-cal-day-num { background: #42543a; color: #fff; }
+html:not([data-theme="old"]) .wa-cal-dots { height: 4px; gap: 3px; }
+html:not([data-theme="old"]) .wa-dot-talk, html:not([data-theme="old"]) .wa-dot-note { width: 5px; height: 5px; }
 /* Record area: the part actually read. Body text is smaller, tighter and
    darker than the auxiliary stone-700 it used to sit in (owner 2026-12-29:
    文字を小さくして情報量を増やす / 補助色で本文を出さない). */
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"],
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] { margin-top: 8px; }
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"] > div,
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] > div { padding-top: 8px; gap: 8px; }
-html[data-theme="wa"] .wa-record-body { font-size: 13.5px; line-height: 1.7; letter-spacing: .02em; color: #2e2a24; }
-html[data-theme="wa"] .wa-record-excerpt { font-size: 13px; line-height: 1.6; letter-spacing: .02em; color: #2e2a24; }
-html[data-theme="wa"] .wa-panel-calendar [data-history-item-key] { padding: 10px 14px; gap: 4px; border-radius: 14px; }
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-day-scroll"],
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-search-results"] { margin-top: 8px; }
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-day-scroll"] > div,
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-search-results"] > div { padding-top: 8px; gap: 8px; }
+html:not([data-theme="old"]) .wa-record-body { font-size: 13.5px; line-height: 1.7; letter-spacing: .02em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-record-excerpt { font-size: 13px; line-height: 1.6; letter-spacing: .02em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-panel-calendar [data-history-item-key] { padding: 10px 14px; gap: 4px; border-radius: 14px; }
 
 /* Settings (owner 2026-12-29: 一つ一つ囲まなくてもいい、データの下の文章は
    囲みいらない): heading + hairline rows, no per-item cards. This departs
@@ -622,86 +624,86 @@ html[data-theme="wa"] .wa-panel-calendar [data-history-item-key] { padding: 10px
    and the danger zone keep a modest box. 保存先・最新の状態・詳細な管理
    read as one group of rows under the データ heading, and long explanations
    are unboxed text folded behind 詳しく (markup side). */
-html[data-theme="wa"] .wa-panel-settings .wa-panel-inner { gap: 34px; }
-html[data-theme="wa"] .wa-panel-settings section { border-top: none; padding-top: 0; gap: 0; }
-html[data-theme="wa"] .wa-panel-settings section > p:first-child { margin-bottom: 6px; }
-html[data-theme="wa"] .wa-panel-settings section > div,
-html[data-theme="wa"] .wa-panel-settings section > label,
-html[data-theme="wa"] .wa-panel-settings section > details {
+html:not([data-theme="old"]) .wa-panel-settings .wa-panel-inner { gap: 34px; }
+html:not([data-theme="old"]) .wa-panel-settings section { border-top: none; padding-top: 0; gap: 0; }
+html:not([data-theme="old"]) .wa-panel-settings section > p:first-child { margin-bottom: 6px; }
+html:not([data-theme="old"]) .wa-panel-settings section > div,
+html:not([data-theme="old"]) .wa-panel-settings section > label,
+html:not([data-theme="old"]) .wa-panel-settings section > details {
   padding: 15px 2px; border: none; border-bottom: 1px solid #ece2cb;
   border-radius: 0; background: none; font-size: 14px; color: #2e2a24;
 }
-html[data-theme="wa"] .wa-panel-settings section > div:last-child,
-html[data-theme="wa"] .wa-panel-settings section > label:last-child,
-html[data-theme="wa"] .wa-panel-settings section > details:last-child { border-bottom: none; }
-html[data-theme="wa"] .wa-panel-settings section > label { font-size: 13.5px; line-height: 1.65; }
-html[data-theme="wa"] .wa-panel-settings input[type="checkbox"] { accent-color: #5c5c5c; width: 18px; height: 18px; flex-shrink: 0; }
-html[data-theme="wa"] .wa-settings-title { font-size: 14px; letter-spacing: .02em; color: #2e2a24; }
-html[data-theme="wa"] .wa-settings-sub { font-size: 11.5px; line-height: 1.7; color: #574b39; }
-html[data-theme="wa"] .wa-settings-desc { font-size: 12px; line-height: 1.75; letter-spacing: .02em; color: #574b39; padding: 8px 2px 14px; }
-html[data-theme="wa"] .wa-settings-note { font-size: 12px; line-height: 1.75; color: #574b39; padding: 10px 2px; }
-html[data-theme="wa"] .wa-settings-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; margin-top: 4px; }
-html[data-theme="wa"] .wa-settings-details summary::-webkit-details-marker { display: none; }
-html[data-theme="wa"] .wa-settings-details p { margin-top: 8px; font-size: 12px; line-height: 1.75; color: #574b39; }
+html:not([data-theme="old"]) .wa-panel-settings section > div:last-child,
+html:not([data-theme="old"]) .wa-panel-settings section > label:last-child,
+html:not([data-theme="old"]) .wa-panel-settings section > details:last-child { border-bottom: none; }
+html:not([data-theme="old"]) .wa-panel-settings section > label { font-size: 13.5px; line-height: 1.65; }
+html:not([data-theme="old"]) .wa-panel-settings input[type="checkbox"] { accent-color: #5c5c5c; width: 18px; height: 18px; flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-settings-title { font-size: 14px; letter-spacing: .02em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-settings-sub { font-size: 11.5px; line-height: 1.7; color: #574b39; }
+html:not([data-theme="old"]) .wa-settings-desc { font-size: 12px; line-height: 1.75; letter-spacing: .02em; color: #574b39; padding: 8px 2px 14px; }
+html:not([data-theme="old"]) .wa-settings-note { font-size: 12px; line-height: 1.75; color: #574b39; padding: 10px 2px; }
+html:not([data-theme="old"]) .wa-settings-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; margin-top: 4px; }
+html:not([data-theme="old"]) .wa-settings-details summary::-webkit-details-marker { display: none; }
+html:not([data-theme="old"]) .wa-settings-details p { margin-top: 8px; font-size: 12px; line-height: 1.75; color: #574b39; }
 /* API keys: the two key rows and their notes are rows inside one group,
    separated by the same hairline, not a card inside a card. */
-html[data-theme="wa"] .wa-panel-settings .wa-settings-keys { padding-top: 0; padding-bottom: 0; gap: 0; }
-html[data-theme="wa"] .wa-settings-keys > div { padding: 14px 0; border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-settings-keys .wa-settings-desc { padding: 0; }
-html[data-theme="wa"] .wa-settings-keys > p,
-html[data-theme="wa"] .wa-settings-keys > details { padding: 10px 0 14px; border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-settings-keys > div:last-child,
-html[data-theme="wa"] .wa-settings-keys > p:last-child,
-html[data-theme="wa"] .wa-settings-keys > details:last-child { border-bottom: none; }
+html:not([data-theme="old"]) .wa-panel-settings .wa-settings-keys { padding-top: 0; padding-bottom: 0; gap: 0; }
+html:not([data-theme="old"]) .wa-settings-keys > div { padding: 14px 0; border-bottom: 1px solid #ece2cb; }
+html:not([data-theme="old"]) .wa-settings-keys .wa-settings-desc { padding: 0; }
+html:not([data-theme="old"]) .wa-settings-keys > p,
+html:not([data-theme="old"]) .wa-settings-keys > details { padding: 10px 0 14px; border-bottom: 1px solid #ece2cb; }
+html:not([data-theme="old"]) .wa-settings-keys > div:last-child,
+html:not([data-theme="old"]) .wa-settings-keys > p:last-child,
+html:not([data-theme="old"]) .wa-settings-keys > details:last-child { border-bottom: none; }
 /* Action rows (backup / restore): title + sub take the width, pill at right. */
-html[data-theme="wa"] .wa-settings-action { align-items: flex-start; gap: 16px; }
-html[data-theme="wa"] .wa-settings-action > div { flex: 1; min-width: 0; gap: 4px; }
-html[data-theme="wa"] .wa-settings-action > button { margin-top: 2px; }
+html:not([data-theme="old"]) .wa-settings-action { align-items: flex-start; gap: 16px; }
+html:not([data-theme="old"]) .wa-settings-action > div { flex: 1; min-width: 0; gap: 4px; }
+html:not([data-theme="old"]) .wa-settings-action > button { margin-top: 2px; }
 /* Warnings and the danger zone keep a modest box; nested result/warning
    boxes soften to the same measure. Everything else stays unboxed. */
-html[data-theme="wa"] .wa-panel-settings section > div[class*="bg-amber"],
-html[data-theme="wa"] .wa-panel-settings section > div[class*="border-amber"],
-html[data-theme="wa"] .wa-panel-settings section > div[class*="bg-red"] {
+html:not([data-theme="old"]) .wa-panel-settings section > div[class*="bg-amber"],
+html:not([data-theme="old"]) .wa-panel-settings section > div[class*="border-amber"],
+html:not([data-theme="old"]) .wa-panel-settings section > div[class*="bg-red"] {
   margin: 12px 0; padding: 14px 16px; border: 1px solid #e2d7bf;
   border-radius: 14px; background: rgba(255,255,255,.45);
 }
-html[data-theme="wa"] .wa-panel-settings section > div[class*="border-red"] {
+html:not([data-theme="old"]) .wa-panel-settings section > div[class*="border-red"] {
   margin-top: 20px; padding: 16px 18px; border: 1px solid #e3c8c0;
   background: rgba(255,248,246,.5);
 }
-html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-amber"],
-html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-red"],
-html[data-theme="wa"] .wa-panel-settings section > div div[class*="bg-stone-50"] {
+html:not([data-theme="old"]) .wa-panel-settings section > div div[class*="bg-amber"],
+html:not([data-theme="old"]) .wa-panel-settings section > div div[class*="bg-red"],
+html:not([data-theme="old"]) .wa-panel-settings section > div div[class*="bg-stone-50"] {
   border: 1px solid #ece2cb; border-radius: 12px;
   background: rgba(255,255,255,.45); padding: 12px 14px; margin-top: 10px;
 }
-html[data-theme="wa"] .wa-panel-settings button[class*="rounded-full"] { border-color: #e2d7bf; }
-html[data-theme="wa"] .wa-panel-settings button[class*="bg-stone-800"] { background: #5c5c5c; border-color: #5c5c5c; color: #fff; }
-html[data-theme="wa"] .wa-panel-settings input[type="text"] { background: rgba(255,255,255,.62); border-color: #e2d7bf; padding: 10px 16px; }
+html:not([data-theme="old"]) .wa-panel-settings button[class*="rounded-full"] { border-color: #e2d7bf; }
+html:not([data-theme="old"]) .wa-panel-settings button[class*="bg-stone-800"] { background: #5c5c5c; border-color: #5c5c5c; color: #fff; }
+html:not([data-theme="old"]) .wa-panel-settings input[type="text"] { background: rgba(255,255,255,.62); border-color: #e2d7bf; padding: 10px 16px; }
 
 /* Import bottom sheet */
-html[data-theme="wa"] .wa-panel-import { position: absolute; left: 14px; right: 14px; bottom: 14px; height: auto; max-height: calc(100dvh - 28px); background: #fdfaf3; border-radius: 22px; box-shadow: 0 18px 44px rgba(74,64,44,.22); overflow: hidden; }
-html[data-theme="wa"] .wa-panel-import .wa-panel-scroll { padding-bottom: 16px; }
-html[data-theme="wa"] .wa-import-menu { flex-direction: row; gap: 10px; }
-html[data-theme="wa"] .wa-import-menu button { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 10px 18px; font-size: 13px; letter-spacing: .1em; }
-html[data-theme="wa"] .wa-panel-import input[type="file"] { border: 1.5px dashed #c9b992; border-radius: 16px; padding: 22px 16px; width: 100%; }
-html[data-theme="wa"] .wa-import-close { align-self: center; margin: 8px auto 16px; font-size: 13px; letter-spacing: .2em; color: #6f675a; background: none; border: none; }
-html[data-theme="wa"] .wa-panel-import .wa-subnav { display: none; }
+html:not([data-theme="old"]) .wa-panel-import { position: absolute; left: 14px; right: 14px; bottom: 14px; height: auto; max-height: calc(100dvh - 28px); background: #fdfaf3; border-radius: 22px; box-shadow: 0 18px 44px rgba(74,64,44,.22); overflow: hidden; }
+html:not([data-theme="old"]) .wa-panel-import .wa-panel-scroll { padding-bottom: 16px; }
+html:not([data-theme="old"]) .wa-import-menu { flex-direction: row; gap: 10px; }
+html:not([data-theme="old"]) .wa-import-menu button { border-radius: 999px; border: 1px solid #e2d7bf; background: rgba(255,255,255,.62); padding: 10px 18px; font-size: 13px; letter-spacing: .1em; }
+html:not([data-theme="old"]) .wa-panel-import input[type="file"] { border: 1.5px dashed #c9b992; border-radius: 16px; padding: 22px 16px; width: 100%; }
+html:not([data-theme="old"]) .wa-import-close { align-self: center; margin: 8px auto 16px; font-size: 13px; letter-spacing: .2em; color: #6f675a; background: none; border: none; }
+html:not([data-theme="old"]) .wa-panel-import .wa-subnav { display: none; }
 /* wa full-demo pass, screenshot fixes */
-html[data-theme="wa"] .wa-input-box { padding-bottom: 12px; }
-html[data-theme="wa"] .wa-subnav, html[data-theme="wa"] .wa-nav-sub .wa-nav-row { min-height: 72px; }
-html[data-theme="wa"] .wa-close-button { height: 48px; width: 48px; }
-html[data-theme="wa"] .wa-cal-top { display: contents; }
-html[data-theme="wa"] .wa-cal-title-row { order: 1; }
-html[data-theme="wa"] .wa-cal-search { order: 2; }
-html[data-theme="wa"] .wa-cal-month { order: 3; }
-html[data-theme="wa"] .wa-cal-frame > div:not(.wa-cal-top):not(.wa-cal-search) { order: 5; }
-html[data-theme="wa"] .wa-cal-month-btn:first-of-type { margin-left: auto; margin-right: 8px; }
-html[data-theme="wa"] .wa-subnav-title { white-space: nowrap; }
-html[data-theme="wa"] .wa-nav-sub .wa-nav-row { margin: 0 auto; }
-html[data-theme="wa"] .wa-cal-top > p { order: 1; }
-html[data-theme="wa"] .wa-bottom-ui { padding-bottom: 0; gap: 0; }
-html[data-theme="wa"] .wa-sub-close { translate: none; }
+html:not([data-theme="old"]) .wa-input-box { padding-bottom: 12px; }
+html:not([data-theme="old"]) .wa-subnav, html:not([data-theme="old"]) .wa-nav-sub .wa-nav-row { min-height: 72px; }
+html:not([data-theme="old"]) .wa-close-button { height: 48px; width: 48px; }
+html:not([data-theme="old"]) .wa-cal-top { display: contents; }
+html:not([data-theme="old"]) .wa-cal-title-row { order: 1; }
+html:not([data-theme="old"]) .wa-cal-search { order: 2; }
+html:not([data-theme="old"]) .wa-cal-month { order: 3; }
+html:not([data-theme="old"]) .wa-cal-frame > div:not(.wa-cal-top):not(.wa-cal-search) { order: 5; }
+html:not([data-theme="old"]) .wa-cal-month-btn:first-of-type { margin-left: auto; margin-right: 8px; }
+html:not([data-theme="old"]) .wa-subnav-title { white-space: nowrap; }
+html:not([data-theme="old"]) .wa-nav-sub .wa-nav-row { margin: 0 auto; }
+html:not([data-theme="old"]) .wa-cal-top > p { order: 1; }
+html:not([data-theme="old"]) .wa-bottom-ui { padding-bottom: 0; gap: 0; }
+html:not([data-theme="old"]) .wa-sub-close { translate: none; }
 
 /* Short screens (PR #196 review round): fixed measures (44px calendar
    days, 300px note editor, launch tree) must not crush the rest of the
@@ -710,90 +712,90 @@ html[data-theme="wa"] .wa-sub-close { translate: none; }
    visible region, and the launch screen scrolls from the top. Other wa
    screens already scroll their inner column (settings / about / drawer /
    import / premise / rules) or the main column (home / talk / diary). */
-html[data-theme="wa"] .wa-launch { overflow-y: auto; justify-content: safe center; }
-html[data-theme="wa"] .wa-cal-frame { overflow-y: auto; }
-html[data-theme="wa"] .wa-cal-top,
-html[data-theme="wa"] .wa-cal-search { flex-shrink: 0; }
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-day-scroll"],
-html[data-theme="wa"] .wa-cal-frame [data-testid="history-search-results"] { flex: 1 0 160px; min-height: 160px; }
-html[data-theme="wa"] .wa-note-inner { overflow-y: auto; }
-html[data-theme="wa"] .wa-note-card { flex: 1 0 auto; }
-html[data-theme="wa"] .wa-note-desc,
-html[data-theme="wa"] .wa-note-foot { flex-shrink: 0; }
-html[data-theme="wa"] .wa-panel-scroll { min-height: 0; }
+html:not([data-theme="old"]) .wa-launch { overflow-y: auto; justify-content: safe center; }
+html:not([data-theme="old"]) .wa-cal-frame { overflow-y: auto; }
+html:not([data-theme="old"]) .wa-cal-top,
+html:not([data-theme="old"]) .wa-cal-search { flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-day-scroll"],
+html:not([data-theme="old"]) .wa-cal-frame [data-testid="history-search-results"] { flex: 1 0 160px; min-height: 160px; }
+html:not([data-theme="old"]) .wa-note-inner { overflow-y: auto; }
+html:not([data-theme="old"]) .wa-note-card { flex: 1 0 auto; }
+html:not([data-theme="old"]) .wa-note-desc,
+html:not([data-theme="old"]) .wa-note-foot { flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-panel-scroll { min-height: 0; }
 
 /* Drawer as demo item list + separate pages (owner 2026-12-29): premise /
    rules / schedule are not stacked on one screen. Menu rows navigate;
    premise and schedule are their own full pages. */
-html[data-theme="wa"] .wa-drawer { padding: 30px 26px 0; }
-html[data-theme="wa"] .wa-drawer-head { margin-bottom: 30px; }
-html[data-theme="wa"] .wa-drawer-kana { font-size: 11px; letter-spacing: .5em; color: #a08c62; }
-html[data-theme="wa"] .wa-drawer-name { margin-top: 4px; font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
-html[data-theme="wa"] .wa-drawer-rows { display: flex; flex-direction: column; flex: 1; overflow-y: auto; }
-html[data-theme="wa"] .wa-drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 2px; border: none; border-bottom: 1px solid #ece2cb; background: none; text-align: left; cursor: pointer; font: inherit; }
-html[data-theme="wa"] .wa-drawer-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-html[data-theme="wa"] .wa-drawer-row-label { font-size: 14px; letter-spacing: .12em; color: #2e2a24; }
-html[data-theme="wa"] .wa-drawer-row-sub { font-size: 11px; letter-spacing: .04em; color: #8a7d63; }
-html[data-theme="wa"] .wa-drawer-chevron { font-size: 16px; color: #a3977f; }
-html[data-theme="wa"] .wa-menu-page { width: 100%; margin-left: 0; background: linear-gradient(180deg,#fbf8f2 0%,#f7f1e4 55%,#f3ecdd 100%); box-shadow: none; }
-html[data-theme="wa"] .wa-menu-page .wa-panel-head { padding: 28px 24px 4px; }
-html[data-theme="wa"] .wa-menu-page .wa-panel-scroll { padding: 12px 24px calc(112px + env(safe-area-inset-bottom)); }
-html[data-theme="wa"] .wa-menu-page-title { font-size: 16px; font-weight: 700; letter-spacing: .3em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-drawer { padding: 30px 26px 0; }
+html:not([data-theme="old"]) .wa-drawer-head { margin-bottom: 30px; }
+html:not([data-theme="old"]) .wa-drawer-kana { font-size: 11px; letter-spacing: .5em; color: #a08c62; }
+html:not([data-theme="old"]) .wa-drawer-name { margin-top: 4px; font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-drawer-rows { display: flex; flex-direction: column; flex: 1; overflow-y: auto; }
+html:not([data-theme="old"]) .wa-drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 2px; border: none; border-bottom: 1px solid #ece2cb; background: none; text-align: left; cursor: pointer; font: inherit; }
+html:not([data-theme="old"]) .wa-drawer-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+html:not([data-theme="old"]) .wa-drawer-row-label { font-size: 14px; letter-spacing: .12em; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-drawer-row-sub { font-size: 11px; letter-spacing: .04em; color: #8a7d63; }
+html:not([data-theme="old"]) .wa-drawer-chevron { font-size: 16px; color: #a3977f; }
+html:not([data-theme="old"]) .wa-menu-page { width: 100%; margin-left: 0; background: linear-gradient(180deg,#fbf8f2 0%,#f7f1e4 55%,#f3ecdd 100%); box-shadow: none; }
+html:not([data-theme="old"]) .wa-menu-page .wa-panel-head { padding: 28px 24px 4px; }
+html:not([data-theme="old"]) .wa-menu-page .wa-panel-scroll { padding: 12px 24px calc(112px + env(safe-area-inset-bottom)); }
+html:not([data-theme="old"]) .wa-menu-page-title { font-size: 16px; font-weight: 700; letter-spacing: .3em; color: #2e2a24; }
 
 /* Premise page: short description (full text behind 詳しく), card rows with
    a sumi toggle instead of a pill button. */
-html[data-theme="wa"] .wa-premise-heading, html[data-theme="wa"] .wa-schedule-heading { display: none; }
-html[data-theme="wa"] .wa-premise-desc { font-size: 12px; line-height: 1.75; letter-spacing: .02em; color: #574b39; }
-html[data-theme="wa"] .wa-premise-details { margin-top: 6px; }
-html[data-theme="wa"] .wa-premise-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; }
-html[data-theme="wa"] .wa-premise-details summary::-webkit-details-marker { display: none; }
-html[data-theme="wa"] .wa-premise-details p { margin-top: 8px; }
-html[data-theme="wa"] .wa-premise-subhead { font-size: 12px; letter-spacing: .3em; color: #6f675a; padding-top: 14px; }
-html[data-theme="wa"] .wa-premise-row { background: rgba(255,255,255,.62); border: 1px solid #ece2cb; border-radius: 15px; padding: 14px 16px; gap: 14px; }
-html[data-theme="wa"] .wa-premise-row-off { opacity: .55; }
-html[data-theme="wa"] .wa-premise-statement { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.65; color: #2e2a24; overflow-wrap: anywhere; }
-html[data-theme="wa"] .wa-premise-toggle { position: relative; width: 50px; height: 30px; padding: 0; border: none; border-radius: 9999px; background: #5c5c5c; cursor: pointer; }
-html[data-theme="wa"] .wa-premise-toggle-off { background: #d8cdb2; }
-html[data-theme="wa"] .wa-premise-toggle .wa-toggle-knob { position: absolute; top: 3px; left: 23px; width: 24px; height: 24px; border-radius: 9999px; background: #fff; box-shadow: 0 1px 4px rgba(74,64,44,.25); }
-html[data-theme="wa"] .wa-premise-toggle-off .wa-toggle-knob { left: 3px; }
+html:not([data-theme="old"]) .wa-premise-heading, html:not([data-theme="old"]) .wa-schedule-heading { display: none; }
+html:not([data-theme="old"]) .wa-premise-desc { font-size: 12px; line-height: 1.75; letter-spacing: .02em; color: #574b39; }
+html:not([data-theme="old"]) .wa-premise-details { margin-top: 6px; }
+html:not([data-theme="old"]) .wa-premise-details summary { font-size: 11.5px; letter-spacing: .18em; color: #a08c62; cursor: pointer; list-style: none; }
+html:not([data-theme="old"]) .wa-premise-details summary::-webkit-details-marker { display: none; }
+html:not([data-theme="old"]) .wa-premise-details p { margin-top: 8px; }
+html:not([data-theme="old"]) .wa-premise-subhead { font-size: 12px; letter-spacing: .3em; color: #6f675a; padding-top: 14px; }
+html:not([data-theme="old"]) .wa-premise-row { background: rgba(255,255,255,.62); border: 1px solid #ece2cb; border-radius: 15px; padding: 14px 16px; gap: 14px; }
+html:not([data-theme="old"]) .wa-premise-row-off { opacity: .55; }
+html:not([data-theme="old"]) .wa-premise-statement { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.65; color: #2e2a24; overflow-wrap: anywhere; }
+html:not([data-theme="old"]) .wa-premise-toggle { position: relative; width: 50px; height: 30px; padding: 0; border: none; border-radius: 9999px; background: #5c5c5c; cursor: pointer; }
+html:not([data-theme="old"]) .wa-premise-toggle-off { background: #d8cdb2; }
+html:not([data-theme="old"]) .wa-premise-toggle .wa-toggle-knob { position: absolute; top: 3px; left: 23px; width: 24px; height: 24px; border-radius: 9999px; background: #fff; box-shadow: 0 1px 4px rgba(74,64,44,.25); }
+html:not([data-theme="old"]) .wa-premise-toggle-off .wa-toggle-knob { left: 3px; }
 
 /* Schedule page: rows only, date quiet gold, summary takes the width. */
-html[data-theme="wa"] .wa-schedule { gap: 0; }
-html[data-theme="wa"] .wa-schedule-row { padding: 13px 2px; border-bottom: 1px solid #ece2cb; gap: 14px; font-size: 13.5px; color: #2e2a24; }
-html[data-theme="wa"] .wa-schedule-date { font-size: 12px; letter-spacing: .04em; color: #8a7648; min-width: 64px; }
-html[data-theme="wa"] .wa-schedule-empty { font-size: 12.5px; line-height: 1.75; color: #8a7d63; padding-top: 8px; }
+html:not([data-theme="old"]) .wa-schedule { gap: 0; }
+html:not([data-theme="old"]) .wa-schedule-row { padding: 13px 2px; border-bottom: 1px solid #ece2cb; gap: 14px; font-size: 13.5px; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-schedule-date { font-size: 12px; letter-spacing: .04em; color: #8a7648; min-width: 64px; }
+html:not([data-theme="old"]) .wa-schedule-empty { font-size: 12.5px; line-height: 1.75; color: #8a7d63; padding-top: 8px; }
 
 /* Long text balance on other wa screens: wrap anywhere instead of
    overflowing, calm line-height; warning text itself is never clamped. */
-html[data-theme="wa"] .wa-panel p { overflow-wrap: anywhere; }
-html[data-theme="wa"] .wa-panel-settings section p { line-height: 1.7; }
+html:not([data-theme="old"]) .wa-panel p { overflow-wrap: anywhere; }
+html:not([data-theme="old"]) .wa-panel-settings section p { line-height: 1.7; }
 
-html[data-theme="wa"] .wa-drawer::before { content: ""; position: fixed; top: 0; bottom: 0; left: 0; width: calc(100% - min(300px, 82%)); background: rgba(46,42,36,.32); }
-html[data-theme="wa"] .wa-drawer .wa-subnav { display: none; }
+html:not([data-theme="old"]) .wa-drawer::before { content: ""; position: fixed; top: 0; bottom: 0; left: 0; width: calc(100% - min(300px, 82%)); background: rgba(46,42,36,.32); }
+html:not([data-theme="old"]) .wa-drawer .wa-subnav { display: none; }
 
 /* About (owner 2026-12-29: 強弱つけて見やすく。文字の羅列で見にくい):
    big tagline, quiet wide-tracked section headings over a hairline, item
    rows with a green dot, body at a calm line-height. Long explanations
    fold behind 詳しく in the markup; beta limits stay visible in the short
    line. */
-html[data-theme="wa"] .wa-panel-about .wa-panel-inner { gap: 0; }
-html[data-theme="wa"] .wa-about-subtitle { font-size: 11px; letter-spacing: .3em; color: #a08c62; }
-html[data-theme="wa"] .wa-about-lead { padding: 10px 0 4px; }
-html[data-theme="wa"] .wa-about-tagline { font-size: 22px; font-weight: 500; letter-spacing: .12em; line-height: 1.9; color: #2e2a24; }
-html[data-theme="wa"] .wa-about-lead-rest { margin-top: 14px; font-size: 14px; line-height: 1.85; color: #4a443a; }
-html[data-theme="wa"] .wa-about-section { margin-top: 30px; padding-top: 22px; border-top: 1px solid #e2d7bf; }
-html[data-theme="wa"] .wa-about-heading { font-size: 13px; font-weight: 600; letter-spacing: .42em; color: #6f675a; padding-bottom: 0; margin-bottom: 14px; }
-html[data-theme="wa"] .wa-about-body { font-size: 13.5px; line-height: 1.85; color: #2e2a24; }
-html[data-theme="wa"] .wa-about-details { margin-top: 6px; }
-html[data-theme="wa"] .wa-about-details p { font-size: 13px; line-height: 1.8; color: #574b39; }
-html[data-theme="wa"] .wa-about-subsections { border-left: none; padding-left: 0; margin-top: 6px; gap: 0; }
-html[data-theme="wa"] .wa-about-subsection { padding: 16px 2px; border-bottom: 1px solid #ece2cb; }
-html[data-theme="wa"] .wa-about-subsection:last-child { border-bottom: none; padding-bottom: 4px; }
-html[data-theme="wa"] .wa-about-subheading { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 600; letter-spacing: .2em; color: #2e2a24; padding-bottom: 0; margin-bottom: 8px; }
-html[data-theme="wa"] .wa-about-subheading::before { content: ""; width: 7px; height: 7px; border-radius: 9999px; background: #67795a; flex-shrink: 0; }
-html[data-theme="wa"] .wa-about-list { list-style: none; }
-html[data-theme="wa"] .wa-about-list li { padding: 9px 2px; border-bottom: 1px solid #ece2cb; font-size: 13px; line-height: 1.75; color: #2e2a24; }
-html[data-theme="wa"] .wa-about-list li:last-child { border-bottom: none; }
+html:not([data-theme="old"]) .wa-panel-about .wa-panel-inner { gap: 0; }
+html:not([data-theme="old"]) .wa-about-subtitle { font-size: 11px; letter-spacing: .3em; color: #a08c62; }
+html:not([data-theme="old"]) .wa-about-lead { padding: 10px 0 4px; }
+html:not([data-theme="old"]) .wa-about-tagline { font-size: 22px; font-weight: 500; letter-spacing: .12em; line-height: 1.9; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-about-lead-rest { margin-top: 14px; font-size: 14px; line-height: 1.85; color: #4a443a; }
+html:not([data-theme="old"]) .wa-about-section { margin-top: 30px; padding-top: 22px; border-top: 1px solid #e2d7bf; }
+html:not([data-theme="old"]) .wa-about-heading { font-size: 13px; font-weight: 600; letter-spacing: .42em; color: #6f675a; padding-bottom: 0; margin-bottom: 14px; }
+html:not([data-theme="old"]) .wa-about-body { font-size: 13.5px; line-height: 1.85; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-about-details { margin-top: 6px; }
+html:not([data-theme="old"]) .wa-about-details p { font-size: 13px; line-height: 1.8; color: #574b39; }
+html:not([data-theme="old"]) .wa-about-subsections { border-left: none; padding-left: 0; margin-top: 6px; gap: 0; }
+html:not([data-theme="old"]) .wa-about-subsection { padding: 16px 2px; border-bottom: 1px solid #ece2cb; }
+html:not([data-theme="old"]) .wa-about-subsection:last-child { border-bottom: none; padding-bottom: 4px; }
+html:not([data-theme="old"]) .wa-about-subheading { display: flex; align-items: center; gap: 10px; font-size: 15.5px; font-weight: 600; letter-spacing: .2em; color: #2e2a24; padding-bottom: 0; margin-bottom: 8px; }
+html:not([data-theme="old"]) .wa-about-subheading::before { content: ""; width: 7px; height: 7px; border-radius: 9999px; background: #67795a; flex-shrink: 0; }
+html:not([data-theme="old"]) .wa-about-list { list-style: none; }
+html:not([data-theme="old"]) .wa-about-list li { padding: 9px 2px; border-bottom: 1px solid #ece2cb; font-size: 13px; line-height: 1.75; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-about-list li:last-child { border-bottom: none; }
 
 /* Reflection card (owner 2026-12-29: 振り返りのところが少し見えにくい):
    the card was the current design's stone tints on the paper gradient, so
@@ -801,14 +803,69 @@ html[data-theme="wa"] .wa-about-list li:last-child { border-bottom: none; }
    same. Now it is a white paper card like the AI bubble, with a clear
    order: quiet gold heading, the reflection itself largest and darkest,
    覚えた内容 under a hairline, tags as pale pills, 詳細を見る in green. */
-html[data-theme="wa"] .wa-reflection-card { background: rgba(255,255,255,.85); border: 1px solid #e2d7bf; border-radius: 18px; padding: 20px; gap: 14px; box-shadow: 0 6px 18px rgba(74,64,44,.08); }
-html[data-theme="wa"] .wa-reflection-main { gap: 10px; }
-html[data-theme="wa"] .wa-reflection-heading { font-size: 12px; font-weight: 600; letter-spacing: .34em; color: #8a7648; }
-html[data-theme="wa"] .wa-reflection-body { font-size: 14.5px; line-height: 1.85; color: #2e2a24; }
-html[data-theme="wa"] .wa-reflection-learned-heading { font-size: 12px; font-weight: 600; letter-spacing: .3em; color: #6f675a; }
-html[data-theme="wa"] .wa-reflection-main + .wa-reflection-learned-heading,
-html[data-theme="wa"] .wa-reflection-heading + .wa-reflection-learned-heading { border-top: 1px solid #ece2cb; padding-top: 14px; }
-html[data-theme="wa"] .wa-reflection-list { gap: 8px; }
-html[data-theme="wa"] .wa-reflection-item { font-size: 13.5px; line-height: 1.75; color: #2e2a24; }
-html[data-theme="wa"] .wa-reflection-tag { border-color: #d8cdb2; background: rgba(250,246,238,.9); color: #8a7648; padding: 2px 10px; font-size: 11px; letter-spacing: .08em; }
-html[data-theme="wa"] .wa-reflection-detail { font-size: 12.5px; letter-spacing: .14em; color: #42543a; text-decoration-color: #c9b992; padding: 4px 0; }
+html:not([data-theme="old"]) .wa-reflection-card { background: rgba(255,255,255,.85); border: 1px solid #e2d7bf; border-radius: 18px; padding: 20px; gap: 14px; box-shadow: 0 6px 18px rgba(74,64,44,.08); }
+html:not([data-theme="old"]) .wa-reflection-main { gap: 10px; }
+html:not([data-theme="old"]) .wa-reflection-heading { font-size: 12px; font-weight: 600; letter-spacing: .34em; color: #8a7648; }
+html:not([data-theme="old"]) .wa-reflection-body { font-size: 14.5px; line-height: 1.85; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-reflection-learned-heading { font-size: 12px; font-weight: 600; letter-spacing: .3em; color: #6f675a; }
+html:not([data-theme="old"]) .wa-reflection-main + .wa-reflection-learned-heading,
+html:not([data-theme="old"]) .wa-reflection-heading + .wa-reflection-learned-heading { border-top: 1px solid #ece2cb; padding-top: 14px; }
+html:not([data-theme="old"]) .wa-reflection-list { gap: 8px; }
+html:not([data-theme="old"]) .wa-reflection-item { font-size: 13.5px; line-height: 1.75; color: #2e2a24; }
+html:not([data-theme="old"]) .wa-reflection-tag { border-color: #d8cdb2; background: rgba(250,246,238,.9); color: #8a7648; padding: 2px 10px; font-size: 11px; letter-spacing: .08em; }
+html:not([data-theme="old"]) .wa-reflection-detail { font-size: 12.5px; letter-spacing: .14em; color: #42543a; text-decoration-color: #c9b992; padding: 4px 0; }
+
+/* PC width (owner 2026-12-30: pc版はどうなるか分かってないけど、一旦調整
+   してみて). The demo is a 480px phone column; on PC that wastes the screen
+   and the reading area stays narrow (the same complaint as on the phone:
+   読みにくいのは、読むために表示されている部分が狭いから). Widen the
+   column to 640px — about 45 Japanese characters per line at body size,
+   still a readable measure — and put the three entries in one row, as the
+   old design did on PC (owner decision 2026-12-28), with the diary as the
+   third outline card instead of a full-width band. The launch screen keeps
+   its 480px measure: the tree is the subject there. */
+@media (min-width: 768px) {
+  html:not([data-theme="old"]) .wa-main,
+  html:not([data-theme="old"]) .wa-footer,
+  html:not([data-theme="old"]) .wa-panel-head,
+  html:not([data-theme="old"]) .wa-panel-inner,
+  html:not([data-theme="old"]) .wa-cal-frame,
+  html:not([data-theme="old"]) .wa-nav-row,
+  html:not([data-theme="old"]) .wa-nav-sub .wa-nav-row {
+    max-width: 640px;
+  }
+  html:not([data-theme="old"]) .wa-entries {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 14px;
+    align-items: stretch;
+  }
+  html:not([data-theme="old"]) .wa-entries-row {
+    grid-column: span 2;
+  }
+  html:not([data-theme="old"]) .wa-entry-diary {
+    margin-top: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  html:not([data-theme="old"]) .wa-bubble {
+    max-width: 72%;
+  }
+  html:not([data-theme="old"]) .wa-cal-day {
+    min-height: 44px;
+  }
+  html:not([data-theme="old"]) .wa-cal-day-num {
+    width: 26px;
+    height: 26px;
+    font-size: 13px;
+  }
+}
+@media (min-width: 768px) {
+  /* sub-screen bar: keep the full-width paper bar, but align its three
+     columns with the 640px column above it */
+  html:not([data-theme="old"]) .wa-subnav {
+    padding-left: calc((100% - 640px) / 2 + 14px);
+    padding-right: calc((100% - 640px) / 2 + 14px);
+  }
+}

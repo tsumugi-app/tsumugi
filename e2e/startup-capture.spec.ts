@@ -102,7 +102,7 @@ async function fakeApi(page: Page, reply: (words: string) => CaptureReply = () =
 const aiCalls = (c: { capture: string[]; connect: number; prompt: number }) => c.capture.length + c.connect + c.prompt;
 async function startApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function talk(page: Page, words: string, replies = 1) {
@@ -131,7 +131,7 @@ const captureSeen = (calls: { capture: string[] }, n: number, timeout = 30_000) 
 
 const notice = (title: string, value: unknown) => process.stdout.write(`\n::notice title=${title}::${JSON.stringify(value)}\n`);
 const nav = (page: Page) => page.getByRole("navigation", { name: "メインナビゲーション" });
-const talkFromHome = async (page: Page, words: string) => { await page.getByRole("button", { name: "話す", exact: true }).click(); await talk(page, words); };
+const talkFromHome = async (page: Page, words: string) => { await page.getByRole("button", { name: /^話す/ }).click(); await talk(page, words); };
 const goHome = (page: Page) => page.getByRole("button", { name: /ホームへ戻る|トップ画面へ戻る/ }).first().click();
 const withWords = async (page: Page, words: string) => (await rows(page, "conversations")).find((c) => c.turns.some((t: any) => t.content === words));
 /** as if the conversation had been left for two hours: a conversation already saved to the Vault stays saved */
@@ -1483,7 +1483,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     const c = await withWords(page, said("OpenAI会話"));
     await expect.poll(() => statusOf(page, c.id), { timeout: 40_000 }).toBe("captured");
     // 話す with diary-like content: ending it generates the 振り返り automatically
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await talk(page, said("OpenAI日記"));
     await page.getByRole("button", { name: "会話を終える" }).click();
     await expect(page.getByText("架空の振り返りです。")).toBeVisible({ timeout: 60_000 });
@@ -1525,7 +1525,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     await startApp(page);
     await page.waitForTimeout(SETTLE);
     expect(requests.filter((r) => r.api === "capture"), "the startup run sends nothing without the chosen AI's key").toEqual([]);
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await page.locator("footer textarea").fill(said("キーなしOpenAI"));
     await page.locator("footer").getByRole("button", { name: "送る" }).click();
     await expect.poll(() => statuses.find((s) => s.api === "chat")?.status, { timeout: 30_000 }).toBe(401);

@@ -42,13 +42,13 @@ const vaultText = (page: Page) => page.evaluate(async () => {
 /** phones show the history button in the bottom bar; wide screens show it next to the input, which appears after the entry type was chosen */
 async function openHistoryButton(page: Page) {
   const history = page.getByRole("button", { name: "これまでの記憶を見る" });
-  if (!(await history.isVisible())) await page.getByRole("button", { name: "話す", exact: true }).click();
+  if (!(await history.isVisible())) await page.getByRole("button", { name: /^話す/ }).click();
   await history.click();
 }
 /** the app starts on a splash screen with one button */
 async function openHome(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
 }
 async function openCalendar(page: Page) {
   await openHome(page);
@@ -94,7 +94,7 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
     await expect(page.getByRole("button", { name: /会話A/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /会話B/ })).toBeVisible();
     // nothing comes back after a restart
-    await page.reload(); await page.getByRole("button", { name: "tsumugiを開く" }).click(); await openHistoryButton(page);
+    await page.reload(); await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click(); await openHistoryButton(page);
     await expect(page.getByRole("button", { name: /会話B/ })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole("button", { name: /会話A/ })).toHaveCount(0);
     expect(await read<any>(page, "conversations", A)).toBeUndefined();

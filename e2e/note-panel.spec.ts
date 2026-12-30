@@ -46,12 +46,12 @@ async function fakeApi(page: Page, captureFailures = Number.POSITIVE_INFINITY): 
 
 async function openApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 }
 
 async function openNotes(page: Page) {
-  await page.getByRole("button", { name: "書き留める", exact: true }).click();
+  await page.getByRole("button", { name: /^書き留める/ }).click();
   await expect(page.getByTestId("note-panel")).toBeVisible();
   await expect(page.getByTestId("note-editor")).toBeVisible();
 }
@@ -62,11 +62,11 @@ async function openNoteFromHistory(page: Page, text: string) {
   // so history may already be open (on the note detail) here
   if (await page.getByTestId("history-note-detail").count()) {
     await page.getByTestId("panel-close").first().click();
-  } else if ((await page.getByText("これまでの記憶", { exact: true }).count()) === 0) {
+  } else if ((await page.locator(".wa-cal-title").count()) === 0) {
     const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
     await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
   }
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await page.getByTestId("history-note-card").filter({ hasText: text }).first().click();
   await expect(page.getByTestId("history-note-detail")).toBeVisible();
   await page.getByTestId("history-note-edit").click();
@@ -627,7 +627,7 @@ test("unit 4-5: editing the note while a reply is generating discards the reply,
   await expect(page.getByTestId("note-panel")).toHaveCount(0);
 
   // start a conversation; the reply is held in flight
-  await page.getByRole("button", { name: "話す", exact: true }).click();
+  await page.getByRole("button", { name: /^話す/ }).click();
   await page.locator("footer textarea").fill("登山の話をしよう（架空）");
   await page.locator("footer").getByRole("button", { name: "送る" }).click();
   await expect.poll(() => chats.length).toBe(1);
@@ -687,7 +687,7 @@ test("unit 5: notes appear in the calendar/history for their day, open to the fu
   // calendar/history (today is selected by default) shows both notes as 書き留める cards
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   const cards = page.getByTestId("history-note-card");
   await expect(cards).toHaveCount(2);
   await expect(cards.first()).toContainText("書き留める");
@@ -775,7 +775,7 @@ test("history search: keyword and kind chips find notes and conversations across
 
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
 
   // keyword hits the note body
   await page.getByTestId("history-search-input").fill("味噌汁");
@@ -813,7 +813,7 @@ test("history search: focusing the search input collapses the calendar so result
 
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await expect(page.getByTestId("history-calendar")).toBeVisible();
 
   // focusing the search input collapses the calendar and lifts the search bar
@@ -830,7 +830,7 @@ test("history search: focusing the search input collapses the calendar so result
   await input.fill("味噌汁");
   await expect(page.getByTestId("history-search-result")).toHaveCount(1);
   await expect(page.getByTestId("history-search-result").first()).toBeVisible();
-  await page.getByText("これまでの記憶", { exact: true }).click();
+  await page.locator(".wa-cal-title").click();
   await expect(page.getByTestId("history-calendar")).toHaveCount(0);
   await expect(page.getByTestId("history-search-result").first()).toBeVisible();
 
@@ -845,7 +845,7 @@ test("history search: focusing the search input collapses the calendar so result
   // a real external blur with an empty keyword restores the calendar
   await input.click();
   await expect(page.getByTestId("history-calendar")).toHaveCount(0);
-  await page.getByText("これまでの記憶", { exact: true }).click();
+  await page.locator(".wa-cal-title").click();
   await expect(page.getByTestId("history-calendar")).toHaveCount(0);
   await input.click();
   await page.waitForTimeout(600);
@@ -879,7 +879,7 @@ test("history: returning from a detail restores the list scroll position (day li
   await openApp(page);
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   const cards = page.getByTestId("history-note-card");
   await expect(cards).toHaveCount(24);
 
@@ -1144,7 +1144,7 @@ test("note capture failure finishing while history is open shows failure + retry
   // open history and the note detail while Capture is still in flight
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "これまでの記憶を見る" }).click();
-  await expect(page.getByText("これまでの記憶", { exact: true })).toBeVisible();
+  await expect(page.locator(".wa-cal-title")).toContainText("カレンダー");
   await page.getByTestId("history-note-card").filter({ hasText: "反映待ちのメモ" }).first().click();
   await expect(page.getByTestId("history-note-detail")).toBeVisible();
   await expect(page.getByTestId("history-note-capture-failed")).toHaveCount(0);

@@ -39,7 +39,7 @@ export function HomeMenuPanel({
   onOpenSettings?: () => void;
 }) {
   const [waTheme] = useState(
-    () => typeof document !== "undefined" && document.documentElement.dataset.theme === "wa"
+    () => typeof document !== "undefined" && document.documentElement.dataset.theme !== "old"
   );
   const [waPage, setWaPage] = useState<WaPage>("menu");
   // waドロワーはデモ通りスクリムタップ／Escで閉じる（下部バーなし）

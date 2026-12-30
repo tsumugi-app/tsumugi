@@ -80,12 +80,12 @@ async function fakeApi(page: Page, captureReplies: Reply[] = [], diaryReplies: R
 
 async function startApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function talk(page: Page, words: string, replies: number) {
   await page.locator("footer textarea").fill(words);
-  await page.locator("footer").getByRole("button", { name: "送る" }).click();
+  await page.locator("footer").getByRole("button", { name: /送る|残す/ }).click();
   await expect(page.getByText("架空の返答です。")).toHaveCount(replies, { timeout: 30_000 });
   await expect(page.locator("footer textarea")).toBeEnabled();
 }
@@ -114,7 +114,7 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     const calls = await fakeApi(page);
     await startApp(page);
     // 話す is there next to the realtime diary; the old 日記 entry is gone (entry redesign unit 1)
-    await expect(page.getByRole("button", { name: "話す", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^話す/ })).toBeVisible();
     await expect(page.getByRole("button", { name: "日記", exact: true })).toHaveCount(0);
     await startButton(page).click();
     await talk(page, "架空の朝の出来事です", 1);
@@ -150,7 +150,7 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
 
     // after a reload the entry still offers the same diary
     await page.reload();
-    await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+    await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
     await expect(continueButton(page)).toBeVisible({ timeout: 60_000 });
     await page.waitForTimeout(6_000);
     expect(calls.capture).toEqual([]);
@@ -163,7 +163,7 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     await seed(page);
     const calls = await fakeApi(page);
     await startApp(page);
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await talk(page, "架空のふつうの日記です", 1);
     await expect(page.getByRole("button", { name: "会話を終える" })).toBeVisible();
     await expect(page.getByRole("button", { name: "一時保存して閉じる" })).toHaveCount(0);
@@ -187,7 +187,7 @@ test.describe("realtime diary: one conversation for the day, paused and resumed"
     expect(calls.capture[0]).toContain("架空のふつうの会話です");
     // the next start: nothing left that it may take
     await page.reload();
-    await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+    await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
     await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
     await page.waitForTimeout(6_000);
     expect(calls.capture.length).toBe(1);
@@ -215,7 +215,7 @@ const memoriesOf = async (page: Page, id: string) => (await rows(page, "memoryOb
 const nav = (page: Page) => page.getByRole("navigation", { name: "メインナビゲーション" });
 async function reopen(page: Page) {
   await page.reload();
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function startDiary(page: Page) {
@@ -476,7 +476,7 @@ test.describe("realtime diary: 終了して日記を生成する", () => {
 // ---------------------------------------------------------------------------
 const sendWords = async (page: Page, words: string) => {
   await page.locator("footer textarea").fill(words);
-  await page.locator("footer").getByRole("button", { name: "送る" }).click();
+  await page.locator("footer").getByRole("button", { name: /送る|残す/ }).click();
 };
 const stored = async (page: Page, id: string) => (await rows(page, "conversations")).find((c) => c.id === id);
 
@@ -517,7 +517,7 @@ test.describe("realtime diary PR-C: crossing 4:00 in New York at the end of the 
     await expect(page.getByTestId("diary-day-change")).toHaveCount(0);
     await expect(page.getByText("架空の大晦日の出来事です")).toHaveCount(0);
     await expect(page.locator("footer textarea")).toHaveValue("架空の元日の出来事です");
-    await page.locator("footer").getByRole("button", { name: "送る" }).click();
+    await page.locator("footer").getByRole("button", { name: /送る|残す/ }).click();
     await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 30_000 });
     const [fresh] = await withWords(page, "架空の元日の出来事です");
     expect(fresh.id).not.toBe(old.id);
@@ -673,11 +673,11 @@ test.describe("realtime diary: its own reply style", () => {
     await talk(page, "架空の昼の出来事です", 2);
     await homeButton(page).click();
     await expect(continueButton(page)).toBeVisible({ timeout: 30_000 });
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await talk(page, "架空のふつうの日記です", 1);
     await homeButton(page).click();
     await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 30_000 });
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await talk(page, "架空の相談です", 1);
     expect(calls.chatModes).toEqual(["realtime-diary", "realtime-diary", undefined, undefined]);
   });

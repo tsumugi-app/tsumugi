@@ -25,7 +25,7 @@ test("詳細な管理: reachable from Settings without debugLog, the restore sca
     await bootstrap.runSaveFoundationBootstrap({ root });
   });
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "設定" }).click();
   // a healthy vault: Settings shows only the simple current state, no kept versions
   await expect(page.getByText("✓ 最新の状態です")).toBeVisible({ timeout: 90_000 });

@@ -53,12 +53,12 @@ async function fakeApi(page: Page, captureTypes: string[]) {
 
 async function startApp(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click({ timeout: 60_000 });
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click({ timeout: 60_000 });
   await expect(page.getByText("今日は、どうする？")).toBeVisible({ timeout: 60_000 });
 }
 async function talkAndEnd(page: Page, words: string) {
-  await page.getByRole("button", { name: "話す", exact: true }).click();
-  await expect(page.getByText("今日は、どんなことを話そうか？")).toBeVisible();
+  await page.getByRole("button", { name: /^話す/ }).click();
+  await expect(page.locator(".wa-chat-title")).toHaveText("話す");
   await page.locator("footer textarea").fill(words);
   await page.locator("footer").getByRole("button", { name: "送る" }).click();
   await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 30_000 });
@@ -78,7 +78,7 @@ test.describe("entry redesign unit 1: 話す and the unified end", () => {
     await seed(page);
     await fakeApi(page, ["conversation"]);
     await startApp(page);
-    await expect(page.getByRole("button", { name: "話す", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^話す/ })).toBeVisible();
     await expect(page.getByRole("button", { name: "リアルタイム日記を始める" })).toBeVisible();
     await expect(page.getByRole("button", { name: "日記", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "会話", exact: true })).toHaveCount(0);
@@ -160,7 +160,7 @@ test.describe("entry redesign unit 1: 話す and the unified end", () => {
     expect((await conversationWith(page, "架空の終了待ちの話です")).reflectionPending).toBeFalsy();
 
     // a new conversation afterwards shows no reflection from the ended one
-    await page.getByRole("button", { name: "話す", exact: true }).click();
+    await page.getByRole("button", { name: /^話す/ }).click();
     await page.locator("footer textarea").fill("架空の次の話です");
     await page.locator("footer").getByRole("button", { name: "送る" }).click();
     await expect(page.getByText("架空の返答です。")).toHaveCount(1, { timeout: 30_000 });

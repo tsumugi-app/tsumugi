@@ -32,7 +32,7 @@ async function seed(page: Page, { project, pendingMemory }: { project: boolean; 
 }
 async function openSettings(page: Page) {
   await page.goto(BASE);
-  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await page.getByRole("navigation", { name: "メインナビゲーション" }).getByRole("button", { name: "設定" }).click();
 }
 /** what the Settings Vault section says, for failure messages */
