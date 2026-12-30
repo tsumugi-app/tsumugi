@@ -1779,6 +1779,32 @@ test("F4 CAS: 現在版の投影結果は従来どおり確定する（会話・
   assert.equal((await dbMod.getVaultOutboxEntry("source:s-cas-2"))?.status, "done");
 });
 
+test("F4 CAS: 検証済みstale-entry前進は前進元版を期待値として確定できる（全記録種別）。期待値なし・誤期待値は拒否", async () => {
+  const cases = [
+    { type: "conversation" as const, id: "c-cas-adv", put: (v: string) => dbMod.putConversationWithOutbox(conversation("c-cas-adv", v)) },
+    { type: "source" as const, id: "s-cas-adv", put: (v: string) => dbMod.putSourceWithOutbox(source("s-cas-adv", v)) },
+    { type: "memory" as const, id: "m-cas-adv", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("m-cas-adv", v), "memory") },
+    { type: "reflection" as const, id: "r-cas-adv", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("r-cas-adv", v), "reflection") },
+  ];
+  for (const c of cases) {
+    const oldEntry = await c.put(CAS_T1);
+    await c.put(CAS_T2); // canonicalが現在版へ進んだ
+    await dbMod.putVaultOutboxEntry(oldEntry); // 保存済みentryは前進元版のまま（stale entryの再現）
+    const advanced = { ...oldEntry, recordUpdatedAt: CAS_T2, steps: { ...casDoneSteps }, status: "done" as const, heldReason: null, updatedAt: CAS_T2 };
+    await dbMod.putProjectionOutcome(advanced); // 証明（期待値）なしの版飛ばしは拒否
+    let stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T1, `${c.type}: 期待値なしでは前進しない`);
+    assert.equal(stored?.status, "pending", `${c.type}: 期待値なしではdoneにならない`);
+    await dbMod.putProjectionOutcome(advanced, "2026-01-15T00:00:00.000Z"); // 誤った前進元も拒否
+    stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T1, `${c.type}: 誤期待値では前進しない`);
+    await dbMod.putProjectionOutcome(advanced, CAS_T1); // 検証済み前進：前進元版がCAS期待値
+    stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T2, `${c.type}: 検証済み前進が永続化される`);
+    assert.equal(stored?.status, "done", `${c.type}: pending/heldのまま残らない`);
+  }
+});
+
 test("F4 CAS: canonical不在のheld結果は確定できる（canonical-record-missingの記録を失わない）", async () => {
   const ghost = {
     id: "conversation:c-cas-ghost", recordType: "conversation" as const, recordId: "c-cas-ghost", recordUpdatedAt: CAS_T1,

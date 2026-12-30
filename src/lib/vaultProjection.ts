@@ -461,23 +461,31 @@ const PROJECTION_STEP_NAMES_FOR_COMPARE: ProjectionStepName[] = ["markdown", "re
 
 const quietHolds = new WeakSet<object>();
 
+// 検証済みstale-entry前進（台帳＋実ファイル完全一致）の前進元版。保存済みentryは
+// まだ前進元版のままなので、結果確定時はこれをCAS期待値として渡す。渡さないと
+// putProjectionOutcomeの版比較で拒否され、pending/heldのまま照合が繰り返される。
+const verifiedAdvancementFrom = new WeakMap<object, string>();
+
 async function persistOutcome(entry: VaultOutboxEntry, steps: Record<ProjectionStepName, ProjectionStepState>, status: "done" | "pending" | "held", reason: string | null, now: string): Promise<void> {
   const dryRunSink = dryRunSinks.get(entry);
   if (dryRunSink) { dryRunSink({ steps: { ...steps }, status, reason }); return; }
   // an evaluation that rests on remembered reads may only conclude "done"; a hold / retry / conflict is always decided again from fresh reads
   if (cachedOnlyEntries.has(entry) && status !== "done") throw new NeedsFreshRead();
+  // 検証済み前進が未永続化の間は書き込み省略をしない（保存済みentryは前進元版のまま）
+  const advancementFrom = verifiedAdvancementFrom.get(entry);
   // already "done" with exactly these steps: nothing changed, so nothing is written (the record was only re-verified)
-  if (status === "done" && entry.status === "done" && entry.heldReason === null && PROJECTION_STEP_NAMES_FOR_COMPARE.every((name) => entry.steps[name] === steps[name])) {
+  if (advancementFrom === undefined && status === "done" && entry.status === "done" && entry.heldReason === null && PROJECTION_STEP_NAMES_FOR_COMPARE.every((name) => entry.steps[name] === steps[name])) {
     projectionReadStats.idbWritesSkipped += 1;
     return;
   }
   // the same hold again at the start-up re-evaluation: nothing changed, so nothing is written
-  if (quietHolds.has(entry) && status === "held" && entry.heldReason === reason) return;
+  if (advancementFrom === undefined && quietHolds.has(entry) && status === "held" && entry.heldReason === reason) return;
   // a note write-back hold repeated: normal waiting, not a new failure (no attempt increment)
-  if (status === "held" && entry.status === "held" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;
+  if (advancementFrom === undefined && status === "held" && entry.status === "held" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;
   const attempt = status === "done" ? entry.attempt : { count: entry.attempt.count + 1, lastError: reason, lastAttemptAt: now };
   // 結果確定は全種別で同じ入口（版CAS＋保存断念ガード）。古い結果は捨てられ新しいpendingが残る。
-  await putProjectionOutcome({ ...entry, steps, status, heldReason: status === "held" ? reason : null, attempt, updatedAt: now });
+  await putProjectionOutcome({ ...entry, steps, status, heldReason: status === "held" ? reason : null, attempt, updatedAt: now }, advancementFrom);
+  verifiedAdvancementFrom.delete(entry);
 }
 
 /**
@@ -541,6 +549,12 @@ async function ledgerRecordsVersionSynced(kind: VaultSyncKind, id: string, updat
   }
 }
 
+/** 証明済み前進を記録する。前進元版は結果確定のCAS期待値になる（最古の前進元を保持）。 */
+function advanceVerifiedEntry(entry: VaultOutboxEntry, canonicalUpdatedAt: string): void {
+  if (!verifiedAdvancementFrom.has(entry)) verifiedAdvancementFrom.set(entry, entry.recordUpdatedAt);
+  entry.recordUpdatedAt = canonicalUpdatedAt;
+}
+
 /** Conversation版：台帳＋実ファイル完全一致のときだけentryを現在版へ進める。 */
 async function tryAdvanceStaleConversationEntry(env: ProjectionEnv, entry: VaultOutboxEntry, canonical: Conversation, registryPath: string | undefined): Promise<boolean> {
   if (!(await ledgerRecordsVersionSynced("conversation", canonical.id, canonical.updatedAt))) return false;
@@ -551,7 +565,7 @@ async function tryAdvanceStaleConversationEntry(env: ProjectionEnv, entry: Vault
     fileMatches = false;
   }
   if (!fileMatches) return false;
-  entry.recordUpdatedAt = canonical.updatedAt;
+  advanceVerifiedEntry(entry, canonical.updatedAt);
   return true;
 }
 
@@ -569,7 +583,7 @@ async function tryAdvanceStaleMemoryEntry(env: ProjectionEnv, entry: VaultOutbox
     fileMatches = false;
   }
   if (!fileMatches) return false;
-  entry.recordUpdatedAt = canonical.updatedAt;
+  advanceVerifiedEntry(entry, canonical.updatedAt);
   return true;
 }
 
@@ -584,7 +598,7 @@ async function tryAdvanceStaleSingleFileEntry<T extends { id: string; createdAt:
     fileMatches = false;
   }
   if (!fileMatches) return false;
-  entry.recordUpdatedAt = canonical.updatedAt;
+  advanceVerifiedEntry(entry, canonical.updatedAt);
   return true;
 }
 

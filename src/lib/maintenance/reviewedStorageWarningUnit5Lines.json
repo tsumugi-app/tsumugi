@@ -226,7 +226,28 @@
     "+if (ledgerOrderUndecidable(\"source\", source.id, source.updatedAt)) {",
     "+logTimingEvent(\"Vault flush:held\", { holdReason: \"needs-resync\", recordType: \"source\" });",
     "+heldCount += 1;",
-    "+continue;"
+    "+continue;",
+    "+// 検証済みstale-entry前進（台帳＋実ファイル完全一致）の前進元版。保存済みentryは",
+    "+// まだ前進元版のままなので、結果確定時はこれをCAS期待値として渡す。渡さないと",
+    "+// putProjectionOutcomeの版比較で拒否され、pending/heldのまま照合が繰り返される。",
+    "+const verifiedAdvancementFrom = new WeakMap<object, string>();",
+    "+// 検証済み前進が未永続化の間は書き込み省略をしない（保存済みentryは前進元版のまま）",
+    "+const advancementFrom = verifiedAdvancementFrom.get(entry);",
+    "-if (status === \"done\" && entry.status === \"done\" && entry.heldReason === null && PROJECTION_STEP_NAMES_FOR_COMPARE.every((name) => entry.steps[name] === steps[name])) {",
+    "+if (advancementFrom === undefined && status === \"done\" && entry.status === \"done\" && entry.heldReason === null && PROJECTION_STEP_NAMES_FOR_COMPARE.every((name) => entry.steps[name] === steps[name])) {",
+    "-if (quietHolds.has(entry) && status === \"held\" && entry.heldReason === reason) return;",
+    "+if (advancementFrom === undefined && quietHolds.has(entry) && status === \"held\" && entry.heldReason === reason) return;",
+    "-if (status === \"held\" && entry.status === \"held\" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;",
+    "+if (advancementFrom === undefined && status === \"held\" && entry.status === \"held\" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;",
+    "-await putProjectionOutcome({ ...entry, steps, status, heldReason: status === \"held\" ? reason : null, attempt, updatedAt: now });",
+    "+await putProjectionOutcome({ ...entry, steps, status, heldReason: status === \"held\" ? reason : null, attempt, updatedAt: now }, advancementFrom);",
+    "+verifiedAdvancementFrom.delete(entry);",
+    "+/** 証明済み前進を記録する。前進元版は結果確定のCAS期待値になる（最古の前進元を保持）。 */",
+    "+function advanceVerifiedEntry(entry: VaultOutboxEntry, canonicalUpdatedAt: string): void {",
+    "+if (!verifiedAdvancementFrom.has(entry)) verifiedAdvancementFrom.set(entry, entry.recordUpdatedAt);",
+    "+entry.recordUpdatedAt = canonicalUpdatedAt;",
+    "-entry.recordUpdatedAt = canonical.updatedAt;",
+    "+advanceVerifiedEntry(entry, canonical.updatedAt);"
   ],
-  "note": "Storage warning unit5 + plan M + F4 version CAS integration (stage1, 2026-12-29): exact added/removed lines of vault.ts/vaultProjection.ts only. Version check is equality-only (old/newer/missing refuse as normal abort), projection outcome CAS via putProjectionOutcome, ledger monotonic advance, wipe-marker execution-time re-check, corrupt intent-marker fail-closed. Residual decisions (2026-12-29): flush holds a record whose ledger value is order-undecidable as needs-resync instead of rewriting it on every flush; recovery is explicit re-baselining (setVaultSyncState)."
+  "note": "Storage warning unit5 + plan M + F4 version CAS integration (stage1, 2026-12-29): exact added/removed lines of vault.ts/vaultProjection.ts only. Version check is equality-only (old/newer/missing refuse as normal abort), projection outcome CAS via putProjectionOutcome, ledger monotonic advance, wipe-marker execution-time re-check, corrupt intent-marker fail-closed. Residual decisions (2026-12-29): flush holds a record whose ledger value is order-undecidable as needs-resync instead of rewriting it on every flush; recovery is explicit re-baselining (setVaultSyncState). PR #201 Codex P2 fix (2026-12-30): verified stale-entry advancement preserves the original entry version as the outcome-CAS expectation, and persistOutcome write-skips are bypassed while an advancement is unpersisted, so the stored entry does not stay pending/held repeating reconciliation. Exact +/- lines of vaultProjection.ts only."
 }

@@ -4461,17 +4461,21 @@ export function memoryRepairExpectation(before: MemoryObject, after: MemoryObjec
 /**
  * 投影結果の確定（F4版CAS＋案M保存断念ガード合流、第1段階統合）。全記録種別共通：
  * 結果（done／pending／held）は既存entry版＝結果の版＝canonical版の場合のみ確定する。
+ * 例外は検証済みstale-entry前進（台帳＋実ファイル完全一致を証明済み）のみ：
+ * 前進元の版をCAS期待値として明示した場合に限り、既存entry版＝前進元・
+ * 結果の版＝canonical版で確定できる（保存済みentryがpending/heldのまま残り
+ * 照合が繰り返されるのを防ぐ。証明なしの版飛ばしは従来どおり拒否）。
  * 投影中に新しい版が確定していたら古い結果は捨て、新しい版のpendingが残る。
  * canonical不在では held（canonical-record-missing）の記録だけ確定でき、doneは確定しない
  * （削除済み復活・未反映の反映済み化を防ぐ）。意思ガード（保存断念・tombstone・
  * メモ保留／削除overlay）も同じtxで一本化する。版同一性はupdatedAt一致（形式不変）。
  */
-export async function putProjectionOutcome(entry: VaultOutboxEntry): Promise<void> {
+export async function putProjectionOutcome(entry: VaultOutboxEntry, verifiedAdvancementFrom?: string): Promise<void> {
   const db = await getDB();
   const tx = db.transaction(["conversations", "memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
   try {
     const existing = await tx.objectStore("vaultOutbox").get(entry.id);
-    if (existing && existing.recordUpdatedAt !== entry.recordUpdatedAt) { await tx.done; return; }
+    if (existing && existing.recordUpdatedAt !== entry.recordUpdatedAt && existing.recordUpdatedAt !== verifiedAdvancementFrom) { await tx.done; return; }
     if (await givenUpOutcomeIsStaleInTx(tx, entry)) { await tx.done; return; }
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     let next: VaultOutboxEntry | null = entry;
