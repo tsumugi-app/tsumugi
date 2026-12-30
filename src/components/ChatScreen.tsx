@@ -5,6 +5,7 @@ import { assembleChatContext, chatContextRequestFields } from "@/lib/chatContext
 import type { ProfileFactExplanation } from "@/lib/profile";
 import { deviceChatContextFlags, deviceChatContextSources } from "@/lib/chatContextSources";
 import { runSynthesisAfterSession } from "@/lib/synthesisChat";
+import { materialSelectionEnabled } from "@/lib/materialSelectionFlag";
 import { joinInFlight, waitUntilIdle, waitUntilIdleOrGenerationChange } from "@/lib/waitUntilIdle";
 import { logRecoveryArchiveDiagnostic } from "@/lib/vaultRecoveryArchiveDebug";
 import { requestFullWipe } from "@/lib/dataWipe";
@@ -1235,7 +1236,7 @@ export default function ChatScreen() {
    */
   const vaultGenerationRef = useRef(0);
   // 統一材料選定器の作業集合（会話内限定。第2段階・第2単位）。
-  // 実配送接続は ?materialSelection=1 のときだけ有効（既定は従来配送。本番切り替えは別途承認）。
+  // 実配送接続は標準ON（2026-12-30全部オン標準化）。?materialSelection=0 でこのブラウザだけ従来配送に戻せる。
   const materialSelectionWorkingSetRef = useRef(new Map<string, string[]>());
 
   /**
@@ -5728,9 +5729,7 @@ export default function ChatScreen() {
       // 無効化を検査して、無効化材料に依存する応答を保存せず破棄する。
       const sendVaultGeneration = vaultGenerationRef.current;
       let noteMaterialIds = await loadUsableNoteMemoryIds();
-      const materialSelectionDelivery = (() => {
-        try { return new URLSearchParams(window.location.search).get("materialSelection") === "1"; } catch { return false; }
-      })();
+      const materialSelectionDelivery = materialSelectionEnabled();
       const assembleOnce = () => assembleChatContext(
         { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
         deviceChatContextSources,

@@ -450,7 +450,7 @@ export default function PersonSheetDiagnostics() {
             ))}
           </Section>
 
-          <Section title="会話に渡す背景（Memory Graph・試験）" note="?memoryGraph=1 で会話をONにしたとき、この人が話題になると会話AIに渡す内容。いっしょに表示している名前は、確定した別名として扱う（この画面だけ・保存しない）。" open={false}>
+          <Section title="会話に渡す背景（Memory Graph・試験）" note="標準ON。この人が話題になると会話AIに渡す内容（?memoryGraph=0 でOFF）。いっしょに表示している名前は、確定した別名として扱う（この画面だけ・保存しない）。" open={false}>
             <pre className="whitespace-pre-wrap break-words text-xs">{chatPreview}</pre>
           </Section>
 

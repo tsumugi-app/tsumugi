@@ -1,18 +1,29 @@
 /**
- * Developer switch for the Memory Synthesis S1 trial (default OFF). Stored per browser in localStorage, like the Memory Timeline switch:
- *   open the app once with `?memorySynthesis=1` to turn it on, `?memorySynthesis=0` to turn it off (the Synthesis data on the device is kept).
- * ON: after a session ends, Tsumugi may generate hypotheses (at most once a day), and a chat turn whose topic has a Memory Timeline also receives
- * the usable hypotheses of that theme. OFF: nothing is generated, nothing is read, and the chat request is exactly what it was before.
+ * Memory Synthesis（仮説の生成と配送。生成はセッション終了後、最大1日1回。OFFでも生成済みデータは残る）。
+ * 2026-12-30に標準化（全部オン）。既定ONで、`?memorySynthesis=0` を一度開くとこのブラウザではOFFが保存され、`?memorySynthesis=1` で戻る（Memory Timelineと同じ形）。
+ * 保存値は "0"（OFF）／"1"（ON）。キーなしはON。ストレージが使えなくてもURL指定はその読み込みで効き、既定はON。
+ * OFFのときは従来どおり（この機能の材料は会話に渡らない／生成もしない）。
  */
 export const MEMORY_SYNTHESIS_FLAG_KEY = "tsumugi.memorySynthesis";
 
 export function memorySynthesisEnabled(): boolean {
+  let param: string | null = null;
   try {
-    const param = new URLSearchParams(window.location.search).get("memorySynthesis");
-    if (param === "1") window.localStorage.setItem(MEMORY_SYNTHESIS_FLAG_KEY, "1");
-    else if (param === "0") window.localStorage.removeItem(MEMORY_SYNTHESIS_FLAG_KEY);
-    return window.localStorage.getItem(MEMORY_SYNTHESIS_FLAG_KEY) === "1";
+    param = new URLSearchParams(window.location.search).get("memorySynthesis");
   } catch {
-    return false;
+    /* no readable URL: fall through to the stored opt-out / default */
+  }
+  if (param === "1" || param === "0") {
+    try {
+      window.localStorage.setItem(MEMORY_SYNTHESIS_FLAG_KEY, param);
+    } catch {
+      /* storage unavailable: the parameter still decides this load */
+    }
+    return param === "1";
+  }
+  try {
+    return window.localStorage.getItem(MEMORY_SYNTHESIS_FLAG_KEY) !== "0";
+  } catch {
+    return true;
   }
 }
