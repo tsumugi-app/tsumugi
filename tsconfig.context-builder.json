@@ -28,6 +28,8 @@
     "src/lib/memoryAnalytics.ts",
     "src/lib/profile.ts",
     "src/lib/topicEvent.ts",
-    "src/app/api/chat/route.ts"
+    "src/app/api/chat/route.ts",
+    "src/lib/materialSelectionFlag.ts",
+    "src/lib/allOnStandardFlag.test.ts"
   ]
 }

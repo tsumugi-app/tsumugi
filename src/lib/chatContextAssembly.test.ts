@@ -509,8 +509,8 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   assert.equal(screen.split("await assembleOnce()").length - 1, 3, "初回＋材料集合変化時の再組み立て＋直近ノート由来無効化時の再組み立て");
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
   assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery,"), "the screen passes the real clock");
-  // 統一材料選定器の実配送接続（第2単位）は ?materialSelection=1 のときだけ。既定は従来配送。
-  assert.ok(screen.includes('get("materialSelection") === "1"'), "material selection delivery is opt-in only");
+  // 統一材料選定器の実配送接続は標準ON（2026-12-30全部オン標準化）。判定は materialSelectionFlag に一本化。
+  assert.ok(screen.includes("const materialSelectionDelivery = materialSelectionEnabled();"), "material selection delivery is standard, via its flag");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
   for (const gone of ["retrieveRelevantMemories(", "buildRecentConversationPayload(", "selectPersonContextsForTurn(", "safeSelectTimelineForTurn(", "synthesisContextForTurn(", "memoryGraphEnabled()", "memoryTimelineEnabled()", "memorySynthesisEnabled()"]) {
     assert.ok(!screen.includes(gone), `the screen no longer does it itself: ${gone}`);

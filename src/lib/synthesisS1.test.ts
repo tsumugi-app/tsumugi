@@ -465,19 +465,19 @@ test("the full device wipe deletes the Synthesis database too (also where indexe
   assert.ok(!ls.has(MEMORY_SYNTHESIS_FLAG_KEY), "the trial switch goes with it");
 });
 
-test("the trial switch is OFF by default; ?memorySynthesis=1 / =0 turn it on / off for this browser", () => {
+test("standard ON since 2026-12-30; ?memorySynthesis=0 opts this browser out, =1 turns it back on", () => {
   const store = new Map<string, string>();
   const win = (search: string) => {
     (globalThis as unknown as { window: unknown }).window = { location: { search }, localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } };
   };
   win("");
-  assert.equal(memorySynthesisEnabled(), false);
-  win("?memorySynthesis=1");
-  assert.equal(memorySynthesisEnabled(), true);
-  win("");
-  assert.equal(memorySynthesisEnabled(), true);
+  assert.equal(memorySynthesisEnabled(), true, "default ON");
   win("?memorySynthesis=0");
   assert.equal(memorySynthesisEnabled(), false);
+  win("");
+  assert.equal(memorySynthesisEnabled(), false, "opt-out persists");
+  win("?memorySynthesis=1");
+  assert.equal(memorySynthesisEnabled(), true);
 });
 
 test("static boundary: Synthesis code reads Memories / Conversations only, never writes them, the Vault, the Outbox or sync, and has its own database", () => {

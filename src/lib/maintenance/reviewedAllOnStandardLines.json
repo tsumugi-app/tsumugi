@@ -1,0 +1,11 @@
+{
+  "lines": [
+    "+import { materialSelectionEnabled } from \"@/lib/materialSelectionFlag\";",
+    "-// 実配送接続は ?materialSelection=1 のときだけ有効（既定は従来配送。本番切り替えは別途承認）。",
+    "+// 実配送接続は標準ON（2026-12-30全部オン標準化）。?materialSelection=0 でこのブラウザだけ従来配送に戻せる。",
+    "-const materialSelectionDelivery = (() => {",
+    "-try { return new URLSearchParams(window.location.search).get(\"materialSelection\") === \"1\"; } catch { return false; }",
+    "-})();",
+    "+const materialSelectionDelivery = materialSelectionEnabled();"
+  ]
+}

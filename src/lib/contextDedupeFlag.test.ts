@@ -75,7 +75,7 @@ test("5 storage unavailable: the URL still decides, and nothing throws; no windo
   assert.equal(contextDedupeEnabled(), true);
 });
 
-test("6 the other switches keep their own behaviour (stored in this browser, ?x=0 to turn off) and their values are untouched", () => {
+test("6 the other switches (standard ON, stored opt-out) keep their values untouched by contextDedupe", () => {
   const store = new Map<string, string>([[MEMORY_GRAPH_FLAG_KEY, "1"], [MEMORY_TIMELINE_FLAG_KEY, "1"], [MEMORY_SYNTHESIS_FLAG_KEY, "1"], [CONTEXT_DEDUPE_FLAG_KEY, "1"]]);
   fakeWindow("", store);
   assert.equal(contextDedupeEnabled(), true, "ON by default");

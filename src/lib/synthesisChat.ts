@@ -1,6 +1,6 @@
 "use client";
 /**
- * Memory Synthesis S1: the two places the chat screen touches Synthesis (both only while `?memorySynthesis=1` is on, both failure-isolated):
+ * Memory Synthesis S1: the two places the chat screen touches Synthesis (both only while Memory Synthesis is on (standard since 2026-12-30; `?memorySynthesis=0` opts this browser out), both failure-isolated):
  *   - synthesisContextForTurn: the Memory Timeline selection of this turn, with the usable hypotheses of the selected themes attached
  *     (code only, no AI call; a failure falls back to the plain timeline)
  *   - runSynthesisAfterSession: after a session / conversation ended, a background generation run (at most once a day; never awaited by the UI)
