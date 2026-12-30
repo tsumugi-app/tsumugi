@@ -29,7 +29,7 @@ export function formatConversationForCopy(
 ): string {
   const stamp = opts.stamp ?? localStamp;
   const lines: string[] = ["【会話ログ】", "（日時は発言した日時で、この端末の現地時刻。話の中の出来事の日時ではない）"];
-  if (opts.diaryDate) lines.push(`リアルタイム日記の日付：${opts.diaryDate}`);
+  if (opts.diaryDate) lines.push(`いまいま日記の日付：${opts.diaryDate}`);
   let day = "";
   const list = [...turns];
   list.forEach((turn, index) => {

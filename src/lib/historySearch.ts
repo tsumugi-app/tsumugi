@@ -1,7 +1,7 @@
 /**
  * カレンダー／履歴の検索（2026-12-16 実機確認で決定）。
  *
- * 種類（書き留める／話す／日記／リアルタイム日記）で絞り、キーワードは
+ * 種類（書き留める／話す／日記／いまいま日記）で絞り、キーワードは
  * 本文検索（空白区切りAND、大文字小文字を区別しない）、全期間を対象に
  * 日付順（新しい順）の一覧を返す純粋関数。データ取得は呼び出し側が行い、
  * ここでは端末内（IndexedDB）の記録だけを材料にする。削除マーカー・
@@ -18,7 +18,7 @@ export const HISTORY_SEARCH_KIND_LABEL: Record<HistorySearchKind, string> = {
   note: "書き留める",
   conversation: "話す",
   diary: "日記",
-  "realtime-diary": "リアルタイム日記",
+  "realtime-diary": "いまいま日記",
 };
 
 export const HISTORY_SEARCH_KINDS: HistorySearchKind[] = ["note", "conversation", "diary", "realtime-diary"];

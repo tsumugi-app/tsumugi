@@ -1,0 +1,10 @@
+{
+  "lines": [
+    "-{todayDiaryOpen ? \"今日の続きを書く\" : \"リアルタイム日記を始める\"}",
+    "+{todayDiaryOpen ? \"今日の続きを書く\" : \"いまいま日記を始める\"}",
+    "-<p className=\"wa-only wa-chat-title\">{conversation.realtimeDiary ? \"リアルタイム日記\" : \"話す\"}</p>",
+    "+<p className=\"wa-only wa-chat-title\">{conversation.realtimeDiary ? \"いまいま日記\" : \"話す\"}</p>",
+    "-<span aria-hidden=\"true\" className=\"wa-only wa-subnav-title\">{conversation.realtimeDiary ? \"リアルタイム日記\" : \"話す\"}</span>",
+    "+<span aria-hidden=\"true\" className=\"wa-only wa-subnav-title\">{conversation.realtimeDiary ? \"いまいま日記\" : \"話す\"}</span>"
+  ]
+}

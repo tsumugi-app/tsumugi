@@ -79,7 +79,7 @@ test.describe("entry redesign unit 1: 話す and the unified end", () => {
     await fakeApi(page, ["conversation"]);
     await startApp(page);
     await expect(page.getByRole("button", { name: /^話す/ })).toBeVisible();
-    await expect(page.getByRole("button", { name: "リアルタイム日記を始める" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "いまいま日記を始める" })).toBeVisible();
     await expect(page.getByRole("button", { name: "日記", exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "会話", exact: true })).toHaveCount(0);
   });

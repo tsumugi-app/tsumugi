@@ -104,7 +104,7 @@ const filesWith = (page: Page, needle: string) => page.evaluate(async (text) => 
 }, needle);
 const todayDiaryDate = (page: Page) => page.evaluate(() => { const at = new Date(); const d = new Date(at.getFullYear(), at.getMonth(), at.getDate() - (at.getHours() < 4 ? 1 : 0), 12); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; });
 const homeButton = (page: Page) => page.getByRole("button", { name: /ホームへ戻る|トップ画面へ戻る/ }).first();
-const startButton = (page: Page) => page.getByRole("button", { name: "リアルタイム日記を始める" });
+const startButton = (page: Page) => page.getByRole("button", { name: "いまいま日記を始める" });
 const continueButton = (page: Page) => page.getByRole("button", { name: "今日の続きを書く" });
 
 test.describe("realtime diary: one conversation for the day, paused and resumed", () => {

@@ -105,10 +105,10 @@ test("home rule buttons: with the premise question shown, two rules are reachabl
   const questionFontSize = await questionInput.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   expect(questionFontSize).toBeGreaterThanOrEqual(16);
   // fixed entry layout on phone widths (owner decision 2026-12-28): 話す・書き留める
-  // on the top row, リアルタイム日記 below
+  // on the top row, いまいま日記 below
   const talkBox = (await page.getByRole("button", { name: /^話す/ }).boundingBox())!;
   const noteBox = (await page.getByRole("button", { name: /^書き留める/ }).boundingBox())!;
-  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ }).boundingBox())!;
   expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
   expect(diaryBox.y).toBeGreaterThan(talkBox.y + talkBox.height - 2);
   // wa home is taller (title, entry cards, diary band): with the premise
@@ -132,7 +132,7 @@ test("home entries: same fixed layout at a wider phone width", async ({ page }) 
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const talkBox = (await page.getByRole("button", { name: /^話す/ }).boundingBox())!;
   const noteBox = (await page.getByRole("button", { name: /^書き留める/ }).boundingBox())!;
-  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ }).boundingBox())!;
   expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
   expect(diaryBox.y).toBeGreaterThan(talkBox.y + talkBox.height - 2);
   // the note editor is also a text input: 16px or more, so iPhone does not auto-zoom
@@ -173,7 +173,7 @@ test("home entries: one row of three at PC width", async ({ page }) => {
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const talkBox = (await page.getByRole("button", { name: /^話す/ }).boundingBox())!;
   const noteBox = (await page.getByRole("button", { name: /^書き留める/ }).boundingBox())!;
-  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ }).boundingBox())!;
   expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
   expect(Math.abs(talkBox.y - diaryBox.y)).toBeLessThanOrEqual(2);
   expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width - 2);

@@ -16,6 +16,7 @@ test("発火する: 機能・使い方・データ保存の質問", () => {
     "データはどこに保存される？",
     "会話は運営に見られてるの？",
     "書き留めると話すって何が違うの？",
+    "いまいま日記って何？",
     "リアルタイム日記って何？",
     "書き出したデータを戻すことはできる？インポートは？",
     "APIキーは自分で用意しないとダメ？",
@@ -59,7 +60,7 @@ test("自己説明資料: 未実装をできると書かない・要約と整合
   const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
   assert.ok(summaryText.includes("控えから戻す"));
   // 入口3つが両方にある
-  for (const entry of ["話す", "書き留める", "リアルタイム日記"]) {
+  for (const entry of ["話す", "書き留める", "いまいま日記"]) {
     assert.ok(APP_SELF_DESCRIPTION.includes(entry), entry);
     assert.ok(summaryText.includes(entry), entry);
   }
@@ -68,9 +69,9 @@ test("自己説明資料: 未実装をできると書かない・要約と整合
   assert.ok(usage, "使い方セクションがある");
   assert.deepEqual(
     usage.subsections?.map((s) => s.heading),
-    ["話す", "書き留める", "リアルタイム日記"],
+    ["話す", "書き留める", "いまいま日記"],
   );
-  for (const entry of ["話す", "書き留める", "リアルタイム日記"]) {
+  for (const entry of ["話す", "書き留める", "いまいま日記"]) {
     assert.ok(
       !CAPABILITIES_SUMMARY.sections.some((s) => s.heading === entry),
       `${entry}が最上位見出しに並んでいない`,

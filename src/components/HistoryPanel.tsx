@@ -1862,7 +1862,7 @@ export default function HistoryPanel({
                     {/* リアルタイム日記：対象日と、日記を終えたときにAIが書いた本文（Memoryとは別） */}
                     {selectedConversation.realtimeDiary && (
                       <div data-testid="history-realtime-diary" className="flex flex-col gap-2 pt-2">
-                        <p className="text-xs text-stone-400 dark:text-stone-500">リアルタイム日記（{diaryDayLabel(selectedConversation.realtimeDiary.date)}）</p>
+                        <p className="text-xs text-stone-400 dark:text-stone-500">いまいま日記（{diaryDayLabel(selectedConversation.realtimeDiary.date)}）</p>
                         {selectedConversation.realtimeDiary.text ? (
                           <p className="wa-record-body whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">{selectedConversation.realtimeDiary.text}</p>
                         ) : (

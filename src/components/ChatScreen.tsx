@@ -6859,7 +6859,7 @@ export default function ChatScreen() {
                 disabled={isVaultSwitching || crossTabStale}
                 className="wa-entry-diary rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
               >
-                {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
+                {todayDiaryOpen ? "今日の続きを書く" : "いまいま日記を始める"}
               </button>
             </div>
             {homeRules.length > 0 && (
@@ -6898,7 +6898,7 @@ export default function ChatScreen() {
           </div>
         ) : (
           <>
-            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</p>
+            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</p>
             <div className="wa-hide flex flex-col gap-1 text-stone-500 dark:text-stone-400">
               <p className="text-lg">{greeting}</p>
               <p className="text-lg">
@@ -7485,7 +7485,7 @@ export default function ChatScreen() {
             <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
-            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</span>
+            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</span>
           )}
           {!showEntryScreen && (
             <CircledBackButton

@@ -38,7 +38,7 @@ test("キーワードはメモ本文・会話本文の両方に当たり、新�
   assert.deepEqual(results.map((r) => r.kind), ["conversation", "note"]);
 });
 
-test("種類で絞れる（書き留める／話す／日記／リアルタイム日記）", () => {
+test("種類で絞れる（書き留める／話す／日記／いまいま日記）", () => {
   const conversations = [
     conversation("talk"),
     conversation("diary", { entryType: "diary", persona: "companion" }),

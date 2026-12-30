@@ -129,7 +129,7 @@ test("4 the conversation copy: the current chat's turns in order, word for word,
   ].join("\n"));
   assert.ok(!text.includes("Generation") && !text.includes("{"), "no diagnostics, no JSON");
   // a realtime diary: its date is apart from the times said
-  assert.ok(cc.formatConversationForCopy(turns, { stamp, diaryDate: "2026-11-14" }).includes("リアルタイム日記の日付：2026-11-14"));
+  assert.ok(cc.formatConversationForCopy(turns, { stamp, diaryDate: "2026-11-14" }).includes("いまいま日記の日付：2026-11-14"));
   // a long conversation: every turn, in order
   const longTurns: ConversationTurn[] = Array.from({ length: 600 }, (_, k) => ({ role: k % 2 === 0 ? "user" : "ai", content: `発言${k}`, timestamp: new Date(Date.UTC(2026, 10, 15, 0, 0, k)).toISOString() }));
   const longText = cc.formatConversationForCopy(longTurns, { stamp });
