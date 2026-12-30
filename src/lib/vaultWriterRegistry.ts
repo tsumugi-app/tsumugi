@@ -541,7 +541,7 @@ export const VAULT_WRITER_REGISTRY: readonly VaultWriterEntry[] = [
 /** 自動書き手が実行時点ガードを通ることの静的確認に使う、ファイルごとの必須トークン。 */
 export const AUTOMATIC_WRITER_GUARD_TOKENS: Readonly<Record<string, readonly string[]>> = {
   "lib/vault.ts": ["assertSaveNotGivenUp([`conversation:", "assertSaveNotGivenUp([`source:", "assertSaveNotGivenUp([`memory:", "assertSnapshotIsCanonical(\"conversation\"", "assertSnapshotIsCanonical(\"source\"", "assertSnapshotIsCanonical(\"memory\"", "advanceVaultSyncState(vaultSyncKeyFor(kind, id), updatedAt)", "if (isWipePending()) throw new WipeInProgressError();"],
-  "lib/vaultProjection.ts": ["saveGivenUpOutcome(entry, now)", "saveGivenUpOutcome(entry, now, canonical.updatedAt)", "await putProjectionOutcome({ ...entry,", "if (isWipePending()) throw new WipeInProgressError();"],
+  "lib/vaultProjection.ts": ["saveGivenUpOutcome(entry, now, canonical?.updatedAt ?? null)", "await putProjectionOutcome({ ...entry,", "if (isWipePending()) throw new WipeInProgressError();"],
   "lib/db.ts": ["givenUpVersionInTx(tx, recordType, recordId, rec.updatedAt)", "export async function putProjectionOutcome", "export async function advanceVaultSyncState", "IntentMarkerCorruptError"],
   "lib/vaultAutoRepairRun.ts": ["isSaveGivenUp(givenUpIds, record.updatedAt)", "isSaveGivenUp(ids, record.updatedAt)"],
 };

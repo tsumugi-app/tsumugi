@@ -496,14 +496,16 @@ async function persistOutcome(entry: VaultOutboxEntry, steps: Record<ProjectionS
  * db 側の givenUpOutcomeIsStaleInTx が同じ判定で止めるため、「やめた」確定は上書きされない。
  * entry の版と canonical の版の両方を見る（古い entry が、やめた新しい版へ前進する形も止める）。
  */
-async function saveGivenUpOutcome(entry: VaultOutboxEntry, now: string, canonicalUpdatedAt?: string): Promise<ReconcileConversationResult | null> {
+async function saveGivenUpOutcome(entry: VaultOutboxEntry, now: string, canonicalUpdatedAt: string | null): Promise<ReconcileConversationResult | null> {
   const ids = entry.recordType === "memory" || entry.recordType === "reflection"
     ? [`memory:${entry.recordId}`, `reflection:${entry.recordId}`]
     : [entry.id];
   let givenUp: boolean;
   try {
-    givenUp = await isSaveGivenUp(ids, entry.recordUpdatedAt)
-      || (canonicalUpdatedAt !== undefined && canonicalUpdatedAt !== entry.recordUpdatedAt && await isSaveGivenUp(ids, canonicalUpdatedAt));
+    // 判定は現在版に対して行う：旧版を見送った後に編集された新版は見送り対象ではない
+    // （entry版で判定すると新版の投影・検証済み前進まで永久に止まる。PR #201 Codex P2）。
+    // canonical不在のときだけentry版で判定する。
+    givenUp = await isSaveGivenUp(ids, canonicalUpdatedAt ?? entry.recordUpdatedAt);
   } catch (error) {
     // 意思marker破損：自動投影は止め、pendingのまま残す（held警告にも失敗にもしない。attemptも増やさない）
     if (error instanceof IntentMarkerCorruptError) return { status: "pending", reason: "intent-marker-corrupt" };
@@ -627,7 +629,8 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
-  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  const canonical = await getConversation(entry.recordId);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now, canonical?.updatedAt ?? null);
   if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
@@ -637,13 +640,10 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
     return { status: "held", reason: "vault-identity-mismatch" };
   }
 
-  const canonical = await getConversation(entry.recordId);
   if (!canonical) {
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
-  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
-  if (givenUpCanonical) return givenUpCanonical;
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みがタイムアウトして
   // 裏で続いている間は書かない。ここで新しい版を書くと、後から旧版が着地して
   // 上書きし、entryだけがdoneになる逆行が起きる（次回起動のintegrity確認まで
@@ -1084,7 +1084,8 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
-  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  const canonical = await getMemoryObject(entry.recordId);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now, canonical?.updatedAt ?? null);
   if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
@@ -1092,13 +1093,10 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
     return { status: "held", reason: "vault-identity-mismatch" };
   }
 
-  const canonical = await getMemoryObject(entry.recordId);
   if (!canonical) {
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
-  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
-  if (givenUpCanonical) return givenUpCanonical;
   // 単位4-1 §2.5/§6.3：利用停止中・Source状態未確認のメモ由来Memoryは書き戻さない。
   // 有効化・確認が済めば db 側が自動で再キューする（注意喚起・状態集計には数えない）。
   const noteBlock = await noteWriteBackBlockNow(canonical);
@@ -1393,7 +1391,8 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
-  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  const canonical = await config.getCanonical(entry.recordId);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now, canonical?.updatedAt ?? null);
   if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
@@ -1401,13 +1400,10 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
     return { status: "held", reason: "vault-identity-mismatch" };
   }
 
-  const canonical = await config.getCanonical(entry.recordId);
   if (!canonical) {
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
-  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
-  if (givenUpCanonical) return givenUpCanonical;
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みの残り処理がある間は
   // 書かない（Conversation版と同じ理由。Reflectionの台帳キーは"memory"側）。
   if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id)) || await hasRecoveryWriteInFlight()) {
@@ -1490,9 +1486,9 @@ const reflectionConfig: SingleFileRecordConfig<MemoryObject> = {
 };
 
 export async function reconcileReflectionOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
-  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))());
-  if (givenUp) return givenUp;
   const canonical = await getMemoryObject(entry.recordId);
+  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))(), canonical?.updatedAt ?? null);
+  if (givenUp) return givenUp;
   if (canonical) {
     const noteBlock = await noteWriteBackBlockNow(canonical);
     if (noteBlock) {
@@ -1557,9 +1553,9 @@ export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: Vaul
   // tombstone store 破損時は
   // fail-closed でマーカー例外も開かない。非マーカー canonical が削除
   // overlay の下にある間も本文を書き戻さない。
-  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))());
-  if (givenUp) return givenUp;
   const canonical = await getSource(entry.recordId);
+  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))(), canonical?.updatedAt ?? null);
+  if (givenUp) return givenUp;
   if (canonical) {
     const block = await sourceWriteBlockReason(canonical);
     if (block) {
@@ -1822,8 +1818,13 @@ export async function reconcileDoneVaultOutboxIntegrity(env: ProjectionEnv): Pro
   // （記録は端末に残る。新しい版へ進めば通常どおり再projectionされる）。
   const entries: VaultOutboxEntry[] = [];
   for (const e of await getDoneVaultOutboxEntries()) {
-    if (givenUp[e.id] === e.recordUpdatedAt) continue;
-    if (accepted[e.id] !== e.recordUpdatedAt) { entries.push(e); continue; }
+    // 意思markerは現在版と比較する：旧版の見送り・受容で、編集後の新版の整合性投影を止めない
+    const canonical = e.recordType === "conversation" ? await getConversation(e.recordId)
+      : e.recordType === "source" ? await getSource(e.recordId)
+      : await getMemoryObject(e.recordId);
+    const currentVersion = canonical?.updatedAt ?? e.recordUpdatedAt;
+    if (givenUp[e.id] === currentVersion) continue;
+    if (accepted[e.id] !== currentVersion) { entries.push(e); continue; }
     if ((await findRecordInVault(env.root, e.recordId)) === "absent") entries.push(e);
   }
   return reconcileOutboxEntries(env, entries, { prefetch: true });

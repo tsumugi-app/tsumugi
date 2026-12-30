@@ -2356,6 +2356,24 @@ test("plan M contract: projection refuses a given-up version for every record ty
   assert.deepEqual([...v.files.keys()].filter((p) => /^(Conversations|Memories|Sources)\//.test(p)), [], "projection wrote no record file");
 });
 
+test("PR201 structural: integrity projection is not skipped for a version edited after giving up the old one", async () => {
+  await prepareResyncWorld();
+  const identity = { id: "current", vaultId: "m-vault", activeVaultEpoch: 0, registryGeneration: null, pairedAt: T, pendingCandidateVaultId: null, updatedAt: T };
+  await db.putVaultIdentityRecord(identity as never);
+  const v = new MemVault({ ...U4_BASELINE, ".tsumugi/vault-identity.json": JSON.stringify({ vaultId: "m-vault", createdAt: T }) });
+  const env = { root: v.dir(), vaultIdentity: identity as never, now: () => T2 };
+  const conv = conversation("m-integrity-newer");
+  await db.putConversationWithOutbox(conv);
+  await giveUp("conversation:m-integrity-newer");
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "編集後の版", timestamp: T2 }] } as Conversation;
+  await db.putConversation(newer); // outboxを経由しない編集：done entryは旧版のまま
+  await vault.writeConversationMarkdown(v.dir(), newer); // 旧経路で新版は保存先へ届く
+  await projection.reconcileDoneVaultOutboxIntegrity(env);
+  const entry = await db.getVaultOutboxEntry("conversation:m-integrity-newer");
+  assert.equal(entry?.recordUpdatedAt, T2, "verified advancement moves the entry to the current version");
+  assert.equal(entry?.status, "done");
+});
+
 test("plan M contract: automatic requeue and auto-repair do not resurrect a given-up version; explicit resume does", async () => {
   await prepareResyncWorld();
   const v = new MemVault({ ...U4_BASELINE });
