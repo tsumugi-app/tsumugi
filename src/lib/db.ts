@@ -4487,15 +4487,25 @@ export async function putProjectionOutcome(entry: VaultOutboxEntry, verifiedAdva
     const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     let next: VaultOutboxEntry | null = entry;
     const canonicalMissing = () => { if (!(entry.status === "held" && entry.heldReason === "canonical-record-missing")) next = null; };
+    // canonicalがentryより新しい版へ進んでいて結果がpending（outbox-entry-stale等）の場合、
+    // 結果そのものは確定しないが、再試行の記録（attempt・時刻）は既存entryへ残す。
+    // 捨てると照合が繰り返されてもattemptが進まず、要確認にも上がらない（PR #201 Codex P2）。
+    // entryの版・状態の意味は変えない（done化も版前進もしない）。見送り確定した現在版では残さない。
+    const stalePending = async (canonicalUpdatedAt: string) => {
+      if (entry.status !== "pending" || !existing || existing.recordUpdatedAt !== entry.recordUpdatedAt || existing.status === "done") { next = null; return; }
+      const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+      if (givenUp === null || givenUp[entry.id] === canonicalUpdatedAt) { next = null; return; }
+      next = { ...existing, status: "pending", heldReason: null, attempt: entry.attempt, updatedAt: entry.updatedAt };
+    };
     if (entry.recordType === "conversation") {
       const current = (await tx.objectStore("conversations").get(entry.recordId)) as Conversation | undefined;
       if (!current) { canonicalMissing(); if (next && blockedByTombstone(tombs, "conversation", entry.recordId)) next = null; }
-      else if (current.updatedAt !== entry.recordUpdatedAt) next = null;
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
       else if (blockedByTombstone(tombs, "conversation", entry.recordId)) next = null;
     } else if (entry.recordType === "source") {
       const current = (await tx.objectStore("sources").get(entry.recordId)) as Source | undefined;
       if (!current) { canonicalMissing(); if (next && blockedByTombstone(tombs, "source", entry.recordId)) next = null; }
-      else if (current.updatedAt !== entry.recordUpdatedAt) next = null;
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
       else {
         const gate = await readNoteGateInTx(tx);
         const block = sourceWriteBlock(tombs, gate.overlay, gate.vaultId, current, current);
@@ -4505,7 +4515,7 @@ export async function putProjectionOutcome(entry: VaultOutboxEntry, verifiedAdva
     } else {
       const current = (await tx.objectStore("memoryObjects").get(entry.recordId)) as MemoryObject | undefined;
       if (!current) { canonicalMissing(); if (next && memoryBlocked(tombs, { id: entry.recordId })) next = null; }
-      else if (current.updatedAt !== entry.recordUpdatedAt) next = null;
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
       else if (memoryBlocked(tombs, current)) next = null;
       else if (entry.status === "pending") {
         const block = await noteWriteBackBlockInTx(tx, current);

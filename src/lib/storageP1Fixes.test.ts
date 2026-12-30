@@ -2592,6 +2592,23 @@ test("PR201 structural: give-up and accept-divergence refuse a canonical version
   assert.notEqual(after?.status, "done", "entry stays open for the unconfirmed version");
 });
 
+test("PR201 structural: stale pending outcome preserves retry accounting without advancing or closing the entry", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("i-stale-accounting");
+  await db.putConversationWithOutbox(conv);
+  const entry = await db.getVaultOutboxEntry("conversation:i-stale-accounting");
+  assert.ok(entry);
+  // canonicalだけが新しい版へ進む（outboxを経由しないwriter）
+  await db.putConversation({ ...conv, updatedAt: T2, turns: [{ role: "user", content: "新しい版", timestamp: T2 }] } as Conversation);
+  await db.putProjectionOutcome({ ...entry, status: "pending", heldReason: null,
+    attempt: { count: entry.attempt.count + 1, lastError: "outbox-entry-stale", lastAttemptAt: T2 }, updatedAt: T2 });
+  const after = await db.getVaultOutboxEntry(entry.id);
+  assert.equal(after?.attempt.count, entry.attempt.count + 1, "attempt increment is preserved");
+  assert.equal(after?.attempt.lastError, "outbox-entry-stale");
+  assert.equal(after?.recordUpdatedAt, entry.recordUpdatedAt, "entry version does not advance without proof");
+  assert.equal(after?.status, "pending", "entry is not closed");
+});
+
 test("stage1 integration: wipe marker committed while queued stops the write at execution time; the common gate also refuses", async () => {
   await prepareResyncWorld();
   const v = new MemVault({ ...U4_BASELINE });

@@ -278,6 +278,17 @@
     "-export async function confirmAcceptOutboxDivergence(id: string, seenOutboxUpdatedAt: string): Promise<\"accepted\" | \"not-found\" | \"record-missing\" | \"changed\" | \"detached-write-in-flight\"> {",
     "+export async function confirmAcceptOutboxDivergence(id: string, seenOutboxUpdatedAt: string, seenRecordUpdatedAt: string): Promise<\"accepted\" | \"not-found\" | \"record-missing\" | \"changed\" | \"detached-write-in-flight\"> {",
     "-return acceptOutboxDivergence(id, { vaultCopyVerified: true, seenOutboxUpdatedAt });",
-    "+return acceptOutboxDivergence(id, { vaultCopyVerified: true, seenOutboxUpdatedAt, seenRecordUpdatedAt });"
+    "+return acceptOutboxDivergence(id, { vaultCopyVerified: true, seenOutboxUpdatedAt, seenRecordUpdatedAt });",
+    "+// canonicalがentryより新しい版へ進んでいて結果がpending（outbox-entry-stale等）の場合、",
+    "+// 結果そのものは確定しないが、再試行の記録（attempt・時刻）は既存entryへ残す。",
+    "+// 捨てると照合が繰り返されてもattemptが進まず、要確認にも上がらない（PR #201 Codex P2）。",
+    "+// entryの版・状態の意味は変えない（done化も版前進もしない）。見送り確定した現在版では残さない。",
+    "+const stalePending = async (canonicalUpdatedAt: string) => {",
+    "+if (entry.status !== \"pending\" || !existing || existing.recordUpdatedAt !== entry.recordUpdatedAt || existing.status === \"done\") { next = null; return; }",
+    "+const givenUp = parseDivergence(await tx.objectStore(\"settings\").get(GIVEN_UP_SAVE_KEY));",
+    "+if (givenUp === null || givenUp[entry.id] === canonicalUpdatedAt) { next = null; return; }",
+    "+next = { ...existing, status: \"pending\", heldReason: null, attempt: entry.attempt, updatedAt: entry.updatedAt };",
+    "-else if (current.updatedAt !== entry.recordUpdatedAt) next = null;",
+    "+else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);"
   ]
 }
