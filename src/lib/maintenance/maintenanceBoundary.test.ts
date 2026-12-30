@@ -507,6 +507,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (Vault consistency check, PR 1): the classified, read-only startup check and the narrowed user 修復する — the exact added / removed lines only
   const vaultConsistencyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedVaultConsistencyLines.json"), "utf8")).lines);
   const vaultConsistencyUi = (l: string) => vaultConsistencyLines.has(l[0] + l.slice(1).trim());
+  const stage1IntegrationLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStage1IntegrationLines.json"), "utf8")).lines);
+  const stage1Integration = (l: string) => stage1IntegrationLines.has(l[0] + l.slice(1).trim());
   // Reviewed (realtime diary PR-A, owner approval 2026-11-07): the separate entry, the pause (going home makes no Memory and sends nothing) and the time labels — exact lines only
   const realtimeDiaryLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedRealtimeDiaryLines.json"), "utf8")).lines);
   const realtimeDiary = (l: string) => realtimeDiaryLines.has(l[0] + l.slice(1).trim());
@@ -581,7 +583,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (schedule(chatDiff[i])) chatDiff.splice(i, 1); // schedule-reviewed lines are pre-approved (home menu button + panel wiring)
-  for (const l of chatDiff) assert.ok(designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || stage1Integration(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)
@@ -589,6 +591,12 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // Reviewed (write safety): every rewrite of an existing Markdown goes through the shared safety conditions (vaultRewriteSafety.ts). The exact added / removed lines of vaultProjection.ts and vault.ts only (never a pattern)
   const writeSafetyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedWriteSafetyLines.json"), "utf8")).lines);
   const writeSafety = (l: string) => writeSafetyLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (protect existing records / F2 strict RMW, owner approval 2026-12-28):
+  // index/history read-modify-write strict reads, shared shape validation with the
+  // projection pre-check, and held classification for deterministic corruption.
+  // Exact added / removed lines of vault.ts and vaultProjection.ts only (never a pattern).
+  const protectExistingLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedProtectExistingLines.json"), "utf8")).lines);
+  const protectExisting = (l: string) => protectExistingLines.has(l[0] + l.slice(1).trim());
   // Reviewed (PR #26, owner approval 2026-11-06): the AI record after adopting a Vault version, and no save taking back what another device finished. Exact lines only
   const autoCaptureSafetyLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAutoCaptureSafetyLines.json"), "utf8")).lines);
   const autoCaptureSafety = (l: string) => autoCaptureSafetyLines.has(l[0] + l.slice(1).trim());
@@ -599,7 +607,18 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // upgrade-form equality in write guards) so the format version alone never causes a conflict. Exact lines only
   const memoryRelatedLinksLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMemoryRelatedLinksLines.json"), "utf8")).lines);
   const memoryRelatedLinks = (l: string) => memoryRelatedLinksLines.has(l[0] + l.slice(1).trim());
-  for (const l of projDiff) assert.ok(memoryRelatedLinks(l) || personBasicFacts(l) || entryUnit4(l) || entryUnit2(l) || realtimeDiary(l) || autoCaptureSafety(l) || issue69(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
+  // Reviewed (storage warning unit 5 + plan M, owner approval 2026-12-28): a record version whose save
+  // the user explicitly gave up ("この記録の保存をやめて、警告を消す") is not written by any automatic
+  // writer. The guarantee sits at each writer's execution point (legacy writers inside the save queue /
+  // save lock, projection at entry execution), not at callers' pre-checks; flush pre-checks only count.
+  // Explicit one-time writes (append-local selection) and shadow dry-runs are the declared exceptions.
+  // Stage 1 adds: a stale snapshot superseded while queued is refused at execution time (canonical-version
+  // check), and skeleton index.json creation re-inspects inside the index leaf lock so it cannot clobber
+  // entries another tab wrote between inspection and write.
+  // Exact added / removed lines of vaultProjection.ts / vault.ts only.
+  const storageWarningUnit5Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageWarningUnit5Lines.json"), "utf8")).lines);
+  const storageWarningUnit5 = (l: string) => storageWarningUnit5Lines.has(l[0] + l.slice(1).trim());
+  for (const l of projDiff) assert.ok(protectExisting(l) || storageWarningUnit5(l) || memoryRelatedLinks(l) || personBasicFacts(l) || entryUnit4(l) || entryUnit2(l) || realtimeDiary(l) || autoCaptureSafety(l) || issue69(l) || /getAcceptedDivergences|findRecordInVault|const accepted|const entries: VaultOutboxEntry|for \(const e of await getDoneVaultOutboxEntries|return reconcileOutboxEntries\(env, entries\)|^\+\s*\}\s*$|accepted\[e\.id\]|^\+\s*\/\/|^-\s+return reconcileOutboxEntries\(env, await getDoneVaultOutboxEntries\(\)\);|^-import \{ getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries,/.test(l) || startupIoProjection.test(l) || autoRepairProjectionLines.has(l[0] + l.slice(1).trim()) || writeSafety(l), "unexpected vaultProjection.ts change: " + l);
   const vaultDiff = git("diff", "-U0", ...range, "--", "src/lib/vault.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   if (!BASE) assert.ok(vaultDiff.length > 0);
   // Reviewed (Vault unreadable-file diagnostics, owner approval 2026-11-23): the light-check result additionally carries display-safe
@@ -646,7 +665,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // recalculation and registry old-path entry cleanup on path move. Exact lines only.
   const storageWarningUnit3Lines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedStorageWarningUnit3Lines.json"), "utf8")).lines);
   const storageWarningUnit3 = (l: string) => storageWarningUnit3Lines.has(l[0] + l.slice(1).trim());
-  for (const l of vaultDiff) assert.ok(storageWarningUnit3(l) || removeExport(l) || memoryRelatedLinks(l) || loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
+  for (const l of vaultDiff) assert.ok(protectExisting(l) || storageWarningUnit5(l) || storageWarningUnit3(l) || removeExport(l) || memoryRelatedLinks(l) || loadingTime(l) || homeQuestion(l) || entryUnit4(l) || entryUnit2(l) || provenanceCompat(l) || provenanceMethodA(l) || annotation(l) || recordStage1(l) || vaultDiagnostics(l) || peopleClassifier(l) || autoCaptureSafety(l) || writeSafety(l) || realtimeDiary(l) || startupStall(l) || deletionGuardLines.has(l.slice(1).trim()) || /skipLedger|markVaultSynced|isTombstoned|isMemoryBlockedByTombstone|ユーザーが削除した記録|inserted\b|let inserted = true;|^-\s+\} else \{\s*$|^\+\s+allSucceeded = false;|^-\s+await (addConversationIfAbsentAndMarkSynced|addMemoryObjectIfAbsentAndMarkSynced)\(|(putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey, existing\)|^\+\s*(\/\*\*|\*|\*\/)|^\+\s*$/.test(l) || /^-\s+await markVaultSynced|^-\s+await (putConversation|putMemoryObject)AndMarkSynced\(merged, syncKey\);/.test(l) || /^\+\s*(\/\/|\*)/.test(l) || startupIoVault.test(l), "unexpected vault.ts change: " + l);
 });
 
 /**
@@ -815,10 +834,10 @@ test("a stale gate can only be adopted and closed by the crash recovery (static)
 test("every db.ts function that writes the Memory store applies the lineage invariant, except the reviewed read-modify-write / insert-only ones", () => {
   const src = strip(fs.readFileSync(path.join(SRC, "lib/db.ts"), "utf8"));
   const heads = [...src.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index! }));
-  const reviewed = new Set(["updateMemoryRevisitPrompt", "addMemoryLinkDurably", "commitMemoryLinkRestoration", "commitMaintenanceRestore", "putMemoryProjectionOutcome", "markMemoryProjectionSynced",
+  const reviewed = new Set(["updateMemoryRevisitPrompt", "addMemoryLinkDurably", "commitMemoryLinkRestoration", "commitMaintenanceRestore", "putProjectionOutcome", "markMemoryProjectionSynced", // putProjectionOutcome only reads the canonical record and writes its Outbox entry (version CAS); never writes the Memory store
     "writeProductionMigrationStateRaw", "deleteSource", "addMemoryObjectIfAbsentAndMarkSynced", "importMissingRecordsIfAbsent", "restoreIfNotNewer",
     "deleteMemoryByUser", "deleteConversationByUser", "deleteConversationWithMemoriesByUser", "listOutboxNeedingAttention", "acceptOutboxDivergence", "removeOrphanOutboxEntry", "removeMemoryInTx", "sanitizeTombstonedLinksInTx", "cleanReferencesToMissingMemoryInTx", "withoutDeletedLinksInTx", "sanitizeTombstonedMemoryRefsInTx", "sanitizeIncoming", "removeConversationInTx", "deleteAcceptedDivergenceInTx", "putConversation",
-    "requeueRecordForVault", "replaceBackupDeviceStores"]);   // restoreIfNotNewer is generic: its Memory wrapper is asserted below. requeueRecordForVault (auto repair) only reads the record and writes its Outbox entry. replaceBackupDeviceStores (owner decision 2026-12-20, plan A) replaces every backup store in ONE transaction with the verified backup snapshot, only into a device checked empty inside the world-exclusive section; records are written back exactly as backed up (never modified, never merged), with their Outbox/settings in the same transaction
+    "requeueRecordForVault", "replaceBackupDeviceStores", "giveUpVaultSave", "deleteGivenUpSaveInTx"]);   // giveUpVaultSave (storage warning unit 5) only reads the record and writes its Outbox entry + the given-up marker in settings; it never writes the Memory store   // restoreIfNotNewer is generic: its Memory wrapper is asserted below. requeueRecordForVault (auto repair) only reads the record and writes its Outbox entry. replaceBackupDeviceStores (owner decision 2026-12-20, plan A) replaces every backup store in ONE transaction with the verified backup snapshot, only into a device checked empty inside the world-exclusive section; records are written back exactly as backed up (never modified, never merged), with their Outbox/settings in the same transaction
   const missing: string[] = [];
   // New deletion wrapper only removes records and cleans stored references. It must never
   // become a replacement writer or accept a child owned by a different conversation.
@@ -885,4 +904,84 @@ test("every db.ts function that writes the Memory store applies the lineage inva
   assert.deepEqual(missing, [], "these db.ts functions write Memories without the lineage invariant");
   // the invariant itself must stay: the error class, the check, and its use by the unconditional writers
   for (const must of ["export class MemoryLineageViolationError", "export function assertMemoryLineage", "export const restoreMemoryObjectIfNotNewer = (memoryObject: MemoryObject) => restoreIfNotNewer(\"memoryObjects\", memoryObject, (stored) => assertMemoryLineage(stored, memoryObject))"]) assert.ok(src.includes(must), must);
+});
+
+/**
+ * Writer registry (storage warning unit 5, plan M, owner approval 2026-12-28): every Vault writer is
+ * enumerated in lib/vaultWriterRegistry.ts with its intent / version / lock responsibility and its
+ * disposition toward a save the user gave up. A new low-level writer, a removed entry point, or an
+ * automatic writer that loses its execution-time guard fails here on purpose: classify it in the
+ * registry first (automatic writers must respect the user's stated intent at execution time;
+ * explicit operations are declared with their different meaning, never silently exempted).
+ */
+test("Vault writer registry: low-level writers are fully enumerated and automatic writers keep the execution-time given-up guard", async () => {
+  const { VAULT_WRITER_REGISTRY, AUTOMATIC_WRITER_GUARD_TOKENS } = await import("../vaultWriterRegistry");
+  const TOKENS = /\b(writeFileHandleContent|writeNewFileIndependently|writeFileInDir)\s*\(|\.(createWritable|removeEntry)\s*\(/;
+  const lowLevelFiles = new Set<string>();
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      const rel = path.relative(SRC, p).split(path.sep).join("/");
+      if (!/\.(ts|tsx)$/.test(e.name) || /\.test\.ts$/.test(e.name) || rel === "lib/maintenance/testSupport.ts" || rel === "lib/vaultWriterRegistry.ts") continue;
+      if (TOKENS.test(strip(fs.readFileSync(p, "utf8")))) lowLevelFiles.add(rel);
+    }
+  };
+  walk(SRC);
+  const registeredLowLevel = new Set(VAULT_WRITER_REGISTRY.filter((w) => w.lowLevel).map((w) => w.file));
+  assert.deepEqual([...lowLevelFiles].sort(), [...registeredLowLevel].sort(),
+    "a low-level Vault writer was added or removed: classify it in lib/vaultWriterRegistry.ts (intent / version / lock / given-up disposition)");
+  const ids = new Set<string>();
+  for (const w of VAULT_WRITER_REGISTRY) {
+    assert.ok(!ids.has(w.id), `duplicate writer id ${w.id}`);
+    ids.add(w.id);
+    const filePath = path.join(SRC, w.file);
+    assert.ok(fs.existsSync(filePath), `${w.id}: ${w.file} does not exist`);
+    const code = fs.readFileSync(filePath, "utf8");
+    for (const entry of w.entries) assert.ok(code.includes(entry), `${w.id}: entry ${entry} not found in ${w.file}`);
+    for (const field of [w.intent, w.version, w.lock, w.givenUp, w.conflict, w.readback, w.outcome, w.recovery, w.tail]) assert.ok(field.length > 0, `${w.id}: empty responsibility field`);
+  }
+  for (const [file, tokens] of Object.entries(AUTOMATIC_WRITER_GUARD_TOKENS)) {
+    const code = fs.readFileSync(path.join(SRC, file), "utf8");
+    for (const token of tokens) assert.ok(code.includes(token), `${file} lost its execution-time given-up guard: ${token}`);
+  }
+  // Stage 1 (plan M): the legacy writers also keep the execution-time canonical-version check, and the
+  // give-up confirmation keeps the detached-tail gate, so intent/version cannot change between
+  // confirmation and execution without the write (or the confirmation) stopping.
+  const vaultCode = fs.readFileSync(path.join(SRC, "lib/vault.ts"), "utf8");
+  for (const token of ['assertSnapshotIsCanonical("conversation"', 'assertSnapshotIsCanonical("source"', 'assertSnapshotIsCanonical("memory"']) {
+    assert.ok(vaultCode.includes(token), `lib/vault.ts lost its execution-time canonical-version check: ${token}`);
+  }
+  const attentionCode = fs.readFileSync(path.join(SRC, "lib/vaultAttentionRecord.ts"), "utf8");
+  assert.ok(attentionCode.includes("assertNoDetachedVaultWriteInFlight()"), "give-up confirmation lost its detached-tail gate");
+  // Stage 1 integration: accept-divergence / orphan cleanup confirmations keep the same gate,
+  // and the panel must not call the db mutators directly.
+  for (const token of ["confirmAcceptOutboxDivergence", "confirmRemoveOrphanOutboxEntry"]) {
+    assert.ok(attentionCode.includes(token), `lib/vaultAttentionRecord.ts lost its confirmation gate: ${token}`);
+  }
+  const panelCode = fs.readFileSync(path.join(SRC, "components/DataAdvancedPanel.tsx"), "utf8");
+  assert.ok(!/\bacceptOutboxDivergence\s*\(/.test(panelCode.replace(/confirmAcceptOutboxDivergence/g, "")), "DataAdvancedPanel must confirm accept-divergence through the gate");
+  assert.ok(!/\bremoveOrphanOutboxEntry\s*\(/.test(panelCode.replace(/confirmRemoveOrphanOutboxEntry/g, "")), "DataAdvancedPanel must confirm orphan cleanup through the gate");
+});
+
+/**
+ * Test-file orphan check (plan M): every *.test.ts under src must belong to at least one suite
+ * (named in package.json scripts or a tsconfig file list), so a test cannot silently stop running.
+ * The one known orphan is wired into the storage-p1 suite; there are no standing exceptions.
+ */
+test("no orphan test files: every src/**/*.test.ts is named by a package.json script or a tsconfig", () => {
+  const haystack = [path.join(ROOT, "package.json"), ...fs.readdirSync(ROOT).filter((f) => /^tsconfig.*\.json$/.test(f)).map((f) => path.join(ROOT, f))]
+    .map((p) => fs.readFileSync(p, "utf8")).join("\n");
+  const orphans: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { walk(p); continue; }
+      if (!e.name.endsWith(".test.ts")) continue;
+      const base = e.name.replace(/\.ts$/, "");
+      if (!haystack.includes(e.name) && !haystack.includes(`${base}.js`)) orphans.push(path.relative(SRC, p).split(path.sep).join("/"));
+    }
+  };
+  walk(SRC);
+  assert.deepEqual(orphans, [], "orphan test files (add them to a suite script/tsconfig): " + orphans.join(", "));
 });

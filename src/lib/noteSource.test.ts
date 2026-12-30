@@ -416,9 +416,18 @@ test("記憶するスイッチ: デフォルトはオン、オフだけ memorize
   const restored = markdown.parseSourceMarkdown(markdown.sourceToMarkdown(off));
   assert.equal(note.isNoteMemorizeEnabled(restored), false);
 
-  // 壊れた値はオンとして読む（オフは明示的な "0" でのみ成立）
-  const broken = { ...base, sourceDetail: { ...base.sourceDetail, [note.NOTE_MEMORIZE_KEY]: "yes" } };
-  assert.equal(note.isNoteMemorizeEnabled(broken), true);
+  // 明示的な不正値は意思不明：オンとして読まない（オフ意思の破損でCaptureを再開しない）。
+  // キー不在の既定オンだけがオンであり、"1" 等の明示値も現行形式では不正として止まる。
+  for (const value of ["yes", "1", "", "false", "00"]) {
+    const broken = { ...base, sourceDetail: { ...base.sourceDetail, [note.NOTE_MEMORIZE_KEY]: value } };
+    assert.equal(note.isNoteMemorizeEnabled(broken), false, `memorize=${JSON.stringify(value)} は意思不明として止める`);
+    // メモ本文の編集・保存は妨げない（不正値はそのまま保持され、本文だけ進む）
+    const edited = note.updateNoteSource(broken, "編集後の本文", T2);
+    assert.equal(edited.content, "編集後の本文");
+    assert.equal(edited.sourceDetail?.[note.NOTE_MEMORIZE_KEY], value, "本文保存で意思不明の値を勝手に直さない");
+    // 回復経路：本人がオンへ切り替え直せばキーが落ちて通常のオンへ戻る
+    assert.equal(note.isNoteMemorizeEnabled(note.withNoteMemorize(broken, true)), true);
+  }
 
   // マーカー化では設定も落とす
   const marker = note.makeNoteDeletionMarker(off, T2);

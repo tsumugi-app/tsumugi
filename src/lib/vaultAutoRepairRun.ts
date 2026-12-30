@@ -2,7 +2,7 @@
  * 自動修復（vaultAutoRepair.ts）の本番の配線：実際のIndexedDB・保存先・ロック・既存の復旧・通常の保存処理を渡すだけ。
  * 規則と順序はvaultAutoRepair.tsにある。
  */
-import { getConversation, getMemoryObject, getSource, getVaultIdentityRecord, getVaultOutboxEntry, readBackupDeviceSnapshot, requeueRecordForVault, RecoveryPendingError } from "./db";
+import { getConversation, getMemoryObject, getSource, isSaveGivenUp, getVaultIdentityRecord, getVaultOutboxEntry, readBackupDeviceSnapshot, requeueRecordForVault, RecoveryPendingError } from "./db";
 import { isReflectionSummary } from "./vault";
 import { runVaultAutoRepair, type AutoRepairEnv, type AutoRepairOutcome, type AutoRepairTargetInspection } from "./vaultAutoRepair";
 import { createVaultBackup } from "./vaultBackup";
@@ -87,6 +87,9 @@ export function createProductionAutoRepairEnv(options: ProductionAutoRepairOptio
     async inspectTarget(t): Promise<AutoRepairTargetInspection> {
       const record = t.recordType === "conversation" ? await getConversation(t.recordId) : t.recordType === "source" ? await getSource(t.recordId) : await getMemoryObject(t.recordId);
       if (!record) return { version: null, paths: [], blocked: null };
+      // 本人がその版の保存をやめている記録は、自動修復の対象にしない（apply／resave とも）。
+      const givenUpIds = t.recordType === "memory" || t.recordType === "reflection" ? [`memory:${t.recordId}`, `reflection:${t.recordId}`] : [`${t.recordType}:${t.recordId}`];
+      if (await isSaveGivenUp(givenUpIds, record.updatedAt)) return { version: record.updatedAt, paths: [], blocked: "save-given-up" };
       // apply：新しいファイルの作成（無いことを確認して作る）か、管理情報だけの更新。既存の記録のファイルは書き換えない
       if (t.action === "apply") return { version: record.updatedAt, paths: [], blocked: null };
       const paths = new Set(vaultPathsOf(t));
@@ -107,9 +110,18 @@ export function createProductionAutoRepairEnv(options: ProductionAutoRepairOptio
       return { version: record.updatedAt, paths: [...paths], blocked };
     },
     async applyRecovery(recordIds) {
+      // 実行時点の再確認：対象検査の後に本人が保存をやめた記録は、自動修復では書き出さない。
+      const targets: string[] = [];
+      for (const id of recordIds) {
+        const record = await getConversation(id) ?? await getMemoryObject(id) ?? await getSource(id);
+        const ids = [`conversation:${id}`, `memory:${id}`, `reflection:${id}`, `source:${id}`];
+        if (record && await isSaveGivenUp(ids, record.updatedAt)) continue;
+        targets.push(id);
+      }
+      if (!targets.length) return { status: "nothing-to-do", recovered: 0, failed: 0 };
       const env = createRecoveryApplyEnv(root, { isStale: options.isCancelled });
       const world = await env.readWorld();
-      return applyRecovery(env, { world, recordIds });
+      return applyRecovery(env, { world, recordIds: targets });
     },
     async requeue(t, version) {
       try {

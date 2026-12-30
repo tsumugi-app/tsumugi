@@ -30,7 +30,7 @@ mod._load = function (request, parent, isMain) {
 };
 
 const dbMod = require(path.join(OUT, "lib/db.js")) as typeof import("./db");
-const ev = async (id: string) => ({ vaultCopyVerified: true as const, seenOutboxUpdatedAt: (await dbMod.getVaultOutboxEntry(id))!.updatedAt });
+const ev = async (id: string) => { const e = (await dbMod.getVaultOutboxEntry(id))!; const rec = e.recordType === "conversation" ? await dbMod.getConversation(e.recordId) : e.recordType === "source" ? await dbMod.getSource(e.recordId) : await dbMod.getMemoryObject(e.recordId); return { vaultCopyVerified: true as const, seenOutboxUpdatedAt: e.updatedAt, seenRecordUpdatedAt: rec?.updatedAt ?? e.recordUpdatedAt }; };
 const fakeIdbMod = require(path.join(OUT, "lib/fakeIdb.js")) as { __failNextPutOn: (dbName: string, storeName: string) => void };
 
 type Conversation = import("./types").Conversation;
@@ -1742,4 +1742,89 @@ test("PR #128 Codex P2 updateNoteCaptureAttemptsRaw: concurrent updates for diff
   await dbMod.updateNoteCaptureAttemptsRaw(() => null);
   assert.deepEqual(Object.keys(JSON.parse((await dbMod.loadNoteCaptureAttemptsRaw())!)).sort(),
     ["p2-note-1", "p2-note-2", "p2-note-3"]);
+});
+
+// ===========================================================================
+// F4版CAS（2026-12-28）：投影結果の確定は現在版に対してのみ
+// 会話・Source・Memory・振り返りで保証を揃える（MemoryだけCASだった非対称の解消）
+// ===========================================================================
+
+const CAS_T1 = "2026-02-01T00:00:00.000Z";
+const CAS_T2 = "2026-02-02T00:00:00.000Z";
+const casDoneSteps = { markdown: "done", registry: "done", history: "done", index: "done", ledger: "not-needed" } as const;
+
+test("F4 CAS: 古い版の投影結果(done)は新しい版のpending entryを上書きしない（全記録種別）", async () => {
+  const cases = [
+    { type: "conversation" as const, id: "c-cas-1", put: (v: string) => dbMod.putConversationWithOutbox(conversation("c-cas-1", v)) },
+    { type: "source" as const, id: "s-cas-1", put: (v: string) => dbMod.putSourceWithOutbox(source("s-cas-1", v)) },
+    { type: "memory" as const, id: "m-cas-1", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("m-cas-1", v), "memory") },
+    { type: "reflection" as const, id: "r-cas-1", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("r-cas-1", v), "reflection") },
+  ];
+  for (const c of cases) {
+    const oldEntry = await c.put(CAS_T1);
+    await c.put(CAS_T2); // 投影中に新しい版が確定し、pending entryが進んだ
+    await dbMod.putProjectionOutcome({ ...oldEntry, steps: { ...casDoneSteps }, status: "done", heldReason: null, updatedAt: CAS_T2 });
+    const stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T2, `${c.type}: 新しい版のentryが残る`);
+    assert.equal(stored?.status, "pending", `${c.type}: 古いdoneで反映済みに見せない`);
+  }
+});
+
+test("F4 CAS: 現在版の投影結果は従来どおり確定する（会話・Source）", async () => {
+  const convEntry = await dbMod.putConversationWithOutbox(conversation("c-cas-2", CAS_T1));
+  await dbMod.putProjectionOutcome({ ...convEntry, steps: { ...casDoneSteps }, status: "done", heldReason: null, updatedAt: CAS_T2 });
+  assert.equal((await dbMod.getVaultOutboxEntry("conversation:c-cas-2"))?.status, "done");
+  const srcEntry = await dbMod.putSourceWithOutbox(source("s-cas-2", CAS_T1));
+  await dbMod.putProjectionOutcome({ ...srcEntry, steps: { ...casDoneSteps }, status: "done", heldReason: null, updatedAt: CAS_T2 });
+  assert.equal((await dbMod.getVaultOutboxEntry("source:s-cas-2"))?.status, "done");
+});
+
+test("F4 CAS: 検証済みstale-entry前進は前進元版を期待値として確定できる（全記録種別）。期待値なし・誤期待値は拒否", async () => {
+  const cases = [
+    { type: "conversation" as const, id: "c-cas-adv", put: (v: string) => dbMod.putConversationWithOutbox(conversation("c-cas-adv", v)) },
+    { type: "source" as const, id: "s-cas-adv", put: (v: string) => dbMod.putSourceWithOutbox(source("s-cas-adv", v)) },
+    { type: "memory" as const, id: "m-cas-adv", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("m-cas-adv", v), "memory") },
+    { type: "reflection" as const, id: "r-cas-adv", put: (v: string) => dbMod.putMemoryObjectWithOutbox(memory("r-cas-adv", v), "reflection") },
+  ];
+  for (const c of cases) {
+    const oldEntry = await c.put(CAS_T1);
+    await c.put(CAS_T2); // canonicalが現在版へ進んだ
+    await dbMod.putVaultOutboxEntry(oldEntry); // 保存済みentryは前進元版のまま（stale entryの再現）
+    const advanced = { ...oldEntry, recordUpdatedAt: CAS_T2, steps: { ...casDoneSteps }, status: "done" as const, heldReason: null, updatedAt: CAS_T2 };
+    await dbMod.putProjectionOutcome(advanced); // 証明（期待値）なしの版飛ばしは拒否
+    let stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T1, `${c.type}: 期待値なしでは前進しない`);
+    assert.equal(stored?.status, "pending", `${c.type}: 期待値なしではdoneにならない`);
+    await dbMod.putProjectionOutcome(advanced, "2026-01-15T00:00:00.000Z"); // 誤った前進元も拒否
+    stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T1, `${c.type}: 誤期待値では前進しない`);
+    await dbMod.putProjectionOutcome(advanced, CAS_T1); // 検証済み前進：前進元版がCAS期待値
+    stored = await dbMod.getVaultOutboxEntry(`${c.type}:${c.id}`);
+    assert.equal(stored?.recordUpdatedAt, CAS_T2, `${c.type}: 検証済み前進が永続化される`);
+    assert.equal(stored?.status, "done", `${c.type}: pending/heldのまま残らない`);
+  }
+});
+
+test("F4 CAS: canonical不在のheld結果は確定できる（canonical-record-missingの記録を失わない）", async () => {
+  const ghost = {
+    id: "conversation:c-cas-ghost", recordType: "conversation" as const, recordId: "c-cas-ghost", recordUpdatedAt: CAS_T1,
+    steps: { markdown: "pending", registry: "pending", history: "pending", index: "pending", ledger: "not-needed" } as const,
+    attempt: { count: 1, lastError: "canonical-record-missing", lastAttemptAt: CAS_T2 },
+    status: "held" as const, heldReason: "canonical-record-missing", createdAt: CAS_T1, updatedAt: CAS_T2,
+  };
+  await dbMod.putProjectionOutcome(ghost as never);
+  const stored = await dbMod.getVaultOutboxEntry("conversation:c-cas-ghost");
+  assert.equal(stored?.status, "held");
+  assert.equal(stored?.heldReason, "canonical-record-missing");
+});
+
+test("F4 CAS: 台帳の前進は単調（古い版で巻き戻らない）。明示的な再基準化(setVaultSyncState)は従来どおり", async () => {
+  await dbMod.advanceVaultSyncState("conversation:c-cas-ledger", CAS_T2);
+  await dbMod.advanceVaultSyncState("conversation:c-cas-ledger", CAS_T1);
+  assert.equal(await dbMod.getVaultSyncState("conversation:c-cas-ledger"), CAS_T2, "古い版の成功記録で台帳を戻さない");
+  await dbMod.advanceVaultSyncState("conversation:c-cas-ledger", "2026-02-03T00:00:00.000Z");
+  assert.equal(await dbMod.getVaultSyncState("conversation:c-cas-ledger"), "2026-02-03T00:00:00.000Z");
+  // resync等の「Vault版を採用して基準を置き直す」明示経路は単調化の対象外
+  await dbMod.setVaultSyncState("conversation:c-cas-ledger", CAS_T1);
+  assert.equal(await dbMod.getVaultSyncState("conversation:c-cas-ledger"), CAS_T1);
 });

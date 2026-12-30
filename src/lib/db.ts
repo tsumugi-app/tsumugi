@@ -1118,17 +1118,140 @@ async function removeMemoryInTx(
 // startup integrity reconcile skips a done entry whose marker matches its version, so the same mismatch is not re-held. A later change of the record
 // (a new version) no longer matches and is projected normally. The marker is dropped with the record.
 export const ACCEPTED_DIVERGENCE_KEY = "divergence:v1";
-function parseDivergence(raw: unknown): Record<string, string> {
-  try { const v = typeof raw === "string" ? JSON.parse(raw) : {}; return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : {}; } catch { return {}; }
+/**
+ * 意思marker（保存断念・受容済み食い違い）のstrict parse（第1段階統合）。
+ * 不在（undefined/null）だけが「意思なし」。文字列でない・JSON不正・配列・
+ * 値が文字列でない項目を含むものは null＝破損として区別する。破損を空として
+ * 読むと、止めた自動保存が再開する（fail-open）ため、自動書き手は止まる側へ倒し、
+ * 破損値自体はRMWで上書きしない。出口は内容確認のうえで破損markerだけを消す
+ * 明示操作（clearCorruptIntentMarkers、DataAdvancedPanel）。
+ */
+function parseDivergence(raw: unknown): Record<string, string> | null {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "string") return null;
+  let v: unknown;
+  try { v = JSON.parse(raw); } catch { return null; }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  for (const value of Object.values(v as Record<string, unknown>)) if (typeof value !== "string") return null;
+  return v as Record<string, string>;
+}
+export class IntentMarkerCorruptError extends Error {
+  readonly markerKey: string;
+  constructor(markerKey: string) { super(`intent-marker-corrupt:${markerKey}`); this.name = "IntentMarkerCorruptError"; this.markerKey = markerKey; }
+}
+function requireDivergence(raw: unknown, key: string): Record<string, string> {
+  const map = parseDivergence(raw);
+  if (map === null) throw new IntentMarkerCorruptError(key);
+  return map;
 }
 export async function getAcceptedDivergences(): Promise<Record<string, string>> {
   const db = await getDB();
-  return parseDivergence(await db.get("settings", ACCEPTED_DIVERGENCE_KEY));
+  return requireDivergence(await db.get("settings", ACCEPTED_DIVERGENCE_KEY), ACCEPTED_DIVERGENCE_KEY);
+}
+/** 破損した意思markerの特定（内容確認用）。正常・不在のmarkerは含めない。何も書かない。 */
+export async function inspectIntentMarkers(): Promise<{ key: string; label: string; rawPreview: string }[]> {
+  const db = await getDB();
+  const out: { key: string; label: string; rawPreview: string }[] = [];
+  for (const [key, label] of [[GIVEN_UP_SAVE_KEY, "保存をやめた記録の印"], [ACCEPTED_DIVERGENCE_KEY, "両方そのままにした記録の印"]] as const) {
+    const raw = await db.get("settings", key);
+    if (parseDivergence(raw) === null) out.push({ key, label, rawPreview: String(raw).slice(0, 2000) });
+  }
+  return out;
+}
+/**
+ * 破損markerの出口（明示操作専用）：内容を確認した本人が選んだときだけ、破損している
+ * markerだけを消す。正常なmarker・記録・保存先には触れない。消すと、その印で止まって
+ * いた自動保存は通常どおり再開し得る（画面でその旨を伝えること）。
+ */
+export async function clearCorruptIntentMarkers(): Promise<string[]> {
+  const db = await getDB();
+  const tx = db.transaction(["settings"], "readwrite");
+  const cleared: string[] = [];
+  try {
+    for (const key of [GIVEN_UP_SAVE_KEY, ACCEPTED_DIVERGENCE_KEY]) {
+      const raw = await tx.objectStore("settings").get(key);
+      if (parseDivergence(raw) === null) { await tx.objectStore("settings").delete(key); cleared.push(key); }
+    }
+  } catch (e) { await abortAndSettleTransaction(tx, e); }
+  await tx.done;
+  return cleared;
 }
 async function deleteAcceptedDivergenceInTx(tx: { objectStore(name: string): any }, outboxId: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
   const store = tx.objectStore("settings");
   const map = parseDivergence(await store.get(ACCEPTED_DIVERGENCE_KEY));
+  if (map === null) return; // 破損値は上書きしない（出口は明示操作 clearCorruptIntentMarkers）
   if (outboxId in map) { delete map[outboxId]; await store.put(JSON.stringify(map), ACCEPTED_DIVERGENCE_KEY); }
+}
+
+// ---- Given-up save: 本人が内容を見て「この記録の保存をやめて、警告を消す」を選んだ記録（保存先警告 単位5、案Mで共通原則化）。
+// marker（outbox id -> そのときの記録の版）は settings に置く。意味は「その版の自動保存をやめる」ことだけであり、
+// 記録の削除でも、保存先コピーの削除でもない。記録自体は端末に残り、保存先は変更しない。
+// 有効範囲：その版の間だけ、自動の書き手（旧経路の通常保存・flush、投影、自動修復の再キュー／書き出し、
+// 起動時の整合性確認）はその版を保存先へ書かず、整合性確認はその記録の警告を出さない。
+// 対象外：本人が明示的に選んだ1回限りの操作（端末記録の追加選択、競合解消で選んだ版の適用、復旧・復元の
+// 確認済み計画、削除、バックアップ作成）はこの印で止めない。ただしそれらは自動保存の再開ではないので印は残る。
+// 再開：記録を書き換えれば新しい版として通常どおり保存が再開する（版が一致しなくなるため）。
+// 「保存をやり直す」（retryOutboxEntry）と競合解消の「保存を再開する」は印を消してから再開する。
+// 保証の置き場所は呼び出し側の事前確認ではなく、各書き手の実行時点（キュー実行時・保存ロック内・
+// 投影の entry 実行時・再キューの同一 tx）である。書き手の全列挙と分類は vaultWriterRegistry.ts。
+export const GIVEN_UP_SAVE_KEY = "saveGivenUp:v1";
+export async function getGivenUpSaves(): Promise<Record<string, string>> {
+  const db = await getDB();
+  return requireDivergence(await db.get("settings", GIVEN_UP_SAVE_KEY), GIVEN_UP_SAVE_KEY);
+}
+/**
+ * 実行時点ガードの共通判定：この版の自動保存を本人がやめているか。
+ * outbox id は複数渡せる（通常Memory／Reflection は同じ記録でも entry が分かれるため両方見る）。
+ * 読み取り自体に失敗した場合は例外を伝播させる（tombstone 確認と同じく、その書き込みは失敗として
+ * 後で再試行される。意思が読めない状態で書く方向へ倒さない）。
+ */
+export async function isSaveGivenUp(outboxIds: readonly string[], recordUpdatedAt: string): Promise<boolean> {
+  if (typeof recordUpdatedAt !== "string" || recordUpdatedAt === "") return false;
+  const givenUp = await getGivenUpSaves();
+  return outboxIds.some((id) => typeof givenUp[id] === "string" && givenUp[id] === recordUpdatedAt);
+}
+async function deleteGivenUpSaveInTx(tx: { objectStore(name: string): any }, outboxId: string): Promise<void> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const store = tx.objectStore("settings");
+  const map = parseDivergence(await store.get(GIVEN_UP_SAVE_KEY));
+  if (map === null) return; // 破損値は上書きしない
+  if (outboxId in map) { delete map[outboxId]; await store.put(JSON.stringify(map), GIVEN_UP_SAVE_KEY); }
+}
+
+/** 同じ tx 内で、その版の自動保存を本人がやめているか（Memory／Reflection は両方の entry id を見る）。 */
+async function givenUpVersionInTx(tx: { objectStore(name: string): any }, recordType: string, recordId: string, recordUpdatedAt: string): Promise<boolean> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+  if (givenUp === null) return true; // 意思が読めない間は自動の再キューを止める（fail-closed）
+  const ids = recordType === "memory" || recordType === "reflection"
+    ? [vaultOutboxIdFor("memory", recordId), vaultOutboxIdFor("reflection", recordId)]
+    : [vaultOutboxIdFor(recordType, recordId)];
+  return typeof recordUpdatedAt === "string" && recordUpdatedAt !== "" && ids.some((id) => typeof givenUp[id] === "string" && givenUp[id] === recordUpdatedAt);
+}
+
+/**
+ * projection の古い outcome が「保存をやめた」確定を上書きしないための判定（同じ tx 内）。
+ * 判定は現在版基準：本人が保存をやめた版そのものの outcome は書かないが、見送り後に
+ * 編集された現在版の outcome（検証済み前進の done・pending・held）は、既存 done entry が
+ * 旧 marker に一致していても書く。既存 entry の一致だけで拒否すると、旧経路で保存済みの
+ * 新版でも outbox が旧版のまま前進せず、新版の結果が捨てられ続ける（PR #201 Codex P2）。
+ * 現在版でない outcome は従来どおり「やめた」確定（done）を上書きしない。
+ * Memory／Reflection は同じ記録でも entry が分かれるため、両方の marker を見る。
+ * 「保存をやり直す」は retryOutboxEntry が marker を消してから行うため、ここでは弾かれない。
+ */
+async function givenUpOutcomeIsStaleInTx(tx: { objectStore(name: string): any }, entry: VaultOutboxEntry): Promise<boolean> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+  if (givenUp === null) return true; // 破損中は投影結果で確定を上書きしない
+  const ids = entry.recordType === "memory" || entry.recordType === "reflection"
+    ? [vaultOutboxIdFor("memory", entry.recordId), vaultOutboxIdFor("reflection", entry.recordId)]
+    : [entry.id];
+  const markers = ids.map((id) => givenUp[id]).filter((m): m is string => typeof m === "string");
+  if (markers.length === 0) return false;
+  if (markers.includes(entry.recordUpdatedAt)) return true;
+  const storeName = entry.recordType === "conversation" ? "conversations"
+    : entry.recordType === "source" ? "sources" : "memoryObjects";
+  const canonical = await tx.objectStore(storeName).get(entry.recordId) as { updatedAt?: string } | undefined;
+  if (canonical?.updatedAt === entry.recordUpdatedAt) return false;
+  const existing = await tx.objectStore("vaultOutbox").get(entry.id) as VaultOutboxEntry | undefined;
+  return existing?.status === "done" && markers.includes(existing.recordUpdatedAt);
 }
 
 /** Thrown by the lifecycle mutators while a maintenance window / recovery owns the durable gate. Nothing is written. */
@@ -1959,6 +2082,8 @@ export async function sweepRestoredNoteInvalidations(now: string = new Date().to
 export interface AttentionEntry {
   id: string; recordType: string; recordId: string; status: "pending" | "held"; heldReason: string | null;
   attempts: number; lastError: string | null; recordExists: boolean; tombstoned: boolean; updatedAt: string;
+  /** canonical record version seen in this listing; confirm actions must pass it back as evidence (null when record missing) */
+  recordUpdatedAt: string | null;
   /** source entries only: the canonical Source type, for the display label （メモ/素材） */
   sourceType?: string;
 }
@@ -1976,39 +2101,53 @@ export async function listOutboxNeedingAttention(minAttempts: number = 10): Prom
       : e.recordType === "source" ? (await db.get("sources", e.recordId)) !== undefined : false;
     const tombKind: TombstoneKind | null = memoryLike ? "memory" : e.recordType === "conversation" ? "conversation" : e.recordType === "source" ? "source" : null;
     const sourceType = e.recordType === "source" ? ((await db.get("sources", e.recordId)) as Source | undefined)?.sourceType : undefined;
+    const recordUpdatedAt = memoryLike ? ((await db.get("memoryObjects", e.recordId)) as MemoryObject | undefined)?.updatedAt ?? null
+      : e.recordType === "conversation" ? ((await db.get("conversations", e.recordId)) as Conversation | undefined)?.updatedAt ?? null
+      : e.recordType === "source" ? ((await db.get("sources", e.recordId)) as Source | undefined)?.updatedAt ?? null : null;
     out.push({ id: e.id, recordType: e.recordType, recordId: e.recordId, status: e.status as "pending" | "held", heldReason: e.heldReason, attempts: e.attempt.count, lastError: e.attempt.lastError,
-      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt, sourceType });
+      recordExists: exists, tombstoned: tombKind ? blockedByTombstone(tombstones, tombKind, e.recordId) : false, updatedAt: e.updatedAt, recordUpdatedAt, sourceType });
   }
   return out.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
 }
 
-/** "Try again": the entry becomes pending with a fresh attempt counter (the normal projection retries it). Nothing else changes. */
-export async function retryOutboxEntry(id: string, now: string = new Date().toISOString()): Promise<"retried" | "held" | "not-found"> {
+/**
+ * "Try again": the entry becomes pending with a fresh attempt counter (the normal projection retries it).
+ * The queued version is the current canonical version, read in the same transaction: a stale entry
+ * (canonical advanced without the outbox) must queue the reviewed current version, or the retry only
+ * resets accounting and hits outbox-entry-stale again (PR #201 Codex P2). When the caller confirmed a
+ * specific version, a canonical that moved beyond it is "changed" and nothing is queued.
+ */
+export async function retryOutboxEntry(id: string, now: string = new Date().toISOString(), evidence?: { seenRecordUpdatedAt?: string }): Promise<"retried" | "held" | "not-found" | "changed"> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
-  let result: "retried" | "held" | "not-found" = "not-found";
+  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "conversations", "vaultIdentity"], "readwrite");
+  let result: "retried" | "held" | "not-found" | "changed" = "not-found";
   try {
     await assertNoPendingRecoveryInTx(tx);
     const store = tx.objectStore("vaultOutbox");
     const e = await store.get(id);
     if (e && e.status !== "done") {
-      let noteBlock: NoteWriteBackBlockReason | null = null;
-      if (e.recordType === "memory" || e.recordType === "reflection") {
-        const memory = (await tx.objectStore("memoryObjects").get(e.recordId)) as MemoryObject | undefined;
-        if (memory) noteBlock = await noteWriteBackBlockInTx(tx, memory);
+      const memoryLike = e.recordType === "memory" || e.recordType === "reflection";
+      const canonical = memoryLike ? (await tx.objectStore("memoryObjects").get(e.recordId)) as MemoryObject | undefined
+        : e.recordType === "conversation" ? (await tx.objectStore("conversations").get(e.recordId)) as Conversation | undefined
+        : e.recordType === "source" ? (await tx.objectStore("sources").get(e.recordId)) as Source | undefined : undefined;
+      if (evidence?.seenRecordUpdatedAt !== undefined && canonical?.updatedAt !== evidence.seenRecordUpdatedAt) {
+        result = "changed";
+      } else {
+        let noteBlock: NoteWriteBackBlockReason | null = null;
+        if (memoryLike && canonical) noteBlock = await noteWriteBackBlockInTx(tx, canonical as MemoryObject);
+        // A body under a deleted overlay (or a tombstoned/marker Source) is never
+        // re-queued by a manual retry: the deletion decision / plan owns it.
+        let sourceBlock: SourceWriteBlock | null = null;
+        if (e.recordType === "source" && canonical) sourceBlock = await sourceWriteBlockInTx(tx, canonical as Source, canonical as Source);
+        const queued = canonical && canonical.updatedAt !== e.recordUpdatedAt
+          ? buildOutboxEntryForUpdate(e, e.recordType, e.recordId, canonical.updatedAt, now)
+          : e;
+        if (sourceBlock) {
+          await store.put({ ...queued, status: "held", heldReason: sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "source-tombstoned", updatedAt: now });
+          result = "held";
+        } else if (noteBlock) { await store.put(adjustEntryForNoteBlock({ ...queued, status: "pending", heldReason: null }, noteBlock, now)); result = "held"; }
+        else { await deleteAcceptedDivergenceInTx(tx, id); await deleteGivenUpSaveInTx(tx, id); await store.put({ ...queued, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
       }
-      // A body under a deleted overlay (or a tombstoned/marker Source) is never
-      // re-queued by a manual retry: the deletion decision / plan owns it.
-      let sourceBlock: SourceWriteBlock | null = null;
-      if (e.recordType === "source") {
-        const canonical = (await tx.objectStore("sources").get(e.recordId)) as Source | undefined;
-        if (canonical) sourceBlock = await sourceWriteBlockInTx(tx, canonical, canonical);
-      }
-      if (sourceBlock) {
-        await store.put({ ...e, status: "held", heldReason: sourceBlock === "deleted-overlay" ? SOURCE_DELETED_OVERLAY_REASON : "source-tombstoned", updatedAt: now });
-        result = "held";
-      } else if (noteBlock) { await store.put(adjustEntryForNoteBlock({ ...e, status: "pending", heldReason: null }, noteBlock, now)); result = "held"; }
-      else { await deleteAcceptedDivergenceInTx(tx, id); await store.put({ ...e, status: "pending", heldReason: null, attempt: { count: 0, lastError: null, lastAttemptAt: null }, updatedAt: now }); result = "retried"; }
     }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
@@ -2020,8 +2159,8 @@ export async function retryOutboxEntry(id: string, now: string = new Date().toIS
  * Closing the entry means this device stops trying to write the record to the Vault, so it is allowed ONLY when the caller has just verified that the Vault really holds a copy
  * (`vaultCopyVerified: true`, obtained from dataLifecycle.findRecordInVault === "present"); otherwise the local record could be the only copy and would never be saved.
  */
-export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVerified: true; seenOutboxUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"accepted" | "not-found" | "record-missing" | "changed"> {
-  if (evidence?.vaultCopyVerified !== true || typeof evidence.seenOutboxUpdatedAt !== "string") throw new Error("vault-copy-not-verified");
+export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVerified: true; seenOutboxUpdatedAt: string; seenRecordUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"accepted" | "not-found" | "record-missing" | "changed"> {
+  if (evidence?.vaultCopyVerified !== true || typeof evidence.seenOutboxUpdatedAt !== "string" || typeof evidence.seenRecordUpdatedAt !== "string") throw new Error("vault-copy-not-verified");
   const db = await getDB();
   const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "vaultSyncState", "settings", "vaultIdentity"], "readwrite");
   let result: "accepted" | "not-found" | "record-missing" | "changed" = "not-found";
@@ -2041,15 +2180,67 @@ export async function acceptOutboxDivergence(id: string, evidence: { vaultCopyVe
         : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
         : blockedByTombstone(tombs, "conversation", e.recordId);
       if (!rec) result = "record-missing";
+      else if (rec.updatedAt !== evidence.seenRecordUpdatedAt) result = "changed";   // canonical edited since confirmation (outbox time alone does not move): unconfirmed version is never closed
       else if (blocked) result = "changed";   // deleted / marker / suspended note Memory: never closed as accepted divergence
       else {
+        const accepted = requireDivergence(await tx.objectStore("settings").get(ACCEPTED_DIVERGENCE_KEY), ACCEPTED_DIVERGENCE_KEY);
         const steps = { ...e.steps }; for (const k of Object.keys(steps) as (keyof typeof steps)[]) steps[k] = "not-needed";
         await store.put({ ...e, recordUpdatedAt: rec.updatedAt, status: "done", heldReason: null, steps, updatedAt: now });
         await tx.objectStore("vaultSyncState").put(rec.updatedAt, `${memoryLike ? "memory" : e.recordType}:${e.recordId}`);
-        const accepted = parseDivergence(await tx.objectStore("settings").get(ACCEPTED_DIVERGENCE_KEY));
         accepted[e.id] = rec.updatedAt;
         await tx.objectStore("settings").put(JSON.stringify(accepted), ACCEPTED_DIVERGENCE_KEY);
         result = "accepted";
+      }
+    }
+  } catch (error) { await abortAndSettleTransaction(tx, error); }
+  await tx.done;
+  return result;
+}
+
+/**
+ * 「この記録の保存をやめて、警告を消す」（保存先警告 単位5）。本人が内容を見て明示的に選んだときだけ呼ぶ。
+ * その記録の今の版の保存を止める：Outbox entry を閉じ（done）、「保存をやめた版」を記録する。記録自体は
+ * 端末に残し、保存先のファイル・台帳（sync ledger）は変更しない（保存できたとは言わない）。
+ * 記録を書き換えれば新しい版として通常どおり保存が再開する。
+ * 次の場合は何も書かずに止まる：確認した entry から変わった（changed）／端末に記録が無い（record-missing。
+ * その場合は痕跡の後始末が出口）／削除済み・メモの待ち・保存先の食い違い等、保存をやめる判断の対象でない
+ * 保留（blocked。保存先の食い違いは保存先の選び直しが出口であり、ここで閉じると別の保存先へ書き出す
+ * 「直す」を招くため対象にしない）。
+ */
+export async function giveUpVaultSave(id: string, evidence: { seenOutboxUpdatedAt: string; seenRecordUpdatedAt: string }, now: string = new Date().toISOString()): Promise<"given-up" | "not-found" | "record-missing" | "changed" | "blocked"> {
+  if (typeof evidence?.seenOutboxUpdatedAt !== "string" || typeof evidence.seenRecordUpdatedAt !== "string") throw new Error("seen-version-evidence-required");
+  const db = await getDB();
+  const tx = db.transaction(["vaultOutbox", "memoryObjects", "conversations", "sources", "settings", "vaultIdentity"], "readwrite");
+  let result: "given-up" | "not-found" | "record-missing" | "changed" | "blocked" = "not-found";
+  try {
+    await assertNoPendingRecoveryInTx(tx);
+    const store = tx.objectStore("vaultOutbox");
+    const e = await store.get(id);
+    if (e && e.updatedAt !== evidence.seenOutboxUpdatedAt) result = "changed";
+    else if (e) {
+      const memoryLike = e.recordType === "memory" || e.recordType === "reflection";
+      const rec = memoryLike ? await tx.objectStore("memoryObjects").get(e.recordId)
+        : e.recordType === "conversation" ? await tx.objectStore("conversations").get(e.recordId)
+        : e.recordType === "source" ? await tx.objectStore("sources").get(e.recordId) : undefined;
+      const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+      const blocked = !rec ? false
+        : e.heldReason === "vault-identity-mismatch" || e.heldReason === "canonical-record-missing"
+          || isNoteWriteBackHeldReason(e.heldReason) || e.heldReason === "source-tombstoned"
+          || (typeof e.heldReason === "string" && e.heldReason.startsWith("unknown-record-type"))
+          ? true
+        : e.recordType === "source" ? (await sourceWriteBlockInTx(tx, rec as Source, rec as Source)) !== null
+        : memoryLike ? memoryBlocked(tombs, rec as MemoryObject) || (await noteWriteBackBlockInTx(tx, rec as MemoryObject)) !== null
+        : blockedByTombstone(tombs, "conversation", e.recordId);
+      if (!rec) result = "record-missing";
+      else if (rec.updatedAt !== evidence.seenRecordUpdatedAt) result = "changed";   // canonical edited since confirmation: unconfirmed version is never given up
+      else if (blocked) result = "blocked";
+      else {
+        const givenUp = requireDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY), GIVEN_UP_SAVE_KEY);
+        const steps = { ...e.steps }; for (const k of Object.keys(steps) as (keyof typeof steps)[]) steps[k] = "not-needed";
+        await store.put({ ...e, recordUpdatedAt: rec.updatedAt, status: "done", heldReason: null, steps, updatedAt: now });
+        givenUp[e.id] = rec.updatedAt;
+        await tx.objectStore("settings").put(JSON.stringify(givenUp), GIVEN_UP_SAVE_KEY);
+        result = "given-up";
       }
     }
   } catch (error) { await abortAndSettleTransaction(tx, error); }
@@ -2237,19 +2428,44 @@ export async function getVaultSyncState(key: string): Promise<string | undefined
   return db.get("vaultSyncState", key);
 }
 
+async function vaultSyncStateWriteBlocked(tx: { objectStore(name: string): any }, key: string, updatedAt: string): Promise<boolean> {   // eslint-disable-line @typescript-eslint/no-explicit-any
+  const colon = key.indexOf(":"); const kind = key.slice(0, colon); const id = key.slice(colon + 1);
+  const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+  let blocked = (kind === "memory" || kind === "conversation" || kind === "source") && blockedByTombstone(map, kind, id);
+  if (blocked && kind === "source" && map !== null) {
+    const canonical = (await tx.objectStore("sources").get(id)) as Source | undefined;
+    if (canonical && isNoteDeletionMarker(canonical) && canonical.updatedAt === updatedAt) blocked = false;
+  }
+  return blocked;
+}
+
+/** 明示的な再基準化（resync／Recovery／受容済み食い違いがVault版を採用したとき等）。値の新旧によらず置き直す。単調化はかけない。 */
 export async function setVaultSyncState(key: string, updatedAt: string): Promise<void> {
   const db = await getDB();
   const tx = db.transaction(["vaultSyncState", "settings", "sources", "vaultIdentity"], "readwrite");
   try {
-    const colon = key.indexOf(":"); const kind = key.slice(0, colon); const id = key.slice(colon + 1);
-    const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
-    let blocked = (kind === "memory" || kind === "conversation" || kind === "source") && blockedByTombstone(map, kind, id);
-    if (blocked && kind === "source" && map !== null) {
-      // the deletion marker's own ledger entry is allowed (it IS the Vault form of the tombstone)
-      const canonical = (await tx.objectStore("sources").get(id)) as Source | undefined;
-      if (canonical && isNoteDeletionMarker(canonical) && canonical.updatedAt === updatedAt) blocked = false;
+    if (!(await vaultSyncStateWriteBlocked(tx, key, updatedAt))) await tx.objectStore("vaultSyncState").put(updatedAt, key);
+  } catch (e) { await abortAndSettleTransaction(tx, e); }
+  await tx.done;
+}
+
+/**
+ * 通常保存の成功記録（台帳の前進、F4）。台帳は単調にしか進まない：古い版の
+ * 書き込みが後から成功しても新しい版の「反映済み」を巻き戻さない。比較と
+ * 書き込みは同一tx内。順序判定できない値同士では既存を上書きしない。
+ */
+export async function advanceVaultSyncState(key: string, updatedAt: string): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction(["vaultSyncState", "settings", "sources", "vaultIdentity"], "readwrite");
+  try {
+    if (!(await vaultSyncStateWriteBlocked(tx, key, updatedAt))) {
+      const existing = (await tx.objectStore("vaultSyncState").get(key)) as string | undefined;
+      const existingMs = existing === undefined ? NaN : Date.parse(existing);
+      const nextMs = Date.parse(updatedAt);
+      if (existing === undefined || existing === updatedAt || (Number.isFinite(existingMs) && Number.isFinite(nextMs) && nextMs > existingMs)) {
+        await tx.objectStore("vaultSyncState").put(updatedAt, key);
+      }
     }
-    if (!blocked) await tx.objectStore("vaultSyncState").put(updatedAt, key);
   } catch (e) { await abortAndSettleTransaction(tx, e); }
   await tx.done;
 }
@@ -2411,10 +2627,15 @@ export async function getVaultOutboxEntry(id: string): Promise<VaultOutboxEntry 
   return db.get("vaultOutbox", id);
 }
 
+/**
+ * 無条件のentry書き込み。投影結果の確定には使わない（確定は putProjectionOutcome が正）。
+ * 本番の結果確定経路からは外れており、テストの種付け等だけが使う。撤去は種付け整理と合わせて後続判断。
+ */
 export async function putVaultOutboxEntry(entry: VaultOutboxEntry): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
+  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "conversations", "vaultIdentity"], "readwrite");
   try {
+    if (await givenUpOutcomeIsStaleInTx(tx, entry)) { await tx.done; return; }
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     let next: VaultOutboxEntry | null = entry;
     if (entry.recordType === "source") {
@@ -2459,11 +2680,13 @@ export async function getHeldVaultOutboxEntries(): Promise<VaultOutboxEntry[]> {
  */
 export async function readVaultSaveProgress(): Promise<import("./vaultConsistency").SaveProgress> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "vaultSyncState"], "readonly");
-  const [entries, keys, values] = await Promise.all([
+  const tx = db.transaction(["vaultOutbox", "vaultSyncState", "settings"], "readonly");
+  const [entries, keys, values, givenUpRaw, acceptedRaw] = await Promise.all([
     tx.objectStore("vaultOutbox").getAll(),
     tx.objectStore("vaultSyncState").getAllKeys(),
     tx.objectStore("vaultSyncState").getAll(),
+    tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY),
+    tx.objectStore("settings").get(ACCEPTED_DIVERGENCE_KEY),
   ]);
   await tx.done;
   const ledger: Record<string, string> = {};
@@ -2471,6 +2694,8 @@ export async function readVaultSaveProgress(): Promise<import("./vaultConsistenc
   return {
     outbox: (entries as VaultOutboxEntry[]).map((e) => ({ id: e.id, status: e.status, recordUpdatedAt: e.recordUpdatedAt, attempts: e.attempt?.count ?? 0, lastError: e.attempt?.lastError ?? null, updatedAt: e.updatedAt, heldReason: e.heldReason ?? null })),
     ledger,
+    givenUpSaves: parseDivergence(givenUpRaw) ?? {},
+    intentMarkersCorrupt: parseDivergence(givenUpRaw) === null || parseDivergence(acceptedRaw) === null,
   };
 }
 
@@ -2478,10 +2703,13 @@ export async function readVaultSaveProgress(): Promise<import("./vaultConsistenc
 export async function readVaultSyncLedger(): Promise<Map<string, string>> {
   const db = await getDB();
   const tx = db.transaction("vaultSyncState", "readonly");
-  const [keys, values] = await Promise.all([tx.store.getAllKeys(), tx.store.getAll()]);
+  const store = tx.objectStore("vaultSyncState");
+  const [keys, values] = await Promise.all([store.getAllKeys(), store.getAll()]);
   await tx.done;
   const ledger = new Map<string, string>();
-  keys.forEach((key, i) => { if (typeof values[i] === "string") ledger.set(String(key), values[i] as string); });
+  // 文字列でない値は「台帳なし」として落とさない：順序判定できない不正値として
+  // 空文字で表し、flush側が書き直しを繰り返さず保留にできるようにする（残存判断点）。
+  keys.forEach((key, i) => { ledger.set(String(key), typeof values[i] === "string" ? values[i] as string : ""); });
   return ledger;
 }
 
@@ -2499,15 +2727,18 @@ export async function setDoneIntegrityMarker(marker: { build: string; at: string
  * 自動修復（保存先の汎用修復 段階3）の「もう一度保存する」。記録そのものは一切変えず、その記録の今の版をOutboxの保存待ち（pending）にするだけ
  * （以後は通常の保存処理が、通常どおりの確認をしてから保存先へ書く）。1つのtransactionで、次のどれかなら何も書かない：
  *   記録が無い（`record-missing`）／削除済み（`tombstoned`）／確認した版から変わった（`changed`：確認後に別タブ等で更新された）／
+ *   本人がその版の保存をやめている（`save-given-up`。自動の再キューでは復活させない）／
  *   修復・Recoveryのjournalが進行中（例外）。既にその版で保存待ちなら何も書かない（`already-pending`）。同じ版で何度呼んでも結果は同じ（冪等）。
+ * `explicitResume` は本人が明示的に「保存を再開する」を選んだ場合だけ（競合解消）：同じ tx で印を消してから保存待ちにする。
  */
 export async function requeueRecordForVault(
-  recordType: "conversation" | "memory" | "reflection" | "source", recordId: string, expectedUpdatedAt: string, now: string = new Date().toISOString()
-): Promise<"queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held"> {
+  recordType: "conversation" | "memory" | "reflection" | "source", recordId: string, expectedUpdatedAt: string, now: string = new Date().toISOString(),
+  options: { explicitResume?: boolean } = {}
+): Promise<"queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held" | "save-given-up"> {
   const db = await getDB();
   const store = recordType === "conversation" ? "conversations" : recordType === "source" ? "sources" : "memoryObjects";
   const tx = db.transaction([store, "vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
-  let result: "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held" = "record-missing";
+  let result: "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "held" | "save-given-up" = "record-missing";
   try {
     await assertNoPendingRecoveryInTx(tx);
     const rec = (await tx.objectStore(store).get(recordId)) as { id: string; updatedAt: string; conversationId?: string | null } | undefined;
@@ -2517,9 +2748,15 @@ export async function requeueRecordForVault(
     if (!rec) result = "record-missing";
     else if (recordType === "conversation" ? blockedByTombstone(tombs, "conversation", recordId) : recordType === "source" ? sourceBlock !== null : memoryBlocked(tombs, rec as unknown as MemoryObject)) result = "tombstoned";
     else if (rec.updatedAt !== expectedUpdatedAt) result = "changed";
+    else if (!options.explicitResume && await givenUpVersionInTx(tx, recordType, recordId, rec.updatedAt)) result = "save-given-up";
     else {
       const outbox = tx.objectStore("vaultOutbox");
       const id = vaultOutboxIdFor(recordType, recordId);
+      if (options.explicitResume) {
+        await deleteGivenUpSaveInTx(tx, vaultOutboxIdFor("memory", recordId));
+        await deleteGivenUpSaveInTx(tx, vaultOutboxIdFor("reflection", recordId));
+        await deleteGivenUpSaveInTx(tx, id);
+      }
       const existing = (await outbox.get(id)) as VaultOutboxEntry | undefined;
       if (noteBlock) {
         const base = existing && existing.recordUpdatedAt === rec.updatedAt ? existing : buildOutboxEntryForUpdate(undefined, recordType, recordId, rec.updatedAt, now);
@@ -2721,7 +2958,11 @@ async function putCanonicalRecordWithOutboxInternal<S extends keyof CanonicalSto
     const outboxStore = tx.objectStore("vaultOutbox");
     const existing = await outboxStore.get(outboxId);
     if (storeName === "memoryObjects") assertMemoryLineage(await tx.objectStore(storeName).get(record.id) as MemoryObject | undefined, record as unknown as MemoryObject);
-    if (skipIfUnchanged && existing && existing.recordUpdatedAt === record.updatedAt
+    // 本人が保存をやめた版と同一内容の再登録では、done の entry を pending へ戻さない
+    // （警告の復活防止。内容が違う同一版は従来どおり pending にして表面化させる）。
+    const givenUpSameVersion = guard !== undefined && existing?.status === "done"
+      && await givenUpVersionInTx(tx, recordType, record.id, record.updatedAt);
+    if ((skipIfUnchanged || givenUpSameVersion) && existing && existing.recordUpdatedAt === record.updatedAt
       && !(existing.status === "held" && (isNoteWriteBackHeldReason(existing.heldReason) || existing.heldReason === "source-tombstoned"))) {
       const stored = await tx.objectStore(storeName).get(record.id);
       if (stored !== undefined && JSON.stringify(stored) === JSON.stringify(record)) { entry = existing; await tx.done; return entry; }
@@ -3971,10 +4212,16 @@ export async function markVaultWorldJournalMigrated(): Promise<void> {
 const VAULT_RECOVERY_JOURNAL_KEY = "vaultRecoveryJournal";
 
 /**
- * Recovery背景検査の「検査済み」記録（Vaultごと）。値は`{ build, clean }`のJSON文字列1つ。`build`はアプリのビルド識別子
+ * Recovery背景検査の「検査済み」記録（Vaultごと）。値は`{ build, clean, retryable? }`のJSON文字列1つ。`build`はアプリのビルド識別子
  * （新しいバージョンになったら1回だけ再検査する）、`clean`は検査結果（正常か）。plan本体や件数は保存しない。
+ * `retryable` は「時間をおくと解決する可能性がある記録」の連続回数だけ（記録・ファイルの参照と理由・回数。本文は含まない）。
+ * 上限まで繰り返したら「今は自動で直せない記録」へ移すため（vaultConsistency.ts `applyRetryableEscalation`）。
  */
-export interface RecoveryCheckMarker { build: string; clean: boolean }
+export interface RecoveryCheckMarker {
+  build: string;
+  clean: boolean;
+  retryable?: Record<string, { reason: string; count: number }>;
+}
 const recoveryCheckKey = (worldKey: string) => `recoveryCheck:${worldKey}`;
 /**
  * Recovery検査の記録の鍵。Vault identityがあれば`vaultId`、まだ無ければ（identityが保留の保存先でも検査できるよう）
@@ -3991,13 +4238,28 @@ export async function getRecoveryCheckMarker(vaultId: string): Promise<RecoveryC
   if (typeof raw !== "string") return undefined;
   try {
     const value: unknown = JSON.parse(raw);
-    return value && typeof value === "object" && typeof (value as RecoveryCheckMarker).build === "string" && typeof (value as RecoveryCheckMarker).clean === "boolean"
-      ? { build: (value as RecoveryCheckMarker).build, clean: (value as RecoveryCheckMarker).clean } : undefined;
+    if (!value || typeof value !== "object" || typeof (value as RecoveryCheckMarker).build !== "string" || typeof (value as RecoveryCheckMarker).clean !== "boolean") return undefined;
+    const marker: RecoveryCheckMarker = { build: (value as RecoveryCheckMarker).build, clean: (value as RecoveryCheckMarker).clean };
+    const retryable = (value as RecoveryCheckMarker).retryable;
+    if (retryable && typeof retryable === "object" && !Array.isArray(retryable)) {
+      const counts: Record<string, { reason: string; count: number }> = {};
+      for (const [key, entry] of Object.entries(retryable)) {
+        if (entry && typeof entry === "object" && typeof entry.reason === "string"
+          && typeof entry.count === "number" && Number.isFinite(entry.count) && entry.count > 0) {
+          counts[key] = { reason: entry.reason, count: Math.floor(entry.count) };
+        }
+      }
+      if (Object.keys(counts).length) marker.retryable = counts;
+    }
+    return marker;
   } catch { return undefined; }
 }
 export async function setRecoveryCheckMarker(vaultId: string, marker: RecoveryCheckMarker): Promise<void> {
   const db = await getDB();
-  await db.put("settings", JSON.stringify({ build: marker.build, clean: marker.clean }), recoveryCheckKey(vaultId));
+  await db.put("settings", JSON.stringify({
+    build: marker.build, clean: marker.clean,
+    ...(marker.retryable && Object.keys(marker.retryable).length ? { retryable: marker.retryable } : {}),
+  }), recoveryCheckKey(vaultId));
 }
 
 export async function readRecoveryJournalRaw(): Promise<string | undefined> {
@@ -4226,23 +4488,70 @@ export function memoryRepairExpectation(before: MemoryObject, after: MemoryObjec
   return { id: before.id, before: storage, intermediate: { outbox: pending, ledger: storage.ledger }, after: { outbox: done, ledger: after.updatedAt } };
 }
 
-/** Do not let an older in-flight Memory projection erase a newer pending task. */
-export async function putMemoryProjectionOutcome(entry: VaultOutboxEntry): Promise<void> {
+/**
+ * 投影結果の確定（F4版CAS＋案M保存断念ガード合流、第1段階統合）。全記録種別共通：
+ * 結果（done／pending／held）は既存entry版＝結果の版＝canonical版の場合のみ確定する。
+ * 例外は検証済みstale-entry前進（台帳＋実ファイル完全一致を証明済み）のみ：
+ * 前進元の版をCAS期待値として明示した場合に限り、既存entry版＝前進元・
+ * 結果の版＝canonical版で確定できる（保存済みentryがpending/heldのまま残り
+ * 照合が繰り返されるのを防ぐ。証明なしの版飛ばしは従来どおり拒否）。
+ * 投影中に新しい版が確定していたら古い結果は捨て、新しい版のpendingが残る。
+ * canonical不在では held（canonical-record-missing）の記録だけ確定でき、doneは確定しない
+ * （削除済み復活・未反映の反映済み化を防ぐ）。意思ガード（保存断念・tombstone・
+ * メモ保留／削除overlay）も同じtxで一本化する。版同一性はupdatedAt一致（形式不変）。
+ */
+export async function putProjectionOutcome(entry: VaultOutboxEntry, verifiedAdvancementFrom?: string): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
+  const tx = db.transaction(["conversations", "memoryObjects", "vaultOutbox", "settings", "sources", "vaultIdentity"], "readwrite");
   try {
-    const current = await tx.objectStore("memoryObjects").get(entry.recordId);
-    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
     const existing = await tx.objectStore("vaultOutbox").get(entry.id);
-    if (!memoryBlocked(tombs, current ?? { id: entry.recordId }) && (!current || current.updatedAt === entry.recordUpdatedAt) &&
-      (!existing || existing.recordUpdatedAt === entry.recordUpdatedAt)) {
-      let next = entry;
-      if (current && entry.status === "pending") next = adjustEntryForNoteBlock(entry, await noteWriteBackBlockInTx(tx, current), entry.updatedAt);
-      await tx.objectStore("vaultOutbox").put(next);
+    if (existing && existing.recordUpdatedAt !== entry.recordUpdatedAt && existing.recordUpdatedAt !== verifiedAdvancementFrom) { await tx.done; return; }
+    if (await givenUpOutcomeIsStaleInTx(tx, entry)) { await tx.done; return; }
+    const tombs = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));
+    let next: VaultOutboxEntry | null = entry;
+    const canonicalMissing = () => { if (!(entry.status === "held" && entry.heldReason === "canonical-record-missing")) next = null; };
+    // canonicalがentryより新しい版へ進んでいて結果がpending（outbox-entry-stale等）の場合、
+    // 結果そのものは確定しないが、再試行の記録（attempt・時刻）は既存entryへ残す。
+    // 捨てると照合が繰り返されてもattemptが進まず、要確認にも上がらない（PR #201 Codex P2）。
+    // entryの版・状態の意味は変えない（done化も版前進もしない）。見送り確定した現在版では残さない。
+    const stalePending = async (canonicalUpdatedAt: string) => {
+      if (entry.status !== "pending" || !existing || existing.recordUpdatedAt !== entry.recordUpdatedAt || existing.status === "done") { next = null; return; }
+      const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
+      if (givenUp === null || givenUp[entry.id] === canonicalUpdatedAt) { next = null; return; }
+      next = { ...existing, status: "pending", heldReason: null, attempt: entry.attempt, updatedAt: entry.updatedAt };
+    };
+    if (entry.recordType === "conversation") {
+      const current = (await tx.objectStore("conversations").get(entry.recordId)) as Conversation | undefined;
+      if (!current) { canonicalMissing(); if (next && blockedByTombstone(tombs, "conversation", entry.recordId)) next = null; }
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
+      else if (blockedByTombstone(tombs, "conversation", entry.recordId)) next = null;
+    } else if (entry.recordType === "source") {
+      const current = (await tx.objectStore("sources").get(entry.recordId)) as Source | undefined;
+      if (!current) { canonicalMissing(); if (next && blockedByTombstone(tombs, "source", entry.recordId)) next = null; }
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
+      else {
+        const gate = await readNoteGateInTx(tx);
+        const block = sourceWriteBlock(tombs, gate.overlay, gate.vaultId, current, current);
+        if (block === "deleted-overlay") next = { ...entry, status: "held", heldReason: SOURCE_DELETED_OVERLAY_REASON };
+        else if (block) next = null;
+      }
+    } else {
+      const current = (await tx.objectStore("memoryObjects").get(entry.recordId)) as MemoryObject | undefined;
+      if (!current) { canonicalMissing(); if (next && memoryBlocked(tombs, { id: entry.recordId })) next = null; }
+      else if (current.updatedAt !== entry.recordUpdatedAt) await stalePending(current.updatedAt);
+      else if (memoryBlocked(tombs, current)) next = null;
+      else if (entry.status === "pending") {
+        const block = await noteWriteBackBlockInTx(tx, current);
+        if (block) next = adjustEntryForNoteBlock(entry, block, entry.updatedAt);
+      }
     }
+    if (next) await tx.objectStore("vaultOutbox").put(next);
   } catch (error) { await abortAndSettleTransaction(tx, error); }
   await tx.done;
 }
+
+/** 互換名（Memory専用だった頃の呼び出し元用）。実体は全種別共通のputProjectionOutcome。 */
+export const putMemoryProjectionOutcome = putProjectionOutcome;
 
 /** Connect's verified projection may mark only that exact canonical/outbox version synced.
  * Reflection uses the existing memory ledger key, just like writeMemoryObjectMarkdown.

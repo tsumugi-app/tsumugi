@@ -19,6 +19,19 @@
 
 type Key = string;
 
+/**
+ * 実IndexedDBは読み書きのたびにstructured cloneする：取得したオブジェクトを
+ * 書き換えても保存済み内容は変わらず、put後に元オブジェクトを書き換えても
+ * 保存される内容は変わらない。参照返しのままだと「putなしのmutationで
+ * 永続化されたように見える」欠陥をテストが隠す（PR #201 Codex P2）ため、
+ * 全ての読み書きでcloneする。cloneできない値（テスト用のhandle代用品等）は
+ * 実物では保存自体が失敗するが、ここでは従来どおり参照のまま扱う。
+ */
+function cloneValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  try { return structuredClone(value); } catch { return value; }
+}
+
 interface FakeStoreState {
   committed: Map<Key, unknown>;
   keyPath: string | undefined;
@@ -81,8 +94,8 @@ class FakeTransaction {
     return {
       async get(key: Key) {
         const staged = staging.get(key);
-        if (staged) return staged.op === "delete" ? undefined : staged.value;
-        return store.committed.get(key);
+        if (staged) return staged.op === "delete" ? undefined : cloneValue(staged.value);
+        return cloneValue(store.committed.get(key));
       },
       async put(value: unknown, key?: Key) {
         if (failOnPut.has(name)) {
@@ -91,7 +104,7 @@ class FakeTransaction {
           throw error;
         }
         const k = keyOf(store, value, key);
-        staging.set(k, { op: "put", value });
+        staging.set(k, { op: "put", value: cloneValue(value) });
         return k;
       },
       /** like IndexedDB's add(): refuses to overwrite an existing key (ConstraintError) */
@@ -101,7 +114,7 @@ class FakeTransaction {
         const exists = staged ? staged.op !== "delete" : store.committed.has(k);
         if (exists) { const error = Object.assign(new Error(`fakeIdb: key already exists in store "${name}"`), { name: "ConstraintError" }); fail(error); throw error; }
         if (failOnPut.has(name)) { const error = new Error(`fakeIdb: simulated put failure on store "${name}"`); fail(error); throw error; }
-        staging.set(k, { op: "put", value });
+        staging.set(k, { op: "put", value: cloneValue(value) });
         return k;
       },
       async delete(key: Key) {
@@ -111,7 +124,7 @@ class FakeTransaction {
       async getAll() {
         const merged = new Map<Key, unknown>(store.committed);
         for (const [k, op] of staging) { if (op.op === "delete") merged.delete(k); else merged.set(k, op.value); }
-        return [...merged.values()];
+        return [...merged.values()].map(cloneValue);
       },
       /** keys in the same order as getAll() (committed values overlaid with this transaction's staged writes). */
       async getAllKeys() {
@@ -152,7 +165,7 @@ class FakeIDBPDatabase {
   constructor(private db: FakeIDBDatabase) {}
 
   async get(storeName: string, key: Key) {
-    return this.db.stores.get(storeName)?.committed.get(key);
+    return cloneValue(this.db.stores.get(storeName)?.committed.get(key));
   }
   async put(storeName: string, value: unknown, key?: Key) {
     if (this.db.failOnPlainPutOnce.has(storeName)) {
@@ -169,7 +182,7 @@ class FakeIDBPDatabase {
     }
     const store = this.db.stores.get(storeName)!;
     const k = keyOf(store, value, key);
-    store.committed.set(k, value);
+    store.committed.set(k, cloneValue(value));
     return k;
   }
   async delete(storeName: string, key: Key) {
@@ -179,13 +192,13 @@ class FakeIDBPDatabase {
     this.db.stores.get(storeName)?.committed.clear();
   }
   async getAll(storeName: string) {
-    return [...(this.db.stores.get(storeName)?.committed.values() ?? [])];
+    return [...(this.db.stores.get(storeName)?.committed.values() ?? [])].map(cloneValue);
   }
   async getAllFromIndex(storeName: string, indexName: string, query: unknown) {
     const store = this.db.stores.get(storeName)!;
     const kp = store.indexKeyPath.get(indexName);
     if (!kp) throw new Error(`fakeIdb: no such index "${indexName}" on "${storeName}"`);
-    return [...store.committed.values()].filter((v) => (v as Record<string, unknown>)[kp] === query);
+    return [...store.committed.values()].filter((v) => (v as Record<string, unknown>)[kp] === query).map(cloneValue);
   }
   transaction(storeNames: string | string[], mode: "readonly" | "readwrite") {
     // readonly/readwriteは区別しない（書き込みの可否は見ない）が、失敗の仕込みを消費できるのはreadwriteだけ：readonlyのtransactionはputを行えないため、仕込みを消費して「効かなかった」ことにしない。

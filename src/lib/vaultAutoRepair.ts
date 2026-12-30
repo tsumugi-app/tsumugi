@@ -28,6 +28,7 @@ export type AutoRepairSkipReason =
   | "day-file-not-mergeable" // 同じ日のファイルに、他の内容を保ったまま追加できる見込みが無い（日別ファイルとして読めない・この記録が手で書き換えられている）
   | "repair-in-progress" // 別の修復・復旧の途中
   | "held" // メモ由来の記録で、メモの現在の状態では保存先へ書き戻せない（利用停止中・状態未確認。状態が確定すれば自動で再開する）
+  | "save-given-up" // 本人がその版の保存をやめている（自動修復では復活させない）
   | "apply-failed"; // 既存の復旧で、書いた後の確認ができなかった（元のデータは保持）
 
 export interface AutoRepairTargetInspection {
@@ -39,7 +40,7 @@ export interface AutoRepairTargetInspection {
   blocked: AutoRepairSkipReason | null;
 }
 
-export type RequeueResult = "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "repair-in-progress" | "held";
+export type RequeueResult = "queued" | "already-pending" | "record-missing" | "tombstoned" | "changed" | "repair-in-progress" | "held" | "save-given-up";
 
 export interface AutoRepairEnv {
   /** 確定するまで有限回やり直す整合性確認（READ ONLY） */
@@ -215,6 +216,7 @@ export const SKIP_REASON_TEXT: Record<AutoRepairSkipReason, string> = {
   "day-file-not-mergeable": "同じ日のファイルを日別のファイルとして読めない、またはこの記録が手で書き換えられているため、追加していません。両方とも変更せず、そのまま残しています",
   "repair-in-progress": "ほかに直す作業が実行中のため、直していません。「続きを完了する」の後にもう一度お試しください",
   held: "メモの現在の状態では保存先へ書き戻せない記録のため、今回は直していません。メモの状態が確定すれば自動で保存が再開します",
+  "save-given-up": "保存をやめることを選んだ記録のため、直していません。記録はこの端末に残っています",
   "apply-failed": "書き込んだ後の確認ができなかったため、直したことにしていません。元のデータはそのまま残しています。もう一度「直す」を押すと、続きから確認します",
 };
 

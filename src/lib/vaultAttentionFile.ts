@@ -11,7 +11,9 @@
  * - 端末に記録が残っている場合は、削除後に local-only（repairable）になる。呼び出し側が
  *   既存の「直す」（自動修復）を続けて走らせ、再確認で clean になるまでを1つの流れにする。
  * - 管理ファイル（registry の断片など）が対象の場合は、それを消すと metadata（repairable）に
- *   なり、既存の「直す」が作り直して clean になる。
+ *   なり、既存の「直す」が作り直して clean になる。ただし history 月ファイルは例外で、
+ *   作り直せるのはこの端末にある記録の日だけ（複数member day-fileの日と、保存先にだけ
+ *   ある記録の日は自動では戻らない。F2合成検証で実測）。案内文はこの実態に合わせる。
  *
  * 安全の土台は vaultDeletion の排他区間（world-exclusive＋保存ロック、権限、復旧ジャーナル、
  * detached-write gate、epoch/world/identity/handle 照合）をそのまま使う。確認画面で示した
@@ -19,13 +21,13 @@
  */
 import {
   getAllConversations, getAllMemoryObjects, getAllSources, getConversation, getHeldVaultOutboxEntries,
-  getMemoryObject, getSource, readVaultSaveProgress, requeueRecordForVault,
+  getMemoryObject, getRecoveryCheckMarker, getRecoveryCheckWorldKey, getSource, readVaultSaveProgress, requeueRecordForVault,
 } from "./db";
 import { settleRequeuedSaves } from "./vaultAutoRepairRun";
 import { MEMORY_ENTRY_SEPARATOR, parseFrontmatter } from "./markdown";
 import { computeMonthAggregate, hashVaultText, type HistoryMonthIndex } from "./vault";
 import { checkVaultConsistency } from "./vaultConsistencyCheck";
-import type { ConsistencyReport } from "./vaultConsistency";
+import { RETRYABLE_ESCALATION_LIMIT, type ConsistencyReport, type RetryableCounts } from "./vaultConsistency";
 import { withVaultFileDeletionLock } from "./vaultDeletion";
 import { buildVaultRecoveryPlan, readRecoveryLocalSnapshot } from "./vaultRecovery";
 import { writeFileHandleContent } from "./vaultWriter";
@@ -62,7 +64,8 @@ export class AttentionFileError extends Error {
 const fail: (code: string) => never = (code) => { throw new AttentionFileError(code); };
 
 /** 読めない理由を、保存の設計を知らない人にも分かる言葉で。 */
-export function attentionFileReasonText(error: string | undefined): string {
+export function attentionFileReasonText(error: string | undefined, status?: string): string {
+  if (status === "read-error") return "何度確認しても、このファイルを読めませんでした。";
   switch (error) {
     case "markdown-parse-or-shape-failure":
       return "記録のファイルですが、中身の形式が壊れていて、記録として読み取れません。";
@@ -217,7 +220,7 @@ export function buildAttentionFileDeletionPlan(
   }
 
   // history：そのファイルにだけあった記録の行を消し、月の集計を作り直す。
-  // 対象自体が history の月ファイルなら、その月の集計を meta から外す（「直す」が作り直す）。
+  // 対象自体が history の月ファイルなら、その月の集計を meta から外す（「直す」が端末の記録から作り直す。戻らない日もある）。
   const aggregates = new Map<string, { memories: number; conversations: number }>();
   // 対象ファイルにあった記録の日（v1 history の件数を作り直す日）
   const targetDays = new Set<string>();
@@ -317,12 +320,31 @@ async function readFileAt(root: FileSystemDirectoryHandle, path: string): Promis
 }
 
 /**
+ * ファイル単位の問題を #152 の候補に入れるか（純関数）。
+ * read-error は一時的な読み取り失敗のため通常は入れない。同じパスで上限回数連続したものだけ、
+ * unreadable-file 相当として入れる（設計 §3.8。回数は整合性チェックの marker）。
+ */
+export function attentionFileIssueIncluded(
+  issue: { path: string; status: string },
+  retryableCounts: RetryableCounts,
+): boolean {
+  if (issue.status !== "read-error") return true;
+  const entry = retryableCounts[`file:${issue.path}`];
+  return !!entry && entry.reason === "read-error" && entry.count >= RETRYABLE_ESCALATION_LIMIT;
+}
+
+/**
  * 内容を見る：いまの要確認のうち「ファイルの形式を読み取れません」に当たるファイルを、
  * パス・大きさ・日時・冒頭・理由つきで返す。読み取りのみ。
+ * 上限まで繰り返した read-error も unreadable-file 相当として含める。
  */
 export async function inspectAttentionFiles(root: FileSystemDirectoryHandle, backend?: string | null): Promise<AttentionFileInspection> {
   const { report, plan } = await checkVaultConsistency(root, () => false);
-  const issues = plan.plan.issues.filter((i) => i.status !== "read-error");
+  let retryableCounts: RetryableCounts = {};
+  try {
+    retryableCounts = (await getRecoveryCheckMarker(await getRecoveryCheckWorldKey()))?.retryable ?? {};
+  } catch { retryableCounts = {}; }
+  const issues = plan.plan.issues.filter((i) => attentionFileIssueIncluded(i, retryableCounts));
   const localIds = new Set<string>([
     ...(await getAllConversations()).map((c) => c.id),
     ...(await getAllMemoryObjects()).map((m) => m.id),
@@ -343,7 +365,7 @@ export async function inspectAttentionFiles(root: FileSystemDirectoryHandle, bac
       path: issue.path,
       status: issue.status,
       error: issue.error,
-      reason: attentionFileReasonText(issue.error),
+      reason: attentionFileReasonText(issue.error, issue.status),
       size: file?.size ?? null,
       modifiedAt: file?.modifiedAt ?? null,
       preview: file ? file.text.slice(0, 600) : null,

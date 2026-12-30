@@ -26,13 +26,31 @@ const formatDate = (iso: string | null) => {
   return Number.isNaN(d.getTime()) ? "日時は分かりません" : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}ごろに書かれたもの`;
 };
 
+/**
+ * 管理ファイル削除の案内（F2合成検証の実測に合わせる）。history月ファイルは
+ * 「消しても作り直せる」とは言い切れない：作り直せるのはこの端末にある記録の日だけで、
+ * 同じ日に複数の記録がある日と、この端末に無い記録の日は自動では戻らない。
+ */
+function managementFileNote(path: string): string | null {
+  if (/^\.tsumugi\/history\/\d{4}-\d{2}\.json$/.test(path)) {
+    return "これは、その月の履歴の目次です。削除するとその月の目次が消えます（記録自体は消えません）。削除のあと「直す」で、この端末にある記録から目次を作り直せますが、同じ日に複数の記録がある日や、この端末に無い記録の日は自動では戻りません。";
+  }
+  if (path === ".tsumugi/history-meta.json") {
+    return "これは、履歴の集計です。削除しても記録や月の目次は消えず、集計は残っている月の目次から作り直せます。";
+  }
+  if (path === ".tsumugi/index.json") {
+    return "これは、記録の場所の目次です。削除しても記録自体は消えません。この端末にある記録の分は作り直せますが、この端末に無い記録の分は戻りません。";
+  }
+  return null;
+}
+
 function errorText(error: unknown): string {
   const code = error instanceof AttentionFileError ? error.code : "";
   if (code.startsWith("content-changed")) return "確認している間にファイルが変わりました。何も削除していません。もう一度「内容を見る」から確認してください。";
   if (code === "issue-gone") return "状態が変わりました。何も削除していません。もう一度確認してください。";
   if (code === "save-in-progress") return "保存の途中です。何も削除していません。少し待って、もう一度確認してください。";
   if (code === "permission-required") return "保存先への書き込みの許可が必要です。何も削除していません。";
-  if (code === "detached-write-in-flight" || code === "recovery-pending") return "いまは削除できません。何も削除していません。少し待って、もう一度確認してください。";
+  if (code === "detached-write-in-flight" || code === "recovery-pending") return "保存中の書き込みがまだ終わっていないため、いまは削除できません。何も削除していません。記録自体は端末に残っています。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。";
   return "削除を完了できませんでした。もう一度確認してください。";
 }
 
@@ -104,6 +122,7 @@ export default function VaultAttentionFileSection({ root, backend, disabled, onC
         <div key={candidate.path} className="flex flex-col gap-1.5 rounded-lg border border-stone-300/70 bg-white/60 p-2.5 dark:border-stone-600/60 dark:bg-stone-900/40">
           <span className="break-all font-medium">{candidate.path}</span>
           <span>{candidate.reason}</span>
+          {managementFileNote(candidate.path) && <span>{managementFileNote(candidate.path)}</span>}
           <span className="text-stone-500 dark:text-stone-400">{formatSize(candidate.size)}／{formatDate(candidate.modifiedAt)}</span>
           {candidate.readableRecords > 0 && (
             <span>

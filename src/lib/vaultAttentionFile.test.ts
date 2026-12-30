@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import type { MemoryObject } from "./types";
 import type { RecoveryLocalSnapshot } from "./vaultRecovery";
 
-const { buildAttentionFileDeletionPlan, ownedRecordIds, attentionFileReasonText } =
+const { buildAttentionFileDeletionPlan, ownedRecordIds, attentionFileReasonText, attentionFileIssueIncluded } =
   require("./vaultAttentionFile") as typeof import("./vaultAttentionFile");
 const { buildVaultRecoveryPlan } = require("./vaultRecovery") as typeof import("./vaultRecovery");
 const { classifyConsistency } = require("./vaultConsistency") as typeof import("./vaultConsistency");
@@ -291,4 +291,15 @@ test("CRLFのMarkdownでも記録ごとに分けられる（Codex P2 4巡目）"
     "Memories/2026-09-24.md",
   );
   assert.deepEqual(plan2.exclusiveIds, ["m4", "m5"]);
+});
+
+test("単位5：read-error ファイルは上限回数連続したときだけ #152 候補に入る", () => {
+  const issue = { path: "Memories/x.md", status: "read-error" };
+  assert.equal(attentionFileIssueIncluded(issue, {}), false, "単発は入れない");
+  assert.equal(attentionFileIssueIncluded(issue, { "file:Memories/x.md": { reason: "read-error", count: 2 } }), false);
+  assert.equal(attentionFileIssueIncluded(issue, { "file:Memories/x.md": { reason: "read-error", count: 3 } }), true, "3回連続で入る");
+  assert.equal(attentionFileIssueIncluded(issue, { "file:Memories/x.md": { reason: "read-during-save", count: 3 } }), false, "理由が違うものは入れない");
+  assert.equal(attentionFileIssueIncluded(issue, { "file:Memories/y.md": { reason: "read-error", count: 3 } }), false, "別のパスは入れない");
+  assert.equal(attentionFileIssueIncluded({ path: "Memories/x.md", status: "invalid" }, {}), true, "従来の読めないファイルはそのまま");
+  assert.match(attentionFileReasonText(undefined, "read-error"), /何度確認しても、このファイルを読めませんでした/);
 });

@@ -286,14 +286,18 @@ export function makeNoteDeletionMarker(source: Source, deletedAt?: string | Date
 }
 
 /**
- * 「記憶する」スイッチがオンか。キーが無い＝オン（デフォルト）。
- * "0" のときだけオフとし、それ以外の値はオンとして読む（壊れた値で
- * 意図せず記憶を止めない。オフは明示的な意思表示でのみ成立する）。
+ * 「記憶する」スイッチがオンか。キーが無い＝オン（デフォルト）、"0"＝オフ。
+ * 明示的な値が存在してそのどちらでもない場合は意思不明として扱い、オンとは
+ * 読まない（第1段階・残存判断点）：オフの意思表示が壊れたときにCaptureや
+ * メモ由来Memoryの利用が再開すると、本人の意思を破損で無効化するためである。
+ * 止まるのはCapture・利用側だけであり、メモ本文の保存・編集は妨げない
+ * （本文保存はこの判定を通らない）。画面のスイッチはオフ表示になり、本人が
+ * オンへ切り替え直せばキーが落ちて通常のオンへ戻る（回復経路）。
  * メモでない Source は対象外として true を返す（呼び出し側はメモ判定を先に行う）。
  */
 export function isNoteMemorizeEnabled(source: Pick<Source, "sourceType" | "sourceDetail"> | null | undefined): boolean {
   if (!isNoteSource(source)) return true;
-  return source!.sourceDetail![NOTE_MEMORIZE_KEY] !== "0";
+  return source!.sourceDetail![NOTE_MEMORIZE_KEY] === undefined;
 }
 
 /**

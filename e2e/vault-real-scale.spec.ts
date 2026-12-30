@@ -628,37 +628,16 @@ const updateButton = (page: Page) => page.getByRole("button", { name: "更新す
 /** Settings says something may have changed (or 最新, whose own button still checks), 確認する shows what was found */
 async function pressCheck(page: Page) { await expect(checkButton(page)).toBeEnabled({ timeout: 120_000 }); await checkButton(page).click(); }
 /**
- * 【暫定対応・移行期間限定】Wait for what a pressed 確認する shows, pressing
- * it again if it ended without showing anything.
- *
- * This is a temporary workaround for a known product defect in the current
- * main: a check pressed while start-up / daily work is still running can
- * end silently, back at 「変更されている可能性があります［確認する］」 with no
- * result shown (measured: waiting 240s does not help; pressing again, as a
- * person would, shows the result in ~10s). The product fix (the pressed
- * check joins the running work and shows its result) is in the storage
- * foundation body PR, which MUST remove this re-press together with that
- * fix and verify that one press of 確認する shows the result. Do not keep
- * this helper past that PR: it would hide exactly that defect.
+ * Wait for what the one check that was pressed shows. A check pressed while
+ * start-up / daily work is still running joins that work and then shows its
+ * result: it must not end silently back at 「変更されている可能性があります
+ * ［確認する］」. This helper therefore never presses 確認する again — a
+ * second press here would hide exactly that product defect.
  */
-async function waitWithRecheck(page: Page, target: ReturnType<Page["locator"]>, timeoutMs = 240_000) {
-  const deadline = Date.now() + timeoutMs;
-  let rechecks = 0;
-  for (;;) {
-    if (await target.first().isVisible()) return;
-    if (Date.now() > deadline) break;
-    await page.waitForTimeout(2_000);
-    if (await target.first().isVisible()) return;
-    const check = checkButton(page);
-    if ((await check.isVisible()) && (await check.isEnabled())) {
-      rechecks++;
-      report("check-pressed-again-provisional", { rechecks });
-      await check.click();
-    }
-  }
-  await expect(target, await statusText(page)).toBeVisible({ timeout: 1_000 });
+async function waitForCheckResult(page: Page, target: ReturnType<Page["locator"]>, timeoutMs = 240_000) {
+  await expect(target, await statusText(page)).toBeVisible({ timeout: timeoutMs });
 }
-async function pressUpdate(page: Page) { await waitWithRecheck(page, updateButton(page)); await page.getByText("保存先に新しい記録・変更が1件あります").waitFor({ timeout: 10_000 }); await updateButton(page).click(); }
+async function pressUpdate(page: Page) { await waitForCheckResult(page, updateButton(page)); await page.getByText("保存先に新しい記録・変更が1件あります").waitFor({ timeout: 10_000 }); await updateButton(page).click(); }
 async function reconcileWithBundle(page: Page, id: string, addTurn: string) {
   await page.goto(`${BASE}/data`); await page.addScriptTag({ path: bundle });
   return page.evaluate(async ([cid, text]) => {
@@ -892,7 +871,7 @@ test("both sides changed: nothing is taken in automatically, both versions stay,
 async function pressCheckIfAsked(page: Page) {
   const check = page.getByRole("button", { name: "確認する", exact: true }).first();
   await expect(page.getByText(LATEST).or(check).first()).toBeVisible({ timeout: 240_000 });
-  if (!(await page.getByText(LATEST).isVisible())) { await check.click(); const update = updateButton(page); await waitWithRecheck(page, page.getByText(LATEST).or(update).first()); if (await update.isVisible()) await update.click(); }
+  if (!(await page.getByText(LATEST).isVisible())) { await check.click(); const update = updateButton(page); await waitForCheckResult(page, page.getByText(LATEST).or(update).first()); if (await update.isVisible()) await update.click(); }
 }
 
 test("the normal save does not lose an outside edit it has not seen yet: it holds, the file and the device keep their versions", async ({ page }) => {
@@ -980,7 +959,7 @@ test("a Memory day file moved outside is not moved in Tsumugi: the copy is put b
   expect(await rowOf(page, "memoryObjects", "scale-mem-010")).toEqual(device);
   // what the person is told, and what ends it: there is no pair of versions to compare, so no such button is promised;
   // the duplicate is explained as multiple copies that can be looked at and the extra one removed
-  await waitWithRecheck(page, page.getByText(/余分なものを外してから/).first());
+  await waitForCheckResult(page, page.getByText(/余分なものを外してから/).first());
   await expect(page.getByTestId("vault-conflict-open")).toHaveCount(0);
   await expect(page.getByText(/同じ記録が複数のファイルにあります。「内容を見る」で/)).toBeVisible();
   await removeAt(page, q);

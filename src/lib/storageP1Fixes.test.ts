@@ -186,6 +186,8 @@ class MemVault {
   failWrites = new Set<string>();
   /** ここに含まれるpathへのcreateWritable書き込みは、close時に半分だけ着地する（例外は出ない）。 */
   partialWrites = new Set<string>();
+  /** ここに含まれるpathへの書き込みは、closeがこのPromiseの解決まで着地しない（残り処理の再現）。 */
+  hangClose = new Map<string, Promise<void>>();
   written: string[] = [];
   constructor(files: Record<string, string> = {}) {
     for (const [p, v] of Object.entries(files)) this.put(p, bytes(v));
@@ -239,6 +241,8 @@ class MemVault {
         return {
           async write(d: string | Uint8Array) { buffer = typeof d === "string" ? bytes(d) : new Uint8Array(d); },
           async close() {
+            const hang = self.hangClose.get(p);
+            if (hang) await hang;
             self.put(p, partial ? buffer.slice(0, Math.floor(buffer.byteLength / 2)) : buffer);
             self.written.push(p);
           },
@@ -875,6 +879,7 @@ test("A-02 round3 (Codex P2): an unchanged CRLF conversation with only metadata 
     memberIds: [conv.id],
   });
   const updated: Conversation = { ...conv, updatedAt: T2 };
+  await db.putConversation(updated); // 実順序：canonical確定が先（版一致のみ書く）
   await vault.writeConversationMarkdown(v.dir(), updated);
   assert.equal(v.text(path), markdown.conversationToMarkdown(updated));
   const shard = await vault.readVaultRegistryShard(v.dir(), vault.vaultRegistryBucketOf(conv.id));
@@ -899,6 +904,7 @@ test("A-02 round3: a genuinely edited CRLF conversation is still refused — con
     contentHash: vault.hashVaultText(lfText),
     memberIds: [conv.id],
   });
+  await db.putConversation(conv);
   await assert.rejects(
     vault.writeConversationMarkdown(v.dir(), conv),
     (e: unknown) => e instanceof vault.VaultRecordNeedsResyncError,
@@ -923,6 +929,7 @@ test("A-02 round3: an unchanged LF conversation with the same metadata drift beh
     memberIds: [conv.id],
   });
   const updated: Conversation = { ...conv, updatedAt: T2 };
+  await db.putConversation(updated);
   await vault.writeConversationMarkdown(v.dir(), updated);
   assert.equal(v.text(path), markdown.conversationToMarkdown(updated));
 });
@@ -952,11 +959,13 @@ test("A-02 round3 integration: a CRLF day-file passes the same pre-write verific
   });
   // 無変更memberの保存：検証もmerge計画も通り、no-opとしてファイルには
   // 一切触れない（CRLFのバイト列がそのまま残る）。
+  await db.putMemoryObject(m1); await db.putMemoryObject(m2);
   await vault.writeMemoryObjectMarkdown(v.dir(), m1);
   assert.equal(v.text(path), crlf(lfDay), "an unchanged member write leaves the CRLF file byte-identical");
   // 内容を変える更新も、CRLFファイルに対してLFと同じく通る（対象memberの
   // 版だけが置き換わり、他memberの内容は保たれる）。
   const updatedM1: MemoryObject = { ...m1, content: "更新された架空の記録 m-crlf-1", summary: "更新された架空の記録 m-crlf-1", updatedAt: T2 };
+  await db.putMemoryObject(updatedM1);
   await vault.writeMemoryObjectMarkdown(v.dir(), updatedM1);
   const parsed = markdown.parseMemoryDayFile(v.text(path));
   assert.equal(parsed.length, 2, "both members survive the update");
@@ -1606,6 +1615,7 @@ test("A-02 round5 (Codex P2 N-2): a no-op save of a CRLF day-file keeps the norm
   const m1: MemoryObject = { ...memory("m-r5-1"), metadata: { ...memMeta } } as MemoryObject;
   const m2: MemoryObject = { ...memory("m-r5-2"), metadata: { ...memMeta } } as MemoryObject;
   const { v, key, path, lfDay } = seedCrlfDayFile(m1, m2);
+  await db.putMemoryObject(m1); await db.putMemoryObject(m2);
   // 無変更memberのno-op保存：ファイルには一切触れない。
   await vault.writeMemoryObjectMarkdown(v.dir(), m1);
   assert.equal(v.text(path), crlf(lfDay), "a no-op save leaves the CRLF file byte-identical");
@@ -1621,6 +1631,7 @@ test("A-02 round5 (Codex P2 N-2): a no-op save of a CRLF day-file keeps the norm
   // （修正前はVaultRecordNeedsResyncErrorで拒否される）。
   await driftEntryMtime(v, key, path);
   const updatedM1: MemoryObject = { ...m1, content: "更新された架空の記録 m-r5-1", summary: "更新された架空の記録 m-r5-1", updatedAt: T2 };
+  await db.putMemoryObject(updatedM1);
   await vault.writeMemoryObjectMarkdown(v.dir(), updatedM1);
   const parsed = markdown.parseMemoryDayFile(v.text(path));
   assert.equal(parsed.length, 2, "both members survive the save after the mtime-only change");
@@ -1634,6 +1645,7 @@ test("A-02 round5: a genuine external edit after the no-op save is still refused
   const m1: MemoryObject = { ...memory("m-r5x-1"), metadata: { ...memMeta } } as MemoryObject;
   const m2: MemoryObject = { ...memory("m-r5x-2"), metadata: { ...memMeta } } as MemoryObject;
   const { v, key, path, lfDay } = seedCrlfDayFile(m1, m2);
+  await db.putMemoryObject(m1); await db.putMemoryObject(m2);
   await vault.writeMemoryObjectMarkdown(v.dir(), m1); // no-op保存
   // 外部編集：CRLFのままm2の本文を書き換える（行末は変えない）。
   const edited = crlf(lfDay).replace("架空の記録 m-r5x-2 です", "外部で書き換えられた架空の記録");
@@ -1641,6 +1653,7 @@ test("A-02 round5: a genuine external edit after the no-op save is still refused
   v.put(path, bytes(edited));
   await driftEntryMtime(v, key, path);
   const updatedM1: MemoryObject = { ...m1, content: "更新された架空の記録 m-r5x-1", summary: "更新された架空の記録 m-r5x-1", updatedAt: T2 };
+  await db.putMemoryObject(updatedM1);
   await assert.rejects(
     vault.writeMemoryObjectMarkdown(v.dir(), updatedM1),
     (e: unknown) => e instanceof vault.VaultRecordNeedsResyncError,
@@ -1733,9 +1746,9 @@ test("round5 (Codex P2 N-1): the vault-status check wait cannot spin on a self-c
     !src.includes("vaultGenerationRef.current !== vaultGenerationRef.current"),
     "the self-comparing cancellation predicate (always false) is gone"
   );
-  const start = src.indexOf("async function handleCheckVaultStatus()");
-  assert.ok(start >= 0, "handleCheckVaultStatus exists");
-  const body = src.slice(start, start + 1600);
+  const start = src.indexOf("async function checkVaultStatusOnce()");
+  assert.ok(start >= 0, "checkVaultStatusOnce exists");
+  const body = src.slice(start, start + 3200);
   assert.ok(body.includes("waitUntilIdleOrGenerationChange"), "the check waits via the generation-capturing helper");
 });
 
@@ -1927,6 +1940,7 @@ test("A-02 round5 follow-up (poisoned device): a raw-CRLF Registry baseline left
   // 正常化の後に保存阻害は続かない：mtimeだけの変化＋内容のある保存が通る。
   await driftEntryMtime(v, key, path);
   const updatedM1: MemoryObject = { ...m1, content: "更新された架空の記録 m-poison-1", summary: "更新された架空の記録 m-poison-1", updatedAt: T2 };
+  await db.putMemoryObject(updatedM1);
   await vault.writeMemoryObjectMarkdown(v.dir(), updatedM1);
   const parsed = markdown.parseMemoryDayFile(v.text(path));
   assert.equal(parsed.length, 2, "both members survive the save after normalization");
@@ -2209,4 +2223,928 @@ test("unit4-1 light-check: no-candidate Registry-ok local match confirms; a cand
   assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.heldReason, "note-source-unconfirmed");
   await vault.classifyVaultLightCheckCandidates(v.dir(), discovery);
   assert.equal((await db.getVaultOutboxEntry("memory:u4-lc-mem"))?.status, "held", "候補がある間は確認済みにしない");
+});
+
+test("unit5 fix: flushPendingToVault does not write a version whose save the user gave up (no ledger mark)", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  await db.putMemoryObjectWithOutbox(memory("u5-given-up"));
+  await db.putMemoryObject(memory("u5-normal"));
+  const entry = await db.getVaultOutboxEntry("memory:u5-given-up");
+  assert.ok(entry, "outbox entry exists");
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
+  const result = await vault.flushPendingToVault(v.dir());
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+  const dayFiles = [...v.files.keys()].filter((p) => p.startsWith("Memories/"));
+  const written = dayFiles.map((p) => v.text(p)).join("\n");
+  assert.ok(written.includes("u5-normal"), "normal record still writes");
+  assert.ok(!written.includes("u5-given-up"), "given-up version is not written by legacy flush");
+  assert.equal(await db.getVaultSyncState("memory:u5-given-up"), undefined, "not marked synced");
+  assert.ok(await db.getMemoryObject("u5-given-up"), "record remains on device");
+});
+
+test("unit5 fix: stale projection outcome does not overwrite the given-up done entry", async () => {
+  await prepareResyncWorld();
+  await db.putMemoryObjectWithOutbox(memory("u5-stale"));
+  const entry = await db.getVaultOutboxEntry("memory:u5-stale");
+  assert.ok(entry);
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
+  // projection が「やめる」前に読んだ entry で outcome を書こうとする形
+  await db.putMemoryProjectionOutcome({ ...entry, status: "pending", heldReason: "write-failed", updatedAt: T2 });
+  await db.putVaultOutboxEntry({ ...entry, status: "held", heldReason: "write-failed", updatedAt: T2 });
+  const after = await db.getVaultOutboxEntry("memory:u5-stale");
+  assert.equal(after?.status, "done", "given-up entry stays done");
+  assert.equal(after?.heldReason, null);
+});
+
+// ---------------------------------------------------------------------------
+// 単位5・案M 契約テスト：保存をやめた版を自動書き手が書かないことの共通原則。
+// 書き手の全列挙は vaultWriterRegistry.ts（boundary テストが強制）。ここでは自動書き手
+// （旧経路3種・投影4種・再キュー・自動修復対象検査）に同じ契約を表駆動で適用し、
+// キュー待機中・投影開始前・別タブ確定・再起動後・古い版・本人による再開を検証する。
+// ---------------------------------------------------------------------------
+
+const projection = require("./vaultProjection") as typeof import("./vaultProjection");
+const saveLock = require("./vaultSaveLock") as typeof import("./vaultSaveLock");
+const autoRepairRun = require("./vaultAutoRepairRun") as typeof import("./vaultAutoRepairRun");
+
+const reflection = (id: string): MemoryObject => ({ ...memory(id), metadata: { ...meta, source: "system-generated" } }) as MemoryObject;
+
+async function giveUp(entryId: string) {
+  const entry = await db.getVaultOutboxEntry(entryId);
+  assert.ok(entry, `outbox entry ${entryId} exists`);
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: entry.recordUpdatedAt }), "given-up");
+  return entry;
+}
+
+test("plan M contract: legacy writers refuse a given-up version at execution time (all record types, no ledger mark)", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("m-conv");
+  const mem = memory("m-mem");
+  const ref = reflection("m-ref");
+  const src = source("m-src");
+  await db.putConversationWithOutbox(conv);
+  await db.putMemoryObjectWithOutbox(mem);
+  await db.putMemoryObjectWithOutbox(ref, "reflection");
+  await db.putSourceWithOutbox(src);
+  await giveUp("conversation:m-conv");
+  await giveUp("memory:m-mem");
+  await giveUp("reflection:m-ref");
+  await giveUp("source:m-src");
+  const writers: [string, () => Promise<void>][] = [
+    ["conversation", () => vault.writeConversationMarkdown(v.dir(), conv)],
+    ["memory", () => vault.writeMemoryObjectMarkdown(v.dir(), mem)],
+    ["reflection", () => vault.writeMemoryObjectMarkdown(v.dir(), ref)],
+    ["source", () => vault.writeSourceMarkdown(v.dir(), src)],
+  ];
+  for (const [name, write] of writers) {
+    await assert.rejects(write, (e: unknown) => e instanceof vault.VaultSaveGivenUpError, `${name} writer must refuse at execution time`);
+  }
+  assert.deepEqual([...v.files.keys()].filter((p) => /^(Conversations|Memories|Sources)\//.test(p)), [], "no record file was written");
+  for (const key of ["conversation:m-conv", "memory:m-mem", "memory:m-ref", "source:m-src"]) {
+    assert.equal(await db.getVaultSyncState(key), undefined, `${key} not marked synced`);
+  }
+});
+
+test("plan M contract: give-up committed while a write waits in the queue (other tab) still stops the queued write", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("m-queue");
+  await db.putConversationWithOutbox(conv);
+  // 保存ロックを保持して書き込みをキューで待たせる。その間に別タブ相当の確定（印の commit）が入る。
+  let release!: () => void;
+  const held = saveLock.withVaultSaveLock(() => new Promise<void>((resolve) => { release = resolve; }));
+  const write = vault.writeConversationMarkdown(v.dir(), conv);
+  const rejection = assert.rejects(write, (e: unknown) => e instanceof vault.VaultSaveGivenUpError);
+  await giveUp("conversation:m-queue");
+  release();
+  await held;
+  await rejection;
+  assert.deepEqual([...v.files.keys()].filter((p) => p.startsWith("Conversations/")), [], "queued write did not land after give-up");
+  assert.equal(await db.getVaultSyncState("conversation:m-queue"), undefined);
+});
+
+test("plan M contract: projection refuses a given-up version for every record type, even when driven directly", async () => {
+  await prepareResyncWorld();
+  const identity = { id: "current", vaultId: "m-vault", activeVaultEpoch: 0, registryGeneration: null, pairedAt: T, pendingCandidateVaultId: null, updatedAt: T };
+  await db.putVaultIdentityRecord(identity as never);
+  const v = new MemVault({ ...U4_BASELINE, ".tsumugi/vault-identity.json": JSON.stringify({ vaultId: "m-vault", createdAt: T }) });
+  const env = { root: v.dir(), vaultIdentity: identity as never, now: () => T2 };
+  await db.putConversationWithOutbox(conversation("m-p-conv"));
+  await db.putMemoryObjectWithOutbox(memory("m-p-mem"));
+  await db.putMemoryObjectWithOutbox(reflection("m-p-ref"), "reflection");
+  await db.putSourceWithOutbox(source("m-p-src"));
+  // 駆動側が事前に除外しなかった形：やめる前の entry をそのまま投影へ渡す
+  const entries = [
+    await giveUp("conversation:m-p-conv"),
+    await giveUp("memory:m-p-mem"),
+    await giveUp("reflection:m-p-ref"),
+    await giveUp("source:m-p-src"),
+  ];
+  const reconcile = [
+    projection.reconcileConversationOutboxEntry,
+    projection.reconcileMemoryOutboxEntry,
+    projection.reconcileReflectionOutboxEntry,
+    projection.reconcileSourceOutboxEntry,
+  ];
+  for (let i = 0; i < entries.length; i++) {
+    const outcome = await reconcile[i](env, { ...entries[i], status: "pending" as const });
+    assert.equal(outcome.status, "done", `${entries[i].id}: given-up projection concludes without writing`);
+    assert.equal((await db.getVaultOutboxEntry(entries[i].id))?.status, "done", `${entries[i].id}: given-up entry stays done`);
+  }
+  assert.deepEqual([...v.files.keys()].filter((p) => /^(Conversations|Memories|Sources)\//.test(p)), [], "projection wrote no record file");
+});
+
+test("PR201 structural: integrity projection is not skipped for a version edited after giving up the old one", async () => {
+  await prepareResyncWorld();
+  const identity = { id: "current", vaultId: "m-vault", activeVaultEpoch: 0, registryGeneration: null, pairedAt: T, pendingCandidateVaultId: null, updatedAt: T };
+  await db.putVaultIdentityRecord(identity as never);
+  const v = new MemVault({ ...U4_BASELINE, ".tsumugi/vault-identity.json": JSON.stringify({ vaultId: "m-vault", createdAt: T }) });
+  const env = { root: v.dir(), vaultIdentity: identity as never, now: () => T2 };
+  const conv = conversation("m-integrity-newer");
+  await db.putConversationWithOutbox(conv);
+  await giveUp("conversation:m-integrity-newer");
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "編集後の版", timestamp: T2 }] } as Conversation;
+  await db.putConversation(newer); // outboxを経由しない編集：done entryは旧版のまま
+  await vault.writeConversationMarkdown(v.dir(), newer); // 旧経路で新版は保存先へ届く
+  await projection.reconcileDoneVaultOutboxIntegrity(env);
+  const entry = await db.getVaultOutboxEntry("conversation:m-integrity-newer");
+  assert.equal(entry?.recordUpdatedAt, T2, "verified advancement moves the entry to the current version");
+  assert.equal(entry?.status, "done");
+});
+
+test("PR201 structural: pending/held outcomes for a version edited after giving up are not discarded by the old marker", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("m-outcome-newer");
+  await db.putConversationWithOutbox(conv);
+  const givenUpEntry = await giveUp("conversation:m-outcome-newer");
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "編集後の版", timestamp: T2 }] } as Conversation;
+  await db.putConversation(newer); // done entryは見送り旧版のまま、canonicalは新版
+  // 旧版そのもののoutcomeは従来どおり「やめた」確定を上書きしない
+  await db.putProjectionOutcome({ ...givenUpEntry, status: "pending", heldReason: null, updatedAt: T2 });
+  assert.equal((await db.getVaultOutboxEntry(givenUpEntry.id))?.status, "done", "given-up version outcome stays refused");
+  // 現在版のpending outcome（検証済み前進の後段で失敗した形）は捨てられない
+  await db.putProjectionOutcome({ ...givenUpEntry, recordUpdatedAt: T2, status: "pending", heldReason: null,
+    attempt: { count: 1, lastError: "index-write-failed", lastAttemptAt: T2 }, updatedAt: T2 }, T);
+  let after = await db.getVaultOutboxEntry(givenUpEntry.id);
+  assert.equal(after?.recordUpdatedAt, T2, "outbox advances to the current version");
+  assert.equal(after?.status, "pending");
+  assert.equal(after?.attempt.lastError, "index-write-failed", "retry accounting for the new version is kept");
+  // 現在版のheld outcomeも同様
+  assert.ok(after);
+  await db.putProjectionOutcome({ ...after, status: "held", heldReason: "projection-conflict", updatedAt: T2 });
+  after = await db.getVaultOutboxEntry(givenUpEntry.id);
+  assert.equal(after?.status, "held");
+  assert.equal(after?.heldReason, "projection-conflict");
+});
+
+test("PR201 structural: fakeIdb clones on read and write like real IndexedDB", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("m-clone");
+  await db.putConversationWithOutbox(conv);
+  const read = await db.getConversation("m-clone");
+  assert.ok(read);
+  read.turns.push({ role: "user", content: "putなしmutation", timestamp: T2 });
+  assert.equal((await db.getConversation("m-clone"))?.turns.length, conv.turns.length,
+    "mutating a read result does not persist without a put");
+  const entry = await db.getVaultOutboxEntry("conversation:m-clone");
+  assert.ok(entry);
+  entry.recordUpdatedAt = T2;
+  assert.equal((await db.getVaultOutboxEntry("conversation:m-clone"))?.recordUpdatedAt, T,
+    "mutating an outbox entry read does not persist without a put");
+});
+
+test("plan M contract: automatic requeue and auto-repair do not resurrect a given-up version; explicit resume does", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const mem = memory("m-requeue");
+  await db.putMemoryObjectWithOutbox(mem);
+  await giveUp("memory:m-requeue");
+  assert.equal(await db.requeueRecordForVault("memory", "m-requeue", mem.updatedAt), "save-given-up");
+  assert.equal((await db.getVaultOutboxEntry("memory:m-requeue"))?.status, "done", "entry was not put back to pending");
+  const env = autoRepairRun.createProductionAutoRepairEnv({ root: v.dir(), backend: "test", build: "test", isCancelled: () => false });
+  const inspection = await env.inspectTarget({ action: "resave", reason: "save-held", recordType: "memory", recordId: "m-requeue" });
+  assert.equal(inspection.blocked, "save-given-up", "auto repair excludes the given-up version");
+  // 本人の明示的な再開（競合解消の「保存を再開する」相当）：印が消えて保存待ちへ戻る
+  assert.equal(await db.requeueRecordForVault("memory", "m-requeue", mem.updatedAt, T2, { explicitResume: true }), "queued");
+  assert.equal((await db.getGivenUpSaves())["memory:m-requeue"], undefined, "marker cleared by explicit resume");
+  assert.equal((await db.getVaultOutboxEntry("memory:m-requeue"))?.status, "pending");
+});
+
+test("plan M contract: a new version resumes saving; an old given-up snapshot stays refused", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const mem = memory("m-version");
+  await db.putMemoryObjectWithOutbox(mem);
+  await giveUp("memory:m-version");
+  const newer = { ...mem, summary: "書き換えた記録", content: "書き換えた記録", updatedAt: T2, metadata: { ...mem.metadata, updatedAt: T2 } } as MemoryObject;
+  await db.putMemoryObjectWithOutbox(newer);
+  await assert.rejects(() => vault.writeMemoryObjectMarkdown(v.dir(), mem),
+    (e: unknown) => e instanceof vault.VaultSaveGivenUpError, "old given-up snapshot is refused");
+  await vault.writeMemoryObjectMarkdown(v.dir(), newer);
+  const dayFiles = [...v.files.keys()].filter((p) => p.startsWith("Memories/"));
+  assert.ok(dayFiles.map((p) => v.text(p)).join("\n").includes("書き換えた記録"), "new version is saved normally");
+  assert.equal(await db.getVaultSyncState("memory:m-version"), T2);
+});
+
+test("plan M contract: explicit one-time append writes the chosen record without resuming automatic saving", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ".tsumugi/registry-meta.json": APPEND_LOCAL_BASELINE_META });
+  const conv = conversation("m-append"); // baseline より前の記録＝追加選択の候補になる形
+  await db.putConversationWithOutbox(conv);
+  await giveUp("conversation:m-append");
+  const result = await appendLocal.appendLocalRecordsToVault(v.dir(), [{ key: "conversation:m-append", updatedAt: conv.updatedAt }]);
+  assert.equal(result.items[0]?.outcome, "written", JSON.stringify(result.items));
+  assert.ok([...v.files.keys()].some((p) => p.startsWith("Conversations/")), "explicitly chosen record was appended once");
+  assert.equal((await db.getGivenUpSaves())["conversation:m-append"], conv.updatedAt, "marker remains: automatic saving of this version does not resume");
+});
+
+test("plan M contract: the given-up marker survives a restart (durable state, no in-memory flag)", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const mem = memory("m-restart");
+  await db.putMemoryObjectWithOutbox(mem);
+  await giveUp("memory:m-restart");
+  // 再起動相当：メモリ内状態に頼らず、永続化された印だけから判定されることを確認する
+  assert.equal(await db.isSaveGivenUp(["memory:m-restart"], mem.updatedAt), true);
+  assert.equal(await db.isSaveGivenUp(["memory:no-such-record"], undefined as never), false, "a missing marker never matches a missing version");
+  const result = await vault.flushPendingToVault(v.dir());
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+  assert.deepEqual([...v.files.keys()].filter((p) => p.startsWith("Memories/")), [], "flush after restart does not write the given-up version");
+});
+
+test("plan M stage1 contract: a stale snapshot superseded while queued is refused at execution time (all record types)", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("m-stale-conv");
+  const mem = memory("m-stale-mem");
+  const src = source("m-stale-src");
+  await db.putConversationWithOutbox(conv);
+  await db.putMemoryObjectWithOutbox(mem);
+  await db.putSourceWithOutbox(src);
+  // キュー待機中・別タブ相当：canonical が新しい版へ進んだ後に、古い snapshot が実行される形
+  await db.putConversationWithOutbox({ ...conv, updatedAt: T2 } as Conversation);
+  await db.putMemoryObjectWithOutbox({ ...mem, summary: "新しい版", content: "新しい版", updatedAt: T2, metadata: { ...mem.metadata, updatedAt: T2 } } as MemoryObject);
+  await db.putSourceWithOutbox({ ...src, content: "新しい本文", updatedAt: T2 } as Source);
+  const writers: [string, () => Promise<void>][] = [
+    ["conversation", () => vault.writeConversationMarkdown(v.dir(), conv)],
+    ["memory", () => vault.writeMemoryObjectMarkdown(v.dir(), mem)],
+    ["source", () => vault.writeSourceMarkdown(v.dir(), src)],
+  ];
+  for (const [name, write] of writers) {
+    await assert.rejects(write, (e: unknown) => e instanceof vault.VaultStaleSnapshotError, `${name}: stale snapshot must not overwrite the newer version`);
+  }
+  assert.deepEqual([...v.files.keys()].filter((p) => /^(Conversations|Memories|Sources)\//.test(p)), [], "no stale record file was written");
+  for (const key of ["conversation:m-stale-conv", "memory:m-stale-mem", "source:m-stale-src"]) {
+    assert.equal(await db.getVaultSyncState(key), undefined, `${key} ledger did not regress to the stale version`);
+  }
+  // flush は古い版を失敗・保留に数えない（新しい版はその版の経路が書く）
+  const result = await vault.flushPendingToVault(v.dir());
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+});
+
+test("plan M stage1 contract: a timed-out write remains a visible detached tail; the common gate refuses until it lands, and the ledger does not advance", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("m-tail");
+  await db.putConversationWithOutbox(conv);
+  await vault.writeConversationMarkdown(v.dir(), conv);
+  assert.equal(await db.getVaultSyncState("conversation:m-tail"), T);
+  const path = `Conversations/${vault.fileNameFor(conv.id, conv.startedAt)}`;
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] } as Conversation;
+  await db.putConversationWithOutbox(newer);
+  let release!: () => void;
+  v.hangClose.set(path, new Promise<void>((resolve) => { release = resolve; }));
+  vault.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), newer),
+      (e: unknown) => e instanceof vault.VaultWriteTimeoutError, "the write times out and detaches");
+  } finally {
+    vault.__setVaultWriteTimeoutMsForTests(null);
+  }
+  // 残り処理が着地し得る間、共通ゲート（「やめる」確定・直接書き込みが通る）は拒否する
+  assert.equal(vault.hasAnyDetachedVaultWriteInFlight(), true);
+  await assert.rejects(() => vault.assertNoDetachedVaultWriteInFlight(),
+    (e: unknown) => e instanceof vault.DetachedVaultWriteInFlightError);
+  assert.equal(await db.getVaultSyncState("conversation:m-tail"), T, "ledger does not advance for a timed-out write");
+  release();
+  for (let i = 0; i < 100 && vault.hasAnyDetachedVaultWriteInFlight(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(vault.hasAnyDetachedVaultWriteInFlight(), false, "tail settles after landing");
+  await vault.assertNoDetachedVaultWriteInFlight();
+  assert.ok(v.text(path).includes("更新後の発言"), "the detached tail landed (this is why confirmation must wait for the gate)");
+  assert.equal(await db.getVaultSyncState("conversation:m-tail"), T, "ledger still does not advance from the tail alone; the next save/flush verifies");
+});
+
+test("plan M stage1 contract: skeleton creation never overwrites an existing index.json and creates a missing one", async () => {
+  await prepareResyncWorld();
+  const existing = JSON.stringify({ "some-record": "Conversations/some-record.md" }, null, 2);
+  const v = new MemVault({ ".tsumugi/index.json": existing, ".tsumugi/schema-version.json": JSON.stringify({ schemaVersion: "0.1" }) });
+  await vault.ensureVaultSkeleton(v.dir());
+  assert.equal(v.text(".tsumugi/index.json"), existing, "existing index entries are preserved");
+  const empty = new MemVault({});
+  await vault.ensureVaultSkeleton(empty.dir());
+  assert.equal(empty.text(".tsumugi/index.json"), JSON.stringify({}, null, 2), "missing index is created");
+  assert.ok(empty.files.has(".tsumugi/schema-version.json"), "missing schema-version is created");
+});
+
+// ---------------------------------------------------------------------------
+// 第1段階統合（案M＋F4）契約テスト：版一致のみ書く／中止区分／意思marker破損／
+// 全削除marker実行時点再確認／確定ゲート。架空データのみ。
+// ---------------------------------------------------------------------------
+
+const attentionRecord = require("./vaultAttentionRecord") as typeof import("./vaultAttentionRecord");
+const fakeIdb = require(path.join(OUT, "lib/fakeIdb.js")) as { openDB: (name: string, version: number) => Promise<{ put: (store: string, value: unknown, key: string) => Promise<void> }> };
+
+test("stage1 integration: a newer snapshot after explicit re-baselining, a missing canonical, and an explicit one-time mismatch are all refused without ledger advance", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("i-rebased");
+  await db.putConversationWithOutbox(conv); // 明示再基準化後のcanonicalは古い版
+  const newer = { ...conv, updatedAt: T2 } as Conversation;
+  await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), newer),
+    (e: unknown) => e instanceof vault.VaultStaleSnapshotError && e.reason === "superseded",
+    "queued newer snapshot must not overwrite the explicit re-baselining decision");
+  await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), newer, "interactive", undefined, { userConfirmedWrite: true }),
+    (e: unknown) => e instanceof vault.VaultStaleSnapshotError, "explicit one-time also stops on version mismatch");
+  const ghost = conversation("i-ghost");
+  await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), ghost),
+    (e: unknown) => e instanceof vault.VaultStaleSnapshotError && e.reason === "canonical-missing",
+    "canonical absence refuses (deleted-record resurrection window closed)");
+  assert.deepEqual([...v.files.keys()].filter((p) => p.startsWith("Conversations/")), []);
+  assert.equal(await db.getVaultSyncState("conversation:i-rebased"), undefined);
+});
+
+test("stage1 integration: flush counts a superseded-but-unreflected version separately (not failed/held), and a re-drive writes the current version", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("i-flush-stale");
+  await db.putConversationWithOutbox(conv);
+  let release!: () => void;
+  const held = saveLock.withVaultSaveLock(() => new Promise<void>((resolve) => { release = resolve; }));
+  const flushing = vault.flushPendingToVault(v.dir());
+  // flushが列挙した後にcanonicalが進む（キュー待機中の版ずれ）
+  await new Promise((r) => setTimeout(r, 20));
+  await db.putConversationWithOutbox({ ...conv, updatedAt: T2, turns: [{ role: "user", content: "新しい版", timestamp: T2 }] } as Conversation);
+  release();
+  await held;
+  const result = await flushing;
+  assert.equal(result.failedCount, 0, JSON.stringify(result));
+  assert.equal(result.heldCount, 0, JSON.stringify(result));
+  assert.equal(result.supersededUnreflectedCount, 1, "current version unreflected is reported for switch safety / re-drive only");
+  const second = await vault.flushPendingToVault(v.dir());
+  assert.equal(second.supersededUnreflectedCount, 0, JSON.stringify(second));
+  assert.equal(await db.getVaultSyncState("conversation:i-flush-stale"), T2, "re-drive writes and ledgers the current version");
+});
+
+test("stage1 integration: a corrupt given-up marker stops automatic writers (not as failure), explicit one-time still works, and the explicit clear is the exit", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("i-corrupt-marker");
+  await db.putConversationWithOutbox(conv);
+  const rawDb = await fakeIdb.openDB("tsumugi", 6);
+  await rawDb.put("settings", "{broken-json", db.GIVEN_UP_SAVE_KEY);
+  await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), conv),
+    (e: unknown) => e instanceof vault.VaultIntentMarkerCorruptError, "corrupt intent must not fail open");
+  const flushed = await vault.flushPendingToVault(v.dir());
+  assert.equal(flushed.failedCount, 1, "intent unknown is unreflected: counted so a vault switch stops instead of clearing the only copy");
+  assert.equal(flushed.heldCount, 0);
+  assert.equal((await db.readVaultSaveProgress()).intentMarkersCorrupt, true, "corruption itself is surfaced, not hidden");
+  // 明示1回限りは止めない（出口を塞がない）。ただし版一致が前提。
+  await vault.writeConversationMarkdown(v.dir(), conv, "interactive", undefined, { userConfirmedWrite: true });
+  const inspected = await db.inspectIntentMarkers();
+  assert.equal(inspected.length, 1);
+  assert.ok(inspected[0].rawPreview.includes("broken-json"), "content can be viewed before clearing");
+  assert.deepEqual(await db.clearCorruptIntentMarkers(), [db.GIVEN_UP_SAVE_KEY]);
+  assert.equal((await db.readVaultSaveProgress()).intentMarkersCorrupt, false);
+  await vault.writeConversationMarkdown(v.dir(), conv); // 自動保存が再開する
+});
+
+test("PR201 structural: corrupt intent marker counts every record type unreflected in flush (switch must stop), never as given-up", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  await db.putConversationWithOutbox(conversation("i-corrupt-conv"));
+  await db.putMemoryObjectWithOutbox(memory("i-corrupt-mem"));
+  await db.putSourceWithOutbox(source("i-corrupt-src"));
+  const rawDb = await fakeIdb.openDB("tsumugi", 6);
+  await rawDb.put("settings", "{broken-json", db.GIVEN_UP_SAVE_KEY);
+  const flushed = await vault.flushPendingToVault(v.dir());
+  assert.equal(flushed.writtenCount, 0, JSON.stringify(flushed));
+  assert.equal(flushed.failedCount, 3, "conversation/memory/source all unreflected while intent is unknown");
+  assert.ok(!(vault.VaultIntentMarkerCorruptError.prototype instanceof vault.VaultSaveGivenUpError),
+    "intent-unknown is not a subclass of given-up-confirmed");
+  await db.clearCorruptIntentMarkers();
+});
+
+test("PR201 structural: give-up and accept-divergence refuse a canonical version edited after confirmation", async () => {
+  await prepareResyncWorld();
+  await db.putMemoryObjectWithOutbox(memory("i-seen-version"));
+  const entry = await db.getVaultOutboxEntry("memory:i-seen-version");
+  assert.ok(entry);
+  // 別タブ編集：canonicalだけが進み、outbox時刻は確認時点のまま
+  await db.putMemoryObject({ ...memory("i-seen-version"), updatedAt: T2 });
+  assert.equal(await db.giveUpVaultSave(entry.id, { seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: T }),
+    "changed", "unconfirmed newer version is never given up");
+  assert.equal(await db.acceptOutboxDivergence(entry.id, { vaultCopyVerified: true, seenOutboxUpdatedAt: entry.updatedAt, seenRecordUpdatedAt: T }),
+    "changed", "unconfirmed newer version is never closed as accepted divergence");
+  const after = await db.getVaultOutboxEntry(entry.id);
+  assert.notEqual(after?.status, "done", "entry stays open for the unconfirmed version");
+});
+
+test("PR201 structural: stale pending outcome preserves retry accounting without advancing or closing the entry", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("i-stale-accounting");
+  await db.putConversationWithOutbox(conv);
+  const entry = await db.getVaultOutboxEntry("conversation:i-stale-accounting");
+  assert.ok(entry);
+  // canonicalだけが新しい版へ進む（outboxを経由しないwriter）
+  await db.putConversation({ ...conv, updatedAt: T2, turns: [{ role: "user", content: "新しい版", timestamp: T2 }] } as Conversation);
+  await db.putProjectionOutcome({ ...entry, status: "pending", heldReason: null,
+    attempt: { count: entry.attempt.count + 1, lastError: "outbox-entry-stale", lastAttemptAt: T2 }, updatedAt: T2 });
+  const after = await db.getVaultOutboxEntry(entry.id);
+  assert.equal(after?.attempt.count, entry.attempt.count + 1, "attempt increment is preserved");
+  assert.equal(after?.attempt.lastError, "outbox-entry-stale");
+  assert.equal(after?.recordUpdatedAt, entry.recordUpdatedAt, "entry version does not advance without proof");
+  assert.equal(after?.status, "pending", "entry is not closed");
+});
+
+test("PR201 structural: retrying a stale save queues the current canonical version atomically", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("i-stale-retry");
+  await db.putConversationWithOutbox(conv);
+  await db.putConversation({ ...conv, updatedAt: T2, turns: [{ role: "user", content: "新しい版", timestamp: T2 }] } as Conversation);
+  assert.equal(await db.retryOutboxEntry("conversation:i-stale-retry", T2, { seenRecordUpdatedAt: T }), "changed",
+    "a version beyond the confirmed one is not queued under the old confirmation");
+  assert.equal(await db.retryOutboxEntry("conversation:i-stale-retry", T2, { seenRecordUpdatedAt: T2 }), "retried");
+  const after = await db.getVaultOutboxEntry("conversation:i-stale-retry");
+  assert.equal(after?.recordUpdatedAt, T2, "current canonical version is queued");
+  assert.equal(after?.status, "pending");
+  assert.equal(after?.attempt.count, 0);
+});
+
+test("stage1 integration: wipe marker committed while queued stops the write at execution time; the common gate also refuses", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("i-wipe-queue");
+  await db.putConversationWithOutbox(conv);
+  const store = new Map<string, string>();
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, value: string) => { store.set(k, value); },
+    removeItem: (k: string) => { store.delete(k); },
+  };
+  try {
+    let release!: () => void;
+    const held = saveLock.withVaultSaveLock(() => new Promise<void>((resolve) => { release = resolve; }));
+    const write = vault.writeConversationMarkdown(v.dir(), conv);
+    const rejection = assert.rejects(write, (e: unknown) => (e as Error).name === "WipeInProgressError");
+    await new Promise((r) => setTimeout(r, 20)); // ロック保持が始まり、書き込みがキューで待つまで
+    store.set("tsumugi:wipe:v1", "1"); // キュー待機中に全削除が確定
+    release();
+    await held;
+    await rejection;
+    await assert.rejects(() => vault.assertNoDetachedVaultWriteInFlight(),
+      (e: unknown) => (e as Error).name === "WipeInProgressError", "direct-writer common gate re-checks the wipe marker");
+    assert.deepEqual([...v.files.keys()].filter((p) => p.startsWith("Conversations/")), [], "queued write did not land after wipe");
+  } finally {
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+test("stage1 integration: accept-divergence confirmation is refused while a detached tail can still land", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("i-accept-tail");
+  await db.putConversationWithOutbox(conv);
+  await vault.writeConversationMarkdown(v.dir(), conv);
+  const entry = await db.getVaultOutboxEntry("conversation:i-accept-tail");
+  assert.ok(entry);
+  const path = `Conversations/${vault.fileNameFor(conv.id, conv.startedAt)}`;
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] } as Conversation;
+  await db.putConversationWithOutbox(newer);
+  let release!: () => void;
+  v.hangClose.set(path, new Promise<void>((resolve) => { release = resolve; }));
+  vault.__setVaultWriteTimeoutMsForTests(50);
+  try {
+    await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), newer),
+      (e: unknown) => e instanceof vault.VaultWriteTimeoutError);
+  } finally {
+    vault.__setVaultWriteTimeoutMsForTests(null);
+  }
+  const current = await db.getVaultOutboxEntry("conversation:i-accept-tail");
+  assert.ok(current);
+  assert.equal(await attentionRecord.confirmAcceptOutboxDivergence(current.id, current.updatedAt, T2), "detached-write-in-flight",
+    "confirmation premise could change when the tail lands, so it must not confirm");
+  assert.equal(await attentionRecord.confirmRemoveOrphanOutboxEntry(current.id, { seenOutboxUpdatedAt: current.updatedAt }), "detached-write-in-flight");
+  release();
+  for (let i = 0; i < 100 && vault.hasAnyDetachedVaultWriteInFlight(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(vault.hasAnyDetachedVaultWriteInFlight(), false);
+});
+
+// ---------------------------------------------------------------------------
+// index/history の lenient RMW（2026-12-28 作業1：既存記録の保護）
+// 破損・読み取り失敗を「空」と取り違えて書き戻すと、既存entryが丸ごと落ちる。
+// registry shard（A-05）と同じ strict 更新パターンで、不在だけを空として扱う。
+// ---------------------------------------------------------------------------
+
+const prim = vault.vaultRecoveryPrimitives;
+const isManagedIndexUnreadable = (e: unknown) => e instanceof vault.VaultManagedIndexUnreadableError;
+
+test("index RMW: a corrupt index.json is refused — diagnosable error, bytes untouched, no entry dropped", async () => {
+  const corrupt = '{"fic-old-1":"Conversations/old1.md","fic-old-2":"Conversations/old2.md"'; // torn write
+  const v = new MemVault({ ".tsumugi/index.json": corrupt });
+  await assert.rejects(prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md"), isManagedIndexUnreadable);
+  assert.equal(v.text(".tsumugi/index.json"), corrupt);
+});
+
+test("index RMW: a transient read failure refuses the update and preserves healthy entries; retry then succeeds", async () => {
+  const healthy = JSON.stringify({ "fic-old": "Conversations/old.md" }, null, 2);
+  const v = new MemVault({ ".tsumugi/index.json": healthy });
+  v.failReads.add(".tsumugi/index.json");
+  await assert.rejects(prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md"), isManagedIndexUnreadable);
+  v.failReads.delete(".tsumugi/index.json");
+  assert.equal(v.text(".tsumugi/index.json"), healthy);
+  await prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md");
+  const index = JSON.parse(v.text(".tsumugi/index.json"));
+  assert.equal(index["fic-old"], "Conversations/old.md");
+  assert.equal(index["fic-new"], "Conversations/new.md");
+});
+
+test("index RMW: a genuinely absent index.json is created (absence is not corruption)", async () => {
+  const v = new MemVault();
+  await prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md");
+  assert.deepEqual(JSON.parse(v.text(".tsumugi/index.json")), { "fic-new": "Conversations/new.md" });
+});
+
+test("index RMW: a parseable but malformed index.json (array / string / null) is refused untouched", async () => {
+  for (const malformed of ["[]", '"Conversations/old.md"', "null", "42"]) {
+    const v = new MemVault({ ".tsumugi/index.json": malformed });
+    await assert.rejects(prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md"), isManagedIndexUnreadable, malformed);
+    assert.equal(v.text(".tsumugi/index.json"), malformed);
+  }
+});
+
+test("index RMW: an empty (0-byte) index.json is corruption, not absence", async () => {
+  const v = new MemVault({ ".tsumugi/index.json": "" });
+  await assert.rejects(prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md"), isManagedIndexUnreadable);
+  assert.equal(v.text(".tsumugi/index.json"), "");
+});
+
+const histUpdate = { kind: "conversation", id: "fic-conv-new", day: "2026-10-20", mode: "conversation", turnCount: 3 } as const;
+const healthyMonth = () => JSON.stringify({
+  version: 2, month: "2026-10",
+  days: { "2026-10-19": { conversations: [{ id: "fic-conv-old", mode: "conversation", turnCount: 2 }], normalMemories: [], reflections: [] } },
+}, null, 2);
+const healthyMeta = () => JSON.stringify({
+  version: 1, updatedAt: T,
+  months: { "2026-09": { memories: 5, conversations: 4 }, "2026-10": { memories: 0, conversations: 1 } },
+  totalMemories: 5, totalConversations: 5,
+}, null, 2);
+
+test("history RMW: a corrupt month file is refused — month and meta bytes both untouched", async () => {
+  const corrupt = '{"version":2,"month":"2026-10","days":{"2026-10-19":';
+  const metaText = healthyMeta();
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": corrupt, ".tsumugi/history-meta.json": metaText });
+  await assert.rejects(prim.updateHistoryIndex(v.dir(), { ...histUpdate }), isManagedIndexUnreadable);
+  assert.equal(v.text(".tsumugi/history/2026-10.json"), corrupt);
+  assert.equal(v.text(".tsumugi/history-meta.json"), metaText);
+});
+
+test("history RMW: a corrupt history-meta.json is refused before any write — the month file is not partially updated", async () => {
+  const monthText = healthyMonth();
+  const corruptMeta = '{"version":1,"months":{"2026-09":{"memories":5,';
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": monthText, ".tsumugi/history-meta.json": corruptMeta });
+  await assert.rejects(prim.updateHistoryIndex(v.dir(), { ...histUpdate }), isManagedIndexUnreadable);
+  assert.equal(v.text(".tsumugi/history/2026-10.json"), monthText, "no partial month write");
+  assert.equal(v.text(".tsumugi/history-meta.json"), corruptMeta);
+});
+
+test("history RMW: transient read failures (month / meta) refuse the update and preserve healthy entries", async () => {
+  for (const failing of [".tsumugi/history/2026-10.json", ".tsumugi/history-meta.json"]) {
+    const monthText = healthyMonth(); const metaText = healthyMeta();
+    const v = new MemVault({ ".tsumugi/history/2026-10.json": monthText, ".tsumugi/history-meta.json": metaText });
+    v.failReads.add(failing);
+    await assert.rejects(prim.updateHistoryIndex(v.dir(), { ...histUpdate }), isManagedIndexUnreadable, failing);
+    v.failReads.delete(failing);
+    assert.equal(v.text(".tsumugi/history/2026-10.json"), monthText);
+    assert.equal(v.text(".tsumugi/history-meta.json"), metaText);
+    // retry after the transient failure converges, preserving the old day and the other month
+    await prim.updateHistoryIndex(v.dir(), { ...histUpdate });
+    const month = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+    assert.equal(month.days["2026-10-19"].conversations[0].id, "fic-conv-old");
+    assert.equal(month.days["2026-10-20"].conversations[0].id, "fic-conv-new");
+    const metaAfter = JSON.parse(v.text(".tsumugi/history-meta.json"));
+    assert.deepEqual(metaAfter.months["2026-09"], { memories: 5, conversations: 4 });
+    assert.deepEqual(metaAfter.months["2026-10"], { memories: 0, conversations: 2 });
+    assert.equal(metaAfter.totalMemories, 5);
+    assert.equal(metaAfter.totalConversations, 6);
+  }
+});
+
+test("history RMW: absent month and meta are created with correct aggregates", async () => {
+  const v = new MemVault();
+  await prim.updateHistoryIndex(v.dir(), { ...histUpdate });
+  const month = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+  assert.equal(month.days["2026-10-20"].conversations[0].id, "fic-conv-new");
+  const metaAfter = JSON.parse(v.text(".tsumugi/history-meta.json"));
+  assert.deepEqual(metaAfter.months, { "2026-10": { memories: 0, conversations: 1 } });
+  assert.equal(metaAfter.totalConversations, 1);
+});
+
+test("history RMW: a v1 month keeps its v1 days and the other meta months (old-format compatibility)", async () => {
+  const v1Month = JSON.stringify({
+    version: 1, month: "2026-10",
+    days: { "2026-10-19": { conversationIds: ["fic-conv-old"], normalMemoryCount: 2, reflectionIds: ["fic-ref-old"], memoryCount: 3 } },
+  }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": v1Month, ".tsumugi/history-meta.json": healthyMeta() });
+  await prim.updateHistoryIndex(v.dir(), { ...histUpdate });
+  const month = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+  assert.deepEqual(month.days["2026-10-19"], { conversationIds: ["fic-conv-old"], normalMemoryCount: 2, reflectionIds: ["fic-ref-old"], memoryCount: 3 });
+  assert.equal(month.days["2026-10-20"].conversations[0].id, "fic-conv-new", "new day is v2 (existing behaviour); the v1 day beside it is untouched");
+  const metaAfter = JSON.parse(v.text(".tsumugi/history-meta.json"));
+  assert.deepEqual(metaAfter.months["2026-09"], { memories: 5, conversations: 4 });
+});
+
+test("history RMW: malformed shapes (days / day entry / months / aggregate) are refused untouched", async () => {
+  const cases: Record<string, string>[] = [
+    { ".tsumugi/history/2026-10.json": JSON.stringify({ version: 2, month: "2026-10", days: [] }), ".tsumugi/history-meta.json": healthyMeta() },
+    { ".tsumugi/history/2026-10.json": JSON.stringify({ version: 2, month: "2026-10", days: { "2026-10-19": { conversations: "x" } } }), ".tsumugi/history-meta.json": healthyMeta() },
+    { ".tsumugi/history/2026-10.json": JSON.stringify({ version: 1, month: "2026-10", days: { "2026-10-19": { conversationIds: ["a"] } } }), ".tsumugi/history-meta.json": healthyMeta() },
+    { ".tsumugi/history/2026-10.json": healthyMonth(), ".tsumugi/history-meta.json": JSON.stringify({ version: 1, months: [] }) },
+    { ".tsumugi/history/2026-10.json": healthyMonth(), ".tsumugi/history-meta.json": JSON.stringify({ version: 1, months: { "2026-09": { memories: "5", conversations: 4 } }, totalMemories: 5, totalConversations: 4 }) },
+  ];
+  for (const files of cases) {
+    const v = new MemVault(files);
+    await assert.rejects(prim.updateHistoryIndex(v.dir(), { ...histUpdate }), isManagedIndexUnreadable, JSON.stringify(files));
+    for (const [p, text] of Object.entries(files)) assert.equal(v.text(p), text);
+  }
+});
+
+test("history RMW: meta totals missing entirely are refilled from months (recovery compatibility), other months preserved", async () => {
+  const metaNoTotals = JSON.stringify({ version: 1, updatedAt: T, months: { "2026-09": { memories: 5, conversations: 4 } } }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": healthyMonth(), ".tsumugi/history-meta.json": metaNoTotals });
+  await prim.updateHistoryIndex(v.dir(), { ...histUpdate });
+  const metaAfter = JSON.parse(v.text(".tsumugi/history-meta.json"));
+  assert.deepEqual(metaAfter.months["2026-09"], { memories: 5, conversations: 4 });
+  assert.equal(metaAfter.totalMemories, 5);
+  assert.equal(metaAfter.totalConversations, 6);
+});
+
+test("history RMW: lazy day-upgrade (upgradeHistoryDayToV2) also refuses a corrupt month file untouched", async () => {
+  const corrupt = '{"version":1,"days":{';
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": corrupt });
+  await assert.rejects(
+    vault.upgradeHistoryDayToV2(v.dir(), "2026-10-20", { conversations: [], normalMemories: [], reflections: [] }),
+    isManagedIndexUnreadable,
+  );
+  assert.equal(v.text(".tsumugi/history/2026-10.json"), corrupt);
+});
+
+test("history RMW: orphan row removal refuses a malformed history-meta.json before writing the month file", async () => {
+  const month = JSON.stringify({ version: 2, month: "2026-10", days: { "2026-10-20": { conversations: [{ id: "fic-orphan", mode: "conversation", turnCount: 1 }], normalMemories: [], reflections: [] } } }, null, 2);
+  const metaBad = JSON.stringify({ version: 1, updatedAt: T, months: [{ memories: 5, conversations: 4 }], totalMemories: 5, totalConversations: 4 }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": month, ".tsumugi/history-meta.json": metaBad });
+  await assert.rejects(vault.removeVaultHistoryRecordRows(v.dir(), "conversation", "fic-orphan"), isManagedIndexUnreadable);
+  assert.equal(v.text(".tsumugi/history/2026-10.json"), month, "no partial month write");
+  assert.equal(v.text(".tsumugi/history-meta.json"), metaBad);
+});
+
+test("history RMW: orphan row removal on healthy files still removes the row and preserves other months", async () => {
+  const month = JSON.stringify({ version: 2, month: "2026-10", days: { "2026-10-20": { conversations: [{ id: "fic-orphan", mode: "conversation", turnCount: 1 }, { id: "fic-keep", mode: "conversation", turnCount: 1 }], normalMemories: [], reflections: [] } } }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": month, ".tsumugi/history-meta.json": healthyMeta() });
+  assert.equal(await vault.removeVaultHistoryRecordRows(v.dir(), "conversation", "fic-orphan"), 1);
+  const after = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+  assert.deepEqual(after.days["2026-10-20"].conversations.map((c: { id: string }) => c.id), ["fic-keep"]);
+  assert.deepEqual(JSON.parse(v.text(".tsumugi/history-meta.json")).months["2026-09"], { memories: 5, conversations: 4 });
+});
+
+// F2 第1段階の補強（2026-12-28）：未知フィールド保持・v1/v2混在・エラー種別。
+// 形状判定は書き手と投影側の事前確認で共有する（vaultProjection側の分類は
+// save-foundationスイートで確認する）。
+
+test("index/history RMW: unknown fields survive a rewrite (top level, target day, updated row, meta aggregate)", async () => {
+  const month = JSON.stringify({
+    version: 2, month: "2026-10", futureMonthField: { keep: true },
+    days: {
+      "2026-10-20": {
+        conversations: [{ id: "fic-conv-new", mode: "conversation", turnCount: 1, futureRowField: "keep" }],
+        normalMemories: [], reflections: [], futureDayField: 42,
+      },
+      "2026-10-19": { conversationIds: ["fic-conv-old"], normalMemoryCount: 1, reflectionIds: [], memoryCount: 1, futureV1Field: "keep" },
+    },
+  }, null, 2);
+  const meta = JSON.stringify({
+    version: 1, updatedAt: T, futureMetaField: "keep",
+    months: { "2026-10": { memories: 1, conversations: 1, futureAggregateField: 7 } },
+    totalMemories: 1, totalConversations: 1,
+  }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": month, ".tsumugi/history-meta.json": meta });
+  await prim.updateHistoryIndex(v.dir(), { ...histUpdate });
+  const after = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+  assert.deepEqual(after.futureMonthField, { keep: true });
+  assert.equal(after.days["2026-10-20"].futureDayField, 42);
+  assert.equal(after.days["2026-10-20"].conversations[0].futureRowField, "keep");
+  assert.equal(after.days["2026-10-20"].conversations[0].turnCount, 3, "known fields still update");
+  assert.equal(after.days["2026-10-19"].futureV1Field, "keep", "the v1 day beside the v2 day is untouched");
+  const metaAfter = JSON.parse(v.text(".tsumugi/history-meta.json"));
+  assert.equal(metaAfter.futureMetaField, "keep");
+  assert.equal(metaAfter.months["2026-10"].futureAggregateField, 7);
+  assert.deepEqual(
+    { memories: metaAfter.months["2026-10"].memories, conversations: metaAfter.months["2026-10"].conversations },
+    { memories: 1, conversations: 2 },
+  );
+});
+
+test("history RMW: a mixed v1/v2 month updates the v1 day in v1 shape and keeps the v2 day", async () => {
+  const month = JSON.stringify({
+    version: 2, month: "2026-10",
+    days: {
+      "2026-10-19": { conversationIds: ["fic-conv-old"], normalMemoryCount: 2, reflectionIds: ["fic-ref-old"], memoryCount: 3 },
+      "2026-10-20": { conversations: [{ id: "fic-conv-v2", mode: "conversation", turnCount: 1 }], normalMemories: [], reflections: [] },
+    },
+  }, null, 2);
+  const v = new MemVault({ ".tsumugi/history/2026-10.json": month, ".tsumugi/history-meta.json": healthyMeta() });
+  await prim.updateHistoryIndex(v.dir(), { kind: "conversation", id: "fic-conv-added", day: "2026-10-19", mode: "conversation", turnCount: 1 });
+  const after = JSON.parse(v.text(".tsumugi/history/2026-10.json"));
+  assert.deepEqual(after.days["2026-10-19"].conversationIds, ["fic-conv-old", "fic-conv-added"]);
+  assert.equal(after.days["2026-10-19"].normalMemoryCount, 2);
+  assert.equal(after.days["2026-10-20"].conversations[0].id, "fic-conv-v2");
+});
+
+test("managed index errors distinguish deterministic corruption (empty / structure) from a possibly transient read failure", async () => {
+  const kindOf = async (files: Record<string, string>) => {
+    const v = new MemVault(files);
+    try {
+      await prim.updateIndex(v.dir(), "fic-new", "Conversations/new.md");
+      return "no-error";
+    } catch (e) {
+      return e instanceof vault.VaultManagedIndexUnreadableError ? e.kind : "other";
+    }
+  };
+  assert.equal(await kindOf({ ".tsumugi/index.json": "" }), "empty");
+  assert.equal(await kindOf({ ".tsumugi/index.json": "[]" }), "structure");
+  assert.equal(await kindOf({ ".tsumugi/index.json": "{broken" }), "unreadable");
+});
+
+test("history RMW: shape validators shared with the projection pre-check accept v1/v2/mixed and reject unusable shapes", () => {
+  assert.equal(vault.isVaultIndexShape({ a: "Conversations/a.md" }), true);
+  assert.equal(vault.isVaultIndexShape([]), false);
+  assert.equal(vault.isHistoryMonthIndexShape(JSON.parse(healthyMonth())), true);
+  assert.equal(vault.isHistoryMonthIndexShape({ version: 2, month: "2026-10", days: [] }), false);
+  assert.equal(vault.isHistoryMetaShape(JSON.parse(healthyMeta())), true);
+  assert.equal(vault.isHistoryMetaShape({ version: 1, months: [] }), false);
+  // totals are derived: missing totals stay usable (recovery compatibility)
+  assert.equal(vault.isHistoryMetaShape({ version: 1, months: {} }), true);
+});
+
+// ---------------------------------------------------------------------------
+// 第1段階・残存判断点（2026-12-29）：全削除marker読み取り不能／台帳不正値／
+// detached tail案内文。架空データのみ。
+// ---------------------------------------------------------------------------
+
+test("residual: an unreadable wipe marker is not treated as absent; writes stop and resume once readable again", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("r-wipe-unreadable");
+  await db.putConversationWithOutbox(conv);
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: () => { throw new Error("SecurityError: access denied"); },
+    setItem: () => { throw new Error("SecurityError: access denied"); },
+    removeItem: () => { throw new Error("SecurityError: access denied"); },
+  };
+  try {
+    await assert.rejects(() => vault.writeConversationMarkdown(v.dir(), conv),
+      (e: unknown) => (e as Error).name === "WipeInProgressError" && /確認できない/.test((e as Error).message),
+      "unreadable marker state stops the vault write (not fail-open)");
+    await assert.rejects(() => vault.assertNoDetachedVaultWriteInFlight(),
+      (e: unknown) => (e as Error).name === "WipeInProgressError",
+      "direct-writer common gate also stops on unknown wipe state");
+    assert.deepEqual([...v.files.keys()].filter((p) => p.startsWith("Conversations/")), [], "nothing landed while the wipe state was unknown");
+  } finally {
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+  // 回復経路：読めるようになれば（markerなし）通常保存が再開する
+  await vault.writeConversationMarkdown(v.dir(), conv);
+  assert.equal(await db.getVaultSyncState("conversation:r-wipe-unreadable"), conv.updatedAt);
+});
+
+test("residual: wipe execution uses the common marker judgement; unreadable is a failure (not 'none'), and a readable marker still resumes and completes", async () => {
+  const dataWipe = require("./dataWipe") as typeof import("./dataWipe");
+  const wipeState = require("./wipeState") as typeof import("./wipeState");
+  // 読み取り不能を不在として扱う入口が残っていない（共通判定への集約）
+  for (const f of ["src/lib/dataWipe.ts", "src/components/WipeGate.tsx"]) {
+    const src = fs.readFileSync(path.join(OUT, "..", f), "utf8");
+    assert.ok(!src.includes("hasWipeMarker"), `${f}: no fail-soft marker check remains`);
+    assert.ok(src.includes("wipeMarkerState"), `${f}: uses the common marker judgement`);
+  }
+  assert.equal(wipeState.wipeMarkerState({ getItem: () => { throw new Error("denied"); } }), "unreadable");
+  assert.equal(wipeState.wipeMarkerState({ getItem: () => null }), "absent");
+  assert.equal(wipeState.wipeMarkerState({ getItem: () => "1" }), "pending");
+
+  let deleteCalls = 0;
+  const fakeIdbFactory = {
+    databases: async () => [],
+    deleteDatabase: () => {
+      deleteCalls += 1;
+      const req: Record<string, unknown> = {};
+      Object.defineProperty(req, "onsuccess", { set(fn: () => void) { queueMicrotask(fn); } });
+      return req;
+    },
+    open: () => {
+      const req: Record<string, unknown> = { transaction: { abort: () => {} } };
+      let upgrade: (() => void) | undefined;
+      let error: (() => void) | undefined;
+      Object.defineProperty(req, "onupgradeneeded", { set(fn: () => void) { upgrade = fn; } });
+      Object.defineProperty(req, "onerror", { set(fn: () => void) { error = fn; } });
+      Object.defineProperty(req, "onblocked", { set() { queueMicrotask(() => { upgrade?.(); error?.(); }); } });
+      return req;
+    },
+  } as unknown as IDBFactory;
+  const storageOf = (store: Map<string, string>) => ({
+    get length() { return store.size; },
+    key: (i: number) => [...store.keys()][i] ?? null,
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, value: string) => { store.set(k, value); },
+    removeItem: (k: string) => { store.delete(k); },
+  });
+
+  // 読み取り不能：削除なし（none）として通常起動へ進めず、何も削除しない
+  const unreadable = await dataWipe.runPendingWipe({
+    indexedDB: fakeIdbFactory,
+    localStorage: { ...storageOf(new Map()), getItem: () => { throw new Error("denied"); } },
+    sessionStorage: null,
+    getOpfsRoot: null,
+  });
+  assert.equal(unreadable.status, "failed", "unreadable marker state must not be treated as absent");
+  assert.equal(deleteCalls, 0, "nothing is deleted while the marker state is unknown");
+
+  // 回復経路：読めるようになり marker があれば、削除は再開して完了する
+  const store = new Map<string, string>([["tsumugi:wipe:v1", "1"], ["tsumugi:fic", "x"]]);
+  const resumed = await dataWipe.runPendingWipe({
+    indexedDB: fakeIdbFactory,
+    localStorage: storageOf(store),
+    sessionStorage: null,
+    getOpfsRoot: null,
+  });
+  assert.equal(resumed.status, "completed", JSON.stringify(resumed));
+  assert.equal(store.size, 0, "marker is removed last, after verification");
+
+  // marker が無ければ従来どおり何もしない
+  const none = await dataWipe.runPendingWipe({
+    indexedDB: fakeIdbFactory,
+    localStorage: storageOf(new Map()),
+    sessionStorage: null,
+    getOpfsRoot: null,
+  });
+  assert.equal(none.status, "none");
+});
+
+test("residual: an undecidable ledger value is held by flush without repeated auto-writes; explicit re-baselining recovers", async () => {
+  await prepareResyncWorld();
+  const v = new MemVault({ ...U4_BASELINE });
+  const conv = conversation("r-ledger-invalid");
+  await db.putConversationWithOutbox(conv);
+  await vault.writeConversationMarkdown(v.dir(), conv);
+  assert.equal(await db.getVaultSyncState("conversation:r-ledger-invalid"), conv.updatedAt);
+  const rawDb = await fakeIdb.openDB("tsumugi", 6);
+  await rawDb.put("vaultSyncState", "not-a-date", "conversation:r-ledger-invalid");
+  const path = `Conversations/${vault.fileNameFor(conv.id, conv.startedAt)}`;
+  const before = v.text(path);
+  for (let i = 0; i < 2; i++) {
+    const flushed = await vault.flushPendingToVault(v.dir());
+    assert.equal(flushed.writtenCount, 0, "flush does not rewrite while the ledger order is undecidable");
+    assert.equal(flushed.failedCount, 0, JSON.stringify(flushed));
+    assert.equal(flushed.heldCount, 1, "held as needs-resync, not silently synced");
+    assert.equal(flushed.heldByReason["needs-resync"], 1);
+  }
+  assert.equal(v.text(path), before, "file untouched by repeated flush");
+  assert.equal(await db.getVaultSyncState("conversation:r-ledger-invalid"), "not-a-date",
+    "normal advance does not overwrite the invalid value (recovery is explicit re-baselining)");
+  // 明示的な再基準化（整合性確認の修復・resyncが使う入口）で回復する
+  await db.setVaultSyncState("conversation:r-ledger-invalid", conv.updatedAt);
+  const recovered = await vault.flushPendingToVault(v.dir());
+  assert.equal(recovered.writtenCount, 0);
+  assert.equal(recovered.heldCount, 0, "after explicit re-baselining the record is synced again");
+  // 文字列でない台帳値も「なし」として落とさず、同じく保留で止める
+  await rawDb.put("vaultSyncState", 12345, "conversation:r-ledger-invalid");
+  const nonString = await vault.flushPendingToVault(v.dir());
+  assert.equal(nonString.writtenCount, 0);
+  assert.equal(nonString.heldByReason["needs-resync"], 1, "non-string ledger value is undecidable, not absent");
+});
+
+test("residual: detached-tail guidance does not promise that reopening resolves it, and mentions other tabs and possibly-landed writes", () => {
+  const files = [
+    "src/components/DataAdvancedPanel.tsx",
+    "src/components/VaultAttentionDetailSection.tsx",
+    "src/components/VaultAttentionFileSection.tsx",
+    "src/lib/deleteFlow.ts",
+  ];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(OUT, "..", f), "utf8");
+    assert.ok(!src.includes("残り処理は消え"), `${f}: must not promise the tail disappears on reopen`);
+    assert.ok(!src.includes("着地途中の書き込みは中断され"), `${f}: must not promise the write was interrupted`);
+    assert.ok(src.includes("他のタブでTsumugiを開いていればそちらも閉じてから"), `${f}: mentions other tabs`);
+    assert.ok(src.includes("届いている場合も、届いていない場合もあります"), `${f}: landed or not is unknown until re-check`);
+    assert.ok(src.includes("開き直した後の表示で確認してください"), `${f}: re-check after reopening`);
+  }
 });

@@ -19,6 +19,25 @@ export async function waitUntilIdle(
 }
 
 /**
+ * Join an in-flight run instead of starting a competing one: while `slot`
+ * holds a promise, every caller gets that same promise (the operation the
+ * first caller asked for is the one that runs, and later presses are not
+ * silently dropped or duplicated). Once it settles, the slot is cleared so
+ * the next call starts fresh. A rejected run also clears the slot.
+ */
+export function joinInFlight<T>(
+  slot: { current: Promise<T> | null },
+  run: () => Promise<T>
+): Promise<T> {
+  if (slot.current) return slot.current;
+  const promise = run();
+  slot.current = promise;
+  const clear = () => { if (slot.current === promise) slot.current = null; };
+  void promise.then(clear, clear);
+  return promise;
+}
+
+/**
  * Like `waitUntilIdle`, but cancellation is derived from a generation counter:
  * the generation is captured HERE, when the wait starts, and the wait is
  * "cancelled" as soon as `currentGeneration()` returns a different value.

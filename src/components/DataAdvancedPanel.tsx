@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
-  acceptOutboxDivergence, deleteConversationByUser, deleteMemoryByUser,
-  listOutboxNeedingAttention, listTombstones, loadVaultHandle, removeOrphanOutboxEntry, retryOutboxEntry,
+  clearCorruptIntentMarkers, deleteConversationByUser, deleteMemoryByUser, inspectIntentMarkers,
+  listOutboxNeedingAttention, listTombstones, loadVaultHandle, retryOutboxEntry,
   type AttentionEntry, type Tombstone,
 } from "@/lib/db";
+import { confirmAcceptOutboxDivergence, confirmRemoveOrphanOutboxEntry } from "@/lib/vaultAttentionRecord";
 import { allowBack, checkNoteDeletionMarkerInVault, findRecordInVault, isSourceCascadeTombstone, keepVaultCopy, purgeDecision, purgeEligibleTombstones, recordKindLabel, tombstoneKindLabel, verifyTombstone } from "@/lib/dataLifecycle";
 import { getVaultBackend } from "@/lib/vault";
 import { isRecoveryBlockingNormalWrites } from "@/lib/vaultRecoveryJournal";
@@ -43,11 +44,13 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
   const [confirming, setConfirming] = useState<string | null>(null);
   const [deletionPlan, setDeletionPlan] = useState<VaultDeletionPlan | null>(null);
   const [editorsStopped, setEditorsStopped] = useState(false);
+  const [corruptMarkers, setCorruptMarkers] = useState<{ key: string; label: string; rawPreview: string }[]>([]);
 
   const load = useCallback(async () => {
     try {
       setBlocked(await isRecoveryBlockingNormalWrites());
       setAttention(await listOutboxNeedingAttention());
+      setCorruptMarkers(await inspectIntentMarkers());
       setTombstones(await listTombstones());
     } catch (e) { setMessage("読み込めませんでした: " + ((e as Error)?.name ?? "error")); }
   }, []);
@@ -111,8 +114,8 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
                   const root = await vaultRoot();
                   if (!root) return "保存先（Vault）を読めないため、この操作はできません。保存先に記録があることを確認できないと、同期を終了できません。";
                   if ((await findRecordInVault(root, e.recordId)) !== "present") return "保存先に、この記録のコピーが見つかりません。このまま同期を終了すると、この端末の記録が保存先に残らなくなるため、できません。「もう一度試す」を使ってください。";
-                  const r = await acceptOutboxDivergence(e.id, { vaultCopyVerified: true, seenOutboxUpdatedAt: e.updatedAt });
-                  return r === "accepted" ? "この端末と保存先をそのままにして、同期を終了しました。" : r === "changed" ? "確認している間に、この項目が更新されました。もう一度内容を確認してください。" : "できませんでした。";
+                  const r = e.recordUpdatedAt === null ? "changed" : await confirmAcceptOutboxDivergence(e.id, e.updatedAt, e.recordUpdatedAt);
+                  return r === "accepted" ? "この端末と保存先をそのままにして、同期を終了しました。" : r === "detached-write-in-flight" ? "保存中の書き込みがまだ終わっていないため、いまは確定できません。何も変更していません。記録自体は端末に残っています。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。" : r === "changed" ? "確認している間に、この項目が更新されました。もう一度内容を確認してください。" : "できませんでした。";
                 })}>両方そのままにする</button>}
                 {e.recordExists && e.recordType !== "source" && confirming !== `del:${e.id}` && <button disabled={busy || blocked} className={BTN} onClick={() => setConfirming(`del:${e.id}`)}>この端末から削除…</button>}
                 {e.recordExists && confirming === `del:${e.id}` && (<>
@@ -123,13 +126,32 @@ export default function DataAdvancedPanel({ refreshKey, onChanged }: { refreshKe
                   })}>削除する</button>
                   <button className={BTN} onClick={() => setConfirming(null)}>やめる</button>
                 </>)}
-                {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await removeOrphanOutboxEntry(e.id, { tombstone: true })) === "removed" ? "削除済みとして整理しました。保存先に残っていても、この端末には戻りません。" : "できませんでした。"))}>削除済みとして整理</button>}
-                {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => ((await removeOrphanOutboxEntry(e.id)) === "removed" ? "この項目だけを整理しました。" : "できませんでした。"))}>この項目だけ整理</button>}
+                {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => { const r = await confirmRemoveOrphanOutboxEntry(e.id, { tombstone: true, seenOutboxUpdatedAt: e.updatedAt }); return r === "removed" ? "削除済みとして整理しました。保存先に残っていても、この端末には戻りません。" : r === "detached-write-in-flight" ? "保存中の書き込みがまだ終わっていないため、いまは整理できません。何も変更していません。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。" : "できませんでした。"; })}>削除済みとして整理</button>}
+                {!e.recordExists && <button disabled={busy || blocked} className={BTN} onClick={() => void act(async () => { const r = await confirmRemoveOrphanOutboxEntry(e.id, { seenOutboxUpdatedAt: e.updatedAt }); return r === "removed" ? "この項目だけを整理しました。" : r === "detached-write-in-flight" ? "保存中の書き込みがまだ終わっていないため、いまは整理できません。何も変更していません。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。" : "できませんでした。"; })}>この項目だけ整理</button>}
               </div>
             </li>
           ))}
         </ul>
       </section>
+
+      {corruptMarkers.length > 0 && <section aria-labelledby="intent-marker-h" className={SECTION}>
+        <h2 id="intent-marker-h" className="text-base font-medium">読み取れない印 ({corruptMarkers.length})</h2>
+        <p className="text-xs text-stone-500">保存をやめた・そのままにした記録の印を読み取れないため、その意思を確認できません。自動保存は止めたままにしています。記録自体は端末に残っています。中身を確認して、読み取れない印だけを消せます。消すと、止めていた自動保存が再開する場合があります。</p>
+        {corruptMarkers.map((m) => (
+          <div key={m.key} className={CARD}>
+            <p>{m.label}</p>
+            <details><summary>中身を確認</summary><pre className="max-h-40 overflow-auto whitespace-pre-wrap text-xs">{m.rawPreview}</pre></details>
+          </div>
+        ))}
+        {confirming !== "clear-corrupt-markers" && <button disabled={busy || blocked} className={BTN} onClick={() => setConfirming("clear-corrupt-markers")}>読み取れない印だけを消す…</button>}
+        {confirming === "clear-corrupt-markers" && <div className={CONFIRM}>
+          <p>読み取れない印だけを消します。記録と保存先は変更しません。消した後は、印で止めていた自動保存が再開する場合があります。</p>
+          <div className={ACTIONS}>
+            <button disabled={busy || blocked} className={BTN_DANGER} onClick={() => void act(async () => { const cleared = await clearCorruptIntentMarkers(); return cleared.length > 0 ? "読み取れない印を消しました。もう一度確認してください。" : "読み取れない印はもうありませんでした。"; })}>消す</button>
+            <button className={BTN} onClick={() => setConfirming(null)}>やめる</button>
+          </div>
+        </div>}
+      </section>}
 
       <section aria-labelledby="tomb-h" className={SECTION}>
         <h2 id="tomb-h" className="text-base font-medium">削除済みの記録 ({tombstones.length})</h2>

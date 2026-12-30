@@ -558,7 +558,7 @@ const targetOf = (s: ConflictSnapshot): RepairTarget => ({ action: "resave", rea
 export const confirmedResolved = (report: ConsistencyReport, id: string) => report.settled && report.findings.every((f) => f.recordId !== undefined && f.recordId !== id);
 
 async function requeue(s: ConflictSnapshot, version: string): Promise<boolean> {
-  const result = await requeueRecordForVault(s.recordType, s.recordId, version);
+  const result = await requeueRecordForVault(s.recordType, s.recordId, version, undefined, { explicitResume: true });
   return result === "queued" || result === "already-pending";
 }
 

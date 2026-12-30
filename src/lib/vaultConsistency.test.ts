@@ -8,10 +8,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   classifyConsistency, heldReasonDisplay, hasPendingSaves, heldReasonKind, runConsistencyCheck, saveProgressFingerprint, STALLED_SAVE_ATTEMPTS, ConsistencyCheckCancelledError,
+  applyRetryableEscalation, RETRYABLE_ESCALATION_LIMIT, type ConsistencyReport, type RetryableCounts,
   type ConsistencyPlanLike, type SaveProgress, type SaveProgressEntry,
 } from "./vaultConsistency";
 import { attentionDetailExplanation, attentionDetailRefsOf, attentionSections, conflictRefsOf, deriveRecoveryUserView, recoveryAllowsLatest, RECOVERY_ATTENTION_TEXT, RECOVERY_REPAIR_BUTTON } from "./vaultRecoveryUserView";
-import { heldSaveNeedsRecheck, isAppOutdated } from "./recoveryBackgroundCheck";
+import { heldSaveNeedsRecheck, isAppOutdated, runBackgroundRecoveryCheck } from "./recoveryBackgroundCheck";
 import { doneIntegrityIsDue } from "./vaultStartupState";
 
 type Rec = ConsistencyPlanLike["plan"]["records"][number];
@@ -594,4 +595,217 @@ test("単位2：既存の詳細経路があるもの（競合選択・ファイ�
   const fileRefs = attentionDetailRefsOf(readError);
   assert.equal(fileRefs.length, 1);
   assert.equal(fileRefs[0].path, "Memories/y.md");
+});
+
+// ---------------------------------------------------------------------------
+// 単位5：save-held の特定材料と、保存をやめた版の扱い
+// ---------------------------------------------------------------------------
+test("単位5：save-held の finding は保留理由とファイルの場所を持ち、詳細で理由別に説明できる", () => {
+  const heldProgress = progress([entry("conversation:c1", "held", { heldReason: "vault-identity-mismatch" })]);
+  const r = classifyConsistency(plan({
+    records: [rec("conversation", "c1", "local-only-safe", { vaultPaths: ["Conversations/c1.md"] })],
+  }), heldProgress, heldProgress);
+  const f = r.findings.find((x) => x.reason === "save-held");
+  assert.ok(f, "save-held finding");
+  assert.equal(f.category, "repairLater");
+  assert.equal(f.heldReason, "vault-identity-mismatch");
+  assert.deepEqual(f.paths, ["Conversations/c1.md"]);
+  const refs = attentionDetailRefsOf(r);
+  assert.equal(refs[0].heldReason, "vault-identity-mismatch");
+  assert.match(attentionDetailExplanation(refs[0]), /前に使っていた保存先と違うため/);
+  assert.match(attentionDetailExplanation(refs[0]), /「変更する」から選び直せます/);
+  assert.doesNotMatch(attentionDetailExplanation(refs[0], { backend: "opfs" }), /「変更する」/);
+  assert.match(attentionDetailExplanation(refs[0], { backend: "opfs" }), /選び直す先が無い/);
+});
+
+test("単位5：保存の再試行中は最後の失敗理由を持ち、書き込み失敗として説明できる", () => {
+  const retrying = progress([entry("memory:m1", "pending", { attempts: STALLED_SAVE_ATTEMPTS, lastError: "memory-dayfile-write-failed" })]);
+  const r = classifyConsistency(plan({ records: [rec("memory", "m1", "local-only-safe")] }), retrying, retrying);
+  const f = r.findings.find((x) => x.reason === "save-retrying");
+  assert.ok(f);
+  assert.equal(f.heldReason, "memory-dayfile-write-failed");
+});
+
+test("単位5：保存をやめた版の警告は出さない。版が変われば通常どおり出る。壊れた記録・重複は隠さない", () => {
+  const T = "2026-10-01T00:00:00.000Z";
+  const givenUp: SaveProgress = {
+    outbox: [entry("memory:m1", "done", { recordUpdatedAt: T })],
+    ledger: {},
+    givenUpSaves: { "memory:m1": T },
+  };
+  // 管理情報の食い違い（held）と書き出し対象（op）は、その版の間だけ出ない
+  const heldPlan = plan({
+    records: [rec("memory", "m1", "equivalent-existing", { updatedAt: T })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
+  });
+  assert.equal(classifyConsistency(heldPlan, givenUp, givenUp).state, "clean");
+  const opPlan = plan({
+    records: [rec("memory", "m1", "local-only-safe", { updatedAt: T })],
+    ops: [{ kind: "create", members: [{ id: "m1", updatedAt: T }] }],
+  });
+  assert.equal(classifyConsistency(opPlan, givenUp, givenUp).state, "clean");
+  // 見送り後に編集した新版：Outbox entryが旧版のまま閉じていても、新版の不整合は抑制しない
+  const T2 = "2026-10-03T00:00:00.000Z";
+  const editedHeld = plan({
+    records: [rec("memory", "m1", "equivalent-existing", { updatedAt: T2 })],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
+  });
+  assert.equal(classifyConsistency(editedHeld, givenUp, givenUp).counts.repairLater, 1, "新版のheldは出る");
+  const editedOp = plan({
+    records: [rec("memory", "m1", "local-only-safe", { updatedAt: T2 })],
+    ops: [{ kind: "create", members: [{ id: "m1", updatedAt: T2 }] }],
+  });
+  const editedOpReport = classifyConsistency(editedOp, givenUp, givenUp);
+  assert.equal(editedOpReport.counts.repairable, 1, "新版は修復対象に戻る");
+  assert.deepEqual(editedOpReport.repairableIds, ["m1"]);
+  // 現在の版が分からない場合は抑制しない（未反映を「問題なし」にしない）
+  const unknownVersion = plan({
+    records: [rec("memory", "m1", "equivalent-existing")],
+    held: [{ recordType: "memory", recordId: "m1", reason: "registry-entry-differs" }],
+  });
+  assert.equal(classifyConsistency(unknownVersion, givenUp, givenUp).counts.repairLater, 1);
+  // 版が変わった（記録を書き換えた）ら通常どおり出る
+  const newer: SaveProgress = { ...givenUp, outbox: [entry("memory:m1", "done", { recordUpdatedAt: "2026-10-02T00:00:00.000Z" })] };
+  assert.equal(classifyConsistency(heldPlan, newer, newer).counts.repairLater, 1);
+  // entry が閉じていない（保存待ちに戻った）ら出る
+  const pendingAgain: SaveProgress = { ...givenUp, outbox: [entry("memory:m1", "pending", { recordUpdatedAt: T })] };
+  assert.equal(classifyConsistency(heldPlan, pendingAgain, pendingAgain).counts.saving, 1);
+  // 壊れた記録・重複は、本人の選択の範囲を超えるため隠さない
+  for (const reason of ["invalid-local-record", "duplicate-or-cross-type-id", "multiple-memory-files-for-day"]) {
+    const broken = plan({
+      records: [rec("memory", "m1", "unreadable / indeterminate", { reasons: [reason], updatedAt: T })],
+      held: [{ recordType: "memory", recordId: "m1", reason: "unreadable-or-indeterminate" }],
+    });
+    const r = classifyConsistency(broken, givenUp, givenUp);
+    assert.equal(r.state, "attention", reason);
+    assert.equal(r.findings.length, 1, reason);
+  }
+  // ファイル単位の問題は隠さない
+  const fileIssue = plan({ issues: [{ path: "Memories/x.md", status: "invalid" }] });
+  assert.equal(classifyConsistency(fileIssue, givenUp, givenUp).counts.unknown, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 単位5：retryable の繰り返し上限（設計 §3.8）
+// ---------------------------------------------------------------------------
+const retryableReport = (findings: ConsistencyReport["findings"], state: ConsistencyReport["state"] = "attention"): ConsistencyReport => ({
+  state, settled: state !== "unsettled", findings,
+  counts: { saving: 0, repairable: 0, repairLater: 0, needsChoice: 0, retryable: findings.length, unknown: 0 },
+  groups: [], repairableIds: [], repairTargets: [],
+});
+
+test("単位5：同じ記録・同じ理由の retryable は3回連続で「今は自動で直せない記録」へ移る。単発・2回は再確認のまま", () => {
+  assert.equal(RETRYABLE_ESCALATION_LIMIT, 3);
+  const report = retryableReport([{ category: "retryable", reason: "save-retrying", recordType: "memory", recordId: "m1", heldReason: "memory-dayfile-write-failed" }]);
+  let counts: RetryableCounts = {};
+  for (let i = 1; i <= 2; i++) {
+    const r = applyRetryableEscalation(report, counts);
+    counts = r.counts;
+    assert.equal(r.report.findings[0].category, "retryable", `${i}回目`);
+    assert.equal(counts["memory:m1"].count, i);
+  }
+  const third = applyRetryableEscalation(report, counts);
+  assert.equal(third.report.findings[0].category, "repairLater", "3回目で移る");
+  assert.equal(third.report.findings[0].reason, "save-retrying", "具体的な理由のまま");
+  assert.equal(third.report.findings[0].repeated, true);
+  assert.equal(third.report.counts.repairLater, 1);
+  assert.equal(third.report.counts.retryable, 0);
+  // 4回目以降も移ったまま（戻らない）
+  const fourth = applyRetryableEscalation(report, third.counts);
+  assert.equal(fourth.report.findings[0].category, "repairLater");
+  // 詳細参照に repeated が乗り、説明が出口を案内する
+  const refs = attentionDetailRefsOf(third.report);
+  assert.equal(refs[0].repeated, true);
+  assert.match(attentionDetailExplanation(refs[0]), /何度確認しても保存できていない/);
+  assert.match(attentionDetailExplanation(refs[0]), /保存先への書き込みに失敗したため/);
+});
+
+test("単位5：retryable の回数は、理由が変わる・出なくなる・clean で数え直す。一時状態では数えず消さない", () => {
+  const saveRetrying = retryableReport([{ category: "retryable", reason: "save-retrying", recordType: "memory", recordId: "m1" }]);
+  const readError = retryableReport([{ category: "retryable", reason: "read-error", recordType: "memory", recordId: "m1" }]);
+  let counts = applyRetryableEscalation(saveRetrying, {}).counts;
+  counts = applyRetryableEscalation(saveRetrying, counts).counts;
+  assert.equal(counts["memory:m1"].count, 2);
+  // 理由が変わったら数え直す
+  const changed = applyRetryableEscalation(readError, counts);
+  assert.equal(changed.counts["memory:m1"].count, 1);
+  assert.equal(changed.report.findings[0].category, "retryable");
+  // 出なくなったら（別の警告だけ）回数は消える
+  const other = retryableReport([{ category: "repairLater", reason: "registry-mismatch", recordType: "memory", recordId: "m2" }]);
+  assert.deepEqual(applyRetryableEscalation(other, counts).counts, {});
+  // clean で消える
+  assert.deepEqual(applyRetryableEscalation(retryableReport([], "clean"), counts).counts, {});
+  // 一時状態（saving / unsettled）は数えず、回数も消さない（処理中の一時的な食い違いを確定させない）
+  for (const state of ["saving", "unsettled"] as const) {
+    const transient = applyRetryableEscalation(retryableReport(saveRetrying.findings, state), counts);
+    assert.deepEqual(transient.counts, counts, state);
+    assert.equal(transient.report.findings[0].category, "retryable", state);
+  }
+  // 一時状態を挟んでも、確定した確認の連続としては数える（本当の警告を数え直しにしない）
+  const third = applyRetryableEscalation(saveRetrying, counts);
+  assert.equal(third.report.findings[0].category, "repairLater");
+});
+
+test("単位5：ファイル単位の read-error は上限で unreadable-file 相当（#152経路）へ。read-during-save は削除経路へ送らない", () => {
+  const fileReadError = retryableReport([{ category: "retryable", reason: "read-error", recordType: "file", path: "Memories/x.md" }]);
+  let counts: RetryableCounts = {};
+  for (let i = 0; i < 2; i++) counts = applyRetryableEscalation(fileReadError, counts).counts;
+  const third = applyRetryableEscalation(fileReadError, counts);
+  assert.equal(third.report.findings[0].category, "unknown");
+  assert.equal(third.report.findings[0].reason, "unreadable-file");
+  assert.equal(third.report.findings[0].path, "Memories/x.md");
+  assert.deepEqual(attentionDetailRefsOf(third.report), [], "#152 のファイル経路が扱う");
+
+  const duringSave = retryableReport([{ category: "retryable", reason: "read-during-save", recordType: "file", path: "Memories/y.md" }]);
+  counts = {};
+  for (let i = 0; i < 2; i++) counts = applyRetryableEscalation(duringSave, counts).counts;
+  const thirdDuring = applyRetryableEscalation(duringSave, counts);
+  assert.equal(thirdDuring.report.findings[0].category, "repairLater", "保存中かもしれないものは削除経路へ送らない");
+  assert.equal(thirdDuring.report.findings[0].reason, "read-during-save");
+  assert.match(attentionDetailExplanation(attentionDetailRefsOf(thirdDuring.report)[0]), /ここからは消せません/);
+
+  // 場所の分からないファイル問題（走査未完了）は数えない
+  const noPath = retryableReport([{ category: "retryable", reason: "read-error", recordType: "file" }]);
+  counts = {};
+  for (let i = 0; i < 3; i++) {
+    const r = applyRetryableEscalation(noPath, counts);
+    counts = r.counts;
+    assert.equal(r.report.findings[0].category, "retryable");
+  }
+  assert.deepEqual(counts, {});
+});
+
+test("単位5：背景確認は marker の回数で数え、3回目の確定確認で移行して記録する。一時状態は記録しない", async () => {
+  let marker: { build: string; clean: boolean; retryable?: RetryableCounts } | undefined;
+  const report = retryableReport([{ category: "retryable", reason: "save-retrying", recordType: "memory", recordId: "m1" }]);
+  const deps = (r: ConsistencyReport) => ({
+    build: "b1",
+    worldKey: async () => "w1",
+    readMarker: async () => marker,
+    writeMarker: async (_k: string, m: typeof marker) => { marker = m; },
+    check: async () => ({ report: r, plan: null }),
+  });
+  for (let i = 1; i <= 2; i++) {
+    const result = await runBackgroundRecoveryCheck(deps(report), true);
+    assert.equal(result.kind, "checked");
+    if (result.kind === "checked") assert.equal(result.report.findings[0].category, "retryable", `${i}回目`);
+    assert.equal(marker?.retryable?.["memory:m1"].count, i, "marker に回数が残る");
+    assert.equal(marker?.clean, false);
+  }
+  // 一時状態（unsettled）は数えず、marker も書き換えない
+  const unsettled = await runBackgroundRecoveryCheck(deps(retryableReport(report.findings, "unsettled")), true);
+  assert.equal(unsettled.kind, "checked");
+  assert.equal(marker?.retryable?.["memory:m1"].count, 2, "一時状態で回数が進まない・消えない");
+  // 3回目の確定確認で移行する
+  const third = await runBackgroundRecoveryCheck(deps(report), true);
+  assert.equal(third.kind, "checked");
+  if (third.kind === "checked") {
+    assert.equal(third.report.findings[0].category, "repairLater");
+    assert.equal(third.report.findings[0].repeated, true);
+  }
+  assert.equal(marker?.retryable?.["memory:m1"].count, 3);
+  // clean になったら回数は消える
+  await runBackgroundRecoveryCheck(deps(retryableReport([], "clean")), true);
+  assert.equal(marker?.clean, true);
+  assert.equal(marker?.retryable, undefined);
 });
