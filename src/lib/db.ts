@@ -1229,17 +1229,29 @@ async function givenUpVersionInTx(tx: { objectStore(name: string): any }, record
 
 /**
  * projection の古い outcome が「保存をやめた」確定を上書きしないための判定（同じ tx 内）。
- * 本人が保存をやめた版そのものの outcome、または「やめた」確定（done）より古い版の outcome は書かない。
+ * 判定は現在版基準：本人が保存をやめた版そのものの outcome は書かないが、見送り後に
+ * 編集された現在版の outcome（検証済み前進の done・pending・held）は、既存 done entry が
+ * 旧 marker に一致していても書く。既存 entry の一致だけで拒否すると、旧経路で保存済みの
+ * 新版でも outbox が旧版のまま前進せず、新版の結果が捨てられ続ける（PR #201 Codex P2）。
+ * 現在版でない outcome は従来どおり「やめた」確定（done）を上書きしない。
+ * Memory／Reflection は同じ記録でも entry が分かれるため、両方の marker を見る。
  * 「保存をやり直す」は retryOutboxEntry が marker を消してから行うため、ここでは弾かれない。
  */
 async function givenUpOutcomeIsStaleInTx(tx: { objectStore(name: string): any }, entry: VaultOutboxEntry): Promise<boolean> {   // eslint-disable-line @typescript-eslint/no-explicit-any
   const givenUp = parseDivergence(await tx.objectStore("settings").get(GIVEN_UP_SAVE_KEY));
   if (givenUp === null) return true; // 破損中は投影結果で確定を上書きしない
-  const marker = givenUp[entry.id];
-  if (marker === undefined) return false;
-  if (marker === entry.recordUpdatedAt) return true;
+  const ids = entry.recordType === "memory" || entry.recordType === "reflection"
+    ? [vaultOutboxIdFor("memory", entry.recordId), vaultOutboxIdFor("reflection", entry.recordId)]
+    : [entry.id];
+  const markers = ids.map((id) => givenUp[id]).filter((m): m is string => typeof m === "string");
+  if (markers.length === 0) return false;
+  if (markers.includes(entry.recordUpdatedAt)) return true;
+  const storeName = entry.recordType === "conversation" ? "conversations"
+    : entry.recordType === "source" ? "sources" : "memoryObjects";
+  const canonical = await tx.objectStore(storeName).get(entry.recordId) as { updatedAt?: string } | undefined;
+  if (canonical?.updatedAt === entry.recordUpdatedAt) return false;
   const existing = await tx.objectStore("vaultOutbox").get(entry.id) as VaultOutboxEntry | undefined;
-  return existing?.status === "done" && marker === existing.recordUpdatedAt;
+  return existing?.status === "done" && markers.includes(existing.recordUpdatedAt);
 }
 
 /** Thrown by the lifecycle mutators while a maintenance window / recovery owns the durable gate. Nothing is written. */
@@ -2621,7 +2633,7 @@ export async function getVaultOutboxEntry(id: string): Promise<VaultOutboxEntry 
  */
 export async function putVaultOutboxEntry(entry: VaultOutboxEntry): Promise<void> {
   const db = await getDB();
-  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "vaultIdentity"], "readwrite");
+  const tx = db.transaction(["vaultOutbox", "settings", "sources", "memoryObjects", "conversations", "vaultIdentity"], "readwrite");
   try {
     if (await givenUpOutcomeIsStaleInTx(tx, entry)) { await tx.done; return; }
     const map = parseTombstoneMap(await tx.objectStore("settings").get(TOMBSTONES_KEY));

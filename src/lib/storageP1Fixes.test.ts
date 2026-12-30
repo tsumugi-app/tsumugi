@@ -2374,6 +2374,47 @@ test("PR201 structural: integrity projection is not skipped for a version edited
   assert.equal(entry?.status, "done");
 });
 
+test("PR201 structural: pending/held outcomes for a version edited after giving up are not discarded by the old marker", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("m-outcome-newer");
+  await db.putConversationWithOutbox(conv);
+  const givenUpEntry = await giveUp("conversation:m-outcome-newer");
+  const newer = { ...conv, updatedAt: T2, turns: [{ role: "user", content: "編集後の版", timestamp: T2 }] } as Conversation;
+  await db.putConversation(newer); // done entryは見送り旧版のまま、canonicalは新版
+  // 旧版そのもののoutcomeは従来どおり「やめた」確定を上書きしない
+  await db.putProjectionOutcome({ ...givenUpEntry, status: "pending", heldReason: null, updatedAt: T2 });
+  assert.equal((await db.getVaultOutboxEntry(givenUpEntry.id))?.status, "done", "given-up version outcome stays refused");
+  // 現在版のpending outcome（検証済み前進の後段で失敗した形）は捨てられない
+  await db.putProjectionOutcome({ ...givenUpEntry, recordUpdatedAt: T2, status: "pending", heldReason: null,
+    attempt: { count: 1, lastError: "index-write-failed", lastAttemptAt: T2 }, updatedAt: T2 }, T);
+  let after = await db.getVaultOutboxEntry(givenUpEntry.id);
+  assert.equal(after?.recordUpdatedAt, T2, "outbox advances to the current version");
+  assert.equal(after?.status, "pending");
+  assert.equal(after?.attempt.lastError, "index-write-failed", "retry accounting for the new version is kept");
+  // 現在版のheld outcomeも同様
+  assert.ok(after);
+  await db.putProjectionOutcome({ ...after, status: "held", heldReason: "projection-conflict", updatedAt: T2 });
+  after = await db.getVaultOutboxEntry(givenUpEntry.id);
+  assert.equal(after?.status, "held");
+  assert.equal(after?.heldReason, "projection-conflict");
+});
+
+test("PR201 structural: fakeIdb clones on read and write like real IndexedDB", async () => {
+  await prepareResyncWorld();
+  const conv = conversation("m-clone");
+  await db.putConversationWithOutbox(conv);
+  const read = await db.getConversation("m-clone");
+  assert.ok(read);
+  read.turns.push({ role: "user", content: "putなしmutation", timestamp: T2 });
+  assert.equal((await db.getConversation("m-clone"))?.turns.length, conv.turns.length,
+    "mutating a read result does not persist without a put");
+  const entry = await db.getVaultOutboxEntry("conversation:m-clone");
+  assert.ok(entry);
+  entry.recordUpdatedAt = T2;
+  assert.equal((await db.getVaultOutboxEntry("conversation:m-clone"))?.recordUpdatedAt, T,
+    "mutating an outbox entry read does not persist without a put");
+});
+
 test("plan M contract: automatic requeue and auto-repair do not resurrect a given-up version; explicit resume does", async () => {
   await prepareResyncWorld();
   const v = new MemVault({ ...U4_BASELINE });
