@@ -25,7 +25,7 @@ export default function RealtimeDiaryAutoSettings({ selectedProvider }: { select
   };
   return (
     <section className="wa-settings-section flex flex-col gap-3 border-t border-black/5 pt-6 dark:border-white/10" data-testid="realtime-diary-auto">
-      <p className="wa-settings-heading text-sm text-stone-500 dark:text-stone-400">リアルタイム日記の仕上げ</p>
+      <p className="wa-settings-heading text-sm text-stone-500 dark:text-stone-400">いまいま日記の仕上げ</p>
       <label className="flex items-start gap-2 text-sm">
         <input
           type="checkbox"
@@ -34,7 +34,7 @@ export default function RealtimeDiaryAutoSettings({ selectedProvider }: { select
           data-testid="realtime-diary-auto-enabled"
           onChange={(e) => void change({ enabled: e.target.checked })}
         />
-        <span>日付が変わっても（午前4時を過ぎても）仕上がっていないリアルタイム日記を、次の起動時に自動で仕上げる</span>
+        <span>日付が変わっても（午前4時を過ぎても）仕上がっていないいまいま日記を、次の起動時に自動で仕上げる</span>
       </label>
       {/* waでは短く＋詳しくに畳む（オーナー指摘 2026-12-29）。全文は同じ。 */}
       <div className="wa-only wa-settings-desc">

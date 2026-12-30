@@ -134,7 +134,7 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   // entries: 話す deep green + 書き留める sumi side by side, diary full width below
   const talk = page.getByRole("button", { name: /^話す/ });
   const note = page.getByRole("button", { name: /^書き留める/ });
-  const diary = page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ });
+  const diary = page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ });
   expect(await talk.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("103, 121, 90");
   expect(await note.evaluate((el) => getComputedStyle(el).backgroundImage)).toContain("122, 122, 122");
   const talkBox = (await talk.boundingBox())!;
@@ -369,7 +369,7 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
 
   // diary screen: the same unified bar, calendar round trip keeps the draft
   await diary.click();
-  await expect(page.locator(".wa-chat-title")).toHaveText("リアルタイム日記");
+  await expect(page.locator(".wa-chat-title")).toHaveText("いまいま日記");
   await expect(subNav.locator(".wa-subnav-title")).toBeHidden();
   await expect(subNav.getByText("カレンダー")).toBeVisible();
   expectEqualSpacing(
@@ -410,7 +410,7 @@ test("wa theme: ?theme=old keeps the previous design (dark stays dark)", async (
   await page.getByRole("button", { name: "これまでの記憶を見る" }).click();
   const plainChips = page.locator(".wa-cal-chip");
   await expect(plainChips).toHaveCount(4);
-  await expect(plainChips.nth(3)).toHaveText("リアルタイム日記");
+  await expect(plainChips.nth(3)).toHaveText("いまいま日記");
   await expect(page.locator(".wa-chip-dot").first()).toBeHidden();
   await page.getByTestId("panel-close").click();
   // with ?theme=old settings keeps the full explanations unfolded
@@ -940,7 +940,7 @@ test("wa theme: no flag is the new design, and PC widens the column with three e
   expect(mainWidth).toBeLessThanOrEqual(640);
   const talkBox = (await page.getByRole("button", { name: /^話す/ }).boundingBox())!;
   const noteBox = (await page.getByRole("button", { name: /^書き留める/ }).boundingBox())!;
-  const diaryBox = (await page.getByRole("button", { name: /リアルタイム日記を始める|今日の続きを書く/ }).boundingBox())!;
+  const diaryBox = (await page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ }).boundingBox())!;
   expect(Math.abs(talkBox.y - noteBox.y)).toBeLessThanOrEqual(2);
   expect(Math.abs(talkBox.y - diaryBox.y)).toBeLessThanOrEqual(2);
   expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width);

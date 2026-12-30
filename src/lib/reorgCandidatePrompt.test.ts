@@ -89,7 +89,7 @@ test("companion and realtime diary get thin A' modifiers only", async () => {
   assert.ok(!diary.includes("Companion」ペルソナ"));
   const rt = await call({ ...turn("朝ごはん食べた", "companion"), conversationVoiceMode: "realtime-diary" });
   assert.ok(rt.includes(reorg.REORG_MODE_A_PRIME["realtime-diary"]));
-  assert.ok(!rt.includes("リアルタイム日記での返し方"));
+  assert.ok(!rt.includes("いまいま日記での返し方"));
 });
 
 test("trust core scope: grounds required for personal facts only, other classes usable with per-type certainty", () => {
