@@ -2,13 +2,22 @@
  * world lockの内側、Registry/History lockの外側で取得し、再入しない。
  * Web Locksは別タブも保護する。非対応環境では同一JS実行環境だけを保護する。
  */
+import { isWipePending, WipeInProgressError } from "./wipeState";
+
 const LOCK_NAME = "tsumugi-save-foundation-bootstrap";
 let tail: Promise<unknown> = Promise.resolve();
 export async function withVaultSaveLock<T>(operation: () => Promise<T>): Promise<T> {
+  // 全削除markerの実行時点再確認を保存ロックの共通入口に寄せる（第1段階統合）：
+  // キュー待ち・投影駆動・人物/will/ルール同期・確定系など、保存ロックを通る
+  // 書き手は、marker確定後に順番が来ても着地しない。全削除自体はこのロックを通らない。
+  const guarded = async (): Promise<T> => {
+    if (isWipePending()) throw new WipeInProgressError();
+    return operation();
+  };
   if (typeof navigator !== "undefined" && navigator.locks) {
-    return navigator.locks.request(LOCK_NAME, operation);
+    return navigator.locks.request(LOCK_NAME, guarded);
   }
-  const result = tail.then(operation);
+  const result = tail.then(guarded);
   tail = result.catch(() => undefined);
   return result;
 }

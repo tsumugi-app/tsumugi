@@ -40,6 +40,14 @@ export interface SaveProgressEntry {
 export interface SaveProgress {
   outbox: SaveProgressEntry[];
   ledger: Record<string, string>;
+  /**
+   * 本人が「この記録の保存をやめて、警告を消す」を選んだ記録（Outbox entry id → そのときの記録の版）。
+   * その版の間だけ、その記録の警告を出さない（記録自体は端末に残る。記録を書き換えれば新しい版として
+   * 通常どおり保存が再開し、警告も通常どおり出る）。壊れた記録・重複の警告は隠さない（classifyConsistency）。
+   */
+  givenUpSaves?: Record<string, string>;
+  /** 意思marker（保存断念・受容済み食い違い）が破損して読めない。空として扱わず警告に出す。 */
+  intentMarkersCorrupt?: boolean;
 }
 
 /** 分類に必要なRecovery planの形（`RecoveryApplyPlan`の部分集合）。 */
@@ -83,7 +91,7 @@ export type ConsistencyReason =
   | "local-only" | "metadata"
   | "day-file-merge" | "registry-mismatch" | "save-held" | "management-unreadable" | "file-shape" | "place-unknown" | "waiting-same-day" | "record-file-unreadable" | "record-file-missing"
   | "different-content" | "multiple-copies" | "note-deleted"
-  | "unreadable-file" | "trace-without-file" | "invalid-local" | "other";
+  | "unreadable-file" | "trace-without-file" | "invalid-local" | "intent-marker-unreadable" | "other";
 
 export type ConsistencyRecordType = "conversation" | "memory" | "reflection" | "source" | "file";
 
@@ -112,6 +120,8 @@ export interface ConsistencyFinding {
   path?: string;
   /** 走査で実際に見つかった、この記録を含むファイルの場所（複数ありうる）。詳細表示が端末記録の有無と独立に読むための参照。 */
   paths?: string[];
+  /** retryable が上限回数連続したため「今は自動で直せない記録」へ移したもの（applyRetryableEscalation）。 */
+  repeated?: boolean;
 }
 
 export type ConsistencyState =
@@ -156,7 +166,7 @@ const entryKey = (e: SaveProgressEntry) => JSON.stringify([e.id, e.status, e.rec
 export function saveProgressFingerprint(p: SaveProgress): string {
   const outbox = p.outbox.map(entryKey).sort();
   const ledger = Object.entries(p.ledger).map(([k, v]) => `${k}=${v}`).sort();
-  return JSON.stringify([outbox, ledger]);
+  return JSON.stringify([outbox, ledger, !!p.intentMarkersCorrupt]);
 }
 
 export const hasPendingSaves = (p: SaveProgress): boolean =>
@@ -280,6 +290,17 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     findings.push(f);
   };
   const stateOf = (type: string, id: string) => saveStateOf(recordOf(type, id), type, id, ob, oa, before.ledger, after.ledger);
+  // 本人が「この記録の保存をやめて、警告を消す」を選んだ版（entry が閉じていて、版が一致する間だけ）。
+  // その記録の警告は出さない。ただし壊れた記録・重複は、本人の選択の範囲を超えるため隠さない（held ループ）。
+  const givenUpKeys = new Set<string>();
+  for (const e of after.outbox) {
+    if (e.status !== "done" || after.givenUpSaves?.[e.id] !== e.recordUpdatedAt) continue;
+    const sep = e.id.indexOf(":");
+    if (sep <= 0) continue;
+    const t = e.id.slice(0, sep);
+    givenUpKeys.add(`${t === "reflection" ? "memory" : t}:${e.id.slice(sep + 1)}`);
+  }
+  const isGivenUp = (type: string, id: string) => givenUpKeys.has(`${type === "reflection" ? "memory" : type}:${id}`);
   // Note write-back holds are never repair targets while suspended /
   // unconfirmed / under a deleted overlay, so the plan loops below skip
   // them. A deleted-overlay note body still needs the user's choice; that
@@ -321,7 +342,12 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   const heldFinding = (type: ConsistencyRecordType, id: string): ConsistencyFinding => {
     const e = heldEntryOf(type, id);
     const kind = heldReasonKind(e?.heldReason);
-    const extra = { ...(e?.heldReason ? { heldReason: e.heldReason } : {}), ...(recordOf(type, id)?.date ? { date: recordOf(type, id)!.date } : {}) };
+    const r = recordOf(type, id);
+    const extra = {
+      ...(e?.heldReason ? { heldReason: e.heldReason } : {}),
+      ...(r?.date ? { date: r.date } : {}),
+      ...(r?.vaultPaths?.length ? { paths: [...r.vaultPaths] } : {}),
+    };
     // 保存のやり直しは通常のMemoryだけ（書き直しで何も失われないことを確かめられる）。会話・振り返り・資料は1ファイルを丸ごと書き直すため、手で足された内容を確かめられず、自動では直さない
     if (kind === "retry" && e && e.id.startsWith("memory:")) return { category: "repairable", reason: "save-held", recordType: "memory", recordId: id, action: "resave", ...extra };
     if (kind === "conflict") return { category: "needsChoice", reason: "different-content", recordType: type, recordId: id, ...extra };
@@ -329,7 +355,8 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
   };
   const bySave = (s: SaveState, type: ConsistencyRecordType, id: string, cause: { heldReason?: string; historyStepNeeded?: boolean } = {}): ConsistencyFinding | null =>
     s === "saving" ? { category: "saving", reason: "save-pending", recordType: type, recordId: id }
-      : s === "retrying" ? { category: "retryable", reason: "save-retrying", recordType: type, recordId: id }
+      // 保存の再試行中は、最後の失敗理由（書き込み失敗・確認の食い違い等）を詳細の説明材料として持つ
+      : s === "retrying" ? { category: "retryable", reason: "save-retrying", recordType: type, recordId: id, ...(() => { const lastError = outboxIdsFor(type, id).map((x) => oa.get(x)).find((e) => e?.status === "pending" && e.lastError)?.lastError; return lastError ? { heldReason: lastError } : {}; })() }
         : s === "held" ? heldFinding(type, id)
           : affectedBySharedSave(type, id, cause) ? { category: "saving", reason: "shared-save-pending", recordType: type, recordId: id }
             : null;
@@ -341,6 +368,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
       if (noteHeldIds.has(m.id)) continue;
       const r = recordById.get(m.id);
       const type = asRecordType(r?.recordType ?? "memory");
+      if (isGivenUp(type, m.id)) continue;
       const historyStepNeeded = op.kind === "repair" && !!op.steps && op.steps.history !== undefined && op.steps.history !== "not-needed";
       add(bySave(stateOf(type, m.id), type, m.id, { historyStepNeeded }) ?? { category: "repairable", reason: op.kind === "repair" ? "metadata" : "local-only", recordType: type, recordId: m.id, action: "apply" });
     }
@@ -354,6 +382,11 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     const r = recordOf(h.recordType, h.recordId);
     const own = (r?.reasons ?? []).filter((x) => !GLOBAL_REASONS.has(x));
     if (h.reason === "unreadable-or-indeterminate" && own.length === 0) continue;
+    // 保存をやめた版の警告は出さない。ただし壊れた記録・重複は隠さない
+    if (isGivenUp(type, h.recordId)
+      && !own.includes("invalid-local-record")
+      && !own.includes("duplicate-or-cross-type-id")
+      && !own.includes("multiple-memory-files-for-day")) continue;
     const save = bySave(stateOf(type, h.recordId), type, h.recordId, { heldReason: h.reason });
     if (save) { add(save); continue; }
     const base = { recordType: type, recordId: h.recordId, heldReason: h.reason, ...(r?.date ? { date: r.date } : {}), ...(r?.vaultPaths?.length ? { paths: [...r.vaultPaths] } : {}) };
@@ -378,7 +411,7 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     const sep = e.id.indexOf(":");
     const type = asRecordType(sep > 0 ? e.id.slice(0, sep) : "memory"), id = sep > 0 ? e.id.slice(sep + 1) : e.id;
     add(e.attempts >= STALLED_SAVE_ATTEMPTS && e.lastError
-      ? { category: "retryable", reason: "save-retrying", recordType: type, recordId: id }
+      ? { category: "retryable", reason: "save-retrying", recordType: type, recordId: id, heldReason: e.lastError }
       : { category: "saving", reason: "save-pending", recordType: type, recordId: id });
   }
 
@@ -406,7 +439,14 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
       : savingSeen ? { category: "retryable", reason: "read-during-save", recordType: "file", path: issue.path } : { category: "unknown", reason: "unreadable-file", recordType: "file", path: issue.path });
   }
   if (!plan.plan.scanCompleted && plan.plan.issues.length === 0) findings.push({ category: "retryable", reason: "read-error", recordType: "file" });
+  // 意思marker破損は「読めないこと自体」を警告に出す（警告を消す側にも出す側にも倒さない）
+  if (after.intentMarkersCorrupt) findings.push({ category: "unknown", reason: "intent-marker-unreadable", recordType: "file" });
 
+  return finalizeReport(findings, settled);
+}
+
+/** findings から件数・グループ・状態・修復対象を導く（分類と retryable 上限の移行で共有）。 */
+function finalizeReport(findings: ConsistencyFinding[], settled: boolean): ConsistencyReport {
   const counts = Object.fromEntries(CONSISTENCY_CATEGORIES.map((c) => [c, 0])) as Record<ConsistencyCategory, number>;
   const groupMap = new Map<string, ConsistencyGroup>();
   for (const f of findings) {
@@ -424,6 +464,50 @@ export function classifyConsistency(plan: ConsistencyPlanLike, before: SaveProgr
     .filter((f): f is ConsistencyFinding & { action: RepairAction; recordId: string } => f.category === "repairable" && !!f.action && f.recordId !== undefined && f.recordType !== "file")
     .map((f) => ({ action: f.action, reason: f.reason, recordType: f.recordType as RepairTarget["recordType"], recordId: f.recordId }));
   return { state, settled, findings, counts, groups, repairableIds, repairTargets };
+}
+
+/** 同じ記録・同じ理由の retryable がこの回数連続したら、「今は自動で直せない記録」へ移す（設計 §3.8・§6 判断点2）。 */
+export const RETRYABLE_ESCALATION_LIMIT = 3;
+
+/** retryable の連続回数（記録単位・ファイル単位）。整合性チェックの marker に保存する形。 */
+export type RetryableCounts = Record<string, { reason: string; count: number }>;
+
+const retryableKeyOf = (f: ConsistencyFinding): string | null =>
+  f.recordId !== undefined ? `${f.recordType}:${f.recordId}` : f.path ? `file:${f.path}` : null;
+
+/**
+ * retryable の繰り返し上限（設計 §3.8）。確定した確認（attention / clean）だけを数える：
+ * - saving / unsettled（一時状態）は数えず、回数もリセットしない（処理中の一時的な食い違いで
+ *   警告を確定させない。逆に、本当の警告が一時状態を挟んだだけで数え直しにもならない）。
+ * - clean なら回数はすべて消える。attention で今回出なかった記録・理由が変わった記録は数え直す。
+ * - 上限（3回連続）に達したものは、具体的な理由のまま repairLater へ移す（特定＋消す選択肢の対象）。
+ *   ファイル単位の read-error は unreadable-file 相当として #152 の経路へ送る。
+ *   read-during-save は保存が終わっていない可能性があるため、削除経路へは送らず repairLater に留める。
+ * - 場所の分からないファイル問題（走査未完了）は対象を特定できないため数えない。
+ * 純粋関数。回数の保存は呼び出し元（recoveryBackgroundCheck の marker）。
+ */
+export function applyRetryableEscalation(
+  report: ConsistencyReport,
+  previous: RetryableCounts,
+): { report: ConsistencyReport; counts: RetryableCounts } {
+  if (report.state === "clean") return { report, counts: {} };
+  if (report.state !== "attention") return { report, counts: previous };
+  const counts: RetryableCounts = {};
+  let escalated = false;
+  const findings = report.findings.map((f) => {
+    if (f.category !== "retryable") return f;
+    const key = retryableKeyOf(f);
+    if (!key) return f;
+    const prev = previous[key];
+    const count = prev && prev.reason === f.reason ? Math.min(prev.count + 1, RETRYABLE_ESCALATION_LIMIT) : 1;
+    counts[key] = { reason: f.reason, count };
+    if (count < RETRYABLE_ESCALATION_LIMIT) return f;
+    escalated = true;
+    return f.recordType === "file" && f.reason === "read-error"
+      ? { ...f, category: "unknown" as const, reason: "unreadable-file" as const, repeated: true }
+      : { ...f, category: "repairLater" as const, repeated: true };
+  });
+  return { report: escalated ? finalizeReport(findings, report.settled) : report, counts };
 }
 
 export interface ConsistencyCheckDeps<P extends ConsistencyPlanLike> {

@@ -5,7 +5,7 @@ import { assembleChatContext, chatContextRequestFields } from "@/lib/chatContext
 import type { ProfileFactExplanation } from "@/lib/profile";
 import { deviceChatContextFlags, deviceChatContextSources } from "@/lib/chatContextSources";
 import { runSynthesisAfterSession } from "@/lib/synthesisChat";
-import { waitUntilIdle, waitUntilIdleOrGenerationChange } from "@/lib/waitUntilIdle";
+import { joinInFlight, waitUntilIdle, waitUntilIdleOrGenerationChange } from "@/lib/waitUntilIdle";
 import { logRecoveryArchiveDiagnostic } from "@/lib/vaultRecoveryArchiveDebug";
 import { requestFullWipe } from "@/lib/dataWipe";
 import { normalizeAiResponseText, stripLeadingTimeLabelsForDisplay } from "@/lib/timeLabel";
@@ -328,7 +328,7 @@ export type VaultLightCheckStatus =
   | { kind: "partial"; message: string }
   | { kind: "error"; message: string };
 
-type SendStatus = "idle" | ChatSendErrorStatus | "emptyReply" | "interrupted" | "noteInvalidated";
+type SendStatus = "idle" | ChatSendErrorStatus | "emptyReply" | "interrupted" | "noteInvalidated" | "saveFailed" | "endSaveFailed";
 
 /**
  * 「保存先の記録を端末へ追加」（Vault→IndexedDBの追加専用復元）のUI状態。"dry-run"は
@@ -480,6 +480,9 @@ const RECOVERY_RECHECK_DELAY_MS = 30_000;
  * ことは絶対にしない。
  */
 const VAULT_SWITCH_SETTLE_TIMEOUT_MS = 20000;
+
+/** 手動「確認する」が、起動時・日次の背景確認の完了へ合流して待つ上限。尽きたら無言で戻らず、確認できなかったことを表示する。 */
+const VAULT_STATUS_CHECK_JOIN_TIMEOUT_MS = 240_000;
 
 /**
  * /api/chatの失敗をUI側で分岐するための最小限のエラー型。
@@ -747,6 +750,9 @@ export default function ChatScreen() {
   /** background flushが進行中か（測定中の表示に使う）。 */
   const [vaultFlushing, setVaultFlushing] = useState(false);
   const [vaultStatusCheck, setVaultStatusCheck] = useState<VaultStatusCheckUi>({ kind: "idle" });
+  /** 背景確認が、手動「確認する」の結果を消してよいか判定するための現在値（非同期処理から読む）。 */
+  const vaultStatusCheckRef = useRef<VaultStatusCheckUi>({ kind: "idle" });
+  useEffect(() => { vaultStatusCheckRef.current = vaultStatusCheck; }, [vaultStatusCheck]);
   /**
    * 最後に完了した保存先の再チェック（「確認する」・「更新する」等の完了）の時刻（Issue #70）。
    * 実行結果（修復・競合解決）の通常画面表示は、この時刻より前に生じた結果だけに限る
@@ -978,6 +984,19 @@ export default function ChatScreen() {
   const recoveryDetectionRanRef = useRef(false);
   /** 実行中の確認があるVault世代（無ければnull）。手動の再確認と自動の再確認を重ねない。世代が変われば古い確認は止まる。 */
   const recoveryCheckInFlightRef = useRef<number | null>(null);
+  /** 実行中の背景整合性確認そのもの。「確認する」は競合させず、この完了へ合流してから測る。 */
+  const recoveryCheckPromiseRef = useRef<Promise<void> | null>(null);
+  /** 起動時の保存先復元・flushと、その後のbootstrap。「確認する」はこれらが落ち着く前に測らない。 */
+  const startupVaultWorkRef = useRef<Promise<unknown> | null>(null);
+  const startupBootstrapRef = useRef<Promise<unknown> | null>(null);
+  /** 実行中の手動「確認する」そのもの。確認中の押し直しは新しい確認を始めず、ここへ合流する。 */
+  const vaultStatusCheckInFlightRef = useRef<Promise<void> | null>(null);
+  /**
+   * 保存先表示の測定・結果の新しさの順序。手動確認の開始と結果確定で進める。
+   * それより前に始まった背景確認が後から終わっても、手動確認の結果・測定を
+   * 上書きして「確認する」へ戻さない（利用者の操作を無言で失わせない）。
+   */
+  const vaultStatusMeasureSeqRef = useRef(0);
   const [recoveryDetectionFailed, setRecoveryDetectionFailed] = useState(false);
   const [recoveryChecking, setRecoveryChecking] = useState(false);
   /** 直近の確定した（または保存中で未確定の）整合性確認の結果。種類・件数・理由の表示と、「修復する」の対象に使う。 */
@@ -1077,7 +1096,7 @@ export default function ChatScreen() {
    * この関数自体でも二重起動を防ぐ（React StrictModeでのeffect二重実行等の
    * 不測の再入も含め、安全側で保証する）。
    */
-  const vaultLightCheckInFlightRef = useRef(false);
+  const vaultLightCheckInFlightRef = useRef<Promise<void> | null>(null);
   /**
    * Android Vault問題（in-flight scanの協調的キャンセル）：現在実行中のrestore
    * candidate scanに紐づく`AbortController`。`startVaultRestoreScan`が新しいscanを
@@ -1515,16 +1534,28 @@ export default function ChatScreen() {
     return !(await waitForVaultWrites(timeoutMs)).timedOut;
   }
 
-  function runVaultLightCheckInBackground(handle: FileSystemDirectoryHandle, announce = false): void {
+  function runVaultLightCheckInBackground(handle: FileSystemDirectoryHandle, announce = false, preserveManualResult = false): void {
     if (vaultLightCheckInFlightRef.current) return; // 多重起動防止（レビュー修正）
-    vaultLightCheckInFlightRef.current = true;
-    setVaultLightCheckStatus({ kind: "checking" });
-    setVaultMeasure(null); // 測定し直している間は未測定
-    setVaultStatusCheck((current) => (current.kind === "ready" ? { kind: "idle" } : current));
     const endTask = beginMemoryTask();
     // 安全性レビュー対応（H2）：discovery開始時点のVault世代を記録する。
     const generation = vaultGenerationRef.current;
-    void (async () => {
+    // 起動時・接続時の背景確認は、手動「確認する」の結果より新しい情報では
+    // ない。手動確認が先に終わっていたら、その結果と測定を消さず、こちらの
+    // 表示反映だけを捨てる（処理自体と副作用は従来どおり行う）。保存先を
+    // 変えた操作の後の再計測では、古い結果を消す従来の扱いを維持する。
+    const manualResult = vaultStatusCheckRef.current;
+    const preserve = preserveManualResult && manualResult.kind === "ready" && manualResult.generation === generation;
+    if (!preserve) {
+      setVaultLightCheckStatus({ kind: "checking" });
+      setVaultMeasure(null); // 測定し直している間は未測定
+      setVaultStatusCheck((current) => (current.kind === "ready" ? { kind: "idle" } : current));
+    }
+    // この背景確認より後に手動「確認する」が始まる／結果が確定したら、こちらの
+    // 表示反映は古いものとして捨てる（手動確認の結果を「確認する」へ戻さない）。
+    const measureSeq = vaultStatusMeasureSeqRef.current;
+    const supersededByManualCheck = () => preserve || measureSeq !== vaultStatusMeasureSeqRef.current;
+    let run!: Promise<void>;
+    run = (async () => {
       try {
         const discovery = await withVaultWorldRead(() => performVaultLightCheckDiscovery(handle));
         if (generation !== vaultGenerationRef.current) return; // Vault切替済み：この結果は使わない
@@ -1565,16 +1596,18 @@ export default function ChatScreen() {
             bumpHistoryRefreshToken();
             measure = lightCheckMeasureFrom(discovery, result.counts);
             autoClassified = true;
-            if (unresolvedLightCheckCount(result.counts) > 0) {
-              vaultLightCheckDiscoveryRef.current = { discovery, generation };
-              setVaultLightCheckStatus({ kind: "classified", result, generation });
-            } else {
-              vaultLightCheckDiscoveryRef.current = null;
-              setVaultLightCheckStatus({ kind: "idle" });
+            if (!supersededByManualCheck()) {
+              if (unresolvedLightCheckCount(result.counts) > 0) {
+                vaultLightCheckDiscoveryRef.current = { discovery, generation };
+                setVaultLightCheckStatus({ kind: "classified", result, generation });
+              } else {
+                vaultLightCheckDiscoveryRef.current = null;
+                setVaultLightCheckStatus({ kind: "idle" });
+              }
             }
           }
         }
-        if (!autoClassified) {
+        if (!autoClassified && !supersededByManualCheck()) {
           if (count > 0) {
             vaultLightCheckDiscoveryRef.current = { discovery, generation };
             setVaultLightCheckStatus({ kind: "candidates-found", count });
@@ -1591,10 +1624,11 @@ export default function ChatScreen() {
           console.error("[Tsumugi] failed to measure registry/local difference:", diffError);
         }
         if (generation !== vaultGenerationRef.current) return;
-        setVaultMeasure({ generation, lightCheck: measure, diff });
+        if (!supersededByManualCheck()) setVaultMeasure({ generation, lightCheck: measure, diff });
       } catch (error) {
         if (handleStaleVaultTabError(error)) return;
         console.error("[Tsumugi] background vault light check failed (will retry on next launch):", error);
+        if (supersededByManualCheck()) return;
         if (announce) {
           setVaultLightCheckStatus({ kind: "error", message: "外部の変更を確認できませんでした。" });
         } else {
@@ -1602,9 +1636,15 @@ export default function ChatScreen() {
         }
       } finally {
         endTask();
-        vaultLightCheckInFlightRef.current = false;
+        // 手動確認に譲った場合も「確認しています…」だけを残さない
+        // （手動確認が設定した分類結果などはそのまま残す）。
+        if (supersededByManualCheck()) {
+          setVaultLightCheckStatus((current) => (current.kind === "checking" ? { kind: "idle" } : current));
+        }
+        if (vaultLightCheckInFlightRef.current === run) vaultLightCheckInFlightRef.current = null;
       }
     })();
+    vaultLightCheckInFlightRef.current = run;
   }
 
   /**
@@ -2535,7 +2575,7 @@ export default function ChatScreen() {
         // 軽量「外部の変更」検知フロー（Level 1/2）：flushとは独立にfire-and-forgetで
         // 開始する（awaitしない——起動UI・Tree表示・会話開始を一切ブロックしない）。
         // full resync（`resyncVaultRegistry`）は呼ばない。
-        runVaultLightCheckInBackground(result.handle);
+        runVaultLightCheckInBackground(result.handle, false, true);
       } else if (result.status === "metadata-corrupt") {
         // 保存先の管理ファイルが壊れている（自動では上書きしない）。connectedにせず、vaultHandleも持たない
         // （Vaultへの書き込みは行われない）。会話・Memoryは従来どおりこの端末内（IndexedDB）に保存される。
@@ -2553,7 +2593,7 @@ export default function ChatScreen() {
       }
     }
 
-    withStartupSharedLock(async () => {
+    const startupWork = withStartupSharedLock(async () => {
       // TEMP-TEST：Android実機でのVault復元停止事象の原因切り分け用。この関数全体を
       // 観測目的のtry/catch/finallyで包むだけで、内部の分岐・早期return・エラー処理は
       // 一切変更しない（catchは必ずログ出力後に同じ例外を再throwする。finallyは
@@ -2694,7 +2734,9 @@ export default function ChatScreen() {
       markBootPhaseDone();
     }).finally(() => {
       endStartupTask();
+      if (startupVaultWorkRef.current === startupWork) startupVaultWorkRef.current = null;
     });
+    startupVaultWorkRef.current = startupWork;
     return () => {
       cancelled = true;
     };
@@ -2761,7 +2803,7 @@ export default function ChatScreen() {
         setRecoveryStatus((current) => (current.kind === "idle" ? { kind: "clean" } : current));
       })
       .catch(() => undefined);
-    void trackMemoryTask(
+    const bootstrapWork = trackMemoryTask(
       withVaultWorldRead(() => runProductionBootstrapOnce(vaultHandle))
         .catch((error) => {
           if (!handleStaleVaultTabError(error)) {
@@ -2772,6 +2814,11 @@ export default function ChatScreen() {
         .then(() => refreshHomePreference(false).catch(() => undefined))
         // 通常のstartup（Outbox reconciliation等）が落ち着いた後に、Recoveryの背景検査を（未検査の場合だけ）1回行う。
         .then(() => startRecoveryBackgroundCheck(vaultHandle))
+    );
+    startupBootstrapRef.current = bootstrapWork;
+    void bootstrapWork.then(
+      () => { if (startupBootstrapRef.current === bootstrapWork) startupBootstrapRef.current = null; },
+      () => { if (startupBootstrapRef.current === bootstrapWork) startupBootstrapRef.current = null; }
     );
   }, [vaultStatus, vaultHandle, refreshHomePreference]);
 
@@ -3324,7 +3371,7 @@ export default function ChatScreen() {
         // （Memory World切替ではない＝vaultGenerationRefは進めていない）だが、
         // connectedへ確定した以上、startup connected経路と同じくlight-checkを
         // 開始する（安全条件は`runVaultLightCheckInBackground`内部のものと同一）。
-        runVaultLightCheckInBackground(newHandle);
+        runVaultLightCheckInBackground(newHandle, false, true);
         return;
       }
 
@@ -3457,7 +3504,11 @@ export default function ChatScreen() {
           // このfnはflushが実際に終わるまで排他ロックを保持したまま自然に完了し、
           // 「timeoutを報告した直後にロックだけ解放し、flush I/Oが無保護のまま裏で
           // 継続する」事故を起こさない（vaultWorldLock.ts参照）。
-          const flushResult = await flushPendingToVault(savedVaultHandleForFlush, "interactive");
+          let flushResult = await flushPendingToVault(savedVaultHandleForFlush, "interactive");
+          // 古いsnapshot中止後に現在版が未反映なら、現在版を書くため1回だけ再駆動する
+          if (flushResult.supersededUnreflectedCount > 0 && flushResult.failedCount === 0 && flushResult.heldCount === 0) {
+            flushResult = await flushPendingToVault(savedVaultHandleForFlush, "interactive");
+          }
           // 安全確認（実機不具合の再調査）対応：heldCount（VaultRecordNeedsResyncError
           // による想定されたHOLD）は「失敗ではない」からと切替を許可してよい理由には
           // ならない。HOLD中のrecordは「今は安全に保存完了と確認できない」状態であり、
@@ -3484,6 +3535,10 @@ export default function ChatScreen() {
           }
           if (flushResult.heldCount > 0) {
             return { status: "held", heldByReason: flushResult.heldByReason };
+          }
+          // 未反映が残る間は切替へ進まない（警告表示には使わない安全判定）
+          if (flushResult.supersededUnreflectedCount > 0) {
+            return { status: "flush-failed" };
           }
 
           // 6. flushPendingToVault自身が積んだ書き込みが完了するまで待つ。
@@ -3623,7 +3678,7 @@ export default function ChatScreen() {
         // discovery完了後に不一致なら結果を破棄する）で保証される——ここでは
         // 単に「新Vaultが確定した後に呼ぶ」ことだけを守ればよい。
         await ensureBaselineForConnectedVault(newHandle);
-        runVaultLightCheckInBackground(newHandle);
+        runVaultLightCheckInBackground(newHandle, false, true);
       } finally {
         // 11. 切替ロック解除（成功・中止・例外いずれの経路でも必ず解除する）。
         setIsVaultSwitching(false);
@@ -3776,7 +3831,7 @@ export default function ChatScreen() {
       // 「別Vaultへの正常切替」と同じ形（world reset・新handle commit・generation
       // 確定＝この直前の排他ロック内で`vaultGenerationRef.current += 1`済み）
       // のため、通常のVault切替成功時と同じ箇所でlight-checkを開始する。
-      runVaultLightCheckInBackground(outcome.handle);
+      runVaultLightCheckInBackground(outcome.handle, false, true);
       return;
     }
 
@@ -3828,7 +3883,7 @@ export default function ChatScreen() {
       // 安全条件は起動時の呼び出しと同一（`runVaultLightCheckInBackground`内部の
       // 多重起動防止・generation capture・世代不一致チェック・共有ロックをそのまま
       // 再利用、新しい安全機構は追加しない）。
-      runVaultLightCheckInBackground(vaultHandle);
+      runVaultLightCheckInBackground(vaultHandle, false, true);
       // 再許可で権限が戻った場合も、確認済みメモ削除の自動再開を試みる（単位4-2）。
       void autoResumeNoteDeletions({ kind: "ready", root: vaultHandle }).catch(() => {});
     } catch (error) {
@@ -4303,10 +4358,13 @@ export default function ChatScreen() {
     if (recoveryDetectionRanRef.current || recoveryCheckInFlightRef.current === generation) return;
     recoveryDetectionRanRef.current = true;
     recoveryCheckInFlightRef.current = generation;
+    const run = runRecoveryBackgroundCheckOnce(handle, generation, force);
+    recoveryCheckPromiseRef.current = run;
     try {
-      await runRecoveryBackgroundCheckOnce(handle, generation, force);
+      await run;
     } finally {
       if (recoveryCheckInFlightRef.current === generation) recoveryCheckInFlightRef.current = null;
+      if (recoveryCheckPromiseRef.current === run) recoveryCheckPromiseRef.current = null;
     }
   }
 
@@ -4692,31 +4750,71 @@ export default function ChatScreen() {
     });
   }
 
-  async function handleCheckVaultStatus() {
+  /**
+   * 「確認する」の入口。確認中の押し直しは新しい確認を競合させず、実行中の
+   * 確認へ合流する（操作が無言で消えたり二重に走ったりしない）。
+   */
+  function handleCheckVaultStatus(): Promise<void> {
+    return joinInFlight(vaultStatusCheckInFlightRef, () => checkVaultStatusOnce());
+  }
+
+  async function checkVaultStatusOnce(): Promise<void> {
     if (!vaultHandle || isVaultSwitchingRef.current || crossTabStale) return;
-    // 別のVault操作（背景の整合性確認の再確認待ち等）がロックを保持している間は、
-    // 無言で諦めず、解放されるまで有限時間待ってから始める。黙ってreturnすると、
-    // ボタンを押しても何も起きず、利用者は「確認する」を押し直すしかなくなる。
-    // 待機中にVaultが切り替わったら取り消す（世代の捕捉はヘルパー側で行う。
-    // 古いVaultの確認結果を、新しいVaultの表示に出さないため）。
-    if (vaultOperationLockRef.current) {
-      const waited = await waitUntilIdleOrGenerationChange(
-        () => !vaultOperationLockRef.current && !isVaultSwitchingRef.current,
-        () => vaultGenerationRef.current
-      );
-      if (waited !== "idle" || !vaultHandle || crossTabStale) return;
-    }
     const generation = vaultGenerationRef.current;
+    vaultStatusMeasureSeqRef.current += 1;
+    // 押した直後から「確認しています…」を出す。背景確認・他操作の完了を
+    // 待っている間も、押した操作が進んでいることが分かるようにする。
+    setVaultStatusCheck({ kind: "checking" });
+    // 起動時・日次の背景確認や別のVault操作と競合しても、無言で諦めない：
+    // 既存の処理の完了へ合流してから測る。待ち切れない場合と、待機中に
+    // 保存先が切り替わった場合は、理由を表示して「もう一度確認する」へつなぐ
+    // （古い保存先の結果を新しい保存先の表示には出さない）。
+    for (;;) {
+      if (generation !== vaultGenerationRef.current) {
+        setVaultStatusCheck({ kind: "error", message: "保存先が切り替わったため、確認できませんでした。" });
+        return;
+      }
+      if (startupVaultWorkRef.current || startupBootstrapRef.current || vaultLightCheckInFlightRef.current || recoveryCheckPromiseRef.current) {
+        const waited = await waitUntilIdle(
+          () => !startupVaultWorkRef.current && !startupBootstrapRef.current && !vaultLightCheckInFlightRef.current && !recoveryCheckPromiseRef.current,
+          () => generation !== vaultGenerationRef.current,
+          { maxWaitMs: VAULT_STATUS_CHECK_JOIN_TIMEOUT_MS }
+        );
+        if (waited === "timeout") {
+          setVaultStatusCheck({ kind: "error", message: "ほかの確認が終わらなかったため、確認できませんでした。" });
+          return;
+        }
+        continue;
+      }
+      if (vaultOperationLockRef.current || isVaultSwitchingRef.current) {
+        const waited = await waitUntilIdleOrGenerationChange(
+          () => !vaultOperationLockRef.current && !isVaultSwitchingRef.current,
+          () => vaultGenerationRef.current
+        );
+        if (waited === "timeout") {
+          setVaultStatusCheck({ kind: "error", message: "ほかの処理が終わらなかったため、確認できませんでした。" });
+          return;
+        }
+        continue;
+      }
+      break;
+    }
+    if (!vaultHandle || crossTabStale) {
+      setVaultStatusCheck({ kind: "idle" });
+      return;
+    }
+    // ここからロック取得までawaitを挟まない（確認と取得の間に他操作を入れない）。
     vaultOperationLockRef.current = true;
     const endTask = beginMemoryTask();
-    setVaultStatusCheck({ kind: "checking" });
     try {
       const findings = await recheckVaultStatus(vaultHandle, generation);
       if (!findings) {
-        setVaultStatusCheck({ kind: "idle" });
+        setVaultStatusCheck({ kind: "error", message: "保存先が切り替わったため、確認できませんでした。" });
         return;
       }
-      setVaultStatusCheck({ kind: "ready", findings, generation, note: null });
+      vaultStatusMeasureSeqRef.current += 1;
+      vaultStatusCheckRef.current = { kind: "ready", findings, generation, note: null };
+      setVaultStatusCheck(vaultStatusCheckRef.current);
       setVaultStatusCheckedAt(Date.now());
       // 確認のために中断したflushの残り（通常の保存の未反映分）を再開する。
       flushPendingToVaultInBackground(vaultHandle);
@@ -4765,7 +4863,9 @@ export default function ChatScreen() {
         setVaultStatusCheck({ kind: "idle" });
         return;
       }
-      setVaultStatusCheck({ kind: "ready", findings, generation, note: outcome.steps.filter((step) => !step.ok) });
+      vaultStatusMeasureSeqRef.current += 1;
+      vaultStatusCheckRef.current = { kind: "ready", findings, generation, note: outcome.steps.filter((step) => !step.ok) };
+      setVaultStatusCheck(vaultStatusCheckRef.current);
       setVaultStatusCheckedAt(Date.now());
       flushPendingToVaultInBackground(vaultHandle);
       recheckConsistencyAfterSaves(vaultHandle, generation);
@@ -5127,6 +5227,9 @@ export default function ChatScreen() {
     if (openConversationUpdatingRef.current || isVaultSwitchingRef.current || crossTabStale) return;
     const endTask = beginMemoryTask();
     setEndingConversation(true);
+    if (sendStatus === "endSaveFailed") setSendStatus("idle");
+    const endingId = latestConversationRef.current.id;
+    let endedSaved = false;
     try {
       const now = new Date().toISOString();
       const endedConversation: Conversation = {
@@ -5139,13 +5242,22 @@ export default function ChatScreen() {
       // 振り返り生成が失敗したりブラウザが閉じられたりしても、会話は「終了した」
       // 状態のまま本文が確実に保存されている（awaitVaultSync=false：IndexedDBへの
       // 保存成功で確定させ、Vaultへの反映は待たない）。
-      const { backgroundSyncPromise } = await trackConversationWrite(persistConversation(
+      const { conversationFailed, backgroundSyncPromise } = await trackConversationWrite(persistConversation(
         vaultHandle,
         endedConversation,
         "interactive",
         false
       ));
       if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
+      if (conversationFailed) {
+        // 端末へ保存できていないのに「終えた」ことにしない。会話は画面に
+        // そのまま残し、追加の発言なしで保存だけを試み直せるようにする
+        // （新しい退避先は作らず、同じ終了操作の再試行で保存し直す）。
+        console.error("[Tsumugi] could not save the ended conversation to this device");
+        if (latestConversationRef.current.id === endedConversation.id) setSendStatus("endSaveFailed");
+        return;
+      }
+      endedSaved = true;
       // refだけ先に更新する（runConversationBoundaryがCapture対象・成功時の
       // マージ元として読むため。endedAtが書き戻しで消えないようにする）。
       // ただし保存待ちの間にホームへ戻る・次の会話を始める等で画面の会話が
@@ -5183,6 +5295,8 @@ export default function ChatScreen() {
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
       console.error("Failed to end conversation", error);
+      // 終了の保存に到達する前の失敗も無言にしない（画面の会話は残っている）。
+      if (!endedSaved && latestConversationRef.current.id === endingId) setSendStatus("endSaveFailed");
     } finally {
       setEndingConversation(false);
       endTask();
@@ -5196,12 +5310,17 @@ export default function ChatScreen() {
     return normalMemoriesOf(all.filter((memory) => memory.conversationId === conversationId));
   }
 
-  /** reflectionPending を下ろして保存する（画面上の会話なら表示状態にも反映する）。 */
-  async function clearReflectionPending(target: Conversation) {
-    if (!target.reflectionPending) return;
+  /**
+   * reflectionPending を下ろして保存する（画面上の会話なら表示状態にも反映する）。
+   * 端末へ保存できなかったらfalseを返し、表示も下ろさない——未完了の印が
+   * 端末に残るため、既存の再試行導線から保存し直せる。
+   */
+  async function clearReflectionPending(target: Conversation): Promise<boolean> {
+    if (!target.reflectionPending) return true;
     const cleared: Conversation = { ...target, reflectionPending: undefined, updatedAt: new Date().toISOString() };
-    const { backgroundSyncPromise } = await trackConversationWrite(persistConversation(vaultHandle, cleared, "interactive", false));
+    const { conversationFailed, backgroundSyncPromise } = await trackConversationWrite(persistConversation(vaultHandle, cleared, "interactive", false));
     if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
+    if (conversationFailed) return false;
     if (latestConversationRef.current.id === cleared.id) {
       latestConversationRef.current = {
         ...latestConversationRef.current,
@@ -5211,6 +5330,7 @@ export default function ChatScreen() {
       };
       setConversation(latestConversationRef.current);
     }
+    return true;
   }
 
   /**
@@ -5251,7 +5371,10 @@ export default function ChatScreen() {
     const own = all.filter((memory) => memory.conversationId === target.id);
     const existing = existingReflectionOf(own);
     if (existing) {
-      await clearReflectionPending(target);
+      if (!(await clearReflectionPending(target))) {
+        if (onScreen()) setReflectionStatus("pending");
+        return "pending";
+      }
       if (onScreen()) {
         setReflectionText(existing.content);
         setReflectionStatus("done");
@@ -5274,7 +5397,10 @@ export default function ChatScreen() {
     }
     const material = normalMemories.length > 0 ? normalMemories : normalMemoriesOf(own);
     if (!shouldGenerateReflection(conversationEntryTypeOf(target), material)) {
-      await clearReflectionPending(target);
+      if (!(await clearReflectionPending(target))) {
+        if (onScreen()) setReflectionStatus("pending");
+        return "pending";
+      }
       if (onScreen()) setReflectionStatus("idle");
       return "not-needed";
     }
@@ -5309,13 +5435,17 @@ export default function ChatScreen() {
       );
       if (backgroundSyncPromise) trackMemoryTask(backgroundSyncPromise);
       if (failedMemoryIds.length > 0) throw new Error("reflection insight memory failed to persist");
-      await clearReflectionPending(withInsight);
+      const cleared = await clearReflectionPending(withInsight);
+      // insight自体だけを追加でConnectする（表示をブロックしない）。
+      connectConversationBoundary(Promise.resolve([insightMemory]));
+      if (!cleared) {
+        if (onScreen()) setReflectionStatus("pending");
+        return "pending";
+      }
       if (onScreen()) {
         setReflectionText(text);
         setReflectionStatus("done");
       }
-      // insight自体だけを追加でConnectする（表示をブロックしない）。
-      connectConversationBoundary(Promise.resolve([insightMemory]));
       return "done";
     } catch (error) {
       if (!handleStaleVaultTabError(error)) console.error("Failed to generate session reflection", error);
@@ -5559,7 +5689,12 @@ export default function ChatScreen() {
     setConversation(updated);
     latestConversationRef.current = updated;
     const saveConversationFile = (target: Conversation) =>
-      void trackMemoryTask(trackConversationWrite(persistConversation(vaultHandle, target))).catch((error) => {
+      void trackMemoryTask(trackConversationWrite(persistConversation(vaultHandle, target))).then(({ conversationFailed }) => {
+        // canonical確定に失敗した版は保存先へも書かない（版一致ガード）。入力自体は
+        // 画面の会話に残り、次の発言の保存でまとめて試み直すため、失敗を明示する
+        // （無言で「保存済み」と誤認させない。第1段階・残存判断点）。
+        if (conversationFailed && latestConversationRef.current.id === target.id) setSendStatus("saveFailed");
+      }).catch((error) => {
         if (!handleStaleVaultTabError(error)) {
           console.error("Failed to persist conversation turn", error);
         }
@@ -7215,7 +7350,7 @@ export default function ChatScreen() {
             </p>
           );
         })()}
-        {sendStatus !== "idle" && sendStatus !== "emptyReply" && sendStatus !== "interrupted" && sendStatus !== "noteInvalidated" && (
+        {sendStatus !== "idle" && sendStatus !== "emptyReply" && sendStatus !== "interrupted" && sendStatus !== "noteInvalidated" && sendStatus !== "saveFailed" && sendStatus !== "endSaveFailed" && (
           <p className="mt-1 text-xs text-red-600 dark:text-red-400">
             {CHAT_SEND_ERROR_TEXT[sendStatus]}
           </p>
@@ -7235,7 +7370,25 @@ export default function ChatScreen() {
             応答の材料にしたメモが途中で変わったため、この応答は保存しませんでした。発言は残っています。もう一度試してください。
           </p>
         )}
-        {sendStatus !== "idle" && !busy && !conversation.endedAt && retryableTurns(conversation.turns) && (
+        {sendStatus === "saveFailed" && (
+          <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+            会話を端末に保存できませんでした。画面の内容は残っていますが、このままアプリを閉じると残らない場合があります。次の発言を送ると、まとめて保存を試み直します。
+          </p>
+        )}
+        {sendStatus === "endSaveFailed" && (
+          <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+            会話を終えるための保存ができませんでした。画面の内容は残っていますが、このままアプリを閉じると残らない場合があります。
+            <button
+              type="button"
+              onClick={() => void handleEndConversation()}
+              disabled={endingConversation || isVaultSwitching || crossTabStale}
+              className="ml-2 underline decoration-red-300 underline-offset-4 transition hover:text-red-800 disabled:opacity-50 dark:decoration-red-800 dark:hover:text-red-200"
+            >
+              保存をもう一度試す
+            </button>
+          </p>
+        )}
+        {sendStatus !== "idle" && sendStatus !== "endSaveFailed" && !busy && !conversation.endedAt && retryableTurns(conversation.turns) && (
           <button
             type="button"
             onClick={handleRetryReply}

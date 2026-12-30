@@ -23,7 +23,7 @@
  *    管理データ（IndexedDBに保存された、そのフォルダへのhandleを含む）だけ。フォルダへのアクセスを
  *    一切行わないため、外部Vaultのファイルは変更・削除されない。
  */
-import { WIPE_MARKER_KEY } from "./wipeState";
+import { WIPE_MARKER_KEY, wipeMarkerState } from "./wipeState";
 
 const DB_NAME = "tsumugi";
 /** Memory Synthesis S1 has its own database (synthesisStore.ts). Listed by name so that it is deleted even where indexedDB.databases() is unavailable. */
@@ -78,14 +78,6 @@ export function requestFullWipe(storage: StorageLike = localStorage): void {
   storage.setItem(WIPE_MARKER_KEY, JSON.stringify({ v: 1, startedAt: new Date().toISOString() }));
   if (storage.getItem(WIPE_MARKER_KEY) === null) {
     throw new Error("wipe marker was not stored");
-  }
-}
-
-export function hasWipeMarker(storage: StorageLike = localStorage): boolean {
-  try {
-    return storage.getItem(WIPE_MARKER_KEY) !== null;
-  } catch {
-    return false;
   }
 }
 
@@ -262,7 +254,19 @@ export async function verifyWipe(env: WipeEnv): Promise<WipeCheck[]> {
  * 全ての検証に通った場合にだけmarkerを消す（消せなければ失敗として、markerを残す）。
  */
 export async function runPendingWipe(env: WipeEnv): Promise<WipeResult> {
-  if (!hasWipeMarker(env.localStorage)) return { status: "none" };
+  // 判定は共通入口（wipeMarkerState）だけを使う。読み取り不能を「削除なし」
+  // として扱うと、全削除の意思が確定しているかどうか分からないまま通常起動へ
+  // 進んでしまうため、失敗として返し、読めるようになってからの再実行
+  // （削除の再開）で回復できる形にする。ここでは何も削除しない。
+  const marker = wipeMarkerState(env.localStorage);
+  if (marker === "absent") return { status: "none" };
+  if (marker === "unreadable") {
+    return {
+      status: "failed",
+      failures: ["全削除の状態を確認できませんでした。ブラウザの保存設定を確認して、もう一度お試しください。"],
+      checks: [],
+    };
+  }
 
   env.onProgress?.("端末内のデータを削除しています…");
   const failures: string[] = [];

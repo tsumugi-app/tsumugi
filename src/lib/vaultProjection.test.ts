@@ -1696,16 +1696,19 @@ test("Legacy Source writer: Registry一致の旧版だけsuccessorで上書き�
   seedVaultIdentityFile(vault);
   vault.put(".tsumugi/registry-meta.json", JSON.stringify({ schemaVersion: 1, updatedAt: T, lastFullResyncAt: null, baselineEstablishedAt: "2020-01-01T00:00:00.000Z" }));
   const v1 = source("src-legacy-1", { sourceDetail: { ...noteDetail } });
+  await dbMod.saveSource(v1); // canonical確定が先（版一致のみ書く）
   await vaultMod.writeSourceMarkdown(vault.root(), v1);
   const path = sourcePath(v1);
   assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v1));
   const v2: Source = { ...v1, content: "編集後の本文", updatedAt: "2026-03-01T10:00:00.000Z" };
+  await dbMod.saveSource(v2);
   await vaultMod.writeSourceMarkdown(vault.root(), v2);
   assert.equal(vault.get(path), markdownMod.sourceToMarkdown(v2), "Registry証明のあるsuccessorは着地する");
   // 外部編集後は上書きしない
   const externallyEdited = markdownMod.sourceToMarkdown({ ...v2, content: "外部で書き換えられた内容" });
   vault.put(path, externallyEdited);
   const v3: Source = { ...v2, content: "さらに新しい端末側の編集", updatedAt: "2026-03-01T11:00:00.000Z" };
+  await dbMod.saveSource(v3);
   await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), v3));
   assert.equal(vault.get(path), externallyEdited, "外部編集は保持される");
   // 未登録の既存ファイルとの差異も上書きしない
@@ -1713,7 +1716,9 @@ test("Legacy Source writer: Registry一致の旧版だけsuccessorで上書き�
   const otherPath = sourcePath(other);
   const preExisting = markdownMod.sourceToMarkdown({ ...other, content: "先にあった別内容" });
   vault.put(otherPath, preExisting);
-  await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), { ...other, updatedAt: "2026-03-01T10:00:00.000Z" }));
+  const otherNew = { ...other, updatedAt: "2026-03-01T10:00:00.000Z" };
+  await dbMod.saveSource(otherNew);
+  await assert.rejects(vaultMod.writeSourceMarkdown(vault.root(), otherNew));
   assert.equal(vault.get(otherPath), preExisting);
 });
 
@@ -2205,6 +2210,7 @@ test("Safety 11: 従来の書き込み（Captureの直後の保存）も同じ�
   const noted = vault.get(memoryDayPath(day))!.replace("tsumugi: true", "tsumugi: true\nmyNote: 架空の項目");
   vault.put(memoryDayPath(day), noted);
   // 外部の変更に気づいて止まる（従来どおり）。その後Outboxが他の部分を変えずに追加する
+  await dbMod.putMemoryObject(b); // canonical確定が先（版一致のみ書く）
   await assert.rejects(vaultMod.writeMemoryObjectMarkdown(vault.root(), b), /vault write held/);
   assert.equal(vault.get(memoryDayPath(day)), noted);
   assert.equal((await reconcileMemory(vault, b)).status, "done");
@@ -2219,7 +2225,9 @@ test("Safety 11: 従来の書き込み（Captureの直後の保存）も同じ�
   const edited = vault.get(memoryDayPath(day))!.replace("tsumugi: true\nmyNote: 架空の項目", "tsumugi: true");
   vault.put(memoryDayPath(day), edited.replace("要約-safe-11-a", "手で直した要約"));
   const current = vault.get(memoryDayPath(day))!;
-  await assert.rejects(vaultMod.writeMemoryObjectMarkdown(vault.root(), { ...a, keywords: ["架空"], updatedAt: `${day}T23:00:00.000Z` }), /vault write held/);
+  const aEdited = { ...a, keywords: ["架空"], updatedAt: `${day}T23:00:00.000Z` };
+  await dbMod.putMemoryObject(aEdited);
+  await assert.rejects(vaultMod.writeMemoryObjectMarkdown(vault.root(), aEdited), /vault write held/);
   assert.equal(vault.get(memoryDayPath(day)), current);
 });
 
@@ -2406,6 +2414,7 @@ test("Issue69 Queue: settleしない書き込みはタイムアウトで失敗�
   assert.equal((await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry)).status, "done");
   const path = `Conversations/${vaultMod.fileNameFor(v1.id, v1.startedAt)}`;
   const v2 = conversation("i69-queue-1", { updatedAt: T2, turns: [{ role: "user", content: "更新後の発言", timestamp: T2 }] });
+  await dbMod.putConversation(v2); // canonical確定が先
   vault.hangPaths.add(path);
   vaultMod.__setVaultWriteTimeoutMsForTests(50);
   try {
@@ -2477,17 +2486,19 @@ test("Issue69 LateLand Conversation: タイムアウトした旧版の書き込�
       { role: "user", content: "3版目の発言", timestamp: T3 },
     ],
   });
-  await dbMod.putConversation(v3);
 
   const gate = deferred();
   vault.gateNextClose(path, gate.promise);
   vaultMod.__setVaultWriteTimeoutMsForTests(50);
   try {
     // 旧版（v2）の書き込みがcloseの直前で止まり、タイムアウトする（裏では処理が続いている）。
+    // 新しい版v3のcanonical確定はその後（開始済みの残り処理の再現。案Mの実行時点
+    // 版照合は開始時点で既に古いsnapshotを止めるもので、開始済みtailは順序保証が守る）。
     await assert.rejects(
       vaultMod.writeConversationMarkdown(vault.root(), v2),
       (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
     );
+    await dbMod.putConversation(v3);
     // 新しい版（v3）の書き込みは、タイムアウトしたv2の残り処理が終わるまで始まらない。
     vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
     const p3 = vaultMod.writeConversationMarkdown(vault.root(), v3);
@@ -2519,7 +2530,6 @@ test("Issue69 LateLand Memory: タイムアウトした旧版のmember書き込�
   const x2 = memory("i69-late-mem-x", day, { updatedAt: iso2, content: "更新後の内容-x-2版" });
   await dbMod.putMemoryObject(x2);
   const x3 = memory("i69-late-mem-x", day, { updatedAt: iso3, content: "更新後の内容-x-3版" });
-  await dbMod.putMemoryObject(x3);
 
   const gate = deferred();
   vault.gateNextClose(path, gate.promise);
@@ -2529,6 +2539,7 @@ test("Issue69 LateLand Memory: タイムアウトした旧版のmember書き込�
       vaultMod.writeMemoryObjectMarkdown(vault.root(), x2),
       (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
     );
+    await dbMod.putMemoryObject(x3); // x3のcanonical確定はx2書き込み開始の後
     vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
     const p3 = vaultMod.writeMemoryObjectMarkdown(vault.root(), x3);
     assert.equal(await isStillPending(p3), true, "x3の書き込みはx2の残り処理の完了を待つ");
@@ -2602,7 +2613,6 @@ test("Issue69 LateLand Reflection: タイムアウトした旧版の書き込み
   const r2 = reflection("i69-late-refl", day, { updatedAt: iso2 });
   await dbMod.putMemoryObject(r2);
   const r3 = reflection("i69-late-refl", day, { updatedAt: iso3 });
-  await dbMod.putMemoryObject(r3);
 
   const gate = deferred();
   vault.gateNextClose(path, gate.promise);
@@ -2612,6 +2622,7 @@ test("Issue69 LateLand Reflection: タイムアウトした旧版の書き込み
       vaultMod.writeMemoryObjectMarkdown(vault.root(), r2),
       (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
     );
+    await dbMod.putMemoryObject(r3); // r3のcanonical確定はr2書き込み開始の後
     vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
     const p3 = vaultMod.writeMemoryObjectMarkdown(vault.root(), r3);
     assert.equal(await isStillPending(p3), true, "r3の書き込みはr2の残り処理の完了を待つ");
@@ -2647,8 +2658,6 @@ test("Issue69 LateLand Reconcile Conversation: 書き込みの残り処理が終
       { role: "user", content: "3版目の発言", timestamp: T3 },
     ],
   });
-  const entry3 = await seedCanonical(v3);
-
   const gate = deferred();
   vault.gateNextClose(path, gate.promise);
   vaultMod.__setVaultWriteTimeoutMsForTests(50);
@@ -2657,6 +2666,7 @@ test("Issue69 LateLand Reconcile Conversation: 書き込みの残り処理が終
       vaultMod.writeConversationMarkdown(vault.root(), v2),
       (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
     );
+    const entry3 = await seedCanonical(v3); // v3のcanonical確定はv2書き込み開始の後
     // v2の残り処理がまだ終わっていない間、reconcileはv3を書かない（書くと、
     // 後からv2が着地してv3を上書きし、entryだけdoneになる事故になる）。
     const during = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), (await dbMod.getVaultOutboxEntry(entry3.id))!);
@@ -2831,7 +2841,6 @@ test("Issue69 CrossTab Conversation: 別タブの新しい版の書き込みは�
         { role: "user", content: "3版目の発言", timestamp: T3 },
       ],
     });
-    await dbMod.putConversation(v3);
 
     const gate = deferred();
     vault.gateNextClose(path, gate.promise);
@@ -2842,6 +2851,7 @@ test("Issue69 CrossTab Conversation: 別タブの新しい版の書き込みは�
         tabA.writeConversationMarkdown(vault.root(), v2),
         (error: unknown) => error instanceof tabA.VaultWriteTimeoutError
       );
+      await dbMod.putConversation(v3); // v3のcanonical確定はタブAの書き込み開始の後
       // タブB（このインスタンス）：タブAの残り処理はタブBのMapには無いが、origin全体の
       // fenceで見えるため、v3の書き込みは残り処理が終わるまで開始しない。
       vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
@@ -2997,7 +3007,6 @@ test("Issue69 Fence SelfDeadlock: 同じ対象の書き込みが2回連続でタ
         { role: "user", content: "3版目の発言", timestamp: T3 },
       ],
     });
-    await dbMod.putConversation(v3);
     const v4 = conversation("i69-fence-dbl", {
       updatedAt: T4,
       turns: [
@@ -3016,6 +3025,7 @@ test("Issue69 Fence SelfDeadlock: 同じ対象の書き込みが2回連続でタ
         vaultMod.writeConversationMarkdown(vault.root(), v2),
         (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
       );
+      await dbMod.putConversation(v3); // v3のcanonical確定はv2書き込み開始の後
       // 2回目：v3の書き込み（再試行）はv2の残り処理を待つが、その待ちの間に自件も
       // タイムアウトし、残り処理として連鎖する（自件のfence保持要求も並ぶ）。
       await assert.rejects(
@@ -3057,25 +3067,26 @@ test("Issue69 Fence TripleTimeout: 同じ対象の書き込みが3回連続で�
     const v2 = conversation("i69-fence-tri", { updatedAt: T2, turns: turns(2) });
     await dbMod.putConversation(v2);
     const v3 = conversation("i69-fence-tri", { updatedAt: T3, turns: turns(3) });
-    await dbMod.putConversation(v3);
     const v4 = conversation("i69-fence-tri", { updatedAt: T4, turns: turns(4) });
-    await dbMod.putConversation(v4);
     const v5 = conversation("i69-fence-tri", { updatedAt: T5, turns: [...turns(4), { role: "user", content: "5版目の発言", timestamp: T5 }] });
-    await dbMod.putConversation(v5);
 
     const gate = deferred();
     vault.gateNextClose(path, gate.promise);
     vaultMod.__setVaultWriteTimeoutMsForTests(50);
     try {
       // v2（closeで停止）→v3（v2待ちで）→v4（v3待ちで）と、3回連続でタイムアウトさせる。
+      // 各版のcanonical確定は前版の書き込み開始の後（開始時点で既に古いsnapshotは
+      // 案Mの実行時点版照合が止めるため、残り処理の再現は実順序で行う）。
       await assert.rejects(
         vaultMod.writeConversationMarkdown(vault.root(), v2),
         (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
       );
+      await dbMod.putConversation(v3);
       await assert.rejects(
         vaultMod.writeConversationMarkdown(vault.root(), v3),
         (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
       );
+      await dbMod.putConversation(v4);
       await assert.rejects(
         vaultMod.writeConversationMarkdown(vault.root(), v4),
         (error: unknown) => error instanceof vaultMod.VaultWriteTimeoutError
@@ -3087,6 +3098,7 @@ test("Issue69 Fence TripleTimeout: 同じ対象の書き込みが3回連続で�
       const shard = JSON.parse(vault.get(shardPath(v4.id))!);
       assert.equal(shard.files[path].contentHash, vaultMod.hashVaultText(markdownMod.conversationToMarkdown(v4)), "Registryもv4を指す");
       // 対象は固まっていない：続くv5の書き込みが通常どおり完了し、台帳も進む。
+      await dbMod.putConversation(v5);
       vaultMod.__setVaultWriteTimeoutMsForTests(10_000);
       await vaultMod.writeConversationMarkdown(vault.root(), v5);
       assert.equal(vault.get(path), markdownMod.conversationToMarkdown(v5));
@@ -3574,4 +3586,60 @@ test("unit4-1 bootstrap integrity: accepted-divergence entry with absent Vault c
   assert.equal(after.heldReason, "note-memory-suspended");
   assert.equal(vault.writeCount, writesBefore, "Vaultへ書き戻さない");
   assert.equal(vault.get(memoryDayPath(U4_DAY)), undefined);
+});
+
+// F2 第1段階（2026-12-28）：管理indexの決定的破損はpending再試行ではなくheldに分類する。
+// 形状不正は事前確認（書き手と共有の形状判定）で、0バイトは書き手のstrict読みで検出する。
+// heldになることで、要確認の特定・削除・修復の出口（pendingがある間は削除不可）に到達できる。
+
+test("F2: a shape-invalid history month file (parseable, days is an array) is held as history-unreadable, bytes untouched", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const c = conversation("f2-hist-shape-1");
+  const entry = await seedCanonical(c);
+  const malformed = JSON.stringify({ version: 2, month: "2026-03", days: [] });
+  vault.put(monthPath(c.startedAt.slice(0, 10)), malformed);
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "held");
+  assert.equal(result.status === "held" ? result.reason : "", "history-unreadable");
+  assert.equal(vault.get(monthPath(c.startedAt.slice(0, 10))), malformed);
+  assert.equal((await dbMod.getVaultOutboxEntry(entry.id))!.status, "held");
+});
+
+test("F2: a shape-invalid history-meta.json (months is an array) is held as history-meta-unreadable, month untouched", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const c = conversation("f2-meta-shape-1");
+  const entry = await seedCanonical(c);
+  const malformedMeta = JSON.stringify({ version: 1, months: [] });
+  vault.put(".tsumugi/history-meta.json", malformedMeta);
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "held");
+  assert.equal(result.status === "held" ? result.reason : "", "history-meta-unreadable");
+  assert.equal(vault.get(".tsumugi/history-meta.json"), malformedMeta);
+  assert.equal(vault.get(monthPath(c.startedAt.slice(0, 10))), undefined, "no partial month write");
+});
+
+test("F2: a 0-byte index.json is held as index-unreadable (not retried as pending forever), bytes untouched", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const c = conversation("f2-index-empty-1");
+  const entry = await seedCanonical(c);
+  vault.put(".tsumugi/index.json", "");
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "held");
+  assert.equal(result.status === "held" ? result.reason : "", "index-unreadable");
+  assert.equal(vault.get(".tsumugi/index.json"), "");
+});
+
+test("F2: a shape-invalid index.json (array) is held as index-unreadable, bytes untouched", async () => {
+  const vault = new FakeVault();
+  seedVaultIdentityFile(vault);
+  const c = conversation("f2-index-shape-1");
+  const entry = await seedCanonical(c);
+  vault.put(".tsumugi/index.json", "[]");
+  const result = await projectionMod.reconcileConversationOutboxEntry(makeEnv(vault), entry);
+  assert.equal(result.status, "held");
+  assert.equal(result.status === "held" ? result.reason : "", "index-unreadable");
+  assert.equal(vault.get(".tsumugi/index.json"), "[]");
 });

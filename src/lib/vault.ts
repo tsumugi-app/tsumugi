@@ -28,6 +28,11 @@ import {
   getAllMemoryObjects,
   getAllSources,
   getConversation,
+  advanceVaultSyncState,
+  getGivenUpSaves,
+  getVaultOutboxEntry,
+  IntentMarkerCorruptError,
+  isSaveGivenUp,
   getMemoryObject,
   getRegistryGenerationEpoch,
   getSource,
@@ -399,20 +404,30 @@ async function establishAndroidOpfsVaultBaseline(root: FileSystemDirectoryHandle
   return { established: false };
 }
 
-type StrictJsonRead = { status: "absent" } | { status: "ok"; value: unknown } | { status: "error" };
+/**
+ * strict JSON読み取りの唯一の実体（F2：以前は`readJsonStrict`と`readStrictJson`の
+ * 2実装が並び、NotFound判定も2つあった）。「不在（NotFoundだけ）」「正常」
+ * 「読めない・壊れている」を区別する。0バイト・空白だけのファイルは不在ではなく
+ * `empty`として区別する（投影側のlenientな事前読みが0バイトを不在とみなすため、
+ * 書き手側で決定的な破損として分類し直せるようにする）。読み取り失敗とJSON破損は
+ * ここでは区別しない（どちらも「不完全な読みで書き戻してはいけない」点は同じで、
+ * 一時的な読み取り失敗は再試行、破損は事前確認・要確認表示の側で分類される）。
+ */
+type StrictJsonRead = { status: "absent" } | { status: "ok"; value: unknown } | { status: "error"; empty: boolean };
 
-/** `readJSON`（失敗を静かに既定値へfallbackする）と違い、NotFoundと読み取り失敗を区別する。 */
 async function readJsonStrict(dir: FileSystemDirectoryHandle, name: string): Promise<StrictJsonRead> {
   let fileHandle: FileSystemFileHandle;
   try {
     fileHandle = await dir.getFileHandle(name, { create: false });
   } catch (error) {
-    return isVaultRegistryDirectoryNotFoundError(error) ? { status: "absent" } : { status: "error" };
+    return isNotFoundError(error) ? { status: "absent" } : { status: "error", empty: false };
   }
   try {
-    return { status: "ok", value: JSON.parse(await (await fileHandle.getFile()).text()) };
+    const text = await (await fileHandle.getFile()).text();
+    if (text.trim() === "") return { status: "error", empty: true };
+    return { status: "ok", value: JSON.parse(text) };
   } catch {
-    return { status: "error" };
+    return { status: "error", empty: false };
   }
 }
 
@@ -426,7 +441,7 @@ async function isVaultLegacyMetadataEmpty(root: FileSystemDirectoryHandle): Prom
   try {
     tsumugiDir = await root.getDirectoryHandle(".tsumugi", { create: false });
   } catch (error) {
-    return isVaultRegistryDirectoryNotFoundError(error);
+    return isNotFoundError(error);
   }
 
   const index = await readJsonStrict(tsumugiDir, "index.json");
@@ -450,7 +465,7 @@ async function isVaultLegacyMetadataEmpty(root: FileSystemDirectoryHandle): Prom
       return false; // History Indexのファイルが1つでもあれば空ではない
     }
   } catch (error) {
-    if (!isVaultRegistryDirectoryNotFoundError(error)) return false;
+    if (!isNotFoundError(error)) return false;
   }
   return true;
 }
@@ -612,7 +627,23 @@ export async function ensureVaultSkeleton(root: FileSystemDirectoryHandle) {
     .map((t) => t.name);
   if (corrupt.length > 0) throw new VaultMetadataCorruptError(corrupt);
 
+  // index.json は通常保存の updateIndex と共有するファイルであり、検査（missing）と
+  // 書き込みの間に別タブ・通常保存がエントリを書くと、空の {} で上書きしてしまう。
+  // index 葉ロックの中で再検査してから書く（案M・第1段階：骨組みの無ロック書き込みの
+  // うち、共有ファイルへの上書き窓だけを構造的に閉じる）。壊れていたら何も書かずに
+  // 止める従来の約束を守るため、index を先に確定してから schema-version を書く。
+  const indexTarget = inspected.find((t) => t.name === "index.json")!;
+  if (indexTarget.state === "missing" || indexTarget.state === "empty") {
+    await withVaultIndexLock(async () => {
+      const now = await inspectSkeletonJson(tsumugiDir, "index.json");
+      if (now === "valid") return; // 検査の間に他が書いた：上書きしない
+      if (now === "invalid" || (now === "empty" && !isOpfsVault)) throw new VaultMetadataCorruptError(["index.json"]);
+      if (now === "empty") logTimingEvent("Vault skeleton:repair-empty");
+      await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(indexTarget.value, null, 2));
+    });
+  }
   for (const t of inspected) {
+    if (t.name === "index.json") continue;
     if (t.state === "missing") {
       await writeFileInDir(tsumugiDir, t.name, JSON.stringify(t.value, null, 2));
     } else if (t.state === "empty") {
@@ -1145,6 +1176,10 @@ export async function hasAnyDetachedVaultWriteInFlightAnyTab(): Promise<boolean>
 
 /** 直接書き込み共通gate：残り処理が残っていれば DetachedVaultWriteInFlightError を投げる。 */
 export async function assertNoDetachedVaultWriteInFlight(): Promise<void> {
+  // 全削除markerの実行時点再確認も同じ共通ゲートに寄せる（第1段階統合）。
+  // 直接書き手・確定系はここを通るため、marker確定後に開始しても着地しない。
+  // 全削除自体（runPendingWipe）はこのゲートを通らない例外のまま。
+  if (isWipePending()) throw new WipeInProgressError();
   if (await hasAnyDetachedVaultWriteInFlightAnyTab()) throw new DetachedVaultWriteInFlightError();
 }
 
@@ -1214,6 +1249,8 @@ function enqueueVaultWrite<T>(
       try {
         // 実行直前（キューで順番が来た時点）に確認する：積んだ後にRecoveryが始まっていても、状態を変更しない。
         const result = await withVaultSaveLock(async () => {
+          // キュー投入後に全削除が確定していたら、順番が来ても書かない（実行時点再確認）。
+          if (isWipePending()) throw new WipeInProgressError();
           if (!recoveryBypass) await assertNoPendingRecovery();
           return runVaultWriteTaskWithTimeout(async () => {
             // 実行開始時点の残り処理（前任者）の捕捉は、最初のawaitより前に
@@ -1292,7 +1329,7 @@ export function vaultSyncKeyFor(kind: VaultSyncKind, id: string): string {
  */
 async function markVaultSynced(kind: VaultSyncKind, id: string, updatedAt: string): Promise<void> {
   try {
-    await timedIOStep(`${kind} ledger`, () => setVaultSyncState(vaultSyncKeyFor(kind, id), updatedAt));
+    await timedIOStep(`${kind} ledger`, () => advanceVaultSyncState(vaultSyncKeyFor(kind, id), updatedAt));
   } catch (error) {
     console.error(`[Tsumugi] failed to record vault sync state for ${kind}:`, error);
   }
@@ -1332,6 +1369,67 @@ async function withVaultIndexLock<T>(fn: () => Promise<T>): Promise<T> {
   return requestBoundedVaultLock(VAULT_INDEX_LOCK_NAME, fn);
 }
 
+/**
+ * 管理index（`.tsumugi/index.json`・History月ファイル・`history-meta.json`）が
+ * 「読めない／壊れている」ためにread-modify-writeを安全に行えないことを表すエラー。
+ * registry shardの`VaultRegistryShardUnreadableError`（A-05）と同じ扱い：更新系の
+ * 経路はこのエラーで安全に停止し、ファイル自体には一切触れない。「壊れている」を
+ * 「空」と取り違えて書き戻すと、既存の全entryを落としてしまうためである。
+ * 純粋な読み取り経路（`readHistoryMeta`等）は従来どおりlenientなまま。
+ */
+export class VaultManagedIndexUnreadableError extends Error {
+  constructor(
+    readonly file: string,
+    readonly reason: string,
+    /** `unreadable`は一時的な読み取り失敗でも起こり得る（再試行が妥当）。`empty`／`structure`は決定的な破損で、再試行しても直らない。 */
+    readonly kind: "unreadable" | "empty" | "structure" = "unreadable"
+  ) {
+    super(`[Tsumugi] managed index ${file} is unreadable (${reason}); refusing to rewrite it from an incomplete read`);
+    this.name = "VaultManagedIndexUnreadableError";
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * read-modify-write専用のstrict読み込みの共通形（index／History月／history-meta／
+ * registry shardの全てがこれを通る。ファイルごとの違いは「不在時の初期状態」と
+ * 「書き戻しに必要な形状」の2点だけに閉じ込める）。「本当に存在しない（未作成）」
+ * 場合だけ初期状態を返し、読み取り失敗・JSON破損・0バイト・形状不整合は
+ * エラーで止まる。形状の判定は投影側の事前確認とも共有する（同じファイルの
+ * 「読めるか」を2か所で別々に判定しない）。
+ */
+async function readJsonForUpdate<T>(
+  dir: FileSystemDirectoryHandle,
+  name: string,
+  file: string,
+  empty: () => T,
+  hasUsableShape: (value: unknown) => boolean,
+  makeError: (reason: string, kind: "unreadable" | "empty" | "structure") => Error =
+    (reason, kind) => new VaultManagedIndexUnreadableError(file, reason, kind)
+): Promise<T> {
+  const read = await readJsonStrict(dir, name);
+  if (read.status === "absent") return empty();
+  if (read.status === "error") {
+    throw read.empty
+      ? makeError("file is empty", "empty")
+      : makeError("could not be read or parsed", "unreadable");
+  }
+  if (!hasUsableShape(read.value)) throw makeError("structure is invalid", "structure");
+  return read.value as T;
+}
+
+/** `.tsumugi/index.json`として書き戻せる形か（平坦なオブジェクト。値の型が想定と違うentryも落とさず保持する）。 */
+export function isVaultIndexShape(value: unknown): boolean {
+  return isPlainRecord(value);
+}
+
+async function readIndexForUpdate(tsumugiDir: FileSystemDirectoryHandle): Promise<Record<string, string>> {
+  return readJsonForUpdate(tsumugiDir, "index.json", ".tsumugi/index.json", () => ({}), isVaultIndexShape);
+}
+
 async function updateIndex(root: FileSystemDirectoryHandle, id: string, relativePath: string) {
   return withVaultIndexLock(async () => {
     const indexStart = Date.now();
@@ -1339,7 +1437,7 @@ async function updateIndex(root: FileSystemDirectoryHandle, id: string, relative
     logTimingEvent("VaultIO index:start");
 
     const tsumugiDir = await timedIOStep("index dirHandle", () => root.getDirectoryHandle(".tsumugi", { create: true }));
-    const index = await readJSON<Record<string, string>>(tsumugiDir, "index.json", {}, "index read");
+    const index = await readIndexForUpdate(tsumugiDir);
     index[id] = relativePath;
     await writeFileInDir(tsumugiDir, "index.json", JSON.stringify(index, null, 2), "index write");
 
@@ -1475,8 +1573,8 @@ export interface HistoryMeta {
 }
 
 /**
- * 呼び出しごとに新しいオブジェクトを返すこと（`readJSON`はファイルが存在しない場合、
- * ここで渡したfallbackをそのまま呼び出し元へ返す。呼び出し元＝`updateHistoryIndex`は
+ * 呼び出しごとに新しいオブジェクトを返すこと（strict読み込み（`readHistoryMetaForUpdate`）はファイルが存在しない場合、
+ * ここで作った空をそのまま呼び出し元へ返す。呼び出し元＝`updateHistoryIndex`は
  * その戻り値を直接書き換えるため、共有の定数オブジェクトを使うと、2回目以降の
  * 「ファイルがまだ無い」呼び出しが、前回の呼び出しで書き換え済みの値を誤って
  * 引き継いでしまう）。
@@ -1488,7 +1586,7 @@ function emptyHistoryMeta(): HistoryMeta {
 /**
  * 新規書き込み時のfallback。v2対応コードが新しく作る月は最初からversion 2として
  * 扱う（既存のv1のみの月をこの関数が作ることはない——既存月の読み込みは
- * `readJSON`がファイルの実内容をそのまま返すため、この関数は「ファイルが無い」
+ * strict読み込みがファイルの実内容をそのまま返すため、この関数は「ファイルが無い」
  * 場合にのみ使われる）。
  */
 function emptyMonthIndex(month: string): HistoryMonthIndex {
@@ -1551,12 +1649,13 @@ export type HistoryIndexUpdate =
   | { kind: "day-upgrade"; day: string; entry: HistoryDayIndexV2 };
 
 /** 既存配列からid一致する要素を探し、あれば同じ位置で置換、無ければ末尾へ追加する。
- *  同一idの再write（retry・後続の更新）で重複せず、常に最新の内容へ置換される。 */
+ *  同一idの再write（retry・後続の更新）で重複せず、常に最新の内容へ置換される。
+ *  置換時も既存行の未知フィールド（将来の形式・他バージョンが書いたもの）は落とさない。 */
 function upsertById<T extends { id: string }>(list: T[], entry: T): T[] {
   const index = list.findIndex((item) => item.id === entry.id);
   if (index === -1) return [...list, entry];
   const next = [...list];
-  next[index] = entry;
+  next[index] = { ...list[index], ...entry };
   return next;
 }
 
@@ -1572,6 +1671,7 @@ function computeUpdatedDayEntryV1(
   update: Exclude<HistoryIndexUpdate, { kind: "day-upgrade" }>
 ): HistoryDayIndexV1 {
   const base: HistoryDayIndexV1 = {
+    ...previous,
     conversationIds: [...previous.conversationIds],
     normalMemoryCount: previous.normalMemoryCount,
     reflectionIds: [...previous.reflectionIds],
@@ -1606,6 +1706,7 @@ function computeUpdatedDayEntryV2(
 ): HistoryDayIndexV2 {
   const base: HistoryDayIndexV2 = previous
     ? {
+        ...previous,
         conversations: [...previous.conversations],
         normalMemories: [...previous.normalMemories],
         reflections: [...previous.reflections],
@@ -1619,6 +1720,11 @@ function computeUpdatedDayEntryV2(
       turnCount: update.turnCount,
       ...(update.diaryDate ? { diaryDate: update.diaryDate } : {}),
     });
+    // diaryDateが外れた更新では、未知フィールド保持で古いdiaryDateを残さない
+    if (!update.diaryDate) {
+      const row = base.conversations.find((c) => c.id === update.id);
+      if (row) delete row.diaryDate;
+    }
   } else if (update.kind === "reflection") {
     base.reflections = upsertById(base.reflections, {
       id: update.id,
@@ -1627,7 +1733,9 @@ function computeUpdatedDayEntryV2(
       createdAt: update.createdAt,
     });
   } else {
-    base.normalMemories = update.normalMemories;
+    // 絶対値置換でも、同じidの既存行の未知フィールドは落とさない
+    const previousById = new Map(base.normalMemories.map((row) => [row.id, row]));
+    base.normalMemories = update.normalMemories.map((row) => ({ ...previousById.get(row.id), ...row }));
   }
 
   return base;
@@ -1649,7 +1757,12 @@ function computeUpdatedDayEntryV2(
 function computeUpdatedDayEntry(previous: HistoryDayIndex | undefined, update: HistoryIndexUpdate): HistoryDayIndex {
   if (update.kind === "day-upgrade") {
     if (previous && isHistoryDayIndexV2(previous)) return previous;
-    return update.entry;
+    if (!previous) return update.entry;
+    // v1→v2変換でも、v1の既知フィールド以外の未知フィールドは落とさない
+    const { conversationIds: _c, normalMemoryCount: _n, reflectionIds: _r, memoryCount: _m, ...unknownFields } =
+      previous as HistoryDayIndexV1 & Record<string, unknown>;
+    void _c; void _n; void _r; void _m;
+    return { ...unknownFields, ...update.entry } as HistoryDayIndexV2;
   }
   if (previous && !isHistoryDayIndexV2(previous)) {
     return computeUpdatedDayEntryV1(previous, update);
@@ -1670,6 +1783,7 @@ function isHistoryMemorySummaryEqual(a: HistoryMemorySummary, b: HistoryMemorySu
     // より前に書かれた既存v2 entry（`date`欠落）を「変化なし」としてskipしてしまい、
     // 次に同じ内容でretry/上書きされても`date`が永久に補われなくなる。
     a.date === b.date &&
+    Array.isArray(a.types) && Array.isArray(b.types) &&
     a.types.length === b.types.length &&
     a.types.every((type, i) => type === b.types[i])
   );
@@ -1733,6 +1847,55 @@ function isMonthAggregateEqual(a: HistoryMonthAggregate | undefined, b: HistoryM
 }
 
 /**
+ * History月ファイルの1日分が、集計と対象日の更新を安全に行える形か。
+ * v2（conversations配列を持つ）とv1（id配列＋件数）のどちらかでなければ、
+ * 集計がNaNになったり対象日以外の行を巻き込んだりするため、構造不正として扱う。
+ */
+function isValidHistoryDayEntry(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const rowsOk = (list: unknown) => Array.isArray(list) && list.every((row) => isPlainRecord(row) && typeof row.id === "string");
+  if (Array.isArray(value.conversations)) {
+    return rowsOk(value.conversations) && rowsOk(value.normalMemories) && rowsOk(value.reflections);
+  }
+  const idsOk = (list: unknown) => Array.isArray(list) && list.every((id) => typeof id === "string");
+  return idsOk(value.conversationIds) && idsOk(value.reflectionIds)
+    && typeof value.normalMemoryCount === "number" && Number.isFinite(value.normalMemoryCount)
+    && typeof value.memoryCount === "number" && Number.isFinite(value.memoryCount);
+}
+
+/**
+ * History月ファイルとして書き戻せる形か（v1の日・v2の日・混在のいずれも可。
+ * 未知フィールドは判定に使わず、そのまま保持して書き戻す）。書き手
+ * （`readHistoryMonthForUpdate`）と投影側の事前確認が同じ判定を共有する。
+ */
+export function isHistoryMonthIndexShape(value: unknown): boolean {
+  return isPlainRecord(value) && isPlainRecord(value.days)
+    && Object.values(value.days).every(isValidHistoryDayEntry);
+}
+
+async function readHistoryMonthForUpdate(historyDir: FileSystemDirectoryHandle, month: string): Promise<HistoryMonthIndex> {
+  return readJsonForUpdate(historyDir, `${month}.json`, `.tsumugi/history/${month}.json`, () => emptyMonthIndex(month), isHistoryMonthIndexShape);
+}
+
+/**
+ * `history-meta.json`として書き戻せる形か。月ごとの集計（`months`）は他月のentryを
+ * 保持する正本側なので形を厳密に見るが、総計（`totalMemories`等）は`months`から
+ * 再計算できる派生値のため、欠落・不正でも拒否せず、更新側の絶対値再計算で補う
+ * （Recoveryの「総計だけ不足は安全に補える」判定と揃える）。
+ */
+export function isHistoryMetaShape(value: unknown): boolean {
+  const aggregateOk = (aggregate: unknown) => isPlainRecord(aggregate)
+    && typeof aggregate.memories === "number" && Number.isFinite(aggregate.memories)
+    && typeof aggregate.conversations === "number" && Number.isFinite(aggregate.conversations);
+  return isPlainRecord(value) && isPlainRecord(value.months)
+    && Object.values(value.months).every(aggregateOk);
+}
+
+async function readHistoryMetaForUpdate(tsumugiDir: FileSystemDirectoryHandle): Promise<HistoryMeta> {
+  return readJsonForUpdate(tsumugiDir, "history-meta.json", ".tsumugi/history-meta.json", emptyHistoryMeta, isHistoryMetaShape);
+}
+
+/**
  * History Indexへ1件分の変更を反映する。Markdown本体の書き込みに成功した直後、
  * 呼び出し元（`writeConversationMarkdownImpl`/`writeMemoryObjectMarkdownImpl`）から
  * 必ず呼ぶこと。
@@ -1768,7 +1931,11 @@ async function updateHistoryIndex(root: FileSystemDirectoryHandle, update: Histo
     const month = update.day.slice(0, 7);
     const monthFileName = `${month}.json`;
 
-    const monthIndex = await readJSON<HistoryMonthIndex>(historyDir, monthFileName, emptyMonthIndex(month), "history month read");
+    // 月ファイルとmetaの両方を、書き込み前にstrictに読む。どちらかが壊れている・
+    // 読めない場合は、もう一方だけ先に書く部分更新もせずに止まる（壊れた管理情報を
+    // 「空」として書き戻し、他日・他月のentryを落とさないため）。
+    const monthIndex = await readHistoryMonthForUpdate(historyDir, month);
+    const meta = await readHistoryMetaForUpdate(tsumugiDir);
     const previousDayEntry = monthIndex.days[update.day];
     const dayEntry = computeUpdatedDayEntry(previousDayEntry, update);
     const dayChanged = !previousDayEntry || !isDayIndexEqual(previousDayEntry, dayEntry);
@@ -1791,7 +1958,6 @@ async function updateHistoryIndex(root: FileSystemDirectoryHandle, update: Histo
     // 更新されていたが、metaだけ書き込みに失敗して未更新のまま残っている」という
     // retryケースを、月Index側の変化の有無とは無関係に検出するため。
     const monthAggregate = computeMonthAggregate(monthIndex);
-    const meta = await readJSON<HistoryMeta>(tsumugiDir, "history-meta.json", emptyHistoryMeta(), "history meta read");
     // 総計だけがmonthsの合計と食い違う場合も直す（月の集計が正しいと、以前は
     // metaを書かず総計の食い違いが残り続けた）。
     const expectedTotals = Object.entries(meta.months).reduce(
@@ -1806,7 +1972,7 @@ async function updateHistoryIndex(root: FileSystemDirectoryHandle, update: Histo
 
     if (metaChanged) {
       meta.version = 1;
-      meta.months[month] = monthAggregate;
+      meta.months[month] = { ...meta.months[month], ...monthAggregate }; // 集計の未知フィールドは落とさない
       meta.totalMemories = Object.values(meta.months).reduce((sum, m) => sum + m.memories, 0);
       meta.totalConversations = Object.values(meta.months).reduce((sum, m) => sum + m.conversations, 0);
       meta.updatedAt = new Date().toISOString();
@@ -1846,17 +2012,6 @@ export interface VaultManagementTrace {
   historyRows: VaultHistoryRowRef[];
 }
 
-async function readStrictJson(dir: FileSystemDirectoryHandle, name: string): Promise<{ status: "absent" } | { status: "ok"; value: unknown }> {
-  let fileHandle: FileSystemFileHandle;
-  try {
-    fileHandle = await dir.getFileHandle(name, { create: false });
-  } catch (error) {
-    if (isNotFoundError(error)) return { status: "absent" };
-    throw error;
-  }
-  return { status: "ok", value: JSON.parse(await (await fileHandle.getFile()).text()) };
-}
-
 async function getDirIfExists(parent: FileSystemDirectoryHandle, name: string): Promise<FileSystemDirectoryHandle | null> {
   try {
     return await parent.getDirectoryHandle(name, { create: false });
@@ -1873,13 +2028,19 @@ async function readAllHistoryMonthsStrict(historyDir: FileSystemDirectoryHandle)
   const out: { name: string; month: string; index: HistoryMonthIndex }[] = [];
   for await (const [name, handle] of historyDir.entries()) {
     if (handle.kind !== "file" || !HISTORY_MONTH_FILE_PATTERN.test(name)) continue;
-    const read = await readStrictJson(historyDir, name);
-    if (read.status !== "ok") continue;
-    const value = read.value as HistoryMonthIndex | null;
-    if (!value || typeof value !== "object" || typeof value.days !== "object" || value.days === null) {
-      throw new Error(`history month file is malformed: ${name}`);
+    const read = await readJsonStrict(historyDir, name);
+    if (read.status === "absent") continue;
+    if (read.status === "error") {
+      throw new VaultManagedIndexUnreadableError(
+        `.tsumugi/history/${name}`,
+        read.empty ? "file is empty" : "could not be read or parsed",
+        read.empty ? "empty" : "unreadable"
+      );
     }
-    out.push({ name, month: name.replace(/\.json$/, ""), index: value });
+    if (!isHistoryMonthIndexShape(read.value)) {
+      throw new VaultManagedIndexUnreadableError(`.tsumugi/history/${name}`, "structure is invalid", "structure");
+    }
+    out.push({ name, month: name.replace(/\.json$/, ""), index: read.value as HistoryMonthIndex });
   }
   return out;
 }
@@ -1897,9 +2058,10 @@ export async function inspectVaultManagementTrace(
   try {
     const tsumugiDir = await getDirIfExists(root, ".tsumugi");
     if (!tsumugiDir) return trace;
-    const index = await readStrictJson(tsumugiDir, "index.json");
+    const index = await readJsonStrict(tsumugiDir, "index.json");
+    if (index.status === "error") throw new VaultManagedIndexUnreadableError(".tsumugi/index.json", index.empty ? "file is empty" : "could not be read or parsed", index.empty ? "empty" : "unreadable");
     if (index.status === "ok") {
-      if (typeof index.value !== "object" || index.value === null || Array.isArray(index.value)) throw new Error("index.json is malformed");
+      if (!isVaultIndexShape(index.value)) throw new VaultManagedIndexUnreadableError(".tsumugi/index.json", "structure is invalid", "structure");
       const value = (index.value as Record<string, unknown>)[id];
       if (typeof value === "string") trace.indexPath = value;
     }
@@ -1954,6 +2116,9 @@ export async function removeVaultHistoryRecordRows(
       const historyDir = await getDirIfExists(tsumugiDir, "history");
       if (!historyDir) return;
       const months = await readAllHistoryMonthsStrict(historyDir);
+      // metaも書き込み前にstrictに読む（壊れたmetaを空・不正な形のまま書き戻さない。
+      // 月ファイルだけ先に書く部分更新もしない）。
+      const meta = await readHistoryMetaForUpdate(tsumugiDir);
       const touchedMonths = new Set<string>(reconcileMonths);
       for (const { name, month, index } of months) {
         let removed = 0;
@@ -1985,15 +2150,13 @@ export async function removeVaultHistoryRecordRows(
         }
       }
       if (touchedMonths.size === 0) return;
-      const metaRead = await readStrictJson(tsumugiDir, "history-meta.json");
-      const meta: HistoryMeta = metaRead.status === "ok" ? (metaRead.value as HistoryMeta) : emptyHistoryMeta();
       let metaChanged = false;
       for (const month of touchedMonths) {
         const monthIndex = months.find((m) => m.month === month)?.index;
         if (!monthIndex) continue;
         const aggregate = computeMonthAggregate(monthIndex);
         if (!isMonthAggregateEqual(meta.months[month], aggregate)) {
-          meta.months[month] = aggregate;
+          meta.months[month] = { ...meta.months[month], ...aggregate }; // 集計の未知フィールドは落とさない
           metaChanged = true;
         }
       }
@@ -2017,8 +2180,7 @@ export async function isVaultHistoryMonthAggregateConsistent(root: FileSystemDir
     const historyDir = await getDirIfExists(tsumugiDir, "history");
     if (!historyDir) return true;
     const all = await readAllHistoryMonthsStrict(historyDir);
-    const metaRead = await readStrictJson(tsumugiDir, "history-meta.json");
-    const meta: HistoryMeta = metaRead.status === "ok" ? (metaRead.value as HistoryMeta) : emptyHistoryMeta();
+    const meta = await readHistoryMetaForUpdate(tsumugiDir);
     for (const month of months) {
       const monthIndex = all.find((m) => m.month === month)?.index;
       if (!monthIndex) continue;
@@ -2039,9 +2201,10 @@ export async function removeVaultIndexJsonKey(root: FileSystemDirectoryHandle, i
     return withVaultIndexLock(async () => {
       const tsumugiDir = await getDirIfExists(root, ".tsumugi");
       if (!tsumugiDir) return false;
-      const read = await readStrictJson(tsumugiDir, "index.json");
-      if (read.status !== "ok") return false;
-      if (typeof read.value !== "object" || read.value === null || Array.isArray(read.value)) throw new Error("index.json is malformed");
+      const read = await readJsonStrict(tsumugiDir, "index.json");
+      if (read.status === "absent") return false;
+      if (read.status === "error") throw new VaultManagedIndexUnreadableError(".tsumugi/index.json", read.empty ? "file is empty" : "could not be read or parsed", read.empty ? "empty" : "unreadable");
+      if (!isVaultIndexShape(read.value)) throw new VaultManagedIndexUnreadableError(".tsumugi/index.json", "structure is invalid", "structure");
       const index = read.value as Record<string, unknown>;
       if (!(id in index)) return false;
       delete index[id];
@@ -2084,10 +2247,11 @@ export async function removeVaultRegistrySingleRecordEntry(
     const tsumugiDir = await getDirIfExists(root, ".tsumugi");
     const registryDir = tsumugiDir ? await getDirIfExists(tsumugiDir, "registry") : null;
     if (!registryDir) return "absent";
-    const read = await readStrictJson(registryDir, vaultRegistryBucketFileName(bucket));
+    const read = await readJsonStrict(registryDir, vaultRegistryBucketFileName(bucket));
     if (read.status === "absent") return "absent";
+    if (read.status === "error") throw new VaultRegistryShardUnreadableError(bucket, "shard could not be read or parsed");
     const shard = validateVaultRegistryShardStructure(read.value);
-    if (shard === null) throw new Error("registry shard is malformed");
+    if (shard === null) throw new VaultRegistryShardUnreadableError(bucket, "shard structure is invalid");
     const path = shard.records[registryKey];
     if (path === undefined) return "absent";
     if (path !== expectedPath) throw new VaultRegistryEntryRemovalRefusedError(registryKey, "path changed since the check");
@@ -2343,6 +2507,84 @@ export interface VaultWriteOptions {
    * rehearsing the real writer can never mark a record "synced". Normal callers never set it; the default behaviour is unchanged.
    */
   skipLedger?: boolean;
+  /**
+   * 本人がその記録を選んで行う1回限りの明示書き込み（端末記録の追加選択）だけが指定する。
+   * 「保存をやめた版」の実行時点ガードを通すが、自動保存の再開ではないため印は消さない。
+   * 通常の保存・flush・Capture 等の自動経路は指定しない。
+   */
+  userConfirmedWrite?: boolean;
+}
+
+/**
+ * 本人がその版の自動保存をやめているため、実行時点で書き込みを行わなかった（保存先警告 単位5・案M）。
+ * 失敗ではない：flush は失敗にも保留にも数えず、台帳にも同期済みと記録しない。
+ */
+export class VaultSaveGivenUpError extends Error {
+  constructor() {
+    super("save-given-up-by-user");
+    this.name = "VaultSaveGivenUpError";
+  }
+}
+
+/**
+ * 旧経路の実行時点ガード（tombstone 確認と同じ場所：キューで順番が来て保存ロックを取った後）。
+ * 呼び出し側の事前確認（flush の件数判定等）は安全性の根拠にしない。キュー待機中に本人が
+ * 「保存をやめる」を確定しても、ここで読み直すためその版は書かれない。
+ * 明示的な1回限りの書き込みと、shadow Vault への dry-run（skipLedger）は対象外。
+ */
+/** 意思marker破損で自動書き込みを止めた（失敗でも保留でもない中止。出口は内容確認のうえでの明示削除）。 */
+export class VaultIntentMarkerCorruptError extends VaultSaveGivenUpError {
+  constructor() { super(); this.name = "VaultIntentMarkerCorruptError"; this.message = "intent-marker-corrupt"; }
+}
+async function assertSaveNotGivenUp(outboxIds: readonly string[], updatedAt: string, options?: VaultWriteOptions): Promise<void> {
+  if (options?.userConfirmedWrite || options?.skipLedger) return;
+  try {
+    if (await isSaveGivenUp(outboxIds, updatedAt)) throw new VaultSaveGivenUpError();
+  } catch (error) {
+    if (error instanceof IntentMarkerCorruptError) throw new VaultIntentMarkerCorruptError();
+    throw error;
+  }
+}
+
+/**
+ * snapshotがcanonical現在版ではないため書かなかった（第1段階統合：版判定は
+ * F4の意味＝版一致のみ書く、区分は案M＝失敗でも保留でもない正常な処理中止）。
+ * 古い・新しい（再基準化後）・canonical不在のいずれも書かない。新しい版は
+ * その版自身の保存経路が書き、明示的な再基準化の決定をキュー待ちsnapshotが
+ * 上書きすることも、削除済み記録が不在の窓から復活することもない。
+ * flushは失敗・保留に数えず台帳も進めない。ただし中止後に現在版が未反映なら
+ * flushが supersededUnreflectedCount に別計上する（切替安全判定・再駆動専用）。
+ */
+export class VaultStaleSnapshotError extends Error {
+  readonly reason: "superseded" | "canonical-missing";
+  constructor(reason: "superseded" | "canonical-missing" = "superseded") {
+    super(reason === "canonical-missing" ? "stale-snapshot-canonical-missing" : "stale-snapshot-superseded-by-newer-version");
+    this.name = "VaultStaleSnapshotError";
+    this.reason = reason;
+  }
+}
+
+/**
+ * 旧経路の共通入口（意思ガードと同じ場所：キュー順番到来＋保存ロック内）。
+ * snapshot版＝canonical現在版の場合のみ書く。shadow dry-run（skipLedger）だけ対象外。
+ * 明示1回限り（userConfirmedWrite）も版不一致では止める（保存断念では止めない）。
+ * knownCanonicalは既に読んだcanonicalの版（不在と未読を区別するためオブジェクトで渡す）。
+ */
+async function assertSnapshotIsCanonical(
+  kind: "conversation" | "memory" | "source",
+  id: string,
+  updatedAt: string,
+  options?: VaultWriteOptions,
+  knownCanonical?: { updatedAt: string | undefined },
+): Promise<void> {
+  if (options?.skipLedger) return;
+  const canonicalUpdatedAt = knownCanonical !== undefined
+    ? knownCanonical.updatedAt
+    : kind === "conversation" ? (await getConversation(id))?.updatedAt
+    : kind === "memory" ? (await getMemoryObject(id))?.updatedAt
+    : (await getSource(id))?.updatedAt;
+  if (canonicalUpdatedAt === undefined) throw new VaultStaleSnapshotError("canonical-missing");
+  if (canonicalUpdatedAt !== updatedAt) throw new VaultStaleSnapshotError("superseded");
 }
 
 /** `adoptLocalOnly`の書き込み先ファイルが既に存在した場合（既存ファイルを上書きしないための拒否）。 */
@@ -2483,7 +2725,9 @@ export async function writeConversationMarkdown(
     async () => {
       // Deletion can finish while this snapshot waits in the save queue.
       if (await isTombstoned("conversation", conversation.id)) throw new Error("deleted-record-write-refused");
+      await assertSaveNotGivenUp([`conversation:${conversation.id}`], conversation.updatedAt, options);
       if (await hasDeletedMemoryReferences(conversation.memoryObjectIds)) throw new Error("deleted-reference-write-refused");
+      await assertSnapshotIsCanonical("conversation", conversation.id, conversation.updatedAt, options);
       await writeConversationMarkdownImpl(root, conversation, dirHandleCache, options);
     },
     priority,
@@ -2625,6 +2869,8 @@ export async function writeSourceMarkdown(
       if (isNoteDeletionMarker(source) && !(canonical && isNoteDeletionMarker(canonical) && canonical.createdAt === source.createdAt)) {
         throw new Error("deleted-record-write-refused");
       }
+      await assertSaveNotGivenUp([`source:${source.id}`], source.updatedAt, options);
+      await assertSnapshotIsCanonical("source", source.id, source.updatedAt, options, { updatedAt: canonical?.updatedAt });
       await writeSourceMarkdownImpl(root, source, dirHandleCache, options);
     },
     priority,
@@ -2944,10 +3190,12 @@ export async function writeMemoryObjectMarkdown(
     async () => {
       // Includes cascade deletion of the owning conversation; checked inside save lock.
       if (await isMemoryBlockedByTombstone(memoryObject)) throw new Error("deleted-record-write-refused");
+      await assertSaveNotGivenUp([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt, options);
       // Suspended / Source-unconfirmed note-derived Memory: held, never written back.
       const noteBlock = await noteWriteBackBlockNow(memoryObject);
       if (noteBlock) throw new VaultNoteWriteBackHeldError(noteBlock);
       if (await hasDeletedMemoryReferences(memoryObject.links.flatMap((l) => [l.sourceId, l.targetId]))) throw new Error("deleted-reference-write-refused");
+      await assertSnapshotIsCanonical("memory", memoryObject.id, memoryObject.updatedAt, options);
       await writeMemoryObjectMarkdownImpl(root, memoryObject, dirHandleCache, options);
     },
     priority,
@@ -3018,6 +3266,12 @@ export interface FlushResult {
    * 誤解しないよう、原因ごとに分けて返す。合計は`heldCount`と一致する。
    */
   heldByReason: Record<VaultHoldReason, number>;
+  /**
+   * 古いsnapshotの中止後に、現在版がまだ保存先へ未反映だった件数。
+   * 失敗・保留・警告には使わない。保存先切替の安全判定（0でなければ進まない）と
+   * 再駆動（現在版を書くflush／投影の再実行）にだけ使う。
+   */
+  supersededUnreflectedCount: number;
 }
 
 function emptyHeldByReason(): Record<VaultHoldReason, number> {
@@ -3035,6 +3289,25 @@ function emptyHeldByReason(): Record<VaultHoldReason, number> {
  * 呼ばれないため、次回flush時に`isAlreadySyncedToVault`が未同期と正しく判定し、
  * 自然に再試行される（sync ledger・History Indexいずれのロジックも変更しない）。
  */
+/** 中止したsnapshotの代わりに現在版が反映済みか読み直す（未反映なら1）。 */
+async function supersededUnreflected(kind: VaultSyncKind, id: string): Promise<number> {
+  const canonical = kind === "conversation" ? await getConversation(id) : kind === "memory" ? await getMemoryObject(id) : await getSource(id);
+  if (!canonical) return 0;
+  const ids = kind === "memory" ? [`memory:${id}`, `reflection:${id}`] : [`${kind}:${id}`];
+  try {
+    if (await isSaveGivenUp(ids, canonical.updatedAt)) return 0;
+  } catch (error) {
+    if (error instanceof IntentMarkerCorruptError) return 1; // 意思不明：未反映として切替を止める
+    throw error;
+  }
+  if (await isAlreadySyncedToVault(kind, id, canonical.updatedAt)) return 0;
+  for (const outboxId of ids) {
+    const entry = await getVaultOutboxEntry(outboxId);
+    if (entry?.status === "done" && entry.recordUpdatedAt === canonical.updatedAt) return 0;
+  }
+  return 1;
+}
+
 export async function flushPendingToVault(
   root: FileSystemDirectoryHandle,
   priority: VaultWritePriority = "background",
@@ -3054,17 +3327,19 @@ export async function flushPendingToVault(
   // recordは「失敗（未反映のまま残る）」として数える（Vault切替等が「全件同期済み」と誤認しないため）。
   // Recoveryが完了・破棄されれば、次のflushで通常どおり再試行される。journalが無い通常状態では何も変わらない。
   if (await isRecoveryBlockingNormalWrites()) {
+    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
     let unsynced = 0;
-    for (const conversation of conversations) if (!(await isAlreadySyncedToVault("conversation", conversation.id, conversation.updatedAt))) unsynced += 1;
-    for (const memoryObject of memoryObjects) if (!(await isAlreadySyncedToVault("memory", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;
-    for (const source of sources) if (!(await isAlreadySyncedToVault("source", source.id, source.updatedAt))) unsynced += 1;
+    for (const conversation of conversations) if (givenUp[`conversation:${conversation.id}`] !== conversation.updatedAt && !(await isAlreadySyncedToVault("conversation", conversation.id, conversation.updatedAt))) unsynced += 1;
+    for (const memoryObject of memoryObjects) if (givenUp[`memory:${memoryObject.id}`] !== memoryObject.updatedAt && givenUp[`reflection:${memoryObject.id}`] !== memoryObject.updatedAt && !(await isAlreadySyncedToVault("memory", memoryObject.id, memoryObject.updatedAt))) unsynced += 1;
+    for (const source of sources) if (givenUp[`source:${source.id}`] !== source.updatedAt && !(await isAlreadySyncedToVault("source", source.id, source.updatedAt))) unsynced += 1;
     logTimingEvent("Vault flush:recovery-pending", { count: totalCount, unsynced });
-    return { totalCount, writtenCount: 0, failedCount: unsynced, heldCount: 0, heldByReason: emptyHeldByReason() };
+    return { totalCount, writtenCount: 0, failedCount: unsynced, heldCount: 0, heldByReason: emptyHeldByReason(), supersededUnreflectedCount: 0 };
   }
 
   let writtenCount = 0;
   let failedCount = 0;
   let heldCount = 0;
+  let supersededUnreflectedCount = 0;
   // 実機不具合対応（aggregate diagnostic）：実際にwrite試行された（＝
   // isAlreadySyncedToVaultでスキップされなかった）record数。writtenCount＋
   // failedCount＋heldCountと必ず一致する。
@@ -3080,18 +3355,48 @@ export async function flushPendingToVault(
   // note-derived Memories are counted held, never failed, and not written.
   const noteGate = await loadNoteWriteBackGate();
   const alreadySynced = (kind: VaultSyncKind, id: string, updatedAt: string) => ledger.get(vaultSyncKeyFor(kind, id)) === updatedAt || isAlreadySyncedToVault(kind, id, updatedAt);
+  // 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、旧 flush 経路でも書き出さない
+  // （台帳に無い版でも同じ。同期済みの印付けはしない。記録を書き換えれば新しい版として保存再開）。
+  // これは件数判定のための事前確認であり、安全性の根拠ではない（キュー待機中に確定した
+  // 「やめる」は、各書き手の実行時点ガード assertSaveNotGivenUp が止める）。
+  const givenUpVersion = async (keys: string[], updatedAt: string): Promise<boolean> => {
+    const givenUp = await getGivenUpSaves().catch(() => ({} as Record<string, string>));
+    return keys.some((k) => givenUp[k] === updatedAt);
+  };
+  // 台帳の既存値が順序判定できない不正値の記録は、自動flushで書き直しを繰り返さない
+  // （第1段階・残存判断点）：通常前進（advanceVaultSyncState）は不正値を上書きしないため、
+  // 書いても台帳は進まず次回flushも未同期判定になる。回復は明示的な再基準化
+  // （整合性確認の修復・resync等、setVaultSyncState）が基本であり、それまでは
+  // needs-resyncの保留として数えて止める（未反映を反映済みとは扱わない）。
+  const ledgerOrderUndecidable = (kind: VaultSyncKind, id: string, updatedAt: string): boolean => {
+    const recorded = ledger.get(vaultSyncKeyFor(kind, id));
+    return recorded !== undefined && recorded !== updatedAt && !Number.isFinite(Date.parse(recorded));
+  };
   for (const conversation of conversations) {
     if (signal?.aborted) {
       logTimingEvent("Vault flush:aborted", { count: totalCount, writtenCount });
-      return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
+      return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("conversation", conversation.id, conversation.updatedAt)) continue;
+    if (await givenUpVersion([`conversation:${conversation.id}`], conversation.updatedAt)) continue;
     pendingCount += 1;
+    if (ledgerOrderUndecidable("conversation", conversation.id, conversation.updatedAt)) {
+      heldCount += 1;
+      heldByReason["needs-resync"] += 1;
+      logTimingEvent("Vault flush:held", { holdReason: "needs-resync", recordType: "conversation" });
+      continue;
+    }
     try {
       await writeConversationMarkdown(root, conversation, priority, dirHandleCache);
       writtenCount += 1;
     } catch (error) {
-      if (error instanceof VaultRecordNeedsResyncError) {
+      if (error instanceof VaultStaleSnapshotError) {
+        pendingCount -= 1;
+        supersededUnreflectedCount += await supersededUnreflected("conversation", conversation.id);
+      } else if (error instanceof VaultSaveGivenUpError) {
+        // キュー待機中に本人が保存をやめた版：失敗でも保留でもない。台帳も進めない。
+        pendingCount -= 1;
+      } else if (error instanceof VaultRecordNeedsResyncError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
         console.log("[Vault] flush: conversation write held pending vault resync (expected):", error.message);
@@ -3107,10 +3412,17 @@ export async function flushPendingToVault(
   for (const memoryObject of memoryObjects) {
     if (signal?.aborted) {
       logTimingEvent("Vault flush:aborted", { count: totalCount, writtenCount });
-      return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
+      return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("memory", memoryObject.id, memoryObject.updatedAt)) continue;
+    if (await givenUpVersion([`memory:${memoryObject.id}`, `reflection:${memoryObject.id}`], memoryObject.updatedAt)) continue;
     pendingCount += 1;
+    if (ledgerOrderUndecidable("memory", memoryObject.id, memoryObject.updatedAt)) {
+      heldCount += 1;
+      heldByReason["needs-resync"] += 1;
+      logTimingEvent("Vault flush:held", { holdReason: "needs-resync", recordType: "memory" });
+      continue;
+    }
     const noteBlock = noteGate.block(memoryObject);
     if (noteBlock) {
       heldCount += 1;
@@ -3122,7 +3434,12 @@ export async function flushPendingToVault(
       await writeMemoryObjectMarkdown(root, memoryObject, priority, dirHandleCache);
       writtenCount += 1;
     } catch (error) {
-      if (error instanceof VaultNoteWriteBackHeldError) {
+      if (error instanceof VaultStaleSnapshotError) {
+        pendingCount -= 1;
+        supersededUnreflectedCount += await supersededUnreflected("memory", memoryObject.id);
+      } else if (error instanceof VaultSaveGivenUpError) {
+        pendingCount -= 1;
+      } else if (error instanceof VaultNoteWriteBackHeldError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
         logTimingEvent("Vault flush:held", { holdReason: error.holdReason, recordType: "memory" });
@@ -3140,10 +3457,17 @@ export async function flushPendingToVault(
   for (const source of sources) {
     if (signal?.aborted) {
       logTimingEvent("Vault flush:aborted", { count: totalCount, writtenCount });
-      return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
+      return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
     }
     if (await alreadySynced("source", source.id, source.updatedAt)) continue;
+    if (await givenUpVersion([`source:${source.id}`], source.updatedAt)) continue;
     pendingCount += 1;
+    if (ledgerOrderUndecidable("source", source.id, source.updatedAt)) {
+      heldCount += 1;
+      heldByReason["needs-resync"] += 1;
+      logTimingEvent("Vault flush:held", { holdReason: "needs-resync", recordType: "source" });
+      continue;
+    }
     const sourceBlock = await sourceWriteBlockReason(source);
     if (sourceBlock) {
       // Deleted-overlay / tombstoned body: held, never failed, never written.
@@ -3157,7 +3481,13 @@ export async function flushPendingToVault(
       await writeSourceMarkdown(root, source, priority, dirHandleCache);
       writtenCount += 1;
     } catch (error) {
-      if (error instanceof VaultRecordNeedsResyncError) {
+      if (error instanceof VaultStaleSnapshotError) {
+        pendingCount -= 1;
+        supersededUnreflectedCount += await supersededUnreflected("source", source.id);
+      } else if (error instanceof VaultSaveGivenUpError) {
+        // キュー待機中に本人が保存をやめた版：失敗でも保留でもない。台帳も進めない。
+        pendingCount -= 1;
+      } else if (error instanceof VaultRecordNeedsResyncError) {
         heldCount += 1;
         heldByReason[error.holdReason] += 1;
         console.log("[Vault] flush: source write held pending vault resync (expected):", error.message);
@@ -3176,7 +3506,7 @@ export async function flushPendingToVault(
   // 実機不具合対応（aggregate diagnostic）：既存の"Vault flush:end"イベントへ
   // pendingCount/heldCountを追加するだけで、新規イベントは増やさない。
   logTimingEvent("Vault flush:end", { count: totalCount, writtenCount, pendingCount, heldCount, durationMs: flushDurationMs });
-  return { totalCount, writtenCount, failedCount, heldCount, heldByReason };
+  return { totalCount, writtenCount, failedCount, heldCount, heldByReason, supersededUnreflectedCount };
 }
 
 export function isVaultSupported() {
@@ -3965,12 +4295,17 @@ async function readVaultRegistryShardForUpdate(root: FileSystemDirectoryHandle, 
     throw new VaultRegistryShardUnreadableError(bucket, "registry directory could not be resolved");
   }
   if (!registryDir) return emptyVaultRegistryShard(bucket);
-  const read = await readJsonStrict(registryDir, vaultRegistryBucketFileName(bucket));
-  if (read.status === "absent") return emptyVaultRegistryShard(bucket);
-  if (read.status === "error") throw new VaultRegistryShardUnreadableError(bucket, "shard could not be read or parsed");
-  const shard = validateVaultRegistryShardStructure(read.value);
-  if (!shard) throw new VaultRegistryShardUnreadableError(bucket, "shard structure is invalid");
-  return shard;
+  return readJsonForUpdate(
+    registryDir,
+    vaultRegistryBucketFileName(bucket),
+    `.tsumugi/registry/${vaultRegistryBucketFileName(bucket)}`,
+    () => emptyVaultRegistryShard(bucket),
+    (value) => validateVaultRegistryShardStructure(value) !== null,
+    (_reason, kind) => new VaultRegistryShardUnreadableError(
+      bucket,
+      kind === "structure" ? "shard structure is invalid" : "shard could not be read or parsed"
+    )
+  );
 }
 
 export async function readVaultRegistryMeta(root: FileSystemDirectoryHandle): Promise<VaultRegistryMeta> {
@@ -6046,17 +6381,6 @@ async function buildVaultRegistrySnapshot(root: FileSystemDirectoryHandle): Prom
  * `readFailed`として呼び出し元へ伝える。データ（成功時の値、失敗時の
  * fallback値）は既存と完全に同一——追加されるのは失敗シグナルのみ。
  */
-/**
- * Codexレビュー再指摘・High 2対応：`.tsumugi`/`.tsumugi/registry`の
- * `getDirectoryHandle`失敗のうち、真正NotFound（＝Registry未確立の正常な
- * 状態）だけを「正常な空」として扱うための判定。permission error/I-O
- * error/SecurityError等、存在自体を確認できない失敗はこれに含めない
- * （catch-allで同じ扱いにしない）。
- */
-function isVaultRegistryDirectoryNotFoundError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "NotFoundError";
-}
-
 function isValidVaultRegistryRecordType(value: unknown): value is VaultRegistryRecordType {
   return value === "conversation" || value === "reflection" || value === "source" || value === "memory-day";
 }
@@ -6153,7 +6477,7 @@ async function buildVaultRegistrySnapshotForResync(
     // としてcompleted=trueを維持する。permission error/I-O error/
     // SecurityError等、存在自体を確認できない失敗はcatch-allで同じ扱いに
     // せず、completed=falseとする。
-    if (!isVaultRegistryDirectoryNotFoundError(error)) {
+    if (!isNotFoundError(error)) {
       completed = false;
     }
   }
@@ -6327,8 +6651,11 @@ export interface VaultLightCheckKnownPathCandidate {
   reason: "metadata-changed" | "path-missing" | "read-failed";
 }
 
-/** `targetedCheckSingleRecordStillAt`等の既存判定基準と同じ：NotFoundErrorだけを
- *  「確認できた不在」として扱う。 */
+/**
+ * NotFound判定の唯一の実体（F2：以前はregistry用と汎用の2つが同じ判定をしていた）。
+ * 真正NotFoundだけを「確認できた不在」として扱い、permission error/I-O error/
+ * SecurityError等、存在自体を確認できない失敗は含めない（catch-allで同じ扱いにしない）。
+ */
 function isNotFoundError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "NotFoundError";
 }
@@ -8145,7 +8472,7 @@ async function readVaultRegistryMetaForStep0(root: FileSystemDirectoryHandle): P
   try {
     tsumugiDir = await root.getDirectoryHandle(".tsumugi", { create: false });
   } catch (error) {
-    if (isVaultRegistryDirectoryNotFoundError(error)) return { status: "not-found" };
+    if (isNotFoundError(error)) return { status: "not-found" };
     return { status: "error", error };
   }
 
@@ -8153,7 +8480,7 @@ async function readVaultRegistryMetaForStep0(root: FileSystemDirectoryHandle): P
   try {
     fileHandle = await tsumugiDir.getFileHandle("registry-meta.json", { create: false });
   } catch (error) {
-    if (isVaultRegistryDirectoryNotFoundError(error)) return { status: "not-found" };
+    if (isNotFoundError(error)) return { status: "not-found" };
     return { status: "error", error };
   }
 

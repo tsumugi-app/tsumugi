@@ -1526,6 +1526,62 @@ test("Issue69 Capture: 直接書き込みが成功した場合はflushを駆動�
   assert.ok(vaultFake.files.has("conv:I69-CONV-4"));
 });
 
+test("残存判断点: canonical確定（IndexedDB保存）失敗はconversationFailedで明示され、保持した入力の再試行で保存できる", async () => {
+  installVaultWriteFakes();
+  vaultFake.reset();
+  // 保存先書き込みは実vault.tsの版一致ガードで止まる（canonical不在拒否はstorage-p1で固定）。
+  // ここでは「失敗が呼び出し側へ明示されること」と「保持した同じ入力の再試行で着地すること」を固定する。
+  const vaultStub = stubs["./vault"] as Record<string, unknown>;
+  const realWrite = vaultStub.writeConversationMarkdown;
+  vaultStub.writeConversationMarkdown = async () => { throw new Error("stale-snapshot-canonical-missing"); };
+  const dbStub = stubs["./db"] as Record<string, unknown>;
+  let failPut = true;
+  dbStub.putConversation = async () => { if (failPut) throw new Error("simulated IndexedDB failure"); };
+  try {
+    const conv = i69Conversation("R-CONV-1");
+    const failed = await capturePersist.persistConversation({}, conv);
+    assert.equal(failed.conversationFailed, true, "保存失敗を成功と混同しない（画面のsaveFailed表示の材料）");
+    assert.ok(!vaultFake.files.has("conv:R-CONV-1"), "canonical未確定の版は保存先へ書かれていない");
+    // 入力は呼び出し側（画面の会話）に保持されたまま。再試行（次の発言の保存等）で同じ入力が着地する
+    failPut = false;
+    vaultStub.writeConversationMarkdown = realWrite;
+    const retried = await capturePersist.persistConversation({}, conv);
+    assert.equal(retried.conversationFailed, false);
+    assert.ok(vaultFake.files.has("conv:R-CONV-1"), "再試行で保存できる");
+  } finally {
+    delete dbStub.putConversation;
+    vaultStub.writeConversationMarkdown = realWrite;
+  }
+  // 画面側：conversationFailedを受けて保存失敗を明示する配線があること
+  const chat = fs.readFileSync(path.join(ROOT, "..", "src", "components", "ChatScreen.tsx"), "utf8");
+  assert.ok(chat.includes('setSendStatus("saveFailed")'), "保存失敗を画面に明示する");
+  assert.ok(chat.includes("会話を端末に保存できませんでした"), "保存失敗の文言がある");
+  assert.ok(chat.includes("次の発言を送ると、まとめて保存を試み直します"), "再試行の案内がある");
+  // 「会話を終える」経路でも同じ失敗を捨てない：終了の保存が失敗したら
+  // 終えたことにせず、追加の発言なしで保存を試み直す導線を出す。
+  assert.ok(chat.includes('setSendStatus("endSaveFailed")'), "会話終了時の保存失敗を画面に明示する");
+  assert.ok(chat.includes("会話を終えるための保存ができませんでした"), "終了時保存失敗の文言がある");
+  assert.ok(chat.includes("保存をもう一度試す"), "追加の発言を必要としない再試行導線がある");
+});
+
+test("保存先の「確認する」は背景確認・他操作と競合しても無言で終わらない（合流・確認中表示・失敗明示）", () => {
+  const chat = fs.readFileSync(path.join(ROOT, "..", "src", "components", "ChatScreen.tsx"), "utf8");
+  // 押し直しは実行中の確認へ合流する（joinInFlight自体の挙動はwaitUntilIdle.testで固定）
+  assert.ok(chat.includes("joinInFlight(vaultStatusCheckInFlightRef"), "確認中の押し直しは実行中の確認へ合流する");
+  // 起動時・日次の背景確認の完了へ合流してから測る
+  assert.ok(chat.includes("startupVaultWorkRef.current || startupBootstrapRef.current || vaultLightCheckInFlightRef.current || recoveryCheckPromiseRef.current"), "起動処理と背景確認の完了を待ってから測る");
+  assert.ok(chat.includes("preserveManualResult"), "起動時・接続時の背景確認は手動確認の結果を消さない");
+  // 押した直後から確認中を表示する（待機中も無反応に見せない）
+  const once = chat.slice(chat.indexOf("async function checkVaultStatusOnce"));
+  assert.ok(once.indexOf('setVaultStatusCheck({ kind: "checking" })') < once.indexOf("waitUntilIdle("), "待機に入る前に確認中を表示する");
+  // 待ち切れない・切り替わった場合は理由を表示する（無言で「確認する」へ戻さない）
+  assert.ok(chat.includes("ほかの確認が終わらなかったため、確認できませんでした"), "背景確認の待ち切れを明示する");
+  assert.ok(chat.includes("ほかの処理が終わらなかったため、確認できませんでした"), "他操作の待ち切れを明示する");
+  assert.ok(chat.includes("保存先が切り替わったため、確認できませんでした"), "切替による中止を明示する");
+  // 背景確認が後から終わっても、手動確認の結果を上書きしない
+  assert.ok(chat.includes("supersededByManualCheck"), "古い背景確認の表示反映を捨てる");
+});
+
 // ===========================================================================
 // 根拠保存 第1段階（選択レコード、オーナー承認 2026-12-09）
 // 守りたい不変条件：

@@ -57,6 +57,7 @@ export const REASON_TEXT: Record<ConsistencyReason, string> = {
   "waiting-same-day": "同じ日の別の記録の確認が終わるまで待っています",
   "record-file-unreadable": "保存先のファイルを読み取れません",
   "record-file-missing": "保存先のファイルが見つかりません",
+  "intent-marker-unreadable": "保存をやめた・そのままにした記録の印を読み取れません",
 };
 
 export const RECORD_TYPE_TEXT: Record<ConsistencyRecordType, string> = {
@@ -119,9 +120,12 @@ export function attentionSections(report: ConsistencyReport): RecoveryAttentionS
       // 消す出口がある理由と無い理由を分けて案内する。無いボタンを案内しない
       if (category === "unknown") {
         const hasFile = groups.some((g) => g.reason === "unreadable-file");
-        const hasDeleteExit = groups.some((g) => g.reason === "trace-without-file" || g.reason === "invalid-local");
-        const hasNoExit = groups.some((g) => g.reason !== "unreadable-file" && g.reason !== "trace-without-file" && g.reason !== "invalid-local");
+        // trace / invalid-local は消す出口、record-file-* は「保存をやめて警告を消す」出口（単位5）
+        const hasDeleteExit = groups.some((g) => g.reason === "trace-without-file" || g.reason === "invalid-local" || g.reason === "record-file-unreadable" || g.reason === "record-file-missing");
+        const hasIntentMarker = groups.some((g) => g.reason === "intent-marker-unreadable");
+        const hasNoExit = groups.some((g) => g.reason !== "unreadable-file" && g.reason !== "trace-without-file" && g.reason !== "invalid-local" && g.reason !== "record-file-unreadable" && g.reason !== "record-file-missing" && g.reason !== "intent-marker-unreadable");
         const parts = [
+          ...(hasIntentMarker ? ["下の「詳細な管理」で、読み取れない印の中身を確認して、その印だけを消せます。消すまでは、印で止めていた自動保存は再開しません。記録自体は端末に残っています。"] : []),
           ...(hasFile ? [UNREADABLE_FILE_ACTION_TEXT] : []),
           ...(hasDeleteExit ? [DELETE_EXIT_ACTION_TEXT] : []),
           ...(hasNoExit ? [hasFile || hasDeleteExit ? `それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}` : NO_EXIT_YET_ACTION_TEXT] : []),
@@ -129,8 +133,11 @@ export function attentionSections(report: ConsistencyReport): RecoveryAttentionS
         return { ...section, action: parts.join(" ") };
       }
       if (category === "repairLater") {
-        const hasDeleteExit = groups.some((g) => g.reason === "registry-mismatch" || g.reason === "file-shape");
-        const hasNoExit = groups.some((g) => g.reason !== "registry-mismatch" && g.reason !== "file-shape");
+        // 消す・保存をやり直す・保存をやめる出口がある理由（単位4・5）。
+        // read-during-save（保存中だったファイル）だけは、保存が終わるまで消す出口を出さない。
+        const exitReasons = new Set(["registry-mismatch", "file-shape", "save-held", "save-retrying", "read-error", "record-changed", "management-unreadable", "place-unknown"]);
+        const hasDeleteExit = groups.some((g) => exitReasons.has(g.reason));
+        const hasNoExit = groups.some((g) => !exitReasons.has(g.reason));
         const parts = [
           ...(hasDeleteExit ? [DELETE_EXIT_ACTION_TEXT] : []),
           ...(hasNoExit ? [hasDeleteExit ? `それ以外の記録は、${NO_EXIT_YET_ACTION_TEXT}` : NO_EXIT_YET_ACTION_TEXT] : []),
@@ -179,6 +186,8 @@ export interface AttentionDetailRef {
   path?: string;
   /** 走査で実際に見つかったファイルの場所（複数ありうる）。端末に記録が無くても詳細表示がこれを読む。 */
   paths?: string[];
+  /** retryable が上限回数連続して「今は自動で直せない記録」へ移したもの。 */
+  repeated?: boolean;
 }
 export const attentionDetailRefsOf = (report: ConsistencyReport | null): AttentionDetailRef[] => {
   const seen = new Set<string>();
@@ -198,6 +207,7 @@ export const attentionDetailRefsOf = (report: ConsistencyReport | null): Attenti
       ...(f.date ? { date: f.date } : {}),
       ...(f.path ? { path: f.path } : {}),
       ...(f.paths?.length ? { paths: [...f.paths] } : {}),
+      ...(f.repeated ? { repeated: true } : {}),
     }];
   });
 };
@@ -225,8 +235,42 @@ const MANAGEMENT_DETAIL_TEXT: Record<string, string> = {
   "registry-index-contradiction": "ファイルの場所の記録が、実際のファイルと違います。",
 };
 
+/**
+ * 保存が止められた理由（Outbox の heldReason / 最後の失敗理由）を平易な言葉に翻訳する（設計 §3.12）。
+ * 生値は画面に出さない。知らない理由は null（呼び出し側が一般的な説明に落とす）。
+ */
+export function saveHeldReasonText(heldReason: string | null | undefined): string | null {
+  if (!heldReason) return null;
+  switch (heldReason) {
+    case "vault-identity-mismatch":
+      return "保存先が、前に使っていた保存先と違うため、書き込みを止めています。";
+    case "canonical-record-missing":
+      return "端末に記録が見つからないため、保存を止めています。";
+    case "source-tombstoned":
+      return "削除済みの記録のため、保存先への保存を止めています。";
+    case "memory-dayfile-not-mergeable":
+      return "同じ日のファイルへ、この記録を追加できないため、保存を止めています。";
+    case "markdown-unreadable":
+    case "memory-dayfile-unreadable":
+      return "保存先のファイルを読み取れないため、保存を止めています。";
+    case "registry-unreadable":
+    case "index-unreadable":
+    case "history-unreadable":
+    case "history-meta-unreadable":
+      return "保存先の管理用のファイルを読み取れないため、保存を止めています。";
+    default:
+      break;
+  }
+  if (heldReason.startsWith("unknown-record-type")) return "この記録の種類を今のバージョンでは扱えないため、保存を止めています。";
+  if (heldReason.startsWith("verify-")) return "書き込んだ後の確認で食い違いが見つかったため、止めています。";
+  if (/-write-failed$/.test(heldReason)) return "保存先への書き込みに失敗したため、止めています。";
+  if (/-unreadable$/.test(heldReason)) return "保存先のファイルを読み取れないため、保存を止めています。";
+  if (/-conflict$/.test(heldReason)) return "保存先の記録と端末の記録が食い違うため、自動では上書きせず止めています。";
+  return null;
+}
+
 /** 1件の詳細で、何が起きていてなぜ自動で直せないかを平易に説明する（表示のみ）。 */
-export function attentionDetailExplanation(ref: AttentionDetailRef): string {
+export function attentionDetailExplanation(ref: AttentionDetailRef, options: { backend?: string | null } = {}): string {
   const management = ref.heldReason ? MANAGEMENT_DETAIL_TEXT[ref.heldReason] : undefined;
   if (management && (ref.reason === "registry-mismatch" || ref.reason === "file-shape")) return `${management}記録の中身そのものではなく、保存先の状態の記録の食い違いです。「この警告を消す方法を見る」で、消せるかどうか確認できます。消さない場合は、データは変更せず、そのまま残しています。`;
   if (management) return `${management}記録の中身そのものではなく、保存先の状態の記録の食い違いです。今のバージョンでは、画面から直したり消したりすることはできません。データは変更せず、そのまま残しています。`;
@@ -234,31 +278,55 @@ export function attentionDetailExplanation(ref: AttentionDetailRef): string {
     case "registry-mismatch":
       return "保存先の状態の記録と、実際のファイルが一致しません。記録の中身そのものではなく、状態の記録の食い違いです。「この警告を消す方法を見る」で、消せるかどうか確認できます。消さない場合は、データは変更せず、そのまま残しています。";
     case "management-unreadable":
-      return "保存先の管理用のファイルが読み取れないため、この記録を確認できません。データは変更せず、そのまま残しています。";
+      return "保存先の管理用のファイルが読み取れないため、この記録を確認できません。「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります。管理用のファイル自体の確認から進めることもできます。データは変更せず、そのまま残しています。";
     case "file-shape":
       return "記録としては読めていますが、ファイルの形が今の形式と違うため、直すための確認ができません。「この警告を消す方法を見る」で、消せるかどうか確認できます。消さない場合は、データは変更せず、そのまま残しています。";
     case "place-unknown":
-      return "保存先のどこにこの記録があるかを特定できません。データは変更せず、そのまま残しています。";
-    case "save-held":
-      return "保存先への書き込みが止められています。自動では上書きしません。データは変更せず、そのまま残しています。";
+      return "保存先のどこにこの記録があるかを特定できません。「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります。データは変更せず、そのまま残しています。";
+    case "save-held": {
+      const why = saveHeldReasonText(ref.heldReason) ?? "保存先への書き込みが止められています。";
+      if (ref.heldReason === "vault-identity-mismatch") {
+        return options.backend === "opfs"
+          ? `${why}この端末では保存先を選び直す先が無いため、ここでは直せません。この記録は端末にだけ残っています。先に「バックアップを作成」で書き出しておくと安心です。`
+          : `${why}前に使っていた保存先を選び直してください。上の「保存先」の「変更する」から選び直せます。選び直すまでは、この記録は端末にだけ残ります。`;
+      }
+      if (ref.heldReason === "canonical-record-missing") {
+        return `${why}「この警告を消す方法を見る」で、保存先に残った痕跡だけを消せるかどうか確認できます。`;
+      }
+      if (ref.heldReason === "source-tombstoned" || ref.heldReason?.startsWith("unknown-record-type")) {
+        return `${why}下の「詳細な管理」で整理できる場合があります。データは変更せず、そのまま残しています。先に「バックアップを作成」で書き出しておくと安心です。`;
+      }
+      return `${why}自動では上書きしません。「この警告を消す方法を見る」で、「保存をやり直す」か「この記録の保存をやめて、警告を消す」を選べます。`;
+    }
     case "trace-without-file":
       return "状態の記録だけが残り、本体のファイルが見つかりません。「この警告を消す方法を見る」で、消せるかどうか確認できます。";
     case "invalid-local":
       return "端末側の記録の形が壊れていて読み取れません。保存先の記録は変更していません。「この警告を消す方法を見る」で、消せるかどうか確認できます。";
     case "record-file-unreadable":
-      return "保存先のファイルを読み取れません。端末の記録は変更していません。";
+      return "保存先のファイルを読み取れません。端末の記録は変更していません。「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります。";
     case "record-file-missing":
-      return "保存先のファイルが見つかりません。端末の記録は変更していません。";
+      return "保存先のファイルが見つかりません。端末の記録は変更していません。「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります。";
+    case "intent-marker-unreadable":
+      return "保存をやめた・そのままにした記録の印を読み取れないため、その意思を確認できません。自動保存は止めたままにしています。下の「詳細な管理」で中身を確認して、その印だけを消せます。消すと、止めていた自動保存が再開する場合があります。記録自体は端末に残っています。";
     case "multiple-copies":
       return "同じ記録が複数のファイルにあります。どのファイルも変更していません。「この警告を消す方法を見る」で、余分なものを選んで消せるかどうか確認できます。";
-    case "save-retrying":
-      return "保存先への保存に失敗し、自動で再試行しています。時間をおいて「もう一度確認する」で確認し直せます。";
+    case "save-retrying": {
+      if (!ref.repeated) return "保存先への保存に失敗し、自動で再試行しています。時間をおいて「もう一度確認する」で確認し直せます。";
+      const why = saveHeldReasonText(ref.heldReason);
+      return `何度確認しても保存できていないため、今は自動で直せない記録として扱っています。${why ?? ""}「この警告を消す方法を見る」で、「保存をやり直す」か「この記録の保存をやめて、警告を消す」を選べます。`;
+    }
     case "read-error":
-      return "保存先のファイルを一時的に読めませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
+      return ref.repeated
+        ? "何度確認しても保存先のファイルを読めないため、今は自動で直せない記録として扱っています。「この警告を消す方法を見る」で、消せるかどうか確認できます。"
+        : "保存先のファイルを一時的に読めませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
     case "read-during-save":
-      return "保存中だったため、ファイルの内容を確認できませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
+      return ref.repeated
+        ? "何度確認しても保存が終わっていない可能性があるため、ファイルの内容を確認できません。保存中かもしれないため、ここからは消せません。保存待ちが解消してから「もう一度確認する」で確認してください。先に「バックアップを作成」で書き出しておくと安心です。"
+        : "保存中だったため、ファイルの内容を確認できませんでした。時間をおいて「もう一度確認する」で確認し直せます。";
     case "record-changed":
-      return "確認している間に記録が変わりました。「もう一度確認する」で確認し直せます。";
+      return ref.repeated
+        ? "何度確認しても、確認している間に記録が変わっています。「この警告を消す方法を見る」で、「この記録の保存をやめて、警告を消す」を選べる場合があります。記録が変わり続けている場合は、少し待ってから確認してください。"
+        : "確認している間に記録が変わりました。「もう一度確認する」で確認し直せます。";
     default:
       return "データは変更せず、そのまま残しています。";
   }

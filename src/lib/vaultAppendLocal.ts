@@ -55,6 +55,7 @@ import {
   VaultAdoptTargetExistsError,
   VaultNoteWriteBackHeldError,
   VaultRecordNeedsResyncError,
+  VaultStaleSnapshotError,
   conversationsSemanticEqual,
   dayFileNameFor,
   dayFileRegistryKey,
@@ -552,21 +553,26 @@ export async function appendLocalRecordsToVault(
       if (item.record.kind === "conversation") {
         const fresh = await getConversation(item.record.id);
         if (!fresh || fresh.updatedAt !== selection.updatedAt) throw new Error("記録が変更されました");
-        await writeConversationMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true });
+        await writeConversationMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true, userConfirmedWrite: true });
         writtenKeys.push({ item, conversation: fresh });
       } else if (item.record.kind === "source") {
         const fresh = await getSource(item.record.id);
         if (!fresh || fresh.updatedAt !== selection.updatedAt) throw new Error("記録が変更されました");
-        await writeSourceMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true });
+        await writeSourceMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true, userConfirmedWrite: true });
         writtenKeys.push({ item, source: fresh });
       } else {
         const fresh = await getMemoryObject(item.record.id);
         if (!fresh || fresh.updatedAt !== selection.updatedAt) throw new Error("記録が変更されました");
-        await writeMemoryObjectMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true });
+        await writeMemoryObjectMarkdown(root, fresh, "interactive", undefined, { adoptLocalOnly: true, userConfirmedWrite: true });
         writtenKeys.push({ item, memory: fresh });
       }
       result.items.push({ ...base, outcome: "written" });
     } catch (error) {
+      if (error instanceof VaultStaleSnapshotError) {
+        // 明示1回限りでも版不一致では書かない。失敗ではなく「状況が変わった」skipped
+        result.items.push({ ...base, outcome: "skipped", message: "確認後に記録が変更されたため、今回は追加しませんでした。もう一度確認してください。" });
+        continue;
+      }
       const message =
         error instanceof VaultAdoptTargetExistsError
           ? "保存先に同じ名前のファイルが既にあるため、追加しませんでした。"

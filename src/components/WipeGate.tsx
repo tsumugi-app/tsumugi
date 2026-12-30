@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { defaultWipeEnv, hasWipeMarker, runPendingWipe, type WipeCheck } from "@/lib/dataWipe";
-import { WIPE_MARKER_KEY } from "@/lib/wipeState";
+import { defaultWipeEnv, runPendingWipe, type WipeCheck } from "@/lib/dataWipe";
+import { WIPE_MARKER_KEY, wipeMarkerState } from "@/lib/wipeState";
 
 /**
  * アプリ本体（ChatScreen）を起動する前に、未完了の「完全削除」（durable wipe marker）が無いかを確認する門。
@@ -15,6 +15,7 @@ import { WIPE_MARKER_KEY } from "@/lib/wipeState";
  */
 type Phase =
   | { kind: "checking" }
+  | { kind: "unreadable" }
   | { kind: "running"; message: string }
   | { kind: "failed"; failures: string[] }
   | { kind: "done"; checks: WipeCheck[] }
@@ -26,7 +27,15 @@ export default function WipeGate({ children }: { children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>({ kind: "checking" });
 
   const run = useCallback(async (reloadAfter: boolean) => {
-    if (!hasWipeMarker()) {
+    // markerが読めない環境では「削除なし」とみなして起動しない：全削除が確定して
+    // いるかどうか分からないまま書き込みを再開すると、本人の全削除を無効化し得る。
+    // データは変更せず、読めるようにして開き直す回復経路を案内する。
+    const marker = wipeMarkerState();
+    if (marker === "unreadable") {
+      setPhase({ kind: "unreadable" });
+      return;
+    }
+    if (marker === "absent") {
       if (reloadAfter) window.location.reload();
       else setPhase({ kind: "ready" });
       return;
@@ -58,7 +67,7 @@ export default function WipeGate({ children }: { children: ReactNode }) {
       if (event.key === WIPE_MARKER_KEY && event.newValue !== null) void run(true);
     };
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted && hasWipeMarker()) void run(true);
+      if (event.persisted && wipeMarkerState() !== "absent") void run(true);
     };
     window.addEventListener("storage", onStorage);
     window.addEventListener("pageshow", onPageShow);
@@ -73,6 +82,19 @@ export default function WipeGate({ children }: { children: ReactNode }) {
 
   return (
     <main className="mx-auto flex w-full max-w-md flex-1 flex-col justify-center gap-4 px-6 py-10 text-sm text-stone-700 dark:text-stone-300">
+      {phase.kind === "unreadable" && (
+        <>
+          <h1 className="text-base font-medium">削除の状態を確認できません</h1>
+          <p>このブラウザでは、Tsumugiが保存する小さな印を読み取れないため、データの完全削除が始まっているかどうか確認できません。安全のため、確認できるまでTsumugiは起動しません。データは変更していません。</p>
+          <p className="text-xs text-stone-500 dark:text-stone-400">ブラウザの設定で、このサイトのCookie・サイトデータの保存が許可されているか確認してから、アプリを開き直してください。</p>
+          <button
+            onClick={() => void run(false)}
+            className="self-start rounded-full border border-stone-400/60 px-4 py-2 text-sm transition hover:bg-stone-900/5 dark:border-stone-500/60 dark:hover:bg-white/5"
+          >
+            もう一度確認する
+          </button>
+        </>
+      )}
       {phase.kind === "running" && (
         <>
           <h1 className="text-base font-medium">この端末のTsumugiデータを削除しています</h1>

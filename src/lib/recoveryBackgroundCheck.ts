@@ -8,7 +8,7 @@
  * 判定は`vaultConsistency.ts`（rawなRecovery plan＋保存の進行状況）。修復ロジックは一切呼ばない。
  */
 import { getHeldVaultOutboxEntries, getRecoveryCheckMarker, getRecoveryCheckWorldKey, setRecoveryCheckMarker, type RecoveryCheckMarker } from "./db";
-import type { ConsistencyReport } from "./vaultConsistency";
+import { applyRetryableEscalation, type ConsistencyReport } from "./vaultConsistency";
 import { isNoteWriteBackHeldReason } from "./noteInvalidation";
 
 /** アプリのビルド識別子（Vercelのcommit SHAを`next.config.ts`で埋め込む。無ければ"dev"）。 */
@@ -78,8 +78,17 @@ export async function runBackgroundRecoveryCheck<P>(deps: RecoveryBackgroundDeps
     // 手動の確認と、正常の記録の後に保留になった保存があるときは、記録を信じず確かめる
     if (!force && marker && marker.build === deps.build && marker.clean && !(await deps.hasHeldSaves?.())) return { kind: "skipped" };
     const { report, plan } = await deps.check();
-    if (reportIsRecordable(report)) await deps.writeMarker(worldKey, { build: deps.build, clean: report.state === "clean" });
-    return { kind: "checked", report, plan };
+    // retryable の繰り返し上限（設計 §3.8）：確定した確認だけを marker の回数で数え、
+    // 上限まで繰り返したものは「今は自動で直せない記録」へ移して表示・記録する。
+    // 保存待ち・未確定（一時状態）は数えず、回数も消さない。
+    const { report: escalated, counts } = applyRetryableEscalation(report, marker?.retryable ?? {});
+    if (reportIsRecordable(report)) {
+      await deps.writeMarker(worldKey, {
+        build: deps.build, clean: escalated.state === "clean",
+        ...(Object.keys(counts).length ? { retryable: counts } : {}),
+      });
+    }
+    return { kind: "checked", report: escalated, plan };
   } catch {
     return { kind: "failed" };
   }
@@ -105,8 +114,13 @@ export const productionRecoveryBackgroundDeps = <P>(check: () => Promise<{ repor
   check,
 });
 
-/** 修復後などに、確定した確認の結果を記録する（保存待ち・未確定の結果は記録しない）。 */
+/** 修復後などに、確定した確認の結果を記録する（保存待ち・未確定の結果は記録しない）。retryable の回数はここでは数えず、既存の回数を消さない。 */
 export async function recordRecoveryCheck(report: ConsistencyReport, build: string = APP_BUILD_ID): Promise<void> {
   if (!reportIsRecordable(report)) return;
-  await setRecoveryCheckMarker(await getRecoveryCheckWorldKey(), { build, clean: report.state === "clean" });
+  const worldKey = await getRecoveryCheckWorldKey();
+  const previous = await getRecoveryCheckMarker(worldKey);
+  await setRecoveryCheckMarker(worldKey, {
+    build, clean: report.state === "clean",
+    ...(report.state !== "clean" && previous?.retryable ? { retryable: previous.retryable } : {}),
+  });
 }

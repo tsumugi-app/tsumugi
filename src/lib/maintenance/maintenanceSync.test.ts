@@ -377,6 +377,7 @@ test("detached-write gate: executeSync / executeSyncLocked refuse while a timed-
   // file's close: its real I/O keeps running behind it as a detached tail
   const nbConv = (await dbm.getConversation("nb-conv-c"))!;
   const bumped = { ...nbConv, updatedAt: "2026-10-10T01:00:00.000Z", turns: [...(nbConv as any).turns, { role: "user", content: "tail turn", timestamp: "2026-10-10T01:00:00.000Z" }] };
+  await dbm.putConversation(bumped as any); // canonical確定が先（F4版CAS）
   const convPath = `Conversations/${vaultMod.fileNameFor(nbConv.id, (nbConv as any).startedAt)}`;
   const gate = dgDeferred();
   w.vault.gateNextClose(convPath, gate.promise);

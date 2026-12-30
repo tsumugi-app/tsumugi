@@ -7,10 +7,10 @@ import { inspectAttentionDetail, type AttentionDetail } from "@/lib/vaultAttenti
 import { AttentionFileError, resettleHeldAfterAttentionDeletion } from "@/lib/vaultAttentionFile";
 import {
   attentionChildMemoriesText, attentionDeleteErrorClearsInspection,
-  executeAttentionRecordDelete, inspectAttentionRecordDelete,
+  executeAttentionRecordDelete, executeAttentionRecordSaveExit, inspectAttentionRecordDelete,
   type AttentionRecordDeleteInspection, type AttentionRecordFileCandidate,
 } from "@/lib/vaultAttentionRecord";
-import { runProductionVaultAutoRepair } from "@/lib/vaultAutoRepairRun";
+import { runProductionVaultAutoRepair, settleRequeuedSaves } from "@/lib/vaultAutoRepairRun";
 import { checkVaultConsistency } from "@/lib/vaultConsistencyCheck";
 import { attentionDetailExplanation, RECORD_TYPE_TEXT, REASON_TEXT, type AttentionDetailRef } from "@/lib/vaultRecoveryUserView";
 
@@ -37,16 +37,17 @@ function errorText(error: unknown): string {
   if (code === "issue-gone") return "状態が変わりました。何も消していません。もう一度確認してください。";
   if (code === "save-in-progress" || code === "busy" || code === "locked") return "保存の途中です。何も消していません。少し待って、もう一度確認してください。";
   if (code === "permission-required") return "保存先への書き込みの許可が必要です。何も消していません。";
-  if (code === "detached-write-in-flight" || code === "recovery-pending") return "いまは消せません。何も消していません。少し待って、もう一度確認してください。";
+  if (code === "detached-write-in-flight" || code === "recovery-pending") return "保存中の書き込みがまだ終わっていないため、いまは消せません。何も消していません。記録自体は端末に残っています。少し待って、もう一度確認してください。終わらない場合は、他のタブでTsumugiを開いていればそちらも閉じてから、アプリを開き直して、もう一度確認してください。開き直す前に書き込みが保存先へ届いている場合も、届いていない場合もあります。届いていない記録は保存待ちや要確認として残るため、開き直した後の表示で確認してください。";
   if (code === "not-deletable" || code === "blocked") return "この警告は消せませんでした。何も消していません。もう一度確認してください。";
   if (code === "target-missing") return "対象のファイルが見つかりませんでした。何も消していません。もう一度確認してください。";
   if (code === "not-inspected" || code === "file-not-selected") return "確認が終わっていません。何も消していません。もう一度「この警告を消す方法を見る」から確認してください。";
-  return "消すことを完了できませんでした。もう一度確認してください。";
+  if (code === "orphan-cleanup-failed") return "痕跡は消しましたが、保存の記録を整理できませんでした。もう一度確認してください。";
+  return "完了できませんでした。もう一度確認してください。";
 }
 
 /** 消す前の確認パネル（バックアップ案内＋明示チェック＋消す／やめる）。VaultAttentionFileSection と同型。 */
-function ConfirmPanel({ lines, checkLabel, deleteLabel, busy, disabled, onDelete, onCancel }: {
-  lines: ReactNode; checkLabel: string; deleteLabel: string;
+function ConfirmPanel({ lines, checkLabel, deleteLabel, busyLabel = "消しています…", busy, disabled, onDelete, onCancel }: {
+  lines: ReactNode; checkLabel: string; deleteLabel: string; busyLabel?: string;
   busy: boolean; disabled: boolean; onDelete: () => void; onCancel: () => void;
 }) {
   const [acknowledged, setAcknowledged] = useState(false);
@@ -70,7 +71,7 @@ function ConfirmPanel({ lines, checkLabel, deleteLabel, busy, disabled, onDelete
       </label>
       <div className="flex flex-wrap gap-2">
         <button type="button" data-testid="vault-attention-record-delete-execute" onClick={onDelete} disabled={disabled || busy || !acknowledged} className={buttonDanger}>
-          {busy ? "消しています…" : deleteLabel}
+          {busy ? busyLabel : deleteLabel}
         </button>
         <button type="button" data-testid="vault-attention-record-delete-cancel" onClick={onCancel} disabled={busy} className={button}>
           やめる
@@ -141,7 +142,9 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
         if (outcome.after) report = outcome.after;
       }
       setInspection(null);
-      const done = action === "delete-traces" ? "痕跡を消しました。" : "ファイルを消しました。";
+      const done = action === "delete-traces"
+        ? (inspection.orphanEntryCleanup ? "痕跡と保存の記録を整理しました。" : "痕跡を消しました。")
+        : "ファイルを消しました。";
       setDeleteMessage(report.state === "clean"
         ? `${done}再確認したところ、問題はありません。`
         : report.state === "attention" && report.repairTargets.length > 0
@@ -151,6 +154,36 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
     } catch (error) {
       // 確認材料が古くなった拒否では古い確認結果を捨て、「この警告を消す方法を見る」から
       // 再確認できるようにする（古い内容のまま繰り返し失敗して出口がなくなるのを防ぐ）
+      if (attentionDeleteErrorClearsInspection(error)) { setInspection(null); setConfirming(null); }
+      setDeleteMessage(errorText(error));
+    } finally { setBusy(false); }
+  }
+
+  async function saveExit(kind: "retry-save" | "give-up-save") {
+    if (busy || !inspection || target.recordId === undefined) return;
+    setBusy(true); setDeleteMessage(null);
+    try {
+      const result = await executeAttentionRecordSaveExit(root, target, inspection, kind);
+      setConfirming(null);
+      if (kind === "retry-save" && result.result === "retried") {
+        // その記録だけ通常の保存処理を1回流す（通常の保存と同じ確認をして書く）
+        await settleRequeuedSaves(root, [{ recordType: result.entryType as never, recordId: target.recordId }]);
+      }
+      const { report } = await checkVaultConsistency(root, () => false);
+      setInspection(null);
+      if (kind === "give-up-save") {
+        setDeleteMessage(report.state === "clean"
+          ? "この記録の保存をやめました。記録は端末に残っています。再確認したところ、問題はありません。"
+          : "この記録の保存をやめました。記録は端末に残っています。残りの表示は、もう一度確認してください。");
+      } else if (result.result === "held") {
+        setDeleteMessage("保存をやり直しましたが、まだ止められています。もう一度確認してください。");
+      } else {
+        setDeleteMessage(report.state === "clean"
+          ? "保存をやり直しました。再確認したところ、問題はありません。"
+          : "保存をやり直しました。残りの表示は、もう一度確認してください。");
+      }
+      onChanged();
+    } catch (error) {
       if (attentionDeleteErrorClearsInspection(error)) { setInspection(null); setConfirming(null); }
       setDeleteMessage(errorText(error));
     } finally { setBusy(false); }
@@ -217,7 +250,7 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
           壊れた記録こそ削除の対象なので、表示の失敗で出口を塞がない。 */}
       {open && (detail || message) && (
         <div className="flex flex-col gap-2">
-          <span>{attentionDetailExplanation(target)}</span>
+          <span>{attentionDetailExplanation(target, { backend })}</span>
           {!detail && <span className="text-stone-500 dark:text-stone-400">この記録の内容は表示できませんでした。消すかどうかは、下の確認で範囲を見てから選べます。</span>}
           {detail && target.recordType !== "file" && (
             detail.deviceMissing
@@ -242,10 +275,51 @@ function DetailItem({ root, backend, target, disabled, onChanged }: {
               </button>
             </div>
           )}
-          {inspection && inspection.action === null && (
+          {inspection && inspection.action === null && !inspection.canRetrySave && !inspection.canGiveUpSave && !inspection.reselectVault && (
             <span data-testid="vault-attention-record-delete-not-deletable" className="text-stone-500 dark:text-stone-400">
               {inspection.notDeletableReason ?? "この警告は、今のバージョンでは画面から消すことができません。データは変更せず、そのまま残しています。"}
             </span>
+          )}
+          {inspection?.reselectVault && (
+            <span data-testid="vault-attention-record-reselect-vault" className="text-stone-500 dark:text-stone-400">
+              {backend === "opfs"
+                ? "この端末では保存先を選び直す先が無いため、ここでは直せません。この記録は端末にだけ残っています。先に「バックアップを作成」で書き出しておくと安心です。"
+                : "上の「保存先」の「変更する」から、前に使っていた保存先を選び直してください。選び直すまでは、この記録は端末にだけ残ります。"}
+            </span>
+          )}
+          {inspection?.canRetrySave && (
+            <div data-testid="vault-attention-record-retry-save" className="flex flex-col gap-1.5">
+              <span>通常の保存をやり直すことができます。保存先の状態によっては、また止められる場合があります。</span>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" data-testid="vault-attention-record-retry-save-execute" onClick={() => void saveExit("retry-save")} disabled={disabled || busy} className={button}>
+                  {busy ? "保存をやり直しています…" : "保存をやり直す"}
+                </button>
+              </div>
+            </div>
+          )}
+          {inspection?.canGiveUpSave && (
+            <div data-testid="vault-attention-record-give-up-save" className="flex flex-col gap-1.5">
+              <span>この記録の保存をやめて、警告を消すこともできます。記録自体は端末に残りますが、この版は保存先へ保存されません。記録を書き換えると、保存が再開します。</span>
+              {confirming !== "give-up-save" && (
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" data-testid="vault-attention-record-give-up-save-open" onClick={() => setConfirming("give-up-save")} disabled={disabled || busy} className={button}>
+                    この記録の保存をやめて、警告を消す…
+                  </button>
+                </div>
+              )}
+              {confirming === "give-up-save" && (
+                <ConfirmPanel
+                  key="give-up-save"
+                  lines={<span>この記録の保存をやめて、警告を消します。記録自体は端末に残りますが、この版は保存先へ保存されません。保存先のファイルは変更しません。記録を書き換えると、保存が再開します。</span>}
+                  checkLabel="内容を確認しました。この記録の保存をやめます。"
+                  deleteLabel="この記録の保存をやめて、警告を消す"
+                  busyLabel="保存をやめています…"
+                  busy={busy} disabled={disabled}
+                  onDelete={() => void saveExit("give-up-save")}
+                  onCancel={() => setConfirming(null)}
+                />
+              )}
+            </div>
           )}
           {inspection?.action === "delete-vault-file" && (inspection.files.length > 0
             ? inspection.files.map(fileCandidate)

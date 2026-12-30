@@ -408,6 +408,7 @@ test("detached-write gate: executeRestore refuses before planning while a timed-
   // the day file's close: its real I/O keeps running behind it as a detached tail
   const nbA = (await dbm.getMemoryObject("nb-a"))!;
   const bumped = { ...nbA, content: "tail-written new content", summary: "tail-written new content", updatedAt: "2026-10-10T01:00:00.000Z" };
+  await dbm.putMemoryObject(bumped as any); // canonical確定が先（F4版CAS）
   const dayPath = `Memories/${(nbA as any).date.slice(0, 10)}.md`;
   const gate = dgDeferred();
   s.vault.gateNextClose(dayPath, gate.promise);

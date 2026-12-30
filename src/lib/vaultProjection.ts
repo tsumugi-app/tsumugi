@@ -20,7 +20,8 @@
  * （テストから呼べるlibraryとして完成させるところまで）。
  */
 import { findRecordInVault } from "./dataLifecycle";
-import { getAcceptedDivergences, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putVaultOutboxEntry, putMemoryProjectionOutcome, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
+import { isWipePending, WipeInProgressError } from "./wipeState";
+import { getAcceptedDivergences, getGivenUpSaves, isSaveGivenUp, getConversation, getMemoryObject, getSource, getPendingVaultOutboxEntries, getDoneVaultOutboxEntries, getHeldVaultOutboxEntries, getProjectionHeldReevaluationMarker, setProjectionHeldReevaluationMarker, putProjectionOutcome, IntentMarkerCorruptError, sourceWriteBlockReason, markNoteSourcesConfirmed, releaseNoteOverlay, readNoteInvalidationSnapshot, getNoteDeletionGuard } from "./db";
 import { noteWriteBackBlockNow } from "./noteMemoryPool";
 import { applicableOverlayEntry, isNoteWriteBackHeldReason, SOURCE_DELETED_OVERLAY_REASON } from "./noteInvalidation";
 import { isNoteDeletionMarker, isNoteSource, noteContentHash, noteDeletionMarkerOverwriteIsUnconfirmed, readNoteCaptureState } from "./noteSource";
@@ -42,7 +43,7 @@ import {
 import { validStatedAt } from "./markdown";
 import { isSourceLegitimateSuccessor } from "./noteSource";
 import { CONVERSATION_EVOLVING_KEYS, MEMORY_EVOLVING_KEYS, nextMemberHashes, planDayFileMemberWrite, readVaultFileText, singleFileRewriteIsSafe, takesBackFinishedConversation, withMemoryDayFileLock } from "./vaultRewriteSafety";
-import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, runProjectionWriteWithTimeout, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
+import { fileNameFor, dayFileNameFor, dayFileRegistryKey, vaultRegistryBucketOf, hashVaultText, truncateHistoryPreview, normalizedSourceType, vaultProjectionPrimitives, isAlreadySyncedToVault, hasDetachedVaultWriteInFlightAnyTab, runProjectionWriteWithTimeout, RECOVERY_WRITE_SEQUENCE_KEY, vaultSyncKeyFor, VaultManagedIndexUnreadableError, isVaultIndexShape, isHistoryMonthIndexShape, isHistoryMetaShape, type HistoryIndexUpdate, type HistoryMeta, type HistoryMonthIndex, type VaultSyncKind } from "./vault";
 
 // ---------------------------------------------------------------------------
 // path
@@ -143,6 +144,8 @@ const writeTargetKeys = new WeakMap<ProjectionEnv, string>();
 
 /** every write the engine makes goes through here: a remembered-reads evaluation never writes (it is redone from fresh reads), and a write clears the memory */
 async function writing<T>(env: ProjectionEnv, write: () => Promise<T>): Promise<T> {
+  // 全削除markerの実行時点再確認（投影はキューを通らないため、書き込み choke point で見る）
+  if (isWipePending()) throw new WipeInProgressError();
   const pass = passStates.get(env);
   if (pass?.cachedOnly) throw new NeedsFreshRead();
   try {
@@ -205,6 +208,35 @@ async function vaultIdentityMatches(env: ProjectionEnv): Promise<boolean> {
 
 export class ProjectionRetryableError extends Error {}
 export class ProjectionConflictError extends Error {}
+
+/**
+ * 管理index（index.json／History月／history-meta）の事前確認。書き手
+ * （updateIndex／updateHistoryIndex）と同じ形状判定を共有し、parseはできても
+ * 書き戻せない形（daysが配列、monthsが配列等）はここでconflict（保留）に分類する。
+ * 以前は形状不正が書き手で初めて拒否され、retryableとしてpendingのまま
+ * 再試行され続け、要確認の削除出口（pendingがある間は削除不可）にも到達できなかった。
+ */
+function assertManagedIndexReadable(read: JsonRead, hasUsableShape: (value: unknown) => boolean, reason: string): void {
+  if (read.state === "error" || (read.state === "ok" && !hasUsableShape(read.value))) {
+    throw new ProjectionConflictError(reason);
+  }
+}
+
+/**
+ * 管理index書き込みの失敗分類。決定的な破損（0バイト・形状不正）は再試行しても
+ * 直らないためconflict（保留）として表面化させ、要確認の特定・削除・修復の出口へ
+ * 接続する。一時的な読み取り失敗の可能性があるものは従来どおりretryable。
+ * （事前読みが0バイトを不在とみなすため、0バイトは書き手側で初めて分かる。）
+ */
+function managedIndexWriteError(error: unknown, fallback: string): Error {
+  if (error instanceof VaultManagedIndexUnreadableError && error.kind !== "unreadable") {
+    const reason = error.file === INDEX_PATH ? "index-unreadable"
+      : error.file === HISTORY_META_PATH ? "history-meta-unreadable"
+      : "history-unreadable";
+    return new ProjectionConflictError(reason);
+  }
+  return new ProjectionRetryableError(error instanceof Error ? error.message : fallback);
+}
 
 // ---------------------------------------------------------------------------
 // Conversation：Markdown判定（req 3）
@@ -326,13 +358,13 @@ async function decideAndProjectRegistry(env: ProjectionEnv, canonical: Conversat
 
 async function decideAndProjectIndex(env: ProjectionEnv, canonical: Conversation, path: string): Promise<void> {
   const read = await readJsonAt(env, INDEX_PATH);
-  if (read.state === "error") throw new ProjectionConflictError("index-unreadable");
+  assertManagedIndexReadable(read, isVaultIndexShape, "index-unreadable");
   const current = read.state === "ok" ? read.value[canonical.id] : undefined;
   if (current === path) return; // no-op（対象外の他keyには一切触れない——updateIndexも読み込んだ全体をそのまま書き戻すread-modify-writeのため保護される）
   try {
     await writing(env, () => vaultProjectionPrimitives.updateIndex(env.root, canonical.id, path));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "index-write-failed");
+    throw managedIndexWriteError(error, "index-write-failed");
   }
 }
 
@@ -352,22 +384,23 @@ function historyAlreadyExact(monthRead: JsonRead, metaRead: JsonRead, update: Hi
 async function decideAndProjectHistory(env: ProjectionEnv, canonical: Conversation): Promise<void> {
   const day = canonical.startedAt.slice(0, 10);
   const monthPath = historyMonthPath(day);
-  // 月ファイル・meta双方が「構造として読めるか」だけをここで確認する（`updateHistoryIndex`
-  // 自身のreadJSONは破損を「空」に丸めてしまうため、それに委ねると他の日のデータを
-  // 巻き込んで消しかねない。読めることさえ確認できれば、以降の実際の更新判断
+  // 月ファイル・meta双方が「構造として読めるか」をここで確認し、読めなければ
+  // conflict（保留）として分類する（書き手`updateHistoryIndex`自身もstrictに読み、
+  // 破損を「空」に丸めて他日・他月のentryを落とすことはない。ここでの事前確認は
+  // その安全策ではなく、保留理由の分類のために残す。読めることさえ確認できれば、以降の実際の更新判断
   // （変化が無ければ書かない）は既存のupdateHistoryIndexの絶対値書き込みに任せてよい
   // ——同じday・同じ入力からは常に同じ結果になるため、他の日・他月には触れない）。
   const monthRead = await readJsonAt(env, monthPath);
-  if (monthRead.state === "error") throw new ProjectionConflictError("history-unreadable");
+  assertManagedIndexReadable(monthRead, isHistoryMonthIndexShape, "history-unreadable");
   const metaRead = await readJsonAt(env, HISTORY_META_PATH);
-  if (metaRead.state === "error") throw new ProjectionConflictError("history-meta-unreadable");
+  assertManagedIndexReadable(metaRead, isHistoryMetaShape, "history-meta-unreadable");
   const mode = conversationEntryTypeOf(canonical);
   const update: HistoryIndexUpdate = { kind: "conversation", id: canonical.id, day, mode, turnCount: canonical.turns.length, ...(canonical.realtimeDiary ? { diaryDate: canonical.realtimeDiary.date } : {}) };
   if (historyAlreadyExact(monthRead, metaRead, update)) return;
   try {
     await writing(env, () => vaultProjectionPrimitives.updateHistoryIndex(env.root, update));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "history-write-failed");
+    throw managedIndexWriteError(error, "history-write-failed");
   }
 }
 
@@ -443,8 +476,35 @@ async function persistOutcome(entry: VaultOutboxEntry, steps: Record<ProjectionS
   // a note write-back hold repeated: normal waiting, not a new failure (no attempt increment)
   if (status === "held" && entry.status === "held" && entry.heldReason === reason && isNoteWriteBackHeldReason(reason)) return;
   const attempt = status === "done" ? entry.attempt : { count: entry.attempt.count + 1, lastError: reason, lastAttemptAt: now };
-  const persist = entry.recordType === "memory" || entry.recordType === "reflection" ? putMemoryProjectionOutcome : putVaultOutboxEntry;
-  await persist({ ...entry, steps, status, heldReason: status === "held" ? reason : null, attempt, updatedAt: now });
+  // 結果確定は全種別で同じ入口（版CAS＋保存断念ガード）。古い結果は捨てられ新しいpendingが残る。
+  await putProjectionOutcome({ ...entry, steps, status, heldReason: status === "held" ? reason : null, attempt, updatedAt: now });
+}
+
+/**
+ * 投影の実行時点ガード（保存先警告 単位5・案M）：本人がその版の自動保存をやめている entry は、
+ * 駆動側（bootstrap・自動修復・接続時等）が何を選んでいてもここで止める。駆動側の事前除外
+ * （done 整合性確認の givenUp 除外等）は件数・効率のためであり、安全性の根拠ではない。
+ * 結果は done（警告を出さない）として返し、ファイル・台帳は一切書かない。outcome の永続化も
+ * db 側の givenUpOutcomeIsStaleInTx が同じ判定で止めるため、「やめた」確定は上書きされない。
+ * entry の版と canonical の版の両方を見る（古い entry が、やめた新しい版へ前進する形も止める）。
+ */
+async function saveGivenUpOutcome(entry: VaultOutboxEntry, now: string, canonicalUpdatedAt?: string): Promise<ReconcileConversationResult | null> {
+  const ids = entry.recordType === "memory" || entry.recordType === "reflection"
+    ? [`memory:${entry.recordId}`, `reflection:${entry.recordId}`]
+    : [entry.id];
+  let givenUp: boolean;
+  try {
+    givenUp = await isSaveGivenUp(ids, entry.recordUpdatedAt)
+      || (canonicalUpdatedAt !== undefined && canonicalUpdatedAt !== entry.recordUpdatedAt && await isSaveGivenUp(ids, canonicalUpdatedAt));
+  } catch (error) {
+    // 意思marker破損：自動投影は止め、pendingのまま残す（held警告にも失敗にもしない。attemptも増やさない）
+    if (error instanceof IntentMarkerCorruptError) return { status: "pending", reason: "intent-marker-corrupt" };
+    throw error;
+  }
+  if (!givenUp) return null;
+  const steps: Record<ProjectionStepName, ProjectionStepState> = { markdown: "not-needed", registry: "not-needed", history: "not-needed", index: "not-needed", ledger: "not-needed" };
+  await persistOutcome(entry, steps, "done", null, now);
+  return { status: "done" };
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +613,8 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
     // req L：1バイトもwriteしない。ここまでの`vaultIdentityMatches`自体は
@@ -566,6 +628,8 @@ export async function reconcileConversationOutboxEntry(env: ProjectionEnv, entry
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
+  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
+  if (givenUpCanonical) return givenUpCanonical;
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みがタイムアウトして
   // 裏で続いている間は書かない。ここで新しい版を書くと、後から旧版が着地して
   // 上書きし、entryだけがdoneになる逆行が起きる（次回起動のintegrity確認まで
@@ -902,13 +966,13 @@ function sameStringArray(a: unknown, b: unknown[]): boolean {
 
 async function decideAndProjectMemoryIndex(env: ProjectionEnv, canonical: MemoryObject, path: string): Promise<void> {
   const read = await readJsonAt(env, INDEX_PATH);
-  if (read.state === "error") throw new ProjectionConflictError("index-unreadable");
+  assertManagedIndexReadable(read, isVaultIndexShape, "index-unreadable");
   const current = read.state === "ok" ? read.value[canonical.id] : undefined;
   if (current === path) return;
   try {
     await writing(env, () => vaultProjectionPrimitives.updateIndex(env.root, canonical.id, path));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "index-write-failed");
+    throw managedIndexWriteError(error, "index-write-failed");
   }
 }
 
@@ -923,9 +987,9 @@ async function decideAndProjectMemoryIndex(env: ProjectionEnv, canonical: Memory
 async function decideAndProjectMemoryHistory(env: ProjectionEnv, day: string, finalMembers: MemoryObject[]): Promise<void> {
   const monthPath = historyMonthPath(day);
   const monthRead = await readJsonAt(env, monthPath);
-  if (monthRead.state === "error") throw new ProjectionConflictError("history-unreadable");
+  assertManagedIndexReadable(monthRead, isHistoryMonthIndexShape, "history-unreadable");
   const metaRead = await readJsonAt(env, HISTORY_META_PATH);
-  if (metaRead.state === "error") throw new ProjectionConflictError("history-meta-unreadable");
+  assertManagedIndexReadable(metaRead, isHistoryMetaShape, "history-meta-unreadable");
   // `date`は日付部分だけをMarkdown frontmatterへ書く（`memoryObjectToMarkdown`）ため、
   // day-fileから再読み込みしたmember（`mergeMemoryIntoDayFile`がparse経由で返す既存member）
   // の`date`は常に`T00:00:00.000Z`へ正規化済みになる。一方、まだ一度もday-fileへ
@@ -943,7 +1007,7 @@ async function decideAndProjectMemoryHistory(env: ProjectionEnv, day: string, fi
   try {
     await writing(env, () => vaultProjectionPrimitives.updateHistoryIndex(env.root, update));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "history-write-failed");
+    throw managedIndexWriteError(error, "history-write-failed");
   }
 }
 
@@ -1006,6 +1070,8 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
     await persistOutcome(entry, steps, "held", "vault-identity-mismatch", now);
@@ -1017,6 +1083,8 @@ export async function reconcileMemoryOutboxEntry(env: ProjectionEnv, entry: Vaul
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
+  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
+  if (givenUpCanonical) return givenUpCanonical;
   // 単位4-1 §2.5/§6.3：利用停止中・Source状態未確認のメモ由来Memoryは書き戻さない。
   // 有効化・確認が済めば db 側が自動で再キューする（注意喚起・状態集計には数えない）。
   const noteBlock = await noteWriteBackBlockNow(canonical);
@@ -1231,13 +1299,13 @@ async function decideAndProjectSingleFileRegistry<T extends { id: string; create
 
 async function decideAndProjectSingleFileIndex<T extends { id: string }>(env: ProjectionEnv, canonical: T, path: string): Promise<void> {
   const read = await readJsonAt(env, INDEX_PATH);
-  if (read.state === "error") throw new ProjectionConflictError("index-unreadable");
+  assertManagedIndexReadable(read, isVaultIndexShape, "index-unreadable");
   const current = read.state === "ok" ? read.value[canonical.id] : undefined;
   if (current === path) return;
   try {
     await writing(env, () => vaultProjectionPrimitives.updateIndex(env.root, canonical.id, path));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "index-write-failed");
+    throw managedIndexWriteError(error, "index-write-failed");
   }
 }
 
@@ -1250,15 +1318,15 @@ async function decideAndProjectSingleFileHistory<T extends { id: string; created
   const row = config.historyRowFor!(canonical);
   const monthPath = historyMonthPath(row.day);
   const monthRead = await readJsonAt(env, monthPath);
-  if (monthRead.state === "error") throw new ProjectionConflictError("history-unreadable");
+  assertManagedIndexReadable(monthRead, isHistoryMonthIndexShape, "history-unreadable");
   const metaRead = await readJsonAt(env, HISTORY_META_PATH);
-  if (metaRead.state === "error") throw new ProjectionConflictError("history-meta-unreadable");
+  assertManagedIndexReadable(metaRead, isHistoryMetaShape, "history-meta-unreadable");
   const update: HistoryIndexUpdate = { kind: "reflection", id: canonical.id, day: row.day, preview: row.preview, createdAt: row.createdAt };
   if (historyAlreadyExact(monthRead, metaRead, update)) return;
   try {
     await writing(env, () => vaultProjectionPrimitives.updateHistoryIndex(env.root, update));
   } catch (error) {
-    throw new ProjectionRetryableError(error instanceof Error ? error.message : "history-write-failed");
+    throw managedIndexWriteError(error, "history-write-failed");
   }
 }
 
@@ -1311,6 +1379,8 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
   const steps = emptySteps();
   // 書き込み対象キーはentryごとに設定し直す（`writeTargetKeys`のコメント参照）。
   writeTargetKeys.delete(env);
+  const givenUpAtStart = await saveGivenUpOutcome(entry, now);
+  if (givenUpAtStart) return givenUpAtStart;
 
   if (!(await vaultIdentityMatches(env))) {
     await persistOutcome(entry, steps, "held", "vault-identity-mismatch", now);
@@ -1322,6 +1392,8 @@ async function reconcileSingleFileOutboxEntry<T extends { id: string; createdAt:
     await persistOutcome(entry, steps, "held", "canonical-record-missing", now);
     return { status: "held", reason: "canonical-record-missing" };
   }
+  const givenUpCanonical = await saveGivenUpOutcome(entry, now, canonical.updatedAt);
+  if (givenUpCanonical) return givenUpCanonical;
   // Issue #69対応（遅延着地）：この記録へのlegacy書き込みの残り処理がある間は
   // 書かない（Conversation版と同じ理由。Reflectionの台帳キーは"memory"側）。
   if (await hasDetachedVaultWriteInFlightAnyTab(vaultSyncKeyFor(config.recordType === "reflection" ? "memory" : "source", canonical.id)) || await hasRecoveryWriteInFlight()) {
@@ -1404,6 +1476,8 @@ const reflectionConfig: SingleFileRecordConfig<MemoryObject> = {
 };
 
 export async function reconcileReflectionOutboxEntry(env: ProjectionEnv, entry: VaultOutboxEntry): Promise<ReconcileConversationResult> {
+  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))());
+  if (givenUp) return givenUp;
   const canonical = await getMemoryObject(entry.recordId);
   if (canonical) {
     const noteBlock = await noteWriteBackBlockNow(canonical);
@@ -1469,6 +1543,8 @@ export async function reconcileSourceOutboxEntry(env: ProjectionEnv, entry: Vaul
   // tombstone store 破損時は
   // fail-closed でマーカー例外も開かない。非マーカー canonical が削除
   // overlay の下にある間も本文を書き戻さない。
+  const givenUp = await saveGivenUpOutcome(entry, (env.now ?? (() => new Date().toISOString()))());
+  if (givenUp) return givenUp;
   const canonical = await getSource(entry.recordId);
   if (canonical) {
     const block = await sourceWriteBlockReason(canonical);
@@ -1718,9 +1794,21 @@ export async function reconcileDoneVaultOutboxIntegrity(env: ProjectionEnv): Pro
   // 「両方そのままにする」でユーザーが受け入れた食い違い（その版に限る）は、再びheldに戻さない。recordが新しい版へ進めば、通常どおり再projectionされる。
   // Only the CONTENT comparison is skipped: an accepted entry whose Vault copy is gone ("absent") is checked like any other done entry (so a lost copy is re-projected
   // and the local record is not the only one); "present" and "unknown" (unreadable / too large to decide) leave it alone.
-  const accepted = await getAcceptedDivergences();
+  let accepted: Record<string, string>;
+  let givenUp: Record<string, string>;
+  try {
+    accepted = await getAcceptedDivergences();
+    givenUp = await getGivenUpSaves();
+  } catch (error) {
+    // 意思marker破損中はdone整合性の再投影をしない（止めた保存を再開しない）
+    if (error instanceof IntentMarkerCorruptError) return emptyReconcileAllRecordTypesResult();
+    throw error;
+  }
+  // 「この記録の保存をやめて、警告を消す」を本人が選んだ版は、保存先にコピーが無くても保存し直さない
+  // （記録は端末に残る。新しい版へ進めば通常どおり再projectionされる）。
   const entries: VaultOutboxEntry[] = [];
   for (const e of await getDoneVaultOutboxEntries()) {
+    if (givenUp[e.id] === e.recordUpdatedAt) continue;
     if (accepted[e.id] !== e.recordUpdatedAt) { entries.push(e); continue; }
     if ((await findRecordInVault(env.root, e.recordId)) === "absent") entries.push(e);
   }

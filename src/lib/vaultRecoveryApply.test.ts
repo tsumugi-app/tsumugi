@@ -4066,3 +4066,95 @@ test("Issue69 Round6 NarrowGate: 通常保存の残り処理がある間は、�
     gate.release();
   }
 });
+
+// F2 第1段階（2026-12-28）：history管理ファイルを削除した後の再構築範囲の実測。
+// 「削除すれば直すで作り直せる」という案内が実態と合うかを合成データで固定する。
+
+// day-fileの往復で落ちるフィールドがあるため、端末側の記録はparse結果に揃える
+// （実運用でmemberHashの証明が成立する状態を再現する）。
+function roundTrippedMemory(m: MemoryObject): MemoryObject {
+  return markdownMod.parseMemoryDayFile(markdownMod.serializeMemoryDayFile([m]))[0];
+}
+
+test("F2: history月ファイルを削除した後、「直す」は端末にある記録の日だけを作り直す（複数memberの日・保存先だけの記録は戻らない）", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const day = (d: string) => `2026-09-${d}T09:00:00.000Z`;
+  const cA = conversation("f2-c-a", { startedAt: day("20"), endedAt: day("20"), createdAt: day("20"), updatedAt: day("20") });
+  const cB = conversation("f2-c-b", { startedAt: day("21"), endedAt: day("21"), createdAt: day("21"), updatedAt: day("21") });
+  const rA = reflection("f2-r-a", { date: day("21"), createdAt: day("21"), updatedAt: day("21") });
+  const mSingle = roundTrippedMemory(memory("f2-m-single", { date: day("22"), createdAt: day("22"), updatedAt: day("22") }));
+  const mX = roundTrippedMemory(memory("f2-m-x", { date: day("23"), createdAt: day("23"), updatedAt: day("23") }));
+  const mY = roundTrippedMemory(memory("f2-m-y", { date: day("23"), createdAt: day("23"), updatedAt: day("23"), summary: "別の要約" }));
+  db.conversations.set(cA.id, cA); db.conversations.set(cB.id, cB);
+  db.memories.set(rA.id, rA); db.memories.set(mSingle.id, mSingle);
+  db.memories.set(mX.id, mX); db.memories.set(mY.id, mY);
+  const first = await applyOnce(db, vault);
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  const monthBefore = JSON.parse(vault.get(".tsumugi/history/2026-09.json")!);
+  assert.deepEqual(Object.keys(monthBefore.days).sort(), ["2026-09-20", "2026-09-21", "2026-09-22", "2026-09-23"]);
+
+  // 保存先にだけある記録（端末に無い）のMarkdownを置く
+  const vaultOnly = conversation("f2-c-vault-only", { startedAt: day("24"), endedAt: day("24"), createdAt: day("24"), updatedAt: day("24") });
+  vault.put(`Conversations/${vaultMod.fileNameFor(vaultOnly.id, vaultOnly.startedAt)}`, markdownMod.conversationToMarkdown(vaultOnly));
+
+  // 要確認の削除出口と同じ後始末：月ファイルを消し、metaからその月の集計を外す
+  vault.files.delete(".tsumugi/history/2026-09.json");
+  const meta = JSON.parse(vault.get(".tsumugi/history-meta.json")!);
+  delete meta.months["2026-09"];
+  meta.totalMemories = 0; meta.totalConversations = 0;
+  vault.put(".tsumugi/history-meta.json", JSON.stringify(meta, null, 2));
+
+  const planBeforeSecond = await applyMod.planRecoveryApply(makeEnv(db, vault));
+  const second = await applyOnce(db, vault);
+  const monthAfter = JSON.parse(vault.get(".tsumugi/history/2026-09.json")!);
+  assert.ok(monthAfter.days["2026-09-20"].conversations.some((x: { id: string }) => x.id === "f2-c-a"), "会話の日は作り直される");
+  assert.ok(monthAfter.days["2026-09-21"].conversations.some((x: { id: string }) => x.id === "f2-c-b"));
+  assert.ok(monthAfter.days["2026-09-21"].reflections.some((x: { id: string }) => x.id === "f2-r-a"), "振り返りの行も作り直される");
+  assert.ok(monthAfter.days["2026-09-22"].normalMemories.some((x: { id: string }) => x.id === "f2-m-single"), "単一memberの記録の日は作り直される");
+  assert.equal(monthAfter.days["2026-09-23"], undefined, "複数member day-fileの日は自動では作り直されない（保留）");
+  assert.equal(monthAfter.days["2026-09-24"], undefined, "保存先にだけある記録の日は作り直されない");
+  assert.ok(second.held >= 1, "作り直せない分は保留として表面化する");
+  assert.deepEqual(
+    planBeforeSecond.held.filter((h) => h.recordId.startsWith("f2-m-")).map((h) => [h.recordId, h.reason]).sort(),
+    [["f2-m-x", "history-missing-for-multi-member-dayfile-out-of-scope-v1"], ["f2-m-y", "history-missing-for-multi-member-dayfile-out-of-scope-v1"]],
+    "複数memberの日だけが対象外として保留される",
+  );
+  // 記録本体（Markdown）は削除・再構築のどちらでも失われていない
+  assert.ok(vault.get(`Memories/${vaultMod.dayFileNameFor(day("23"))}`)!.includes("f2-m-x"));
+});
+
+test("F2: history-meta.jsonだけを削除した後は、月ファイルから集計を作り直せる", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const c = conversation("f2-meta-c");
+  const mX = roundTrippedMemory(memory("f2-meta-x"));
+  const mY = roundTrippedMemory(memory("f2-meta-y", { summary: "別の要約" }));
+  db.conversations.set(c.id, c); db.memories.set(mX.id, mX); db.memories.set(mY.id, mY);
+  const first = await applyOnce(db, vault);
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  const metaBefore = JSON.parse(vault.get(".tsumugi/history-meta.json")!);
+  vault.files.delete(".tsumugi/history-meta.json");
+  const second = await applyOnce(db, vault);
+  assert.equal(second.status, "completed", JSON.stringify(second));
+  const metaAfter = JSON.parse(vault.get(".tsumugi/history-meta.json")!);
+  assert.deepEqual(metaAfter.months, metaBefore.months, "月ファイルが残っていれば集計は完全に作り直される");
+  assert.equal(metaAfter.totalMemories, metaBefore.totalMemories);
+  assert.equal(metaAfter.totalConversations, metaBefore.totalConversations);
+});
+
+test("F2: index.jsonを削除した後は、端末にある記録の分だけ作り直される（保存先だけの記録の分は戻らない）", async () => {
+  const db = new FakeDb(); const vault = new FakeVault();
+  const c = conversation("f2-index-c");
+  const mX = roundTrippedMemory(memory("f2-index-x"));
+  const mY = roundTrippedMemory(memory("f2-index-y", { summary: "別の要約" }));
+  db.conversations.set(c.id, c); db.memories.set(mX.id, mX); db.memories.set(mY.id, mY);
+  const first = await applyOnce(db, vault);
+  assert.equal(first.status, "completed", JSON.stringify(first));
+  const indexBefore = JSON.parse(vault.get(".tsumugi/index.json")!);
+  vault.put(".tsumugi/index.json", JSON.stringify({ ...indexBefore, "f2-index-vault-only": "Conversations/vault-only.md" }, null, 2));
+  vault.files.delete(".tsumugi/index.json");
+  const second = await applyOnce(db, vault);
+  assert.equal(second.status, "completed", JSON.stringify(second));
+  const indexAfter = JSON.parse(vault.get(".tsumugi/index.json")!);
+  assert.deepEqual(indexAfter, indexBefore, "端末にある記録（複数memberの日を含む）の分は完全に作り直される");
+  assert.equal(indexAfter["f2-index-vault-only"], undefined, "保存先だけの記録の分は戻らない");
+});

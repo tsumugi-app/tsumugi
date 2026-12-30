@@ -1022,6 +1022,7 @@ test("Issue69 Round4 DeletionGate: a sibling deletion is refused while a timed-o
   const { v, root, members } = await r4World(vaultMod, day, ["r4-del-a", "r4-keep-b"]);
   const [a, b] = members;
   const b2 = r4Memory("r4-keep-b", day, { content: "更新された本文 keep-b", summary: "更新された本文 keep-b", updatedAt: "2026-09-15T10:00:00.000Z" });
+  await dbm.putMemoryObject(b2); // canonical確定が先（F4版CAS）
   const gate = r4Deferred();
   v.gateNextClose(dayPath, gate.promise);
   vaultMod.__setVaultWriteTimeoutMsForTests(50);
@@ -1075,6 +1076,7 @@ test("Issue69 Round4 ResyncGate: a full resync aborts without touching the regis
   const day = "2026-09-16", dayPath = `Memories/${day}.md`;
   const { v, root, members } = await r4World(vaultMod, day, ["r4-resync-x"]);
   const x2 = r4Memory("r4-resync-x", day, { content: "更新された本文 resync-x", summary: "更新された本文 resync-x", updatedAt: "2026-09-16T10:00:00.000Z" });
+  await dbm.putMemoryObject(x2); // canonical確定が先（F4版CAS）
   const key = vaultMod.dayFileRegistryKey(day);
   const shardPath = `.tsumugi/registry/${vaultMod.vaultRegistryBucketOf(key).toString(16).padStart(2, "0")}.json`;
   const gate = r4Deferred();
