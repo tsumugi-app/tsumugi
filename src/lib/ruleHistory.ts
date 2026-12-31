@@ -16,6 +16,7 @@
  * - AI推測は入れない。本人の発言・Memory要約の逐語抜粋と日付だけを渡す。
  */
 import type { Conversation, MemoryObject } from "./types";
+import { computeStanceEvidence, explicitInterestEvidence, keywordsOf } from "./overviewAggregation";
 import { PREFERENCE_RULE_LIMITS, ruleSceneMatchesText, type PreferenceRule } from "./preferenceRules";
 
 export const RULE_HISTORY_LIMITS = {
@@ -29,6 +30,10 @@ export const RULE_HISTORY_LIMITS = {
   storyExcerptMax: 600,
   /** 経緯メモ生成の材料1件の上限（あらすじに展開・結末まで入れるため配信より長く取る） */
   memoMaterialExcerptMax: 2400,
+  /** 目標・計画系ルールで提案材料にする関心候補の最大件数 */
+  proposalMaxItems: 6,
+  /** 提案材料1件の代表要約上限（文字） */
+  proposalExcerptMax: 120,
 } as const;
 
 export interface RuleHistoryItem {
@@ -39,8 +44,21 @@ export interface RuleHistoryItem {
   source: "conversation" | "memory";
 }
 
+export interface RuleProposalItem {
+  /** 既存キーワードそのまま（概念名は作らない） */
+  keyword: string;
+  /** 姿勢の手がかり（興味・好奇心・目標・気になっている・仕事）。頻度や好き嫌いの確定ではない */
+  stances: string[];
+  /** 代表記録の日付（記録日） */
+  date: string;
+  /** 代表記録の要約抜粋 */
+  excerpt: string;
+}
+
 export interface RuleHistoryContext {
   ruleTitle: string;
+  /** 目標・計画を立てる／候補を提案するルールだけ：過去会話由来の提案材料 */
+  proposalItems?: RuleProposalItem[];
   /** 経緯メモ（あらすじ／推移）。無ければ省略 */
   memo?: string;
   items: RuleHistoryItem[];
@@ -125,6 +143,107 @@ function excerptOf(text: string, max: number = RULE_HISTORY_LIMITS.excerptMax): 
   return flat.length > max ? flat.slice(0, max) + "…" : flat;
 }
 
+
+/**
+ * 目標・計画を「立てる／決める／候補を出す」段階を含むルールか。
+ * 報告・確認だけのルール（体重フィードバック等）には提案材料を足さない。
+ * ルール本文は本人が会話で設定した指示なので、発動文（「『目標』のルールで
+ * お願いします」）ではなく本文の形で判定する。言い回しの幅を持たせ、否定形
+ * （「提案はしないで」等）だけの場合は対象にしない。
+ */
+export function isPlanningRule(rule: Partial<Pick<PreferenceRule, "title" | "instruction">>): boolean {
+  const text = `${rule.title ?? ""} ${rule.instruction ?? ""}`;
+  if (!text.trim() || isStoryRule(rule)) return false;
+  const planning =
+    /(?:目標|計画|やること|取り組みたいこと|テーマ|候補)[^。！!]{0,24}(?:立て|決め|選|提案|候補|考え|作)/.test(text) ||
+    /(?:立て|決め|選|提案|考え)[^。！!]{0,24}(?:目標|計画|やること|取り組みたいこと|テーマ|候補)/.test(text) ||
+    /候補を(?:出|提案|考え)|提案して|何を(?:やる|取り組む|目指す)か[^。！!]{0,16}(?:決め|考え|選)/.test(text) ||
+    /(?:振り返|レビュー)[^。！!]{0,32}(?:次|来週|来月|今後)[^。！!]{0,16}(?:決め|立て|考え|選)/.test(text);
+  if (!planning) return false;
+  // 明示拒否は、同じ本文に「目標は自分で決める」等の計画表現があっても優先する。
+  // 本人が提案を断っているルールへ提案材料・提案指示を付けない。
+  const explicitlyRefused =
+    /(?:提案|候補)[^。！!]{0,16}(?:しないで|しなくて|出さないで|出さなくて|いらない|不要|やめて|なしで)/.test(text) ||
+    /(?:提案|候補)(?:は|も)?(?:しない|出さない)(?:で|こと|ように)/.test(text);
+  return !explicitlyRefused;
+}
+
+const PROPOSAL_GENERIC_KEYWORDS = new Set([
+  "週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り", "目標", "計画",
+]);
+
+/**
+ * 提案材料：全体俯瞰（単位2）と同じ姿勢証拠を使い、明示された興味・好奇心・
+ * 目標を優先し、気になっていること（concern）と仕事も混同せず別表示で残す。
+ * 頻度だけで上位にしない。代表は証拠を供給した記録を優先し、意思遮断
+ * （excludeText）と現在の会話・Reflection・配信済みMemoryの代表化を避ける。
+ * AI解釈や概念名は作らず、既存キーワード＋代表要約だけを渡す。
+ */
+export function buildRuleProposalItems(
+  rule: Partial<Pick<PreferenceRule, "title" | "instruction">>,
+  input: {
+    memories: readonly MemoryObject[];
+    excludeConversationId: string;
+    deliveredMemoryIds?: ReadonlySet<string>;
+    excludeText?: (text: string) => boolean;
+  }
+): RuleProposalItem[] {
+  if (!isPlanningRule(rule)) return [];
+  const eligible = input.memories.filter(
+    (m) => !isReflectionMemory(m) && m.conversationId !== input.excludeConversationId &&
+      !input.excludeText?.(m.summary) && !input.excludeText?.(m.content)
+  );
+  if (eligible.length === 0) return [];
+  const evidenceByKey = computeStanceEvidence(eligible, PROPOSAL_GENERIC_KEYWORDS);
+  const byKeyword = new Map<string, MemoryObject[]>();
+  const surfaceByKey = new Map<string, string>();
+  for (const memory of eligible) {
+    for (const [key, surface] of keywordsOf(memory, PROPOSAL_GENERIC_KEYWORDS)) {
+      if (!surfaceByKey.has(key)) surfaceByKey.set(key, surface);
+      const list = byKeyword.get(key) ?? [];
+      list.push(memory);
+      byKeyword.set(key, list);
+    }
+  }
+  type Scored = RuleProposalItem & { score: number; sortMs: number };
+  const scored: Scored[] = [];
+  for (const [key, entry] of evidenceByKey) {
+    const e = entry.evidence;
+    const positive = explicitInterestEvidence(e);
+    if (positive === 0 && e.concern === 0 && e.work === 0) continue;
+    // 否定・終了が肯定を上回る話題は、目標候補として押し出さない。
+    if (e.negative > positive && e.concern === 0) continue;
+    const own = byKeyword.get(key) ?? [];
+    if (own.length === 0) continue;
+    const repPool = own.filter((m) => !input.deliveredMemoryIds?.has(m.id));
+    const evidencePool = repPool.filter((m) => entry.positiveMemoryIds.has(m.id));
+    const pool = evidencePool.length ? evidencePool : repPool.length ? repPool : own;
+    const rep = [...pool].sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
+    const date = dateLabel(rep.date);
+    if (!date) continue;
+    const stances = [
+      ...(e.goal > 0 ? ["目標の手がかり"] : []),
+      ...(e.interest > 0 ? ["興味・好みの手がかり"] : []),
+      ...(e.curiosity > 0 ? ["好奇心の手がかり"] : []),
+      ...(e.concern > 0 ? ["気になっている手がかり"] : []),
+      ...(e.work > 0 ? ["仕事の手がかり"] : []),
+    ];
+    const sortMs = Date.parse(rep.date);
+    // 明示証拠を主、直近さを従にする。頻度（記録数）は同点の補助だけ。
+    const score = positive * 4 + e.goal * 2 + e.concern * 2 + e.work - e.negative * 3;
+    scored.push({
+      keyword: surfaceByKey.get(key) ?? key,
+      stances,
+      date,
+      excerpt: excerptOf(rep.summary, RULE_HISTORY_LIMITS.proposalExcerptMax),
+      score,
+      sortMs: Number.isFinite(sortMs) ? sortMs : 0,
+    });
+  }
+  scored.sort((a, b) => b.score - a.score || b.sortMs - a.sortMs || a.keyword.localeCompare(b.keyword));
+  return scored.slice(0, RULE_HISTORY_LIMITS.proposalMaxItems).map(({ keyword, stances, date, excerpt }) => ({ keyword, stances, date, excerpt }));
+}
+
 /**
  * ルールに一致する直近の同種報告を選ぶ（新しい順、最大3件）。
  * - 会話：現在の会話を除く過去会話の本人発言。トリガー語／数値報告に一致する発言。
@@ -157,8 +276,11 @@ export function buildRuleHistoryContext(
     !input.excludeText?.(memoText)
       ? memoText
       : undefined;
+  const proposalItems = buildRuleProposalItems(rule, input);
   if (rule.triggerTerms.length === 0 && !story) {
-    return memo ? { ruleTitle: rule.title, memo, items: [] } : null;
+    return memo || proposalItems.length
+      ? { ruleTitle: rule.title, ...(memo ? { memo } : {}), items: [], ...(proposalItems.length ? { proposalItems } : {}) }
+      : null;
   }
   const excluded = (text: string) => input.excludeText?.(text) === true;
   type Candidate = RuleHistoryItem & { sortMs: number };
@@ -225,8 +347,14 @@ export function buildRuleHistoryContext(
   if (scattered) picked.push(scattered);
   else if (deduped[2]) picked.push(deduped[2]);
   const items = picked.map(({ date, excerpt, source }) => ({ date, excerpt, source }));
-  if (items.length === 0 && !memo) return null;
-  return { ruleTitle: rule.title, ...(memo ? { memo } : {}), items, ...(story ? { story: true } : {}) };
+  if (items.length === 0 && !memo && proposalItems.length === 0) return null;
+  return {
+    ruleTitle: rule.title,
+    ...(memo ? { memo } : {}),
+    items,
+    ...(proposalItems.length ? { proposalItems } : {}),
+    ...(story ? { story: true } : {}),
+  };
 }
 
 /** サーバー側の再検証：形・件数・長さだけ守る。不正なら null（従来プロンプトと同一）。 */
@@ -248,15 +376,37 @@ export function sanitizeRuleHistoryContext(input: unknown): RuleHistoryContext |
       source: item.source === "memory" ? "memory" : "conversation",
     });
   }
+  const proposalItems: RuleProposalItem[] = [];
+  if (Array.isArray(obj.proposalItems)) {
+    for (const raw of obj.proposalItems) {
+      if (proposalItems.length >= RULE_HISTORY_LIMITS.proposalMaxItems) break;
+      if (typeof raw !== "object" || raw === null) continue;
+      const item = raw as Record<string, unknown>;
+      if (typeof item.keyword !== "string" || !item.keyword.trim()) continue;
+      if (typeof item.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.date)) continue;
+      if (typeof item.excerpt !== "string" || !item.excerpt.trim()) continue;
+      const stances = Array.isArray(item.stances)
+        ? item.stances.filter((x): x is string => typeof x === "string" && x.trim().length > 0).slice(0, 5)
+            .map((x) => x.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 24))
+        : [];
+      proposalItems.push({
+        keyword: item.keyword.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 40),
+        stances,
+        date: item.date,
+        excerpt: item.excerpt.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, RULE_HISTORY_LIMITS.proposalExcerptMax),
+      });
+    }
+  }
   const memo =
     typeof obj.memo === "string" && obj.memo.trim()
       ? obj.memo.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.historyMemoMax)
       : undefined;
-  if (items.length === 0 && !memo) return null;
+  if (items.length === 0 && !memo && proposalItems.length === 0) return null;
   return {
     ruleTitle: obj.ruleTitle.trim().slice(0, 24),
     ...(memo ? { memo } : {}),
     items,
+    ...(proposalItems.length ? { proposalItems } : {}),
     ...(obj.story === true ? { story: true } : {}),
   };
 }
@@ -275,23 +425,31 @@ export function sanitizeRuleHistoryContext(input: unknown): RuleHistoryContext |
  * 物語系だけは創作材料であり、この許可を出さない。
  */
 export function buildRuleHistorySection(context: RuleHistoryContext | null): string {
-  if (!context || (context.items.length === 0 && !context.memo)) return "";
+  if (!context || (context.items.length === 0 && !context.memo && !context.proposalItems?.length)) return "";
   const lines = context.items.map(
     (item) => `- ${item.date}（${item.source === "memory" ? "記録の要約" : "本人の発言"}）「${item.excerpt}」`
   );
   const guidance = context.story
     ? "今回の話は、上の経緯と繋げて理解する。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化や理由を作らない。古い記録より直近を優先する。物語のあらすじは創作の続き材料であり、本人の事実ではない。"
     : "上の経緯は、本人が過去に報告した内容の記録である（本人の発言は逐語、記録の要約と経緯メモはそれらをまとめたもの）。今回の話はこの経緯と繋げて理解する。記録にある範囲では、今の会話に見えなくても事実として自然に使ってよい。材料の存在を説明したり、根拠が今の会話に無いことを理由に、触れた内容を取り消したり謝ったりしない。比べる必要があるときだけ自然に触れ、毎回比較を言わない。日付と数値は記録のとおりに扱い、記録に無い変化・理由・心情は作らない。似た事柄でも記録ごとに区別し、一方の日付や内容を他方に移さない（例：風邪気味と咳は別の記録）。自分の前の答えが記録と合っているなら、謝って訂正しない。古い記録より直近を優先する。";
+  const proposalLines = (context.proposalItems ?? []).map(
+    (item) => `- ${item.keyword}（${item.stances.join("・") || "過去の話題"}／${item.date}）「${item.excerpt}」`
+  );
+  const proposalGuidance = proposalLines.length
+    ? "目標・計画を立てる／決める段階では、上の候補材料と経緯から、本人の過去の関心・気になっていること・仕事上の必要を分けて、根拠が言える候補を2〜3個まで提案してよい。頻繁に出たことだけで好き・やりたいことと決めつけず、悩みや仕事を趣味として扱わない。候補は本人が選ぶ・直すための材料であり、勝手に目標として確定しない。報告・途中経過・達成確認の段階では、提案を無理に挟まず経緯として使う。材料が弱い候補は無理に出さない。"
+    : "";
   const section = [
     "",
     "",
     `## 「${context.ruleTitle}」のこれまでの経緯（裏側の材料。本人に見せたり、材料の存在を説明したりしない）`,
     ...(context.memo ? ["", context.memo] : []),
     ...(lines.length > 0 ? ["", "直近の記録（新しい順。古いものが混ざることがある）：", ...lines] : []),
+    ...(proposalLines.length > 0 ? ["", "過去の会話から見える候補材料（姿勢の手がかりであり、確定した興味・目標ではない）：", ...proposalLines] : []),
     "",
     guidance,
+    ...(proposalGuidance ? [proposalGuidance] : []),
   ].join("\n");
-  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + RULE_HISTORY_LIMITS.storyExcerptMax * RULE_HISTORY_LIMITS.maxItems + 500);
+  return section.slice(0, RULE_HISTORY_LIMITS.lineMax + PREFERENCE_RULE_LIMITS.historyMemoMax + RULE_HISTORY_LIMITS.storyExcerptMax * RULE_HISTORY_LIMITS.maxItems + RULE_HISTORY_LIMITS.proposalExcerptMax * RULE_HISTORY_LIMITS.proposalMaxItems + 900);
 }
 
 // ---------------------------------------------------------------------------

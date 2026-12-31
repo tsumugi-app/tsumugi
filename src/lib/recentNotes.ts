@@ -25,6 +25,7 @@
  */
 import { isNoteCaptured, isNoteDeletionMarker, isNoteMemorizeEnabled, isNoteSource, noteContentHash, noteExcerpt, readNoteCaptureState } from "./noteSource";
 import type { NoteOverlayState } from "./noteInvalidation";
+import { isGeneralProposalRequest } from "./proposalScene";
 import type { Source } from "./types";
 
 export const RECENT_NOTES_INTENT = "recent-notes";
@@ -211,6 +212,10 @@ export function buildRecentNotesContext(
   }
   const hasRecentNote = eligible.some(({ ageMs }) => ageMs <= RECENT_NOTE_TOPIC_WINDOW_MS);
   const explicit = detectExplicitNoteMention(text, { hasRecentNote });
+  // 提案相談（「今週何しようかな」）では、直近24時間の書き留めも候補材料にする。
+  // 形成済みの古いメモはMemory側の提案材料に入る。記憶するオフ・削除・意思遮断は
+  // 上のeligible判定で既に外れている。
+  const proposal = !explicit && isGeneralProposalRequest(text);
   // 強い言及は24時間窓、弱い言及だけの場合は直近2時間窓（言及の根拠になった
   // ノートの範囲に限定し、古い無関係ノートまで明示経路で渡さない）。
   const explicitWindowMs = hasStrongNoteMention(text)
@@ -231,6 +236,8 @@ export function buildRecentNotesContext(
     const currentTopicMatch = noteTopicMatches(source.content, [text]);
     if (explicit) {
       if (ageMs > explicitWindowMs) continue;
+    } else if (proposal) {
+      if (ageMs > RECENT_NOTE_EXPLICIT_WINDOW_MS) continue;
     } else {
       if (ageMs > RECENT_NOTE_TOPIC_WINDOW_MS) continue;
       if (!topicMatch) continue;
@@ -260,7 +267,7 @@ export function buildRecentNotesContext(
   // 古い会話話題に一致する旧ノートが、書いたばかりの最新ノートを
   // 押し出さないよう最新ノートの枠を保証する。
   // 話題一致経路は全候補が一致済みなので従来どおり新しい順。
-  if (explicit) {
+  if (explicit || proposal) {
     const newestMs = Math.max(...candidates.map((c) => c.updatedMs));
     const tier = (c: (typeof candidates)[number]) =>
       c.currentTopicMatch ? 0 : c.updatedMs === newestMs ? 1 : c.topicMatch ? 2 : 3;

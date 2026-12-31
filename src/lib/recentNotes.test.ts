@@ -337,3 +337,14 @@ test("否定言及：弱い言及の拒否も話題一致経路で渡さない",
   );
   assert.equal(detectExplicitNoteMention("書いたやつは読まないで", { hasRecentNote: true }), false);
 });
+
+test("提案相談では直近24時間の書き留めが候補材料になる", () => {
+  const sources = [note("パン屋巡りをしたい。コーヒーも気になる。", 180)];
+  const ctx = buildRecentNotesContext(sources, emptyOverlay, "今週何しようかな", { nowMs: NOW });
+  assert.ok(ctx);
+  assert.match(ctx.notes[0].excerpt, /パン屋巡り/);
+  const old = [note("パン屋巡りをしたい。", 25 * 60)];
+  assert.equal(buildRecentNotesContext(old, emptyOverlay, "今週何しようかな", { nowMs: NOW }), null);
+  const off = withNoteMemorize(note("パン屋巡りをしたい。", 180), false);
+  assert.equal(buildRecentNotesContext([off], emptyOverlay, "今週何しようかな", { nowMs: NOW }), null);
+});

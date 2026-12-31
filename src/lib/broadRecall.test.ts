@@ -978,3 +978,50 @@ test("集約候補の構成語名：代表ラベルでない構成語でも絞�
   assert.ok(!excluded.some((t) => (t.memberKeywords ?? []).includes("釉薬")), "釉薬を含む集約候補は除外される");
   assert.deepEqual(new Set(excluded.map((t) => t.keyword)), new Set(["車", "ガンダム"]));
 });
+
+test("一般提案相談：今週何しようかで過去材料がproposalとして渡る", () => {
+  for (const text of [
+    "今週何しようかな",
+    "来週何に取り組もうかな",
+    "今度の休み、どう過ごそうか",
+    "今月の目標、どうしようかな",
+    "何か提案して",
+    "何しようかな",
+  ]) {
+    assert.equal(detectBroadOverviewMode(text), "proposal", text);
+  }
+  const ctx = buildBroadRecallContext(fixture(), "今週何しようかな", [], { excludeConversationId: "NOW" });
+  assert.ok(ctx);
+  assert.equal(ctx.overview?.mode, "proposal");
+  assert.equal(ctx.suppressWebSearch, false, "提案相談では検索判断を塞がない");
+  assert.ok(ctx.topics.length <= 8);
+  assert.ok(ctx.topics.some((t) => t.keyword === "車"));
+  const sanitized = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)));
+  assert.equal(sanitized?.overview?.mode, "proposal");
+  // 続きでも候補材料が消えない
+  assert.equal(detectBroadOverviewMode("他にもある？", ["今週何しようかな"]), "continuation");
+  // 続きでも proposal のページサイズ（8件）を保つ。18件に変わると残り候補が
+  // 配送済み扱いになり、続きで何も届かなくなる。
+  const twelve = Array.from({ length: 12 }, (_, i) =>
+    mem([`候補話題${i}`], `候補話題${i}が好きで取り組みたい`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`));
+  const proposalFirst = buildBroadRecallContext(twelve, "今週何しようかな", [], { excludeConversationId: "NOW" })!;
+  assert.equal(proposalFirst.topics.length, 8);
+  assert.equal(proposalFirst.overview?.hasMore, true);
+  const proposalNext = buildBroadRecallContext(twelve, "他にもある？", ["今週何しようかな"], { excludeConversationId: "NOW" })!;
+  assert.equal(proposalNext.topics.length, 4, "続きで残り4件が届く");
+  const proposalFirstIds = new Set(proposalFirst.topics.map((t) => t.candidateId));
+  assert.ok(proposalNext.topics.every((t) => !proposalFirstIds.has(t.candidateId)), "続きで配送済みを繰り返さない");
+});
+
+test("一般提案相談の境界：具体対象・現在情報・否定ではproposalにしない", () => {
+  for (const text of [
+    "今週末、映画何見ようかな",
+    "今日の夕飯何しようかな",
+    "来週の旅行先、おすすめある？",
+    "今週の天気どうかな",
+    "提案はいらない、今週は休む",
+    "今週は仕事が忙しい",
+  ]) {
+    assert.notEqual(detectBroadOverviewMode(text), "proposal", text);
+  }
+});
