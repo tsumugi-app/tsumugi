@@ -52,8 +52,8 @@ test("schedule: upcoming promises are listed from the home menu button in date o
   await page.getByTestId("home-menu-button").click();
 
   // wa drawer: premise / rules / schedule are separate pages
-  await expect(page.locator(".wa-drawer-row-label", { hasText: "前提と意思" })).toBeVisible();
-  await expect(page.locator(".wa-drawer-row-label", { hasText: "ルール" })).toBeVisible();
+  await expect(page.locator(".wa-drawer-row-label", { hasText: "あなたについて" })).toBeVisible();
+  await expect(page.locator(".wa-drawer-row-label", { hasText: "マイルール" })).toBeVisible();
   await page.locator(".wa-drawer-row", { hasText: "予定" }).click();
 
   const schedule = page.getByTestId("home-menu-schedule");
@@ -77,8 +77,8 @@ test("home menu: Settings no longer carries premise/rule entries", async ({ page
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
   await nav.getByRole("button", { name: "設定" }).click();
-  await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("希望ルール", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("あなたについて", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("マイルール", { exact: true })).toHaveCount(0);
 });
 
 test("schedule: remove button has a large tap target and removes immediately", async ({ page }) => {

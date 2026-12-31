@@ -6493,7 +6493,7 @@ export default function ChatScreen() {
         <button
           type="button"
           onClick={() => setHomeMenuOpen(true)}
-          aria-label="前提・ルール・これからの予定を見る"
+          aria-label="あなたについて・マイルール・これからの予定を見る"
           data-testid="home-menu-button"
           className="wa-home-menu absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
         >
@@ -6518,7 +6518,7 @@ export default function ChatScreen() {
       )}
       {willContextStopped && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「前提と記憶の意思」で状態を確認できます。
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「あなたについて」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -6864,7 +6864,7 @@ export default function ChatScreen() {
             </div>
             {homeRules.length > 0 && (
               <div className="wa-only wa-rules-head">
-                <span className="wa-rules-heading">ルール</span>
+                <span className="wa-rules-heading">マイルール</span>
                 <button type="button" onClick={() => setHistoryOpen(true)} className="wa-rules-calendar-link">カレンダーを見る</button>
               </div>
             )}
@@ -7728,10 +7728,6 @@ export default function ChatScreen() {
             }}
             onHome={goHomeFromPanels}
             onOpenCalendar={() => setHistoryOpen(true)}
-            onOpenSettings={() => {
-              setHomeMenuOpen(false);
-              setSettingsOpen(true);
-            }}
           />
         </div>
       )}

@@ -255,10 +255,10 @@ test("サーバー再検証：不正な配信行は空になり、通常ター�
   assert.deepEqual(sanitizePreferenceRuleLines("文字列"), []);
   assert.deepEqual(sanitizePreferenceRuleLines([123, null]), []);
   assert.equal(buildPreferenceRuleSection([]), "");
-  const lines = sanitizePreferenceRuleLines(["希望ルール：「短く返して」", "x".repeat(1000), "3件目"]);
+  const lines = sanitizePreferenceRuleLines(["マイルール：「短く返して」", "x".repeat(1000), "3件目"]);
   assert.equal(lines.length, 2);
   assert.ok(lines[1].length <= 320);
-  assert.ok(buildPreferenceRuleSection(lines).includes("本人の希望ルール"));
+  assert.ok(buildPreferenceRuleSection(lines).includes("本人のマイルール"));
 });
 
 // ---------------------------------------------------------------------------

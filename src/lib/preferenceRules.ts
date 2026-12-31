@@ -132,7 +132,7 @@ function deriveTitle(kind: PreferenceRuleKind, instruction: string, triggerTerms
   if (/物語|お話|ストーリー/.test(instruction)) return kind === "daily" ? "今日の物語" : "物語";
   if (triggerTerms.length > 0) return triggerTerms.slice(0, 2).join("・").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
   const head = instruction.replace(/[、。].*$/, "").trim();
-  return (head || "希望ルール").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  return (head || "マイルール").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
 }
 
 function buildCandidate(text: string, quote: string): PreferenceRuleCandidate | null {
@@ -482,7 +482,7 @@ export function preferenceRuleDeliveryLine(
   rule: Pick<PreferenceRule, "kind" | "instruction">,
   mode: "scene" | "activated"
 ): string {
-  const base = `希望ルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
+  const base = `マイルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
   if (rule.kind === "daily" && /物語|お話|ストーリー/.test(rule.instruction)) return `${base}。${STORY_GUARD}`;
   return mode === "activated"
     ? `${base}。本人がホームのボタンでこのルールを選んだので、この希望に沿って応答する。`
@@ -490,25 +490,25 @@ export function preferenceRuleDeliveryLine(
 }
 
 export function preferenceRuleCreatedLine(candidate: PreferenceRuleCandidate): string {
-  return `本人は今、継続的な希望を明示した：「${candidate.quote}」。希望ルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。長く説明しない。`;
+  return `本人は今、継続的な希望を明示した：「${candidate.quote}」。マイルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のマイルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。長く説明しない。`;
 }
 
 export function preferenceRuleAlreadyLine(candidate: PreferenceRuleCandidate): string {
-  return `本人は継続的な希望を明示したが、同じ内容の希望ルール（「${candidate.title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
+  return `本人は継続的な希望を明示したが、同じ内容のマイルール（「${candidate.title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのマイルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
 }
 
 export function preferenceRuleUnresolvedLine(): string {
-  return `本人は「これをルール化したい」と言ったが、ルールの内容を直前の本人の発言から特定できなかったため、今回は保存されない。保存したとは言わず、どんなときに何をしてほしいかを1行で聞き返す。`;
+  return `本人は「これをルール化したい」と言ったが、マイルールの内容を直前の本人の発言から特定できなかったため、今回は保存されない。保存したとは言わず、どんなときに何をしてほしいかを1行で聞き返す。`;
 }
 
 export function preferenceRuleCapLine(): string {
-  return `本人は継続的な希望を明示したが、希望ルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。ホーム右上の丸いボタンから開く「希望ルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
+  return `本人は継続的な希望を明示したが、マイルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。ホーム右上の丸いボタンから開く「マイルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */
 export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" | "title" | "instruction">): string {
   if (/物語|お話|ストーリー/.test(rule.instruction)) return "今日の物語を聞かせて";
-  return `「${rule.title}」のルールでお願いします`;
+  return `「${rule.title}」のマイルールでお願いします`;
 }
 
 /** サーバー側の再検証：形・件数・長さだけ守る。不正なら空（従来プロンプトと同一）。 */
@@ -525,7 +525,7 @@ export function sanitizePreferenceRuleLines(input: unknown): string[] {
 
 export function buildPreferenceRuleSection(lines: readonly string[]): string {
   if (lines.length === 0) return "";
-  return `\n\n## 本人の希望ルール\n\n${lines.map((l) => `- ${l}`).join("\n")}`;
+  return `\n\n## 本人のマイルール\n\n${lines.map((l) => `- ${l}`).join("\n")}`;
 }
 
 // ---------------------------------------------------------------------------

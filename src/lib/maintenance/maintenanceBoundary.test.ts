@@ -245,6 +245,21 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // (never a pattern).
   const imaimaDiaryNameLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedImaimaDiaryNameLines.json"), "utf8")).lines);
   const imaimaDiaryName = (l: string) => imaimaDiaryNameLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (my rule display name, owner decision 2027-01-01): 「ルール」 /
+  // 「希望ルール」 is shown as 「マイルール」 (home heading, drawer, management
+  // panel, About, AI phrasing). Display text only; data format and internal
+  // names are unchanged, and 「ルール化」 detection keeps the old wording.
+  // Exact added / removed lines of ChatScreen.tsx only (never a pattern).
+  const myRuleNameLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedMyRuleNameLines.json"), "utf8")).lines);
+  const myRuleName = (l: string) => myRuleNameLines.has(l[0] + l.slice(1).trim());
+  // Reviewed (drawer tidy + about-you display name, owner decision 2027-01-01):
+  // the drawer drops 設定 / カレンダー (both live on the bottom bar) and
+  // 「前提と意思」 is shown as 「あなたについて」. Display text only; data
+  // format and internal names are unchanged, and the old name stays in the
+  // app-capabilities question detection. Exact added / removed lines of
+  // ChatScreen.tsx only (never a pattern).
+  const drawerAboutYouLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedDrawerAboutYouLines.json"), "utf8")).lines);
+  const drawerAboutYou = (l: string) => drawerAboutYouLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts
   // explicitly stated basic facts (age / birth / grade / affiliation) with verbatim validation, the chat
   // route renders them with their as-of month in the person section, and vaultProjection refuses a
@@ -599,7 +614,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (schedule(chatDiff[i])) chatDiff.splice(i, 1); // schedule-reviewed lines are pre-approved (home menu button + panel wiring)
-  for (const l of chatDiff) assert.ok(imaimaDiaryName(l) || allOnStandard(l) || designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || stage1Integration(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(drawerAboutYou(l) || myRuleName(l) || imaimaDiaryName(l) || allOnStandard(l) || designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || stage1Integration(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)

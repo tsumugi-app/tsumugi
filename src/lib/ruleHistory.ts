@@ -177,7 +177,7 @@ export function buildRuleHistoryContext(
     for (const turn of materialTurns) {
       if (!story && !ruleSceneMatchesText(rule, turn.content)) continue;
       // ルール発動文そのものは報告ではないので履歴に入れない
-      if (/のルールでお願いします$/.test(turn.content.trim())) continue;
+      if (/の(?:マイ)?ルールでお願いします$/.test(turn.content.trim())) continue;
       if (excluded(turn.content)) continue;
       const iso = turn.timestamp ?? conversation.endedAt ?? conversation.startedAt;
       const date = dateLabel(iso);
@@ -331,7 +331,7 @@ export function collectRuleMemoMaterialsWithProvenance(
       : rule.triggerTerms.length > 0 && userTurns.some((t) => ruleSceneMatchesText(rule, t.content));
     if (!matches) continue;
     for (const turn of turns) {
-      if (/のルールでお願いします$/.test(turn.content.trim())) continue;
+      if (/の(?:マイ)?ルールでお願いします$/.test(turn.content.trim())) continue;
       if (input.excludeText?.(turn.content)) continue;
       const iso = turn.timestamp ?? conversation.endedAt ?? conversation.startedAt;
       const date = dateLabel(iso);
