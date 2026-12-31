@@ -522,6 +522,19 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
     pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "置き換えないで"])?.instruction,
     weekly.instruction
   );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "併用と置き換えの違いは？"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "どっちがいいかな"])?.instruction,
+    weekly.instruction
+  );
   // 無関係な発言が挟まったら古い希望は復元しない
   assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "今日はいい天気だね"]), null);
+  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "転職するか迷ってる"]), null);
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "新しい仕事と今の仕事の違いを教えて"]),
+    null
+  );
 });

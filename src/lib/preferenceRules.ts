@@ -596,12 +596,17 @@ export function pendingPreferenceRuleChoiceCandidate(
         ? candidate
         : null;
     }
+    // 保持するのは二択そのものへの確認・迷いだけ。無関係な話題の
+    // 「迷ってる」「違いを教えて」で古い希望を復元しない。
+    const mentionsChoice = /併用|置き換え|両方|別々|追加/.test(text);
+    const bareUndecided =
+      /^(?:うーん、?|ちょっと、?)?(?:迷ってる|迷っています|決められない|決めかねる|まだ決めてない|まだ決めていない|考え中|保留|わからない|分からない|どっちがいいかな|どちらがいいかな)[。？?！!]*$/.test(
+        text
+      );
     const isChoiceInterlude =
       text.length <= 80 &&
       detectPreferenceRuleChoice(text) === null &&
-      /併用|置き換え|両方|別々|迷|決め(?:られない|かねる|てない|ていない)|どっち|どちら|どういう意味|違い|保留|考え中|わからない|分からない/.test(
-        text
-      );
+      (mentionsChoice || bareUndecided);
     if (!isChoiceInterlude) return null;
   }
   return null;
