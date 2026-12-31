@@ -160,11 +160,12 @@ export function isPlanningRule(rule: Partial<Pick<PreferenceRule, "title" | "ins
     /候補を(?:出|提案|考え)|提案して|何を(?:やる|取り組む|目指す)か[^。！!]{0,16}(?:決め|考え|選)/.test(text) ||
     /(?:振り返|レビュー)[^。！!]{0,32}(?:次|来週|来月|今後)[^。！!]{0,16}(?:決め|立て|考え|選)/.test(text);
   if (!planning) return false;
-  // 「提案しないで」「候補は出さないで」のような明示拒否だけが根拠なら対象外。
-  const negatedOnly =
-    /(?:提案|候補)[^。！!]{0,12}(?:しないで|出さないで|いらない|不要)/.test(text) &&
-    !/(?:目標|計画)[^。！!]{0,24}(?:立て|決め)/.test(text);
-  return !negatedOnly;
+  // 明示拒否は、同じ本文に「目標は自分で決める」等の計画表現があっても優先する。
+  // 本人が提案を断っているルールへ提案材料・提案指示を付けない。
+  const explicitlyRefused =
+    /(?:提案|候補)[^。！!]{0,16}(?:しないで|しなくて|出さないで|出さなくて|いらない|不要|やめて|なしで)/.test(text) ||
+    /(?:提案|候補)(?:は|も)?(?:しない|出さない)(?:で|こと|ように)/.test(text);
+  return !explicitlyRefused;
 }
 
 const PROPOSAL_GENERIC_KEYWORDS = new Set([

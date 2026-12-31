@@ -844,7 +844,9 @@ export function buildBroadRecallContext(
   const overviewPurpose = continuationPurpose && continuationPurpose !== "new-topic" && continuationPurpose !== "external" ? continuationPurpose : undefined;
   const priorOverviewMode = overviewChainState(recentUserTexts).mode;
   const effectiveOverviewMode = overviewMode === "continuation" ? priorOverviewMode : overviewMode;
-  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode === "proposal" ? 8 : overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
+  // 続き（continuation）でも元の俯瞰モードのページサイズを保つ。proposal の8件が
+  // 続きで18件に変わると、配送済みの再構成で残り候補まで配送済み扱いになる。
+  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (effectiveOverviewMode === "proposal" ? 8 : overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
     internalCandidateLimit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,

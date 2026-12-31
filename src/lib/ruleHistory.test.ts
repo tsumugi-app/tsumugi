@@ -487,6 +487,7 @@ test("提案しないでというルールと物語ルールには提案材料�
   ] as MemoryObject[];
   for (const instruction of [
     "候補は提案しないで、自分で決めた目標だけ確認して",
+    "目標は自分で決めるので、候補を提案しないで。達成したかだけ確認して",
     "毎朝、物語の候補を提案して短いお話を作って",
   ]) {
     const ctx = buildRuleHistoryContext(

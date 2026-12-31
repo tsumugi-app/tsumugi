@@ -1000,6 +1000,17 @@ test("一般提案相談：今週何しようかで過去材料がproposalとし
   assert.equal(sanitized?.overview?.mode, "proposal");
   // 続きでも候補材料が消えない
   assert.equal(detectBroadOverviewMode("他にもある？", ["今週何しようかな"]), "continuation");
+  // 続きでも proposal のページサイズ（8件）を保つ。18件に変わると残り候補が
+  // 配送済み扱いになり、続きで何も届かなくなる。
+  const twelve = Array.from({ length: 12 }, (_, i) =>
+    mem([`候補話題${i}`], `候補話題${i}が好きで取り組みたい`, `2026-12-${String(i + 1).padStart(2, "0")}T03:00:00.000Z`));
+  const proposalFirst = buildBroadRecallContext(twelve, "今週何しようかな", [], { excludeConversationId: "NOW" })!;
+  assert.equal(proposalFirst.topics.length, 8);
+  assert.equal(proposalFirst.overview?.hasMore, true);
+  const proposalNext = buildBroadRecallContext(twelve, "他にもある？", ["今週何しようかな"], { excludeConversationId: "NOW" })!;
+  assert.equal(proposalNext.topics.length, 4, "続きで残り4件が届く");
+  const proposalFirstIds = new Set(proposalFirst.topics.map((t) => t.candidateId));
+  assert.ok(proposalNext.topics.every((t) => !proposalFirstIds.has(t.candidateId)), "続きで配送済みを繰り返さない");
 });
 
 test("一般提案相談の境界：具体対象・現在情報・否定ではproposalにしない", () => {
