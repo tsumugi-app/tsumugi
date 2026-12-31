@@ -978,3 +978,39 @@ test("集約候補の構成語名：代表ラベルでない構成語でも絞�
   assert.ok(!excluded.some((t) => (t.memberKeywords ?? []).includes("釉薬")), "釉薬を含む集約候補は除外される");
   assert.deepEqual(new Set(excluded.map((t) => t.keyword)), new Set(["車", "ガンダム"]));
 });
+
+test("一般提案相談：今週何しようかで過去材料がproposalとして渡る", () => {
+  for (const text of [
+    "今週何しようかな",
+    "来週何に取り組もうかな",
+    "今度の休み、どう過ごそうか",
+    "今月の目標、どうしようかな",
+    "何か提案して",
+    "何しようかな",
+  ]) {
+    assert.equal(detectBroadOverviewMode(text), "proposal", text);
+  }
+  const ctx = buildBroadRecallContext(fixture(), "今週何しようかな", [], { excludeConversationId: "NOW" });
+  assert.ok(ctx);
+  assert.equal(ctx.overview?.mode, "proposal");
+  assert.equal(ctx.suppressWebSearch, false, "提案相談では検索判断を塞がない");
+  assert.ok(ctx.topics.length <= 8);
+  assert.ok(ctx.topics.some((t) => t.keyword === "車"));
+  const sanitized = sanitizeBroadRecallContext(JSON.parse(JSON.stringify(ctx)));
+  assert.equal(sanitized?.overview?.mode, "proposal");
+  // 続きでも候補材料が消えない
+  assert.equal(detectBroadOverviewMode("他にもある？", ["今週何しようかな"]), "continuation");
+});
+
+test("一般提案相談の境界：具体対象・現在情報・否定ではproposalにしない", () => {
+  for (const text of [
+    "今週末、映画何見ようかな",
+    "今日の夕飯何しようかな",
+    "来週の旅行先、おすすめある？",
+    "今週の天気どうかな",
+    "提案はいらない、今週は休む",
+    "今週は仕事が忙しい",
+  ]) {
+    assert.notEqual(detectBroadOverviewMode(text), "proposal", text);
+  }
+});

@@ -25,8 +25,10 @@ import {
   aggregateKeywordComponents, computeStanceEvidence, emptyStanceEvidence, explicitInterestEvidence,
   type AggregationBasis, type StanceEvidence,
 } from "./overviewAggregation";
+import { isGeneralProposalRequest } from "./proposalScene";
 import type { MemoryObject } from "./types";
 
+export { isGeneralProposalRequest } from "./proposalScene";
 export const BROAD_RECALL_INTENT = "broad-recall";
 export const BROAD_RECALL_MAX_TOPICS = 20;
 export const BROAD_OVERVIEW_DEFAULT_TOPICS = 18;
@@ -40,7 +42,7 @@ const PERSON_SLOTS_MAX = 3;
 /** WHEN/HOWを表す語（memorySynthesis.ts の GENERIC_THEMES と同じ集合）。話題の索引には載せない。 */
 const GENERIC_TOPICS = new Set(["週末", "今日", "昨日", "最近", "夜", "朝", "平日", "予定", "迷い", "悩み", "気持ち", "感情", "内省", "将来", "日常", "生活", "振り返り"]);
 
-export type BroadOverviewMode = "interest" | "topics" | "ranking" | "exploration" | "continuation";
+export type BroadOverviewMode = "interest" | "topics" | "ranking" | "exploration" | "proposal" | "continuation";
 /**
  * 俯瞰の連鎖の中での次の発言の目的。話題名ではなく発言の形で分ける。
  * - expand：もっと／全部／他にもと、提示範囲の拡大を求める（続きの候補を渡す）
@@ -355,14 +357,17 @@ function isRephraseForm(t: string): boolean {
  * 言い換え形にならないため、ここには来ない。
  */
 function explicitRephraseMode(t: string): Exclude<BroadOverviewMode, "continuation"> | null {
+  if (isGeneralProposalRequest(t)) return "proposal";
   if (/ランキング|多い順|順位/.test(t)) return "ranking";
   if (/興味|好きなもの|好きなこと/.test(t)) return "interest";
   return null;
 }
 
+
 /** 連鎖に依存しない独立した俯瞰要求の mode（継続形は含めない）。 */
 function standaloneOverviewMode(t: string): Exclude<BroadOverviewMode, "continuation"> | null {
   if (!t || NEGATED.test(t) || NEGATED_SCOPED.test(t) || EXPLICIT_EXTERNAL_LOOKUP.test(t)) return null;
+  if (isGeneralProposalRequest(t)) return "proposal";
   if (isPeriodLimitedOverviewRequest(t)) return null;
   // 現在情報の必要性は俯瞰状態の継続より先に判定する。「他に最新のニュースはある？」を
   // 俯瞰の続きとして扱って検索を抑止しない。記憶範囲が明示された混合要求だけ俯瞰も残す
@@ -839,7 +844,7 @@ export function buildBroadRecallContext(
   const overviewPurpose = continuationPurpose && continuationPurpose !== "new-topic" && continuationPurpose !== "external" ? continuationPurpose : undefined;
   const priorOverviewMode = overviewChainState(recentUserTexts).mode;
   const effectiveOverviewMode = overviewMode === "continuation" ? priorOverviewMode : overviewMode;
-  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
+  const limit = Math.min(BROAD_RECALL_MAX_TOPICS, Math.max(1, Math.floor(options.limit ?? (overviewMode === "proposal" ? 8 : overviewMode ? BROAD_OVERVIEW_DEFAULT_TOPICS : 10))));
   const { results, scope } = computeKeywordRanking(memories, {
     internalCandidateLimit: CANDIDATE_LIMIT,
     excludeConversationId: options.excludeConversationId,
@@ -868,7 +873,7 @@ export function buildBroadRecallContext(
       list.push(memory); memoriesByKeyword.set(key, list);
       const prev = representative.get(key);
       const stanceRank = (m: MemoryObject) => stanceSignalsOf([m]).some((x) => x === "interest" || x === "curiosity" || x === "goal") ? 1 : 0;
-      if (!prev || (effectiveOverviewMode === "interest"
+      if (!prev || ((effectiveOverviewMode === "interest" || effectiveOverviewMode === "proposal")
         ? stanceRank(memory) > stanceRank(prev) || (stanceRank(memory) === stanceRank(prev) && String(memory.date ?? "") > String(prev.date ?? ""))
         : String(memory.date ?? "") > String(prev.date ?? ""))) representative.set(key, memory);
     }
@@ -1037,7 +1042,7 @@ export function buildBroadRecallContext(
         : [];
       const repPool = matchedPool.length > 0
         ? matchedPool
-        : effectiveOverviewMode === "interest" && positiveMemoryIds.size > 0
+        : (effectiveOverviewMode === "interest" || effectiveOverviewMode === "proposal") && positiveMemoryIds.size > 0
           ? own.filter((m) => positiveMemoryIds.has(m.id))
           : own;
       const rep = [...(repPool.length ? repPool : own)].sort((a, b) => String(b.date ?? "").localeCompare(String(a.date ?? "")))[0];
@@ -1138,7 +1143,7 @@ export function buildBroadRecallContext(
     const byEvidence = (a: BroadRecallTopic, b: BroadRecallTopic) =>
       evidenceTier(b) - evidenceTier(a) || explicitOf(b) - explicitOf(a) || negativeOf(a) - negativeOf(b) || byRank(a, b);
     const ranked = [...dedupedKeywords, ...personCandidates].sort((a, b) =>
-      effectiveOverviewMode === "interest" || effectiveOverviewMode === "exploration" ? byEvidence(a, b) : byRank(a, b)
+      effectiveOverviewMode === "interest" || effectiveOverviewMode === "exploration" || effectiveOverviewMode === "proposal" ? byEvidence(a, b) : byRank(a, b)
     );
     // 初回の人物枠保証も含めた候補順を固定する。
     const firstPage = ranked.slice(0, limit);
@@ -1221,7 +1226,8 @@ export function buildBroadRecallContext(
     scope: { memoryCount: scope.memoryCount, conversationCount: scope.conversationCount },
     // 記憶俯瞰と現在情報が混ざる要求では、俯瞰材料を渡しつつ検索は抑止しない。
     // 検索の要否と個人情報の外部送信可否は、既存の検索実行制御側の判断に残す。
-    suppressWebSearch: kind === "memory" && !(overviewMode && needsCurrentExternalInfo(normalizeText(text))),
+    // 提案相談は過去材料を渡しつつ、外部情報が要る場合の検索判断を塞がない。
+    suppressWebSearch: kind === "memory" && overviewMode !== "proposal" && !(overviewMode && needsCurrentExternalInfo(normalizeText(text))),
     ...(overview ? { overview } : {}),
   };
 }
@@ -1305,7 +1311,7 @@ export function sanitizeBroadRecallContext(raw: unknown): BroadRecallContext | n
     if (topics.length >= BROAD_RECALL_MAX_TOPICS) break;
   }
   const rawOverview = typeof r.overview === "object" && r.overview !== null && !Array.isArray(r.overview) ? r.overview as Record<string, unknown> : null;
-  const modes = new Set(["interest", "topics", "ranking", "exploration", "continuation"]);
+  const modes = new Set(["interest", "topics", "ranking", "exploration", "proposal", "continuation"]);
   const purposes = new Set(["expand", "rephrase", "condition", "insufficiency"]);
   const overview = rawOverview && typeof rawOverview.mode === "string" && modes.has(rawOverview.mode)
     ? {

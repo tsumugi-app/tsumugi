@@ -238,13 +238,6 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // ChatScreen.tsx only (never a pattern).
   const allOnStandardLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAllOnStandardLines.json"), "utf8")).lines);
   const allOnStandard = (l: string) => allOnStandardLines.has(l[0] + l.slice(1).trim());
-  // Reviewed (diary display name, owner decision 2026-12-31): 「リアルタイム日記」
-  // is shown as 「いまいま日記」 (home entry, chat title, sub-nav title).
-  // Display text only; data format, kind id (realtime-diary) and internal
-  // names are unchanged. Exact added / removed lines of ChatScreen.tsx only
-  // (never a pattern).
-  const imaimaDiaryNameLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedImaimaDiaryNameLines.json"), "utf8")).lines);
-  const imaimaDiaryName = (l: string) => imaimaDiaryNameLines.has(l[0] + l.slice(1).trim());
   // Reviewed (person basic facts sheet v1, owner direction 2026-12-18): Capture additively extracts
   // explicitly stated basic facts (age / birth / grade / affiliation) with verbatim validation, the chat
   // route renders them with their as-of month in the person section, and vaultProjection refuses a
@@ -432,6 +425,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // stance-evidence conversation counts, with the matching answer-rule wording. Rendering
   // only — aggregation lives in lib/overviewAggregation.ts / lib/broadRecall.ts, the
   // will final check in lib/willDelivery.ts; no storage format or will-control change.
+  // Proposal-from-memory (owner direction 2027-01-01) appends its exact chat-route lines:
+  // proposal mode renders candidate material and proposal answer rules. Rendering only.
   const broadRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedBroadRecallLines.json"), "utf8")).lines);
   const broadRecall = (l: string) => broadRecallLines.has(l[0] + l.slice(1).trim());
   // Reviewed (recent notes, owner instruction 2026-12-20): turns right after writing in
@@ -599,7 +594,7 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const settingsLoading = (l: string) => settingsLoadingLines.has(l[0] + l.slice(1).trim());
   for (let i = chatDiff.length - 1; i >= 0; i--) if (settingsLoading(chatDiff[i])) chatDiff.splice(i, 1); // settingsLoading-reviewed lines are pre-approved (early clean-marker reflection)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (schedule(chatDiff[i])) chatDiff.splice(i, 1); // schedule-reviewed lines are pre-approved (home menu button + panel wiring)
-  for (const l of chatDiff) assert.ok(imaimaDiaryName(l) || allOnStandard(l) || designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || stage1Integration(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
+  for (const l of chatDiff) assert.ok(allOnStandard(l) || designTheme(l) || homeEntryPcRow(l) || ruleGrayoutSearch(l) || homeRuleButtons(l) || removeExport(l) || premiseShape(l) || startupCapture(l) || aiSelection(l) || modelSelection(l) || errorDisplay(l) || realtimeDiary(l) || startupStall(l) || memoryContext(l) || memoryGraph(l) || contextDiagnostics(l) || recallTopic(l) || purposeRelevance(l) || contextBuilder(l) || contextDedupe(l) || explicitReason(l) || copyUi(l) || contextAssembly(l) || people(l) || navigationUi(l) || firstRunUi(l) || vaultConsistencyUi(l) || stage1Integration(l) || uiScrollHome(l) || /restore(Conversation|MemoryObject|Source)IfNotNewer|^-\s+(putConversation|putMemoryObject|saveSource)(,|\()|^-\s+await (putConversation|putMemoryObject|saveSource)\(/.test(l) || calendarDeleteCallback.test(l) || startupIoChat.test(l) || memoryTimelineChat.test(l) || memorySynthesisChat.test(l), "unexpected ChatScreen.tsx change: " + l);
   // vaultProjection.ts: the only allowed change is that the startup integrity reconcile skips a done entry whose divergence the user accepted (for that record version)
   const projDiff = git("diff", "-U0", ...range, "--", "src/lib/vaultProjection.ts").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
   // Reviewed (Vault auto repair, PR 3): a Memory re-queued by the repair (requireLosslessDayFile) is held instead of written when rewriting its day file would lose content. Normal saves pass requireLossless = false. Exact lines only (never a pattern)

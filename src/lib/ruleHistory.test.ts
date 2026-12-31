@@ -430,3 +430,69 @@ test("振り返りMemoryを材料にした既存の経緯メモは配信され�
   assert.equal(ctx, null);
   assert.equal(ruleHistoryUsableMemoryIds([reflection]).has("m-refl"), false);
 });
+
+test("目標ルール発動時は過去会話から提案材料が渡り、報告だけのルールには渡らない", () => {
+  const weekly: PreferenceRule = {
+    ...rule,
+    id: "r-weekly-goal",
+    title: "目標",
+    instruction: "1週間の始まり、月曜日にその週の目標を立てて、途中報告を挟みつつ、それに対してレビューして。そして週末遂行できたか確認すること",
+    triggerTerms: ["目標"],
+  };
+  const monthly: PreferenceRule = {
+    ...rule,
+    id: "r-monthly-goal",
+    title: "目標・途中経過",
+    instruction: "最初にその月の目標を立てて、日々途中経過を報告するからレビューして。そして月末に達成したかどうかを確認すること",
+    triggerTerms: ["目標"],
+  };
+  const memories = [
+    { ...mem("m-car", "アウトランダーが気になる。家族で使う車として乗りたい", "2026-12-26T00:00:00.000Z"), keywords: ["アウトランダー"], conversationId: "c-car" },
+    { ...mem("m-coffee", "コーヒーが好きで、スターバックスで買って車内で飲むのが楽しみ", "2026-12-25T00:00:00.000Z"), keywords: ["コーヒー"], conversationId: "c-coffee" },
+    { ...mem("m-work", "仕事のプレゼン調整が心配で、進め方に迷っている", "2026-12-24T00:00:00.000Z"), keywords: ["プレゼン"], conversationId: "c-work" },
+    { ...mem("m-blocked", "秘密の趣味が大好き", "2026-12-27T00:00:00.000Z"), keywords: ["秘密の趣味"], conversationId: "c-blocked" },
+  ] as MemoryObject[];
+  for (const planningRule of [weekly, monthly]) {
+    const ctx = buildRuleHistoryContext(planningRule, {
+      memories,
+      conversations: [],
+      excludeConversationId: "c-today",
+      excludeText: (t) => t.includes("秘密"),
+    });
+    assert.ok(ctx?.proposalItems?.length);
+    const keywords = ctx.proposalItems.map((i) => i.keyword);
+    assert.ok(keywords.includes("アウトランダー"));
+    assert.ok(keywords.includes("コーヒー"));
+    assert.ok(!keywords.includes("秘密の趣味"));
+    const work = ctx.proposalItems.find((i) => i.keyword === "プレゼン");
+    assert.ok(work?.stances.some((s) => s.includes("仕事") || s.includes("気になっている")));
+    const section = buildRuleHistorySection(ctx);
+    assert.match(section, /候補を2〜3個まで提案してよい/);
+    assert.match(section, /勝手に目標として確定しない/);
+    assert.match(section, /報告・途中経過・達成確認の段階では、提案を無理に挟まず/);
+    const sanitized = sanitizeRuleHistoryContext(JSON.parse(JSON.stringify(ctx)));
+    assert.deepEqual(sanitized?.proposalItems, ctx.proposalItems);
+  }
+  const weightCtx = buildRuleHistoryContext(rule, {
+    memories,
+    conversations: [],
+    excludeConversationId: "c-today",
+  });
+  assert.equal(weightCtx?.proposalItems, undefined);
+});
+
+test("提案しないでというルールと物語ルールには提案材料を足さない", () => {
+  const memories = [
+    { ...mem("m-coffee", "コーヒーが好き", "2026-12-25T00:00:00.000Z"), keywords: ["コーヒー"], conversationId: "c-coffee" },
+  ] as MemoryObject[];
+  for (const instruction of [
+    "候補は提案しないで、自分で決めた目標だけ確認して",
+    "毎朝、物語の候補を提案して短いお話を作って",
+  ]) {
+    const ctx = buildRuleHistoryContext(
+      { ...rule, title: "確認", instruction, triggerTerms: ["目標"] },
+      { memories, conversations: [], excludeConversationId: "c-today" }
+    );
+    assert.equal(ctx?.proposalItems, undefined, instruction);
+  }
+});
