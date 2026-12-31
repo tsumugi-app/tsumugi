@@ -419,7 +419,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         : null;
     const choiceCandidate =
       choice && previousCandidate && preferenceRuleSimilarRules(rulesState, previousCandidate).length > 0
-        ? { ...previousCandidate, ...(choice === "replace" ? { replacesExisting: true } : {}) }
+        ? { ...previousCandidate, replacesExisting: choice === "replace" }
         : null;
     const detected =
       choiceCandidate ??

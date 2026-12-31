@@ -469,6 +469,18 @@ test("訂正：継続表現が無くても明示訂正＋依頼形なら候補�
   const plain = detectPreferenceRuleCandidate("体重を報告したら、次から短く返して");
   assert.ok(plain);
   assert.equal(plain.replacesExisting, undefined);
+  // 通常の訂正依頼はルール訂正ではない（単発は候補にならず、継続形でも置き換えない）
+  assert.equal(detectPreferenceRuleCandidate("この文章の誤字を訂正して"), null);
+  assert.equal(detectPreferenceRuleCandidate("この文章を修正して"), null);
+  const typoRule = detectPreferenceRuleCandidate("次からこの文章の誤字を訂正してほしい");
+  assert.ok(typoRule);
+  assert.equal(typoRule.replacesExisting, undefined);
+  // ルールを対象にした訂正と、直前の指定そのものを直す言い方は明示訂正
+  assert.equal(detectPreferenceRuleCandidate("前のルールを変えて、次から短く返して")?.replacesExisting, true);
+  assert.equal(
+    detectPreferenceRuleCandidate("月初めじゃなくて週初めに訂正して、次から目標をレビューしてほしい")?.replacesExisting,
+    true
+  );
 });
 
 test("二択：似たルールがあるとき確認文を出し、答えを置き換え／併用として読む", () => {
@@ -484,6 +496,12 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
   assert.equal(detectPreferenceRuleChoice("併用して"), "coexist");
   assert.equal(detectPreferenceRuleChoice("両方でお願い"), "coexist");
   assert.equal(detectPreferenceRuleChoice("今日はいい天気だね"), null);
+  // 否定・未決定の答えで本人の意思と逆に置き換えない
+  assert.equal(detectPreferenceRuleChoice("置き換えないで"), null);
+  assert.equal(detectPreferenceRuleChoice("併用しないで、置き換えて"), "replace");
+  assert.equal(detectPreferenceRuleChoice("置き換えないで、併用して"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("置き換えるか併用するか迷ってる"), null);
+  assert.equal(detectPreferenceRuleChoice("どっちでもいい"), null);
   // 併用の答えでは既存は残り、置き換えの答えでは置き換え済みになる
   const coexist = addPreferenceRule(state, weekly, meta());
   assert.ok(coexist.ok && coexist.supersededIds.length === 0);

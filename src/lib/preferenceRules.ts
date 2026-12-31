@@ -96,9 +96,14 @@ const EXCLUDE =
 const REFERENTIAL_RULEIZE =
   /^(?:これ|それ|この形|このやり方|この内容)?を?(?:ルール化|ルールに)(?:したい|してほしい|して欲しい|してください|して下さい|してね|してよ|して|お願いします?)?[。！!]?$/;
 const DAILY_PATTERN = /1日1回|一日一回|毎日|毎朝|毎晩/;
-/** 既存ルールの訂正・置き換えの明示。これが無い新しい希望は、似ていても併用する。 */
+/**
+ * 既存ルールの訂正・置き換えの明示。これが無い新しい希望は、似ていても併用する。
+ * 「この文章の誤字を訂正して」のような通常の訂正依頼を拾わないよう、訂正の対象が
+ * ルール（または前のやり方・形）であること、あるいは「月初めじゃなくて週初めに
+ * 訂正して」のように直前の指定そのものを直す言い方であることを要求する。
+ */
 const EXPLICIT_CORRECTION =
-  /訂正|修正して|置き換えて|(?:ルール|前の|今の|今までの|さっきの)[^。]{0,16}?(?:変えて|変更して|直して|やめて)/;
+  /ルール[^。]{0,12}?(?:訂正|修正|変更|変えて|直して|置き換えて|やめて)|(?:訂正|修正|変更)して[^。]{0,16}?ルール|(?:前の|今の|今までの|さっきの)(?:ルール|やり方|形|希望|設定)?を(?:変えて|直して|置き換えて|やめて|訂正して|修正して)|(?:じゃなくて|ではなく)[^を。]{0,20}?に(?:訂正|修正)して/;
 
 /** 場面型トリガー語の既知語彙（発言への出現で発火させる話題語）。 */
 const TOPIC_LEXICON = [
@@ -552,8 +557,21 @@ export function preferenceRuleCapLine(): string {
 export function detectPreferenceRuleChoice(rawText: string): "replace" | "coexist" | null {
   const text = normalizeText(rawText);
   if (!text || text.length > 60) return null;
-  if (/併用|両方|別々|そのまま追加|追加で/.test(text)) return "coexist";
-  if (/置き換え|訂正|前のを消|古い方を消/.test(text)) return "replace";
+  // 未決定・迷いの答えは保存しない（「置き換えるか併用するか迷ってる」等）。
+  if (/迷|決め(?:られない|かねる|てない|ていない)|どっちでも|どちらでも|わからない|分からない|考え中|保留/.test(text)) return null;
+  // 否定された側は肯定として読まない。「併用しないで、置き換えて」は置き換え、
+  // 「置き換えないで」だけなら未決定として保存しない。
+  const replaceNegated =
+    /置き換え(?:ないで|なくて|ない|はしない|はやめて)|訂正(?:しないで|しない)|前のを消さない/.test(text);
+  const coexistNegated =
+    /併用(?:しないで|しなくて|しない|はしない|はやめて)|両方(?:は)?(?:やめて|いらない|じゃなく)|別々(?:じゃなく|にしない)|追加(?:しないで|しない)/.test(text);
+  const replaceAffirmative =
+    !replaceNegated && /置き換えて|置き換えで|置き換える|訂正して|前のを消して|古い方を消して/.test(text);
+  const coexistAffirmative =
+    !coexistNegated && /併用して|併用で|併用する|両方|別々|そのまま追加|追加で/.test(text);
+  if (replaceAffirmative && coexistAffirmative) return null;
+  if (replaceAffirmative) return "replace";
+  if (coexistAffirmative) return "coexist";
   return null;
 }
 
