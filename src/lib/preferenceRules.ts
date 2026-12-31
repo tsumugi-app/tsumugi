@@ -575,6 +575,38 @@ export function detectPreferenceRuleChoice(rawText: string): "replace" | "coexis
   return null;
 }
 
+/**
+ * 二択確認への答えが来たとき、保存待ちの希望を直近の本人発言から復元する。
+ * 確認・迷い・否定だけのターンが挟まっても、その間は希望を保持する。
+ * 無関係な発言や別の希望が挟まったら、古い希望を勝手に保存しないよう打ち切る。
+ */
+export function pendingPreferenceRuleChoiceCandidate(
+  state: PreferenceRulesState,
+  previousUserTexts: readonly string[]
+): PreferenceRuleCandidate | null {
+  const lookback = Math.min(previousUserTexts.length, 5);
+  for (let offset = 1; offset <= lookback; offset += 1) {
+    const index = previousUserTexts.length - offset;
+    const text = normalizeText(previousUserTexts[index]);
+    const candidate = detectPreferenceRuleCandidate(text, {
+      previousUserTexts: previousUserTexts.slice(0, index),
+    });
+    if (candidate) {
+      return !candidate.replacesExisting && preferenceRuleSimilarRules(state, candidate).length > 0
+        ? candidate
+        : null;
+    }
+    const isChoiceInterlude =
+      text.length <= 80 &&
+      detectPreferenceRuleChoice(text) === null &&
+      /併用|置き換え|両方|別々|迷|決め(?:られない|かねる|てない|ていない)|どっち|どちら|どういう意味|違い|保留|考え中|わからない|分からない/.test(
+        text
+      );
+    if (!isChoiceInterlude) return null;
+  }
+  return null;
+}
+
 export function preferenceRuleChoiceLine(
   candidate: PreferenceRuleCandidate,
   similarTitles: readonly string[]

@@ -15,6 +15,7 @@ import {
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
   detectPreferenceRuleChoice,
+  pendingPreferenceRuleChoiceCandidate,
   preferenceRuleChoiceLine,
   preferenceRuleCreatedLine,
   preferenceRuleSimilarRules,
@@ -507,4 +508,20 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
   assert.ok(coexist.ok && coexist.supersededIds.length === 0);
   const replace = addPreferenceRule(state, { ...weekly, replacesExisting: true }, meta());
   assert.ok(replace.ok && replace.supersededIds.length === 1);
+  // 確認・迷いのターンが挟まっても、保存待ちの希望を復元できる
+  const weeklyText = "1週間の始まりにその週の目標を立てて、次から途中報告をレビューしてほしい";
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "併用ってどういう意味？"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "迷ってる"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "置き換えないで"])?.instruction,
+    weekly.instruction
+  );
+  // 無関係な発言が挟まったら古い希望は復元しない
+  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "今日はいい天気だね"]), null);
 });

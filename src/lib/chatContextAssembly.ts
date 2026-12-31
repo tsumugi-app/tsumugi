@@ -72,6 +72,7 @@ import {
   preferenceRuleSimilarRules,
   preferenceRuleChoiceLine,
   detectPreferenceRuleChoice,
+  pendingPreferenceRuleChoiceCandidate,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -408,19 +409,16 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       .map((turn) => turn.content.trim())
       .filter(Boolean);
     if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
-    // 二択確認への答え：直前の本人発言が似たルールの希望で、今の発言が
+    // 二択確認への答え：保存待ちの希望があり、今の発言が
     // 「置き換えて／併用して」なら、その希望を答えどおりに保存する。
+    // 確認・迷いのターンが挟まっても希望は保持される。
     const choice = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleChoice(input.text);
-    const previousCandidate =
-      choice && previousUserTexts.length > 0
-        ? detectPreferenceRuleCandidate(previousUserTexts[previousUserTexts.length - 1], {
-            previousUserTexts: previousUserTexts.slice(0, -1),
-          })
-        : null;
-    const choiceCandidate =
-      choice && previousCandidate && preferenceRuleSimilarRules(rulesState, previousCandidate).length > 0
-        ? { ...previousCandidate, replacesExisting: choice === "replace" }
-        : null;
+    const previousCandidate = choice
+      ? pendingPreferenceRuleChoiceCandidate(rulesState, previousUserTexts)
+      : null;
+    const choiceCandidate = choice && previousCandidate
+      ? { ...previousCandidate, replacesExisting: choice === "replace" }
+      : null;
     const detected =
       choiceCandidate ??
       (rulesState.persistenceAvailable === false
