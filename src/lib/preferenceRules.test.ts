@@ -503,6 +503,14 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
   assert.equal(detectPreferenceRuleChoice("置き換えないで、併用して"), "coexist");
   assert.equal(detectPreferenceRuleChoice("置き換えるか併用するか迷ってる"), null);
   assert.equal(detectPreferenceRuleChoice("どっちでもいい"), null);
+  // 質問・仮定・説明要求は、肯定語を含んでも確定回答にしない
+  assert.equal(detectPreferenceRuleChoice("置き換えるとどうなる？"), null);
+  assert.equal(detectPreferenceRuleChoice("併用できる？"), null);
+  assert.equal(detectPreferenceRuleChoice("両方の違いを教えて"), null);
+  assert.equal(detectPreferenceRuleChoice("併用ってどういう意味？"), null);
+  assert.equal(detectPreferenceRuleChoice("置き換えたら前のルールは消えるの？"), null);
+  assert.equal(detectPreferenceRuleChoice("併用でお願い"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("置き換えでお願い"), "replace");
   // 併用の答えでは既存は残り、置き換えの答えでは置き換え済みになる
   const coexist = addPreferenceRule(state, weekly, meta());
   assert.ok(coexist.ok && coexist.supersededIds.length === 0);

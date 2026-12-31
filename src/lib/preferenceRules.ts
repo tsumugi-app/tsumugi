@@ -557,6 +557,17 @@ export function preferenceRuleCapLine(): string {
 export function detectPreferenceRuleChoice(rawText: string): "replace" | "coexist" | null {
   const text = normalizeText(rawText);
   if (!text || text.length > 60) return null;
+  // 質問・仮定・説明要求は確定回答として読まない。肯定語が含まれていても、
+  // 「置き換えるとどうなる？」「併用できる？」「両方の違いを教えて」は
+  // 本人がまだ選んでいない発言であり、保存の根拠にしない。
+  if (
+    /[？?]/.test(text) ||
+    /(?:どうなる|どういう|どうすれば|できるか|できますか|可能か|違い|意味|教えて|説明して|とは|場合|したら|すると|すれば|だったら|ならどう)/.test(
+      text
+    )
+  ) {
+    return null;
+  }
   // 未決定・迷いの答えは保存しない（「置き換えるか併用するか迷ってる」等）。
   if (/迷|決め(?:られない|かねる|てない|ていない)|どっちでも|どちらでも|わからない|分からない|考え中|保留/.test(text)) return null;
   // 否定された側は肯定として読まない。「併用しないで、置き換えて」は置き換え、
