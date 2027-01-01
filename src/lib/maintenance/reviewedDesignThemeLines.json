@@ -684,6 +684,10 @@
   "+{/* 新デザインでは会話画面にロゴを出さない（画面名「話す／いまいま日記」が上部にあり、スマホでは元々非表示。PC幅だけ旧ロゴが残っていた。旧デザインは従来どおり） */}",
   "+<div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? \"wa-hide flex\" : \"wa-hide hidden sm:flex\"}`}>",
   "-<p className=\"wa-drawer-name\">Tsumugi</p>",
-  "+<p className=\"wa-drawer-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>"
+  "+<p className=\"wa-drawer-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>",
+  "-<p className=\"wa-home-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>",
+  "+<p className=\"wa-home-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<svg className=\"wa-logo-dot\" viewBox=\"0 0 100 100\" aria-hidden=\"true\"><path d=\"M20 80 C20 40 45 15 85 15 C85 55 60 80 20 80 Z\" fill=\"#2e7d32\" /></svg></span></span></p>",
+  "-<p className=\"wa-only wa-launch-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>",
+  "+<p className=\"wa-only wa-launch-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<svg className=\"wa-logo-dot\" viewBox=\"0 0 100 100\" aria-hidden=\"true\"><path d=\"M20 80 C20 40 45 15 85 15 C85 55 60 80 20 80 Z\" fill=\"#2e7d32\" /></svg></span></span></p>"
  ]
 }

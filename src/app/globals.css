@@ -153,19 +153,20 @@ html:not([data-theme="old"]) .wa-home {
   line-height: 1.15;
 }
 /* New logo (owner decision 2026-12-29, demo tsumugi-dezaindemo): lowercase
-   tsumugi in a thin soft serif, ruby つ む ぎ above, and only the i dot is a
-   deep-green leaf ellipse (dotless ı + CSS dot). Launch + home only. */
+   tsumugi in a thin soft serif, ruby つ む ぎ above (unchanged), and only
+   the i dot is a leaf (dotless ı + inline SVG leaf). Launch, home, drawer. */
 html:not([data-theme="old"]) .wa-logo {
   font-family: "Cormorant Garamond", "Hiragino Mincho ProN", "Hiragino Mincho Pro", YuMincho, "Yu Mincho", "Noto Serif JP", serif;
   font-weight: 500;
   letter-spacing: 0.15em;
-  /* owner 2026-12-30: logo in the ruby gold, i dot stays deep green */
-  color: #a08c62;
+  /* owner 2027-01-02: logo letters in a mid grey (書き留める side), the i
+     leaf in green (話す side); ruby keeps its gold, size and spacing */
+  color: #6b6b6b;
 }
 html:not([data-theme="old"]) .wa-logo-i { position: relative; display: inline-block; letter-spacing: 0; }
 html:not([data-theme="old"]) .wa-logo-dot {
-  position: absolute; left: 50%; top: 0.17em; width: 0.175em; height: 0.12em;
-  border-radius: 50%; background: #37512e; transform: translateX(-50%) rotate(-24deg);
+  position: absolute; left: 50%; top: -0.02em; width: 0.34em; height: 0.34em;
+  transform: translateX(-50%);
 }
 .wa-home-title .wa-home-date {
   margin-top: 9px;

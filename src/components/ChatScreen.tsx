@@ -6745,7 +6745,7 @@ export default function ChatScreen() {
         {showEntryScreen && (
           <div className="wa-only wa-home-title" data-testid="wa-home-title">
             <p className="wa-home-kana">つ む ぎ</p>
-            <p className="wa-home-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<span className="wa-logo-dot" /></span></span></p>
+            <p className="wa-home-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<svg className="wa-logo-dot" viewBox="0 0 100 100" aria-hidden="true"><path d="M20 80 C20 40 45 15 85 15 C85 55 60 80 20 80 Z" fill="#2e7d32" /></svg></span></span></p>
             <p className="wa-home-date" suppressHydrationWarning>{waHomeDateLabel()}</p>
           </div>
         )}
@@ -7917,7 +7917,7 @@ function LaunchTreeScreen({
       className="wa-launch flex h-dvh w-full cursor-pointer flex-col items-center justify-center gap-10 bg-[var(--background)] px-6 text-[var(--foreground)]"
     >
       <p aria-hidden="true" className="wa-only wa-launch-kana">つ む ぎ</p>
-      <p className="wa-only wa-launch-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<span className="wa-logo-dot" /></span></span></p>
+      <p className="wa-only wa-launch-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<svg className="wa-logo-dot" viewBox="0 0 100 100" aria-hidden="true"><path d="M20 80 C20 40 45 15 85 15 C85 55 60 80 20 80 Z" fill="#2e7d32" /></svg></span></span></p>
       {imagePath && !imageFailed && (
         /*
           6段階の画像は「同じ一本の木」に見える必要があるため、実際の画像ファイルの
