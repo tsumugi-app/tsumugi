@@ -5631,6 +5631,14 @@ export default function ChatScreen() {
         ? pendingRuleConfirmation
         : null;
     if (!retryTurns || presentedRuleConfirmation) setPendingRuleConfirmation(null);
+    // 選択ターンが保存に至らなかった場合（失敗・中断・空返信・材料無効化破棄）は
+    // 確認を戻し、もう一度選べるようにする。保存済みの場合や、選択ラベル以外の
+    // 発言では戻さない。早期returnする経路も含め、ここに一本化する。
+    const restoreRuleConfirmationIfChoice = (conversationId: string) => {
+      if (presentedRuleConfirmation?.conversationId === conversationId && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
+        setPendingRuleConfirmation(presentedRuleConfirmation);
+      }
+    };
     startWaiting();
 
     // 終了済み（endedAt）のConversationへは追記しない。Capture済み
@@ -5996,6 +6004,7 @@ export default function ChatScreen() {
         latestConversationRef.current = updated;
         setStreamingText("");
         setSendStatus("emptyReply");
+        restoreRuleConfirmationIfChoice(updated.id);
         saveConversationFile(updated);
         return;
       }
@@ -6009,6 +6018,7 @@ export default function ChatScreen() {
         latestConversationRef.current = updated;
         setStreamingText("");
         setSendStatus("noteInvalidated");
+        restoreRuleConfirmationIfChoice(updated.id);
         saveConversationFile(updated);
       };
       if (
@@ -6078,9 +6088,7 @@ export default function ChatScreen() {
       if (interrupted) {
         setSendStatus("interrupted");
         // 選択ターンが中断したら確認を戻す（保存はされていないので、もう一度選べる）
-        if (presentedRuleConfirmation?.conversationId === updated.id && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
-          setPendingRuleConfirmation(presentedRuleConfirmation);
-        }
+        restoreRuleConfirmationIfChoice(updated.id);
       }
       // 希望ルール：応答が正常に保存されたら発動の保持を解く（中断時は再試行のため残す）
       if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
@@ -6119,9 +6127,7 @@ export default function ChatScreen() {
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
       // 選択ターンが失敗したら確認を戻す（保存はされていないので、もう一度選べる）
-      if (presentedRuleConfirmation && presentedRuleConfirmation.conversationId === latestConversationRef.current.id && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
-        setPendingRuleConfirmation(presentedRuleConfirmation);
-      }
+      restoreRuleConfirmationIfChoice(latestConversationRef.current.id);
       console.error("Failed to send message", error);
       setSendStatus(
         chatSendErrorStatus(

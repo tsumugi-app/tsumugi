@@ -512,6 +512,10 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   // 選択ターンの失敗・中断で確認を戻した後の再試行でも、再送する発言が
   // その確認の選択ラベルそのものなら提示済み状態を引き継ぐ（成功時に保存される）。
   assert.ok(screen.includes("(!retryTurns || pendingRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text))"), "a retry of the choice turn carries the presented confirmation");
+  // 選択ターンが空返信・材料無効化破棄で早期returnしても確認を戻す
+  // （ボタンが消えて再試行でも保存できない、という穴を閉じる）。
+  assert.ok(screen.includes('setSendStatus("emptyReply");\n        restoreRuleConfirmationIfChoice(updated.id);'), "a blank reply restores the presented confirmation");
+  assert.ok(screen.includes('setSendStatus("noteInvalidated");\n        restoreRuleConfirmationIfChoice(updated.id);'), "discarding for invalidated note material restores the presented confirmation");
   // 統一材料選定器の実配送接続は標準ON（2026-12-30全部オン標準化）。判定は materialSelectionFlag に一本化。
   assert.ok(screen.includes("const materialSelectionDelivery = materialSelectionEnabled();"), "material selection delivery is standard, via its flag");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
