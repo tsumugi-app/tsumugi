@@ -1,0 +1,13 @@
+{
+  "lines": [
+    "-auto?: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName }",
+    "+auto?: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName; keyKind?: \"own\" | \"provided\" }",
+    "-const ai: AiRequestOptions = auto ? { provider: auto.provider, requireUserKey: true } : { provider: await loadChatProvider() };",
+    "+const ai: AiRequestOptions = auto ? { provider: auto.provider, requireUserKey: auto.keyKind !== \"provided\" } : { provider: await loadChatProvider() };",
+    "+keyKind: async (provider) => (await userKeySaved(provider as AIProviderName)) ? \"own\" : provider === \"claude\" ? \"none\" : \"provided\",",
+    "-capture: async (target, signal, onRequestSent, provider) => {",
+    "-const auto: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName } = { signal, onRequestSent, result: \"changed\", provider: provider as AIProviderName };",
+    "+capture: async (target, signal, onRequestSent, provider, keyKind) => {",
+    "+const auto: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName; keyKind?: \"own\" | \"provided\" } = { signal, onRequestSent, result: \"changed\", provider: provider as AIProviderName, keyKind: keyKind === \"provided\" ? \"provided\" : \"own\" };"
+  ]
+}

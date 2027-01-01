@@ -502,6 +502,11 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   const memorySynthesisChat = /memorySynthesis|MemorySynthesis|Memory Synthesis|synthesisContextForTurn|synthesisTurn|recordSynthesisShown|runSynthesisAfterSession|synthesisChat/;
   const startupIoChat = /waitUntilIdle|const waited|const idle = waited|waited === "cancelled"|^-\s+let idle = false;|^-\s+for \(let attempt|attempt === 0|if \(generation !== vaultGenerationRef\.current\) return;|idle = true; break;|^-\s+\}\s*$/;
   const chatDiff = git("diff", "-U0", ...range, "--", "src/components/ChatScreen.tsx").split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l));
+  // Reviewed (auto Memory creation limits, owner decision 2027-01-01): own key unlimited, provided key capped;
+  // ChatScreen only passes which key the run spends. Exact lines only (never a pattern)
+  const autoCaptureBatchLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedAutoCaptureBatchLines.json"), "utf8")).lines);
+  const autoCaptureBatch = (l: string) => autoCaptureBatchLines.has(l[0] + l.slice(1).trim());
+  for (let i = chatDiff.length - 1; i >= 0; i--) if (autoCaptureBatch(chatDiff[i])) chatDiff.splice(i, 1);
   for (let i = chatDiff.length - 1; i >= 0; i--) if (homeQuestion(chatDiff[i])) chatDiff.splice(i, 1); // homeQuestion-reviewed lines are pre-approved (premise-question answer wiring)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (providedKeyQuota(chatDiff[i])) chatDiff.splice(i, 1); // providedKeyQuota-reviewed lines are pre-approved (anonymous device id header)
   for (let i = chatDiff.length - 1; i >= 0; i--) if (preferenceRules(chatDiff[i])) chatDiff.splice(i, 1); // preferenceRules-reviewed lines are pre-approved (hope rules + home personal question)

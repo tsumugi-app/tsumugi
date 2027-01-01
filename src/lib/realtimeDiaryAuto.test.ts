@@ -132,3 +132,18 @@ test("a stale tab stops the run", async () => {
   const { deps } = fakeDeps([diary("a", "2026-11-07")], { finish: async () => { throw stale; } });
   await assert.rejects(runRealtimeDiaryAutoFinish(deps), { name: "StaleVaultTabError" });
 });
+
+test("permission withdrawn before the send: the diary is not sent and no try is counted", async () => {
+  let enabled = true;
+  let allowed = true;
+  const openaiDiary = diary("a", "2026-11-07", { chatProviders: ["openai"] });
+  // the list is read while both permissions stand; they are withdrawn before the request
+  const { deps, log } = fakeDeps([openaiDiary], {
+    loadSettings: async () => ({ enabled }),
+    loadSendSettings: async () => ({ allowOtherProviders: allowed }),
+    readConversations: async () => { const list = [openaiDiary]; enabled = false; allowed = false; return list; },
+  });
+  assert.equal(await runRealtimeDiaryAutoFinish(deps), "off");
+  assert.deepEqual(log.finished, []);
+  assert.deepEqual(log.states, []);
+});

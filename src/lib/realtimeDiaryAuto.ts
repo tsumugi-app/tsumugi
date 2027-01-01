@@ -108,8 +108,12 @@ export async function runRealtimeDiaryAutoFinish(deps: RealtimeDiaryAutoDeps, op
         // 上の一覧はロックの前に読んだもの。保存されている今の記録で決め直す
         const before = await deps.readState();
         const stored = await deps.readConversation(candidate.id);
-        if (!stored || !selectRealtimeDiaryAutoTargets([stored], deps.today(), before, deps.now(), provider, sendSettings, options.onlyId).length) return "not-sent";
+        if (!stored) return "not-sent";
         if (!(await deps.vaultFileUnchanged(stored))) return "not-sent";
+        // 許可は送信の直前に読み直す：途中で自動の仕上げや他AI送信の許可を取り消したら、残りは送らない
+        if (!(await deps.loadSettings()).enabled) return "off";
+        const sendSettingsNow = await deps.loadSendSettings();
+        if (!selectRealtimeDiaryAutoTargets([stored], deps.today(), before, deps.now(), provider, sendSettingsNow, options.onlyId).length) return "not-sent";
         await deps.writeState(beginRealtimeDiaryAutoAttempt(before, stored.id, deps.now()));
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), REALTIME_DIARY_AUTO_TIMEOUT_MS);

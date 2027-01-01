@@ -1905,7 +1905,7 @@ export default function ChatScreen() {
     target: Conversation,
     priority: VaultWritePriority,
     awaitVaultSync: boolean,
-    auto?: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName }
+    auto?: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName; keyKind?: "own" | "provided" }
   ): Promise<MemoryObject[]> {
     if (target.status === "captured" || target.turns.length === 0) {
       boundaryOutcomeRef.current.set(target.id, "empty");
@@ -1961,7 +1961,7 @@ export default function ChatScreen() {
         if (await stoppedByVaultEdit()) return [];
       }
       // 送り先は利用者が選んだAIだけ。会話の終了でも、選んでいるAI以外でも話した会話は、起動時の自動処理と同じ許可がなければ送らない。
-      const ai: AiRequestOptions = auto ? { provider: auto.provider, requireUserKey: true } : { provider: await loadChatProvider() };
+      const ai: AiRequestOptions = auto ? { provider: auto.provider, requireUserKey: auto.keyKind !== "provided" } : { provider: await loadChatProvider() };
       if (!auto && !maySendConversationTo(target, ai.provider!, parseAutoCaptureSettings((await loadAutoCaptureRaw()).settings))) {
         boundaryOutcomeRef.current.set(target.id, "other-ai");
         setCaptureStatus("error", target.id);
@@ -2079,6 +2079,7 @@ export default function ChatScreen() {
       loadSettings: async () => parseAutoCaptureSettings((await loadAutoCaptureRaw()).settings),
       selectedProvider: loadChatProvider,
       hasUserKey: (provider) => userKeySaved(provider as AIProviderName),
+      keyKind: async (provider) => (await userKeySaved(provider as AIProviderName)) ? "own" : provider === "claude" ? "none" : "provided",
       online: () => navigator.onLine !== false,
       blocked: () => vaultStatus !== "connected" || !vaultHandle || isVaultSwitchingRef.current || crossTabStale || appOutdated || !(recoveryStatus.kind === "idle" || recoveryStatus.kind === "clean" || recoveryStatus.kind === "done") || !conversationLocksSupported(),
       withRunLock: async (fn) => {
@@ -2092,8 +2093,8 @@ export default function ChatScreen() {
       writeState: (state) => saveAutoCaptureStateRaw(JSON.stringify(state)),
       ifConversationFree,
       vaultFileUnchanged: async (target) => !vaultHandle || (await conversationFileState(vaultHandle, target)) === "same",
-      capture: async (target, signal, onRequestSent, provider) => {
-        const auto: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName } = { signal, onRequestSent, result: "changed", provider: provider as AIProviderName };
+      capture: async (target, signal, onRequestSent, provider, keyKind) => {
+        const auto: { signal: AbortSignal; onRequestSent: () => void; result: AutoCaptureResult; provider: AIProviderName; keyKind?: "own" | "provided" } = { signal, onRequestSent, result: "changed", provider: provider as AIProviderName, keyKind: keyKind === "provided" ? "provided" : "own" };
         await trackConversationWrite(captureConversationBoundaryBody(target, "background", true, auto));
         if (auto.result === "saved" || auto.result === "empty" || auto.result === "already") {
           // 再試行で保存できた会話の古い失敗表示は残さない（フッターも終了カードも）。

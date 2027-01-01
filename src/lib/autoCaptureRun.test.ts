@@ -33,13 +33,14 @@ function setup(list: Conversation[], over: Partial<AutoCaptureDeps> = {}, result
   return { deps, seen };
 }
 
-test("one conversation per run; the attempt is on record before the AI is called and gone after a success", async () => {
+test("own key: every waiting conversation in one run; the attempt is on record before the AI is called and gone after a success", async () => {
   const { deps, seen } = setup([conv("a", AUTO_CAPTURE_QUIET_MS * 2), conv("b")]);
   assert.equal(await runAutoCapture(deps), "saved");
-  assert.deepEqual(seen.captured, ["a"]);
+  assert.deepEqual(seen.captured, ["a", "b"]);
   assert.equal(seen.statesAtCall[0].conversations.a.lastKind, "started");
   assert.equal(seen.state.conversations.a, undefined);
-  assert.equal(seen.state.recentRuns.length, 1);
+  assert.equal(seen.state.recentRuns.length, 2);
+  assert.deepEqual(seen.state.providedRuns, [], "own-key runs never count toward the provided-key cap");
 });
 
 test("no AI call while off, without a user key, offline, blocked, or in another tab's run", async () => {
@@ -74,12 +75,18 @@ test("decided again on what is stored after the locks: changed in between means 
   assert.deepEqual(second.seen.captured, []);
 });
 
-test("once a request was made the run ends there and the request stays counted, whatever became of its result", async () => {
-  for (const result of ["changed", "already", "key", "cancelled", "network", "http", "save-failed", "all-dropped", "empty", "deleted"] as const) {
+test("a key/network/http/save/cancel failure stops the run; other results move to the next conversation", async () => {
+  for (const result of ["key", "cancelled", "network", "http", "save-failed"] as const) {
     const { deps, seen } = setup([conv("a", AUTO_CAPTURE_QUIET_MS * 2), conv("b")], {}, () => result);
     assert.equal(await runAutoCapture(deps), result);
     assert.deepEqual(seen.captured, ["a"], result);
     assert.equal(seen.state.recentRuns.length, 1, result);
+  }
+  for (const result of ["changed", "already", "all-dropped", "empty", "deleted", "saved"] as const) {
+    const { deps, seen } = setup([conv("a", AUTO_CAPTURE_QUIET_MS * 2), conv("b")], {}, () => result);
+    assert.equal(await runAutoCapture(deps), result);
+    assert.deepEqual(seen.captured, ["a", "b"], result);
+    assert.equal(seen.state.recentRuns.length, 2, result);
   }
 });
 
@@ -101,13 +108,25 @@ test("the key is gone by the time of the request: nothing was sent, nothing is c
   assert.deepEqual(seen.state, emptyAutoCaptureState());
 });
 
-test("5 requests in 24 hours, thrown away or refused ones included; a sixth start sends nothing", async () => {
-  let n = 0;
-  const { deps, seen } = setup([conv("a")], {}, () => (n++ % 2 === 0 ? "changed" : "key"));
-  for (let i = 0; i < 5; i++) await runAutoCapture(deps);
-  assert.equal(seen.captured.length, 5);
-  assert.equal(await runAutoCapture(deps), "nothing");
-  assert.equal(seen.captured.length, 5);
+test("provided key: 5 per run and 20 per 24 hours, thrown away ones included; then daily-limit and nothing is sent", async () => {
+  const list = Array.from({ length: 25 }, (_, i) => conv(`c${i}`, AUTO_CAPTURE_QUIET_MS * (30 - i)));
+  const { deps, seen } = setup(list, { hasUserKey: async () => false, keyKind: async () => "provided" });
+  assert.equal(await runAutoCapture(deps), "saved");
+  assert.equal(seen.captured.length, 5, "one start handles at most 5 on the provided key");
+  for (let i = 0; i < 3; i++) await runAutoCapture(deps);
+  assert.equal(seen.captured.length, 20);
+  assert.equal((seen.state.providedRuns ?? []).length, 20);
+  assert.equal(await runAutoCapture(deps), "daily-limit");
+  assert.equal(await runAutoCapture(deps, { manual: true }), "daily-limit", "the manual batch is held by the same cap");
+  assert.equal(seen.captured.length, 20);
+});
+
+test("manual batch: waiting and stopped conversations together, own key unlimited", async () => {
+  const stoppedState = { conversations: { s: { attempts: 3, lastAttemptAt: new Date(NOW).toISOString(), lastKind: "wait" as const } }, recentRuns: [], providedRuns: [] };
+  const { deps, seen } = setup([conv("w", AUTO_CAPTURE_QUIET_MS * 2), conv("s")]);
+  seen.state = stoppedState;
+  assert.equal(await runAutoCapture(deps, { manual: true }), "saved");
+  assert.deepEqual([...seen.captured].sort(), ["s", "w"]);
 });
 
 test("what ended before any request costs nothing and gives way to the next conversation", async () => {
@@ -195,4 +214,29 @@ test("the AI choice changed before the request: nothing sent, the attempt and th
   const { deps, seen } = setup([conv("a")], { capture: async () => { throw Object.assign(new Error("x"), { name: "AiSelectionChangedError" }); } });
   assert.equal(await runAutoCapture(deps), "key");
   assert.deepEqual(seen.state, emptyAutoCaptureState());
+});
+
+test("permission withdrawn during the batch: the rest is not sent, automatic or manual", async () => {
+  for (const manual of [false, true]) {
+    let allowed = true;
+    const other = (id: string, ago: number) => ({ ...conv(id, ago), chatProviders: ["openai"] }) as Conversation;
+    const { deps, seen } = setup([other("a", AUTO_CAPTURE_QUIET_MS * 2), other("b", AUTO_CAPTURE_QUIET_MS)], {
+      loadSettings: async () => ({ enabled: true, allowOtherProviders: allowed }),
+      capture: async (c, _s, onRequestSent) => { onRequestSent(); seen.captured.push(c.id); allowed = false; return "saved"; },
+    });
+    assert.equal(await runAutoCapture(deps, { manual }), "saved");
+    assert.deepEqual(seen.captured, ["a"], `manual=${manual}: b stays unsent after the permission is withdrawn`);
+    assert.equal(seen.state.recentRuns.length, 1);
+  }
+});
+
+test("automatic run turned off during the batch: the rest is not sent", async () => {
+  let enabled = true;
+  const { deps, seen } = setup([conv("a", AUTO_CAPTURE_QUIET_MS * 2), conv("b")], {
+    loadSettings: async () => ({ enabled, allowOtherProviders: false }),
+    capture: async (c, _s, onRequestSent) => { onRequestSent(); seen.captured.push(c.id); enabled = false; return "saved"; },
+  });
+  assert.equal(await runAutoCapture(deps), "saved");
+  assert.deepEqual(seen.captured, ["a"]);
+  assert.equal(seen.state.recentRuns.length, 1);
 });
