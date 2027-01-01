@@ -674,6 +674,16 @@
   "+setWaTheme(false);",
   "-delete document.documentElement.dataset.theme;",
   "-} catch { /* a malformed URL keeps the current design */ }",
-  "+} catch { /* a malformed URL keeps the standard design */ }"
+  "+} catch { /* a malformed URL keeps the standard design */ }",
+  "-html:not([data-theme=\"old\"]) .wa-drawer-name { margin-top: 4px; font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }",
+  "+/* Drawer head uses the new logo (gold lowercase + green i dot), like home/launch. */",
+  "+html:not([data-theme=\"old\"]) .wa-drawer-name { margin: 0; font-size: 24px; line-height: 1.15; }",
+  "-<header className=\"mx-auto flex w-full max-w-2xl shrink-0 items-center px-3 pt-[max(0.25rem,env(safe-area-inset-top))] sm:h-8 sm:px-4 sm:pt-0\">",
+  "+<header className=\"wa-hide mx-auto flex w-full max-w-2xl shrink-0 items-center px-3 pt-[max(0.25rem,env(safe-area-inset-top))] sm:h-8 sm:px-4 sm:pt-0\">",
+  "-<div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? \"wa-hide flex\" : \"hidden sm:flex\"}`}>",
+  "+{/* 新デザインでは会話画面にロゴを出さない（画面名「話す／いまいま日記」が上部にあり、スマホでは元々非表示。PC幅だけ旧ロゴが残っていた。旧デザインは従来どおり） */}",
+  "+<div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? \"wa-hide flex\" : \"wa-hide hidden sm:flex\"}`}>",
+  "-<p className=\"wa-drawer-name\">Tsumugi</p>",
+  "+<p className=\"wa-drawer-name wa-logo\" aria-label=\"tsumugi\"><span aria-hidden=\"true\">tsumug<span className=\"wa-logo-i\">ı<span className=\"wa-logo-dot\" /></span></span></p>"
  ]
 }

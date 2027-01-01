@@ -61,7 +61,7 @@ export function HomeMenuPanel({
         >
           <div className="wa-drawer-head">
             <p className="wa-drawer-kana">つむぎ</p>
-            <p className="wa-drawer-name">Tsumugi</p>
+            <p className="wa-drawer-name wa-logo" aria-label="tsumugi"><span aria-hidden="true">tsumug<span className="wa-logo-i">ı<span className="wa-logo-dot" /></span></span></p>
           </div>
           <nav className="wa-drawer-rows" aria-label="メニュー">
             {rows.map((row) => (

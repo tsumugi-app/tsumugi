@@ -947,3 +947,42 @@ test("wa theme: no flag is the new design, and PC widens the column with three e
   expect(noteBox.x).toBeGreaterThan(talkBox.x + talkBox.width);
   expect(diaryBox.x).toBeGreaterThan(noteBox.x + noteBox.width);
 });
+
+test("wa theme: no old logo on talk/diary at PC width, drawer head uses the new logo", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.setFixedTime(new Date("2027-01-01T10:00:00+09:00"));
+  await seed(page);
+  await fakeApi(page);
+  await page.goto(BASE);
+  await page.getByRole("button", { name: "タップして始める" }).click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // drawer head: new logo (gold lowercase, green i dot), not capital Tsumugi
+  await page.getByRole("button", { name: "あなたについて・マイルール・これからの予定を見る" }).click();
+  const drawerName = page.locator(".wa-drawer-name");
+  await expect(drawerName).toBeVisible();
+  await expect(drawerName).toHaveAttribute("aria-label", "tsumugi");
+  await expect(drawerName).toContainText("tsumugı");
+  expect(await drawerName.evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
+  expect(await drawerName.locator(".wa-logo-dot").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(55, 81, 46)");
+  await page.mouse.click(100, 450);
+  await expect(drawerName).toHaveCount(0);
+
+  // talk screen at PC width: screen title only, the old script logo is gone
+  await page.getByRole("button", { name: /^話す/ }).click();
+  await expect(page.locator(".wa-chat-title")).toHaveText("話す");
+  await expect(page.locator('img[src="/logo.svg"]')).toBeHidden();
+  await page.getByTestId("conversation-close").click();
+  await expect(page.getByText("今日は、どうする？")).toBeVisible();
+
+  // imaima diary screen: same, title only
+  await page.getByRole("button", { name: /いまいま日記を始める|今日の続きを書く/ }).click();
+  await expect(page.locator(".wa-chat-title")).toHaveText("いまいま日記");
+  await expect(page.locator('img[src="/logo.svg"]')).toBeHidden();
+
+  // ?theme=old keeps the previous design, old logo included
+  await page.goto(`${BASE}/?theme=old`);
+  await page.getByRole("button", { name: "tsumugiを開く" }).click();
+  await page.getByRole("button", { name: /^話す/ }).click();
+  await expect(page.locator('img[src="/logo.svg"]').first()).toBeVisible();
+});

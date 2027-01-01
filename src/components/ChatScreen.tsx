@@ -6682,7 +6682,7 @@ export default function ChatScreen() {
           行の高さ（h-8）は会話中のmainの上余白（従来のpt-8）の代わりなので、ロゴの位置は変わらず、ボタンの表示・非表示でレイアウトも動かない。
       */}
       {!showEntryScreen && (
-        <header className="mx-auto flex w-full max-w-2xl shrink-0 items-center px-3 pt-[max(0.25rem,env(safe-area-inset-top))] sm:h-8 sm:px-4 sm:pt-0">
+        <header className="wa-hide mx-auto flex w-full max-w-2xl shrink-0 items-center px-3 pt-[max(0.25rem,env(safe-area-inset-top))] sm:h-8 sm:px-4 sm:pt-0">
           <button
             type="button"
             onClick={handleGoToTop}
@@ -6721,7 +6721,8 @@ export default function ChatScreen() {
             <p className="wa-home-date" suppressHydrationWarning>{waHomeDateLabel()}</p>
           </div>
         )}
-        <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "wa-hide flex" : "hidden sm:flex"}`}>
+        {/* 新デザインでは会話画面にロゴを出さない（画面名「話す／いまいま日記」が上部にあり、スマホでは元々非表示。PC幅だけ旧ロゴが残っていた。旧デザインは従来どおり） */}
+        <div ref={logoRef} className={`items-center justify-center ${showEntryScreen ? "wa-hide flex" : "wa-hide hidden sm:flex"}`}>
           <button
             type="button"
             onClick={handleGoToTop}

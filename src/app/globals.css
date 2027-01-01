@@ -730,7 +730,8 @@ html:not([data-theme="old"]) .wa-panel-scroll { min-height: 0; }
 html:not([data-theme="old"]) .wa-drawer { padding: 30px 26px 0; }
 html:not([data-theme="old"]) .wa-drawer-head { margin-bottom: 30px; }
 html:not([data-theme="old"]) .wa-drawer-kana { font-size: 11px; letter-spacing: .5em; color: #a08c62; }
-html:not([data-theme="old"]) .wa-drawer-name { margin-top: 4px; font-size: 19px; font-weight: 500; letter-spacing: .14em; color: #2e2a24; }
+/* Drawer head uses the new logo (gold lowercase + green i dot), like home/launch. */
+html:not([data-theme="old"]) .wa-drawer-name { margin: 0; font-size: 24px; line-height: 1.15; }
 html:not([data-theme="old"]) .wa-drawer-rows { display: flex; flex-direction: column; flex: 1; overflow-y: auto; }
 html:not([data-theme="old"]) .wa-drawer-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 2px; border: none; border-bottom: 1px solid #ece2cb; background: none; text-align: left; cursor: pointer; font: inherit; }
 html:not([data-theme="old"]) .wa-drawer-row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
