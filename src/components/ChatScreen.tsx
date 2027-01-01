@@ -7782,10 +7782,6 @@ export default function ChatScreen() {
             }}
             onHome={goHomeFromPanels}
             onOpenCalendar={() => setHistoryOpen(true)}
-            onOpenSettings={() => {
-              setHomeMenuOpen(false);
-              setSettingsOpen(true);
-            }}
           />
         </div>
       )}
