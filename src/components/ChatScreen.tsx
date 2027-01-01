@@ -2082,6 +2082,16 @@ export default function ChatScreen() {
       keyKind: async (provider) => (await userKeySaved(provider as AIProviderName)) ? "own" : provider === "claude" ? "none" : "provided",
       online: () => navigator.onLine !== false,
       blocked: () => vaultStatus !== "connected" || !vaultHandle || isVaultSwitchingRef.current || crossTabStale || appOutdated || !(recoveryStatus.kind === "idle" || recoveryStatus.kind === "clean" || recoveryStatus.kind === "done") || !conversationLocksSupported(),
+      blockedReason: (manual) => {
+        if (isVaultSwitchingRef.current) return "switching";
+        if (crossTabStale) return "stale-tab";
+        if (appOutdated) return "outdated";
+        if (!(recoveryStatus.kind === "idle" || recoveryStatus.kind === "clean" || recoveryStatus.kind === "done")) return "recovery";
+        if (!conversationLocksSupported()) return "locks";
+        // 手動は保存先未接続・確認中でも実行できる（端末に先に確定し、保存先への書き出しは後追い）。
+        if (!manual && (vaultStatus !== "connected" || !vaultHandle)) return "not-connected";
+        return null;
+      },
       withRunLock: async (fn) => {
         const run = await ifLockFree(AUTO_CAPTURE_RUN_LOCK, fn);
         return run.ran ? run.value : null;

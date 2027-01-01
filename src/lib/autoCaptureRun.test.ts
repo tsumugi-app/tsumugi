@@ -48,8 +48,8 @@ test("no AI call while off, without a user key, offline, blocked, or in another 
     [{ loadSettings: async () => ({ enabled: false, allowOtherProviders: true }) }, "off"],
     [{ hasUserKey: async () => false }, "no-key"],
     [{ online: () => false }, "offline"],
-    [{ blocked: () => true }, "blocked"],
-    [{ withRunLock: async () => null }, "blocked"],
+    [{ blocked: () => true }, "blocked-recovery"],
+    [{ withRunLock: async () => null }, "blocked-running"],
   ] as const) {
     const { deps, seen } = setup([conv("a")], over as Partial<AutoCaptureDeps>);
     assert.equal(await runAutoCapture(deps), expected);
@@ -239,4 +239,19 @@ test("automatic run turned off during the batch: the rest is not sent", async ()
   assert.equal(await runAutoCapture(deps), "saved");
   assert.deepEqual(seen.captured, ["a"]);
   assert.equal(seen.state.recentRuns.length, 1);
+});
+
+test("blocked reasons are told apart; a manual press runs without a connected Vault but not during recovery or a switch", async () => {
+  for (const reason of ["switching", "stale-tab", "outdated", "recovery", "locks"] as const) {
+    const { deps, seen } = setup([conv("a")], { blockedReason: () => reason });
+    assert.equal(await runAutoCapture(deps, { manual: true }), `blocked-${reason}`);
+    assert.deepEqual(seen.captured, []);
+  }
+  // not-connected stops only the automatic run; the manual press is the user's own operation
+  const auto = setup([conv("a")], { blockedReason: (manual) => (manual ? null : "not-connected") });
+  assert.equal(await runAutoCapture(auto.deps), "blocked-not-connected");
+  assert.deepEqual(auto.seen.captured, []);
+  const manualRun = setup([conv("a")], { blockedReason: (manual) => (manual ? null : "not-connected") });
+  assert.equal(await runAutoCapture(manualRun.deps, { manual: true }), "saved");
+  assert.deepEqual(manualRun.seen.captured, ["a"]);
 });

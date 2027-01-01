@@ -17,6 +17,9 @@ export const RECOVERY_RECHECK_BUTTON = "もう一度確認する";
 export const RECOVERY_RESUME_BUTTON = "続きを完了する";
 export const RECOVERY_REPAIRING_TEXT = "保存先を直しています…";
 export const RECOVERY_CHECKING_TEXT = "保存先を確認しています…";
+/** 確認が長引いたときの表示。走査は打ち切らず、待つ以外の出口（再確認）を出す。 */
+export const RECOVERY_CHECKING_SLOW_TEXT = "保存先の確認に時間がかかっています。記録はそのまま残っています。待つか、もう一度確認できます。";
+export const RECOVERY_CHECKING_SLOW_MS = 60_000;
 export const RECOVERY_FAILED_TEXT = "保存先の状態を確認できませんでした。しばらくしてからもう一度お試しください。";
 export const RECOVERY_UNSETTLED_TEXT = "保存中のため、確認を完了できませんでした。少し後にもう一度確認します。";
 export const RECOVERY_INTERRUPTED_TEXT = "前回、直す作業が途中で止まっています。データはそのまま残っています。";
