@@ -6531,7 +6531,7 @@ export default function ChatScreen() {
         <button
           type="button"
           onClick={() => setHomeMenuOpen(true)}
-          aria-label="前提・ルール・これからの予定を見る"
+          aria-label="あなたについて・マイルール・これからの予定を見る"
           data-testid="home-menu-button"
           className="wa-home-menu absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
         >
@@ -6556,7 +6556,7 @@ export default function ChatScreen() {
       )}
       {willContextStopped && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「前提と記憶の意思」で状態を確認できます。
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「あなたについて」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -6897,12 +6897,12 @@ export default function ChatScreen() {
                 disabled={isVaultSwitching || crossTabStale}
                 className="wa-entry-diary rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
               >
-                {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
+                {todayDiaryOpen ? "今日の続きを書く" : "いまいま日記を始める"}
               </button>
             </div>
             {homeRules.length > 0 && (
               <div className="wa-only wa-rules-head">
-                <span className="wa-rules-heading">ルール</span>
+                <span className="wa-rules-heading">マイルール</span>
                 <button type="button" onClick={() => setHistoryOpen(true)} className="wa-rules-calendar-link">カレンダーを見る</button>
               </div>
             )}
@@ -6936,7 +6936,7 @@ export default function ChatScreen() {
           </div>
         ) : (
           <>
-            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</p>
+            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</p>
             <div className="wa-hide flex flex-col gap-1 text-stone-500 dark:text-stone-400">
               <p className="text-lg">{greeting}</p>
               <p className="text-lg">
@@ -7539,7 +7539,7 @@ export default function ChatScreen() {
             <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
-            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</span>
+            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</span>
           )}
           {!showEntryScreen && (
             <CircledBackButton
@@ -7782,10 +7782,6 @@ export default function ChatScreen() {
             }}
             onHome={goHomeFromPanels}
             onOpenCalendar={() => setHistoryOpen(true)}
-            onOpenSettings={() => {
-              setHomeMenuOpen(false);
-              setSettingsOpen(true);
-            }}
           />
         </div>
       )}
