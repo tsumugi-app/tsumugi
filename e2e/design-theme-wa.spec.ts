@@ -85,6 +85,10 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
   await expect(page.locator(".wa-launch-name")).toBeVisible();
+  // logo letters mid grey, i dot a green leaf; ruby unchanged (owner 2027-01-02)
+  expect(await page.locator(".wa-launch-name").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(107, 107, 107)");
+  expect(await page.locator(".wa-launch-name .wa-logo-dot path").getAttribute("fill")).toBe("#2e7d32");
+  expect(await page.locator(".wa-launch-kana").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
   // about: big tagline, confirmed copy shown in full (2027-01-01 rewrite)
   await page.getByRole("button", { name: "Tsumugiについて" }).click();
   const about = page.getByTestId("about-panel");
@@ -112,9 +116,10 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await expect(title).toContainText("つ む ぎ");
   await expect(title.locator(".wa-home-name")).toHaveAttribute("aria-label", "tsumugi");
   await expect(title.locator(".wa-home-name")).toContainText("tsumugı");
-  expect(await title.locator(".wa-logo-dot").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(55, 81, 46)");
-  // logo in the ruby gold, ruby small and close (owner 2026-12-30)
-  expect(await title.locator(".wa-home-name").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
+  expect(await title.locator(".wa-logo-dot path").getAttribute("fill")).toBe("#2e7d32");
+  // logo letters mid grey, ruby keeps its gold, small and close (owner 2027-01-02 / 2026-12-30)
+  expect(await title.locator(".wa-home-name").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(107, 107, 107)");
+  expect(await title.locator(".wa-home-kana").evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
   expect(await title.locator(".wa-home-kana").evaluate((el) => getComputedStyle(el).fontSize)).toBe("10px");
   await expect(title).toContainText("2026年12月29日");
   const titleBox = (await title.boundingBox())!;
@@ -957,14 +962,14 @@ test("wa theme: no old logo on talk/diary at PC width, drawer head uses the new 
   await page.getByRole("button", { name: "タップして始める" }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
-  // drawer head: new logo (gold lowercase, green i dot), not capital Tsumugi
+  // drawer head: new logo (grey lowercase, green leaf i dot), not capital Tsumugi
   await page.getByRole("button", { name: "あなたについて・マイルール・これからの予定を見る" }).click();
   const drawerName = page.locator(".wa-drawer-name");
   await expect(drawerName).toBeVisible();
   await expect(drawerName).toHaveAttribute("aria-label", "tsumugi");
   await expect(drawerName).toContainText("tsumugı");
-  expect(await drawerName.evaluate((el) => getComputedStyle(el).color)).toBe("rgb(160, 140, 98)");
-  expect(await drawerName.locator(".wa-logo-dot").evaluate((el) => getComputedStyle(el).backgroundColor)).toBe("rgb(55, 81, 46)");
+  expect(await drawerName.evaluate((el) => getComputedStyle(el).color)).toBe("rgb(107, 107, 107)");
+  expect(await drawerName.locator(".wa-logo-dot path").getAttribute("fill")).toBe("#2e7d32");
   await page.mouse.click(100, 450);
   await expect(drawerName).toHaveCount(0);
 
