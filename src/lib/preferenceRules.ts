@@ -587,7 +587,10 @@ export function preferenceRuleCapLine(): string {
  * ときだけ保存する。自由文の答え（「置き換えて」「置き換えてほしくない」
  * 「置き換えるとどうなる？」等）を確定として読む判定は、否定・質問・説明要求の
  * 穴が次々に出たため廃止した。選択肢ボタンはラベルそのものを本人の発言として
- * 送るので、ここではラベルの完全一致だけを受ける。
+ * 送るので、ここではラベルの完全一致だけを受ける。ただしラベルだけでは
+ * 確定にしない：確認が正常に提示された状態（候補＋選択肢）を画面が保持し、
+ * その状態があるときだけ選択を受け付ける。候補ターンの失敗・空返信・中断で
+ * 確認が出なかった場合や再読み込み後にラベルを送っても保存されない。
  */
 export type PreferenceRuleConfirmationChoice = "create" | "coexist" | "replace" | "cancel";
 
@@ -616,32 +619,26 @@ export function detectPreferenceRuleChoice(
   return null;
 }
 
+/** 正常に提示された確認の状態（端末内のみ。画面が保持し、選択ターンで渡す）。 */
+export interface PreferenceRulePresentedConfirmation {
+  candidate: PreferenceRuleCandidate;
+  choices: PreferenceRuleConfirmationChoice[];
+}
+
 /**
- * 選択肢への答えが来たとき、保存待ちの希望を直前の本人発言から復元する。
- * 確認が提示されたのは直前の本人発言が候補だった場合だけなので、別の発言が
- * 挟まったら古い希望は復元しない（選択肢ボタンもその時点で消える）。
- * 既に同じ内容が保存済み（重複案内だけ出した）場合や、似たルールが無く上限で
- * 保存できない（上限案内だけ出した）場合は確認を提示していないので復元しない。
+ * 選択肢への答えを、正常に提示された確認に結び付けて解決する。
+ * 提示状態が無い（確認が出なかった・再読み込み後・別の発言で消えた）場合は
+ * ラベルが完全一致しても確定にしない。提示した選択肢に無い答えも確定にしない。
+ * 重複・上限・意思遮断は保存直前に組み立て側で再確認する。
  */
-export function pendingPreferenceRuleChoiceCandidate(
-  state: PreferenceRulesState,
-  previousUserTexts: readonly string[]
-): PreferenceRuleCandidate | null {
-  const index = previousUserTexts.length - 1;
-  if (index < 0) return null;
-  const candidate = detectPreferenceRuleCandidate(normalizeText(previousUserTexts[index]), {
-    previousUserTexts: previousUserTexts.slice(0, index),
-  });
-  if (!candidate) return null;
-  const active = activeRules(state);
-  if (active.some((r) => r.instruction === candidate.instruction)) return null;
-  if (
-    preferenceRuleSimilarRules(state, candidate).length === 0 &&
-    preferenceRuleWouldExceedCap(state, { ...candidate, replacesExisting: false })
-  ) {
-    return null;
-  }
-  return candidate;
+export function resolvePreferenceRuleChoice(
+  presented: PreferenceRulePresentedConfirmation | null | undefined,
+  rawText: string
+): { choice: PreferenceRuleConfirmationChoice; candidate: PreferenceRuleCandidate } | null {
+  if (!presented) return null;
+  const choice = detectPreferenceRuleChoice(rawText);
+  if (!choice || !presented.choices.includes(choice)) return null;
+  return { choice, candidate: presented.candidate };
 }
 
 export function preferenceRuleConfirmationLine(

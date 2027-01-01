@@ -125,7 +125,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRuleConfirmationChoice } from "@/lib/preferenceRules";
+import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -877,8 +877,12 @@ export default function ChatScreen() {
   const [homeQuestionInput, setHomeQuestionInput] = useState("");
   /** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは薄く残す）。 */
   const [homeRules, setHomeRules] = useState<HomeRuleButton[]>([]);
-  /** ルール化候補の確認選択肢（候補提示ターンの応答後にだけ出す。別の発言を送ったら消える）。 */
-  const [pendingRuleConfirmation, setPendingRuleConfirmation] = useState<{ conversationId: string; choices: PreferenceRuleConfirmationChoice[] } | null>(null);
+  /**
+   * ルール化候補の確認（候補提示ターンの応答が正常に届いたときだけ保持する。
+   * 別の発言を送ったら消える）。選択の確定はこの提示済み状態に結び付ける：
+   * 確認が出なかった場合や再読み込み後にラベルを送っても保存されない。
+   */
+  const [pendingRuleConfirmation, setPendingRuleConfirmation] = useState<{ conversationId: string; presented: PreferenceRulePresentedConfirmation } | null>(null);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
    * 実際に使うprovider。既定はGemini（既存動作の完全維持のため）。Capture/Connect/
@@ -5615,7 +5619,12 @@ export default function ChatScreen() {
     setBusy(true);
     setStreamingText("");
     setSendStatus("idle");
-    // ルール化の確認選択肢は、次に何か送った時点で役目を終える（選んだ場合も含む）
+    // ルール化の確認は、次に何か送った時点で役目を終える（選んだ場合も含む）。
+    // 提示済み状態はこの送信の間だけ組み立てへ渡し、選択の確定に結び付ける。
+    const presentedRuleConfirmation =
+      !retryTurns && pendingRuleConfirmation?.conversationId === latestConversationRef.current.id
+        ? pendingRuleConfirmation
+        : null;
     if (!retryTurns) setPendingRuleConfirmation(null);
     startWaiting();
 
@@ -5735,7 +5744,7 @@ export default function ChatScreen() {
       let noteMaterialIds = await loadUsableNoteMemoryIds();
       const materialSelectionDelivery = materialSelectionEnabled();
       const assembleOnce = () => assembleChatContext(
-        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, presentedPreferenceRuleConfirmation: presentedRuleConfirmation?.conversationId === baseConversation.id ? presentedRuleConfirmation.presented : undefined, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -6061,7 +6070,13 @@ export default function ChatScreen() {
       // ままだとStaleVaultTabErrorが未処理のPromise rejectionになってしまう。.catch()で拾う。
       setBusy(false);
       saveConversationFile(updated);
-      if (interrupted) setSendStatus("interrupted");
+      if (interrupted) {
+        setSendStatus("interrupted");
+        // 選択ターンが中断したら確認を戻す（保存はされていないので、もう一度選べる）
+        if (presentedRuleConfirmation?.conversationId === updated.id && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
+          setPendingRuleConfirmation(presentedRuleConfirmation);
+        }
+      }
       // 希望ルール：応答が正常に保存されたら発動の保持を解く（中断時は再試行のため残す）
       if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
         pendingRuleActivationRef.current = null;
@@ -6071,7 +6086,7 @@ export default function ChatScreen() {
       }
       // ルール化候補の確認：応答が正常に届いたときだけ選択肢を出す（中断時は出さない）
       if (!interrupted && assembled.preferenceRuleConfirmation) {
-        setPendingRuleConfirmation({ conversationId: updated.id, choices: assembled.preferenceRuleConfirmation.choices });
+        setPendingRuleConfirmation({ conversationId: updated.id, presented: assembled.preferenceRuleConfirmation });
       }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
@@ -6098,6 +6113,10 @@ export default function ChatScreen() {
       }
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
+      // 選択ターンが失敗したら確認を戻す（保存はされていないので、もう一度選べる）
+      if (presentedRuleConfirmation && presentedRuleConfirmation.conversationId === latestConversationRef.current.id && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
+        setPendingRuleConfirmation(presentedRuleConfirmation);
+      }
       console.error("Failed to send message", error);
       setSendStatus(
         chatSendErrorStatus(
@@ -6939,7 +6958,7 @@ export default function ChatScreen() {
 
             {pendingRuleConfirmation && pendingRuleConfirmation.conversationId === conversation.id && !busy && (
               <div className="flex flex-wrap gap-2" data-testid="preference-rule-confirmation">
-                {pendingRuleConfirmation.choices.map((choice) => (
+                {pendingRuleConfirmation.presented.choices.map((choice) => (
                   <button
                     key={choice}
                     type="button"

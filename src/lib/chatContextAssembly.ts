@@ -73,9 +73,8 @@ import {
   preferenceRuleConfirmationLine,
   preferenceRuleConfirmationChoices,
   preferenceRuleCancelledLine,
-  detectPreferenceRuleChoice,
-  pendingPreferenceRuleChoiceCandidate,
-  type PreferenceRuleConfirmationChoice,
+  resolvePreferenceRuleChoice,
+  type PreferenceRulePresentedConfirmation,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -158,6 +157,12 @@ export interface ChatContextInput {
   activatedPreferenceRuleId?: string;
   /** ホームの前提質問への回答の初回ターンだけ：質問ID（場面行の配信用。2ターン目以降は渡さない） */
   homeQuestionId?: string;
+  /**
+   * ルール化確認が正常に提示され、画面が保持している状態（端末内のみ）。
+   * 選択肢ラベルはこの状態があるときだけ確定として受け付ける。確認が出なかった
+   * 場合・再読み込み後・別の発言で消えた場合は渡されず、ラベルでも保存されない。
+   */
+  presentedPreferenceRuleConfirmation?: PreferenceRulePresentedConfirmation;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -210,7 +215,7 @@ export interface AssembledChatContext {
   /** 本人が選択肢で保存を確定したターンだけ（端末内のみ。応答保存後に画面が保存する） */
   preferenceRuleCandidate?: PreferenceRuleCandidate;
   /** ルール化候補の確認を提示したターンだけ（端末内のみ。画面が選択肢ボタンを出す） */
-  preferenceRuleConfirmation?: { choices: PreferenceRuleConfirmationChoice[] };
+  preferenceRuleConfirmation?: PreferenceRulePresentedConfirmation;
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
   /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
@@ -395,7 +400,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   if (!rulesState) return withHomeQuestion(assembled);
   const lines: string[] = [];
   let candidate: PreferenceRuleCandidate | undefined;
-  let confirmation: { choices: PreferenceRuleConfirmationChoice[] } | undefined;
+  let confirmation: PreferenceRulePresentedConfirmation | undefined;
   let activatedDailyId: string | undefined;
   let ruleActivated = false;
   const activated = input.activatedPreferenceRuleId
@@ -418,22 +423,17 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     // ルール化の確定は選択肢だけ：候補が検出されたターンは保存せず確認を提示し、
     // 次ターンで本人が選択肢ラベル（ボタン送信）を選んだときだけ保存する。
     // 自由文の答えは確定として読まない（否定・質問・説明要求の穴を構造で閉じる）。
-    const choice = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleChoice(input.text);
-    const previousCandidate = choice
-      ? pendingPreferenceRuleChoiceCandidate(rulesState, previousUserTexts)
-      : null;
-    const previousSimilar = previousCandidate
-      ? preferenceRuleSimilarRules(rulesState, previousCandidate)
-      : [];
-    // 提示した選択肢に無い答え（似たルールがあるのに「保存する」等）は確定にしない
-    const validChoice =
-      choice && previousCandidate &&
-      preferenceRuleConfirmationChoices(previousSimilar.length).includes(choice)
-        ? choice
-        : null;
+    // ラベルだけでも確定にしない：確認が正常に提示された状態を画面が保持して
+    // 渡したときだけ受け付ける（失敗・空返信・中断で確認が出なかった場合や
+    // 再読み込み後にラベルを送っても、直前発言から候補を復元して保存しない）。
+    const resolvedChoice =
+      rulesState.persistenceAvailable === false
+        ? null
+        : resolvePreferenceRuleChoice(input.presentedPreferenceRuleConfirmation, input.text);
+    const validChoice = resolvedChoice?.choice ?? null;
     const choiceCandidate =
-      validChoice && validChoice !== "cancel" && previousCandidate
-        ? { ...previousCandidate, replacesExisting: validChoice === "replace" }
+      resolvedChoice && resolvedChoice.choice !== "cancel"
+        ? { ...resolvedChoice.candidate, replacesExisting: resolvedChoice.choice === "replace" }
         : null;
     const detected =
       choiceCandidate ??
@@ -454,7 +454,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
         lines.push(preferenceRuleCapLine());
       } else if (!choiceCandidate) {
         // 候補の提示ターン：まだ保存せず、選択肢で確定してもらう
-        confirmation = { choices: preferenceRuleConfirmationChoices(similar.length) };
+        confirmation = { candidate: detected, choices: preferenceRuleConfirmationChoices(similar.length) };
         lines.push(preferenceRuleConfirmationLine(detected, similar.map((r) => r.title)));
       } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());

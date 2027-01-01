@@ -15,7 +15,7 @@ import {
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
   detectPreferenceRuleChoice,
-  pendingPreferenceRuleChoiceCandidate,
+  resolvePreferenceRuleChoice,
   preferenceRuleConfirmationLine,
   preferenceRuleConfirmationChoices,
   preferenceRuleCancelledLine,
@@ -544,22 +544,24 @@ test("選択肢確認：候補は保存前に確認し、確定は選択肢ラ�
   assert.ok(coexist.ok && coexist.supersededIds.length === 0);
   const replace = addPreferenceRule(state, { ...weekly, replacesExisting: true }, meta());
   assert.ok(replace.ok && replace.supersededIds.length === 1);
-  // 保存待ちの希望は直前の本人発言からだけ復元する（似たルールの有無・明示訂正によらない）
-  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText])?.instruction, weekly.instruction);
-  const freshText = "次から体重を報告したら短く返してほしい";
-  assert.equal(
-    pendingPreferenceRuleChoiceCandidate(emptyPreferenceRulesState(), [freshText])?.instruction,
-    detectPreferenceRuleCandidate(freshText)?.instruction
-  );
-  const correctionText = "前のルールを変えて、次から目標をレビューしてほしい";
-  assert.ok(pendingPreferenceRuleChoiceCandidate(state, [correctionText]));
-  // 説明要求が候補として検出されても、確認なしには保存されない（復元は選択肢の答え待ちだけ）
+  // 確定は正常に提示された確認に結び付ける：提示状態が無ければラベルでも保存されない
+  // （候補ターンの失敗・空返信・中断で確認が出なかった場合、再読み込み後など）
+  assert.equal(resolvePreferenceRuleChoice(null, PREFERENCE_RULE_CHOICE_LABELS.create), null);
+  assert.equal(resolvePreferenceRuleChoice(undefined, PREFERENCE_RULE_CHOICE_LABELS.replace), null);
+  const presented = { candidate: weekly, choices: preferenceRuleConfirmationChoices(1) };
+  assert.equal(resolvePreferenceRuleChoice(presented, PREFERENCE_RULE_CHOICE_LABELS.coexist)?.choice, "coexist");
+  assert.equal(resolvePreferenceRuleChoice(presented, PREFERENCE_RULE_CHOICE_LABELS.replace)?.candidate.instruction, weekly.instruction);
+  assert.equal(resolvePreferenceRuleChoice(presented, PREFERENCE_RULE_CHOICE_LABELS.cancel)?.choice, "cancel");
+  // 提示した選択肢に無い答え（似たルールがあるのに「保存する」等）は確定にしない
+  assert.equal(resolvePreferenceRuleChoice(presented, PREFERENCE_RULE_CHOICE_LABELS.create), null);
+  const presentedFresh = { candidate: weekly, choices: preferenceRuleConfirmationChoices(0) };
+  assert.equal(resolvePreferenceRuleChoice(presentedFresh, PREFERENCE_RULE_CHOICE_LABELS.replace), null);
+  assert.equal(resolvePreferenceRuleChoice(presentedFresh, PREFERENCE_RULE_CHOICE_LABELS.create)?.choice, "create");
+  // 自由文は提示状態があっても確定として読まない
+  assert.equal(resolvePreferenceRuleChoice(presented, "置き換えて"), null);
+  assert.equal(resolvePreferenceRuleChoice(presented, "置き換えてほしくない"), null);
+  // 説明要求が候補として検出されても、確認なしには保存されない
   assert.ok(detectPreferenceRuleCandidate("体重のルールを変更する方法を教えて"));
-  // 別の発言が挟まったら古い希望は復元しない
-  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "併用ってどういう意味？"]), null);
-  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "迷ってる"]), null);
-  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "今日はいい天気だね"]), null);
-  assert.equal(pendingPreferenceRuleChoiceCandidate(state, []), null);
   // やめるの案内は保存しないことを明示する
   assert.ok(preferenceRuleCancelledLine().includes("保存されない"));
 });

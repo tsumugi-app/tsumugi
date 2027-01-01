@@ -508,7 +508,7 @@ test("the chat screen uses the assembly with the device's reads and flags; nothi
   assert.equal(screen.split("assembleChatContext(").length - 1, 1);
   assert.equal(screen.split("await assembleOnce()").length - 1, 3, "初回＋材料集合変化時の再組み立て＋直近ノート由来無効化時の再組み立て");
   assert.ok(screen.includes("deviceChatContextSources,\n        deviceChatContextFlags"));
-  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery,"), "the screen passes the real clock");
+  assert.ok(screen.includes("now: Date.now, activatedPreferenceRuleId, homeQuestionId, presentedPreferenceRuleConfirmation:"), "the screen passes the real clock and the presented rule confirmation");
   // 統一材料選定器の実配送接続は標準ON（2026-12-30全部オン標準化）。判定は materialSelectionFlag に一本化。
   assert.ok(screen.includes("const materialSelectionDelivery = materialSelectionEnabled();"), "material selection delivery is standard, via its flag");
   assert.equal(screen.split("...chatContextRequestFields(assembled, { generationId, contextDedupe: contextDedupeOn }),").length - 1, 1);
