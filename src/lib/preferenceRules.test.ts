@@ -14,6 +14,11 @@ import {
   parsePreferenceRulesStateDetailed,
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
+  detectPreferenceRuleChoice,
+  pendingPreferenceRuleChoiceCandidate,
+  preferenceRuleChoiceLine,
+  preferenceRuleCreatedLine,
+  preferenceRuleSimilarRules,
   preferenceRuleDeliveryLine,
   preferenceRuleQuoteAddsInfo,
   preferenceRuleWouldExceedCap,
@@ -131,16 +136,17 @@ test("形成：実例（2026-12-19）「伝えていくので〜もらいたい�
   }
 });
 
-test("競合：同じ場面の新しい希望が古い方を置き換え済みにする／重複は作らない／上限", () => {
+test("競合：明示訂正が無い似た希望は併用する／重複は作らない／上限", () => {
   let state = stateWith("体重を報告したら、次から前回と比較して");
   const dup = addPreferenceRule(state, detectPreferenceRuleCandidate("体重を報告したら、次から前回と比較して")!, meta());
   assert.deepEqual(dup, { ok: false, reason: "duplicate" });
 
   const next = addPreferenceRule(state, detectPreferenceRuleCandidate("体重を報告したら、次から励ましてほしい")!, meta());
   assert.ok(next.ok);
+  assert.deepEqual(next.supersededIds, []);
   state = next.state;
-  assert.equal(state.rules.filter((r) => r.status === "active").length, 1);
-  assert.equal(state.rules.filter((r) => r.status === "superseded").length, 1);
+  assert.equal(state.rules.filter((r) => r.status === "active").length, 2);
+  assert.equal(state.rules.filter((r) => r.status === "superseded").length, 0);
 
   // 上限12件
   let capped = emptyPreferenceRulesState();
@@ -349,7 +355,7 @@ test("頻度型：物語でない毎日の希望に物語の指示を付けな�
   assert.ok(line.includes("毎日英語の問題を出してほしい"));
 });
 
-test("上限：同じ場面の置き換えは上限到達時でも追加できる", () => {
+test("上限：明示訂正の置き換えだけ上限到達時でも追加できる", () => {
   let state = emptyPreferenceRulesState();
   for (let i = 0; i < 12; i++) {
     const candidate = detectPreferenceRuleCandidate(`体重を報告したら、次から${i}番目の形で返して`);
@@ -361,7 +367,8 @@ test("上限：同じ場面の置き換えは上限到達時でも追加でき�
   }
   const replacement = detectPreferenceRuleCandidate("体重を報告したら、次から短く返して");
   assert.ok(replacement);
-  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"] }), false);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"] }), true);
+  assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["場面0"], replacesExisting: true }), false);
   assert.equal(preferenceRuleWouldExceedCap(state, { ...replacement, triggerTerms: ["新しい場面"] }), true);
 });
 
@@ -436,4 +443,128 @@ test("ルールカード表示：指示文と実質同じ根拠は出さず、�
   }), true);
   // 空の根拠は出さない
   assert.equal(preferenceRuleQuoteAddsInfo({ instruction: "何か", quote: "" }), false);
+});
+
+test("訂正：明示したときだけ似た既存ルールを置き換え、通知文に旧ルール名が入る", () => {
+  let state = stateWith("最初にその月の目標を立てて、次から途中経過を報告するからレビューしてほしい");
+  // 週目標は月目標と発火語「目標」が重なっても、訂正の明示が無ければ併用する
+  const weekly = detectPreferenceRuleCandidate("1週間の始まりにその週の目標を立てて、次から途中報告をレビューしてほしい");
+  assert.ok(weekly);
+  assert.equal(weekly.replacesExisting, undefined);
+  const added = addPreferenceRule(state, weekly, meta());
+  assert.ok(added.ok);
+  assert.deepEqual(added.supersededIds, []);
+  state = added.state;
+  assert.equal(state.rules.filter((r) => r.status === "active").length, 2);
+
+  // 明示訂正では似た既存ルールだけ置き換える
+  const correction = detectPreferenceRuleCandidate("目標のルールを訂正して、次から週の目標だけレビューしてほしい");
+  assert.ok(correction);
+  assert.equal(correction.replacesExisting, true);
+  const replaced = addPreferenceRule(state, correction, meta());
+  assert.ok(replaced.ok);
+  assert.ok(replaced.supersededIds.length >= 1);
+  const line = preferenceRuleCreatedLine(correction, ["目標"]);
+  assert.ok(line.includes("置き換え済み"));
+  assert.ok(line.includes("目標"));
+});
+
+test("訂正：継続表現が無くても明示訂正＋依頼形なら候補になる／通常の言い直しは置き換えない", () => {
+  const correction = detectPreferenceRuleCandidate("体重のルールを訂正して、短く返して");
+  assert.ok(correction);
+  assert.equal(correction.replacesExisting, true);
+  const plain = detectPreferenceRuleCandidate("体重を報告したら、次から短く返して");
+  assert.ok(plain);
+  assert.equal(plain.replacesExisting, undefined);
+  // 通常の訂正依頼はルール訂正ではない（単発は候補にならず、継続形でも置き換えない）
+  assert.equal(detectPreferenceRuleCandidate("この文章の誤字を訂正して"), null);
+  assert.equal(detectPreferenceRuleCandidate("この文章を修正して"), null);
+  const typoRule = detectPreferenceRuleCandidate("次からこの文章の誤字を訂正してほしい");
+  assert.ok(typoRule);
+  assert.equal(typoRule.replacesExisting, undefined);
+  // ルールを対象にした訂正と、直前の指定そのものを直す言い方は明示訂正
+  assert.equal(detectPreferenceRuleCandidate("前のルールを変えて、次から短く返して")?.replacesExisting, true);
+  assert.equal(
+    detectPreferenceRuleCandidate("月初めじゃなくて週初めに訂正して、次から目標をレビューしてほしい")?.replacesExisting,
+    true
+  );
+});
+
+test("二択：似たルールがあるとき確認文を出し、答えを置き換え／併用として読む", () => {
+  const state = stateWith("最初にその月の目標を立てて、次から途中経過を報告するからレビューしてほしい");
+  const weekly = detectPreferenceRuleCandidate("1週間の始まりにその週の目標を立てて、次から途中報告をレビューしてほしい")!;
+  const similar = preferenceRuleSimilarRules(state, weekly);
+  assert.equal(similar.length, 1);
+  const line = preferenceRuleChoiceLine(weekly, similar.map((r) => r.title));
+  assert.ok(line.includes("置き換えますか"));
+  assert.ok(line.includes("併用しますか"));
+  assert.ok(line.includes("まだ保存されない"));
+  // 長い希望＋似たルールが複数でも、320文字の配信上限で二択確認が途切れない
+  const longCandidate = { ...weekly, quote: "あ".repeat(400) };
+  const manyTitles = Array.from({ length: 12 }, (_, i) => `似たルール${i}`.padEnd(24, "あ"));
+  const longChoiceLine = preferenceRuleChoiceLine(longCandidate, manyTitles);
+  assert.ok(longChoiceLine.length <= 320);
+  assert.ok(longChoiceLine.includes("置き換えますか、それとも併用しますか？"));
+  assert.ok(longChoiceLine.includes("まだ保存されない"));
+  assert.ok(longChoiceLine.includes("保存したとは言わない"));
+  assert.ok(longChoiceLine.includes("など12件"));
+  assert.deepEqual(sanitizePreferenceRuleLines([longChoiceLine]), [longChoiceLine]);
+  // 作成確認・置き換え通知も同じ上限で途切れない
+  const longCreatedLine = preferenceRuleCreatedLine(longCandidate, manyTitles);
+  assert.ok(longCreatedLine.length <= 320);
+  assert.ok(longCreatedLine.includes("ルールで覚えますね"));
+  assert.ok(longCreatedLine.includes("置き換え済みになることも伝える"));
+  assert.deepEqual(sanitizePreferenceRuleLines([longCreatedLine]), [longCreatedLine]);
+  assert.equal(detectPreferenceRuleChoice("置き換えて"), "replace");
+  assert.equal(detectPreferenceRuleChoice("併用して"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("両方でお願い"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("今日はいい天気だね"), null);
+  // 否定・未決定の答えで本人の意思と逆に置き換えない
+  assert.equal(detectPreferenceRuleChoice("置き換えないで"), null);
+  assert.equal(detectPreferenceRuleChoice("併用しないで、置き換えて"), "replace");
+  assert.equal(detectPreferenceRuleChoice("置き換えないで、併用して"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("置き換えるか併用するか迷ってる"), null);
+  assert.equal(detectPreferenceRuleChoice("どっちでもいい"), null);
+  // 質問・仮定・説明要求は、肯定語を含んでも確定回答にしない
+  assert.equal(detectPreferenceRuleChoice("置き換えるとどうなる？"), null);
+  assert.equal(detectPreferenceRuleChoice("併用できる？"), null);
+  assert.equal(detectPreferenceRuleChoice("両方の違いを教えて"), null);
+  assert.equal(detectPreferenceRuleChoice("併用ってどういう意味？"), null);
+  assert.equal(detectPreferenceRuleChoice("置き換えたら前のルールは消えるの？"), null);
+  assert.equal(detectPreferenceRuleChoice("併用でお願い"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("置き換えでお願い"), "replace");
+  // 併用の答えでは既存は残り、置き換えの答えでは置き換え済みになる
+  const coexist = addPreferenceRule(state, weekly, meta());
+  assert.ok(coexist.ok && coexist.supersededIds.length === 0);
+  const replace = addPreferenceRule(state, { ...weekly, replacesExisting: true }, meta());
+  assert.ok(replace.ok && replace.supersededIds.length === 1);
+  // 確認・迷いのターンが挟まっても、保存待ちの希望を復元できる
+  const weeklyText = "1週間の始まりにその週の目標を立てて、次から途中報告をレビューしてほしい";
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "併用ってどういう意味？"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "迷ってる"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "置き換えないで"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "併用と置き換えの違いは？"])?.instruction,
+    weekly.instruction
+  );
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "どっちがいいかな"])?.instruction,
+    weekly.instruction
+  );
+  // 無関係な発言が挟まったら古い希望は復元しない
+  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "今日はいい天気だね"]), null);
+  assert.equal(pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "転職するか迷ってる"]), null);
+  assert.equal(
+    pendingPreferenceRuleChoiceCandidate(state, [weeklyText, "新しい仕事と今の仕事の違いを教えて"]),
+    null
+  );
 });

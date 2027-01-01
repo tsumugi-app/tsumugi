@@ -68,6 +68,11 @@ import {
   ruleBlockedByWill,
   selectSceneRule,
   preferenceRuleWouldExceedCap,
+  preferenceRuleReplacementTargets,
+  preferenceRuleSimilarRules,
+  preferenceRuleChoiceLine,
+  detectPreferenceRuleChoice,
+  pendingPreferenceRuleChoiceCandidate,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -404,20 +409,35 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       .map((turn) => turn.content.trim())
       .filter(Boolean);
     if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
+    // 二択確認への答え：保存待ちの希望があり、今の発言が
+    // 「置き換えて／併用して」なら、その希望を答えどおりに保存する。
+    // 確認・迷いのターンが挟まっても希望は保持される。
+    const choice = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleChoice(input.text);
+    const previousCandidate = choice
+      ? pendingPreferenceRuleChoiceCandidate(rulesState, previousUserTexts)
+      : null;
+    const choiceCandidate = choice && previousCandidate
+      ? { ...previousCandidate, replacesExisting: choice === "replace" }
+      : null;
     const detected =
-      rulesState.persistenceAvailable === false
+      choiceCandidate ??
+      (rulesState.persistenceAvailable === false
         ? null
-        : detectPreferenceRuleCandidate(input.text, { previousUserTexts });
+        : detectPreferenceRuleCandidate(input.text, { previousUserTexts }));
     if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);
+      const similar = preferenceRuleSimilarRules(rulesState, detected);
       if (duplicate) {
         lines.push(preferenceRuleAlreadyLine(detected));
+      } else if (!choiceCandidate && !detected.replacesExisting && similar.length > 0) {
+        // 似たルールがあり訂正の明示も無い：無言で置き換えず、二択を聞いてから保存する
+        lines.push(preferenceRuleChoiceLine(detected, similar.map((r) => r.title)));
       } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
       } else {
         candidate = detected;
-        lines.push(preferenceRuleCreatedLine(detected));
+        lines.push(preferenceRuleCreatedLine(detected, preferenceRuleReplacementTargets(rulesState, detected).map((r) => r.title)));
       }
     } else if (!detected && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
       lines.push(preferenceRuleUnresolvedLine());

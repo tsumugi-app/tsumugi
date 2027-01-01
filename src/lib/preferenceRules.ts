@@ -96,6 +96,14 @@ const EXCLUDE =
 const REFERENTIAL_RULEIZE =
   /^(?:これ|それ|この形|このやり方|この内容)?を?(?:ルール化|ルールに)(?:したい|してほしい|して欲しい|してください|して下さい|してね|してよ|して|お願いします?)?[。！!]?$/;
 const DAILY_PATTERN = /1日1回|一日一回|毎日|毎朝|毎晩/;
+/**
+ * 既存ルールの訂正・置き換えの明示。これが無い新しい希望は、似ていても併用する。
+ * 「この文章の誤字を訂正して」のような通常の訂正依頼を拾わないよう、訂正の対象が
+ * ルール（または前のやり方・形）であること、あるいは「月初めじゃなくて週初めに
+ * 訂正して」のように直前の指定そのものを直す言い方であることを要求する。
+ */
+const EXPLICIT_CORRECTION =
+  /ルール[^。]{0,12}?(?:訂正|修正|変更|変えて|直して|置き換えて|やめて)|(?:訂正|修正|変更)して[^。]{0,16}?ルール|(?:前の|今の|今までの|さっきの)(?:ルール|やり方|形|希望|設定)?を(?:変えて|直して|置き換えて|やめて|訂正して|修正して)|(?:じゃなくて|ではなく)[^を。]{0,20}?に(?:訂正|修正)して/;
 
 /** 場面型トリガー語の既知語彙（発言への出現で発火させる話題語）。 */
 const TOPIC_LEXICON = [
@@ -110,6 +118,13 @@ export interface PreferenceRuleCandidate {
   instruction: string;
   triggerTerms: string[];
   quote: string;
+  /**
+   * 本人が既存ルールの訂正・置き換えを明示したか（「訂正して」「前のルールを
+   * 変えて」等）。true のときだけ似た既存ルールを置き換える。明示が無ければ
+   * 似たルールでも併用する（月目標と週目標のように周期違いを潰さないため。
+   * 2027-01-01 オーナー決定）。
+   */
+  replacesExisting?: boolean;
 }
 
 function extractTriggerTerms(text: string): string[] {
@@ -135,9 +150,10 @@ function deriveTitle(kind: PreferenceRuleKind, instruction: string, triggerTerms
   return (head || "マイルール").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
 }
 
-function buildCandidate(text: string, quote: string): PreferenceRuleCandidate | null {
+function buildCandidate(text: string, quote: string, replacesExisting = EXPLICIT_CORRECTION.test(text)): PreferenceRuleCandidate | null {
   const kind: PreferenceRuleKind = DAILY_PATTERN.test(text) ? "daily" : "scene";
   const instruction = text
+    .replace(/(?:前の|今の|今までの|さっきの)?ルールを?(?:訂正|修正|変更)(?:して|したい)?[、,]?/g, "")
     .replace(/ルール化して(ほしい|ください|ね|よ)?[。]?/g, "")
     .replace(/^(?:次から|今後|これからは?|いつも|毎回|毎日|毎朝|毎晩|毎週|1日1回|一日一回)[、,]?/, "")
     .replace(/[、,]\s*(?:次から|今後|これからは?|いつも|毎回|毎日|1日1回|一日一回)/g, "、")
@@ -152,6 +168,7 @@ function buildCandidate(text: string, quote: string): PreferenceRuleCandidate | 
     instruction,
     triggerTerms,
     quote: quote.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),
+    ...(replacesExisting ? { replacesExisting: true } : {}),
   };
 }
 
@@ -185,12 +202,13 @@ export function detectPreferenceRuleCandidate(
       if (REFERENTIAL_RULEIZE.test(source)) continue;
       // 希望らしい依頼形を含む本人の発言だけを内容として採る（単なる報告・雑談は採らない）
       if (!REQUEST_FORM.test(source)) continue;
-      const candidate = buildCandidate(source, `${source}／${text}`);
+      const candidate = buildCandidate(source, `${source}／${text}`, EXPLICIT_CORRECTION.test(text) || EXPLICIT_CORRECTION.test(source));
       if (candidate) return candidate;
     }
     return null;
   }
-  if (!CONTINUATION.test(text) || !REQUEST_FORM.test(text)) return null;
+  if (!REQUEST_FORM.test(text)) return null;
+  if (!CONTINUATION.test(text) && !EXPLICIT_CORRECTION.test(text)) return null;
   return buildCandidate(text, text);
 }
 
@@ -208,13 +226,33 @@ function sameScene(a: PreferenceRule, candidate: PreferenceRuleCandidate): boole
   return a.triggerTerms.some((t) => candidate.triggerTerms.includes(t));
 }
 
-/** 上限判定：同じ場面の置き換えで有効件数が増えない場合は上限でも追加できる。 */
+/**
+ * 置き換え対象：本人が訂正を明示したときだけ、似た場面の既存ルールを返す。
+ * 明示が無ければ空（似たルールは併用する）。
+ */
+/** 似た場面の既存ルール（訂正の明示の有無によらない）。二択確認の対象判定に使う。 */
+export function preferenceRuleSimilarRules(
+  state: PreferenceRulesState,
+  candidate: PreferenceRuleCandidate
+): PreferenceRule[] {
+  return activeRules(state).filter((r) => sameScene(r, candidate));
+}
+
+export function preferenceRuleReplacementTargets(
+  state: PreferenceRulesState,
+  candidate: PreferenceRuleCandidate
+): PreferenceRule[] {
+  if (!candidate.replacesExisting) return [];
+  return activeRules(state).filter((r) => sameScene(r, candidate));
+}
+
+/** 上限判定：明示訂正の置き換えで有効件数が増えない場合は上限でも追加できる。 */
 export function preferenceRuleWouldExceedCap(
   state: PreferenceRulesState,
   candidate: PreferenceRuleCandidate
 ): boolean {
   const active = activeRules(state);
-  const superseded = active.filter((r) => sameScene(r, candidate));
+  const superseded = preferenceRuleReplacementTargets(state, candidate);
   return active.length - superseded.length >= PREFERENCE_RULE_LIMITS.activeMax;
 }
 
@@ -231,7 +269,7 @@ export function addPreferenceRule(
   if (active.some((r) => normalizeKey(r.instruction) === normalizeKey(candidate.instruction))) {
     return { ok: false, reason: "duplicate" };
   }
-  const superseded = active.filter((r) => sameScene(r, candidate));
+  const superseded = preferenceRuleReplacementTargets(state, candidate);
   if (active.length - superseded.length >= PREFERENCE_RULE_LIMITS.activeMax) {
     return { ok: false, reason: "cap" };
   }
@@ -480,23 +518,58 @@ export function continuingRuleFromTurns(
 const STORY_GUARD =
   "今日分として、渡された過去の文脈にある本人の出来事を少し混ぜた短い物語を創作する。創作であることを冒頭で明示し、実在の出来事として断定しない。渡されていない個人の事実を作らない。物語自体は事実の記録ではない。";
 
+/**
+ * 配信行はサーバー側で320文字に切り詰められる。必須の指示を先頭に置き、
+ * 根拠発言などの詳細は残りの文字数に収めることで、長い希望や似たルールの
+ * 多さで確認・二択の指示そのものが消えないようにする。
+ */
+function boundedPreferenceRuleLine(essential: string, detail: string): string {
+  const max = PREFERENCE_RULE_LIMITS.deliveryLineMax;
+  if (!detail) return essential.slice(0, max);
+  const prefix = `${essential} 本人の希望：「`;
+  const suffix = "」。";
+  const budget = max - prefix.length - suffix.length;
+  if (budget <= 0) return essential.slice(0, max);
+  const boundedDetail =
+    detail.length <= budget ? detail : `${detail.slice(0, Math.max(0, budget - 1))}…`;
+  return `${prefix}${boundedDetail}${suffix}`;
+}
+
+function ruleTitlesLabel(titles: readonly string[]): string {
+  const first = (titles[0] ?? "既存").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  return titles.length > 1 ? `「${first}」など${titles.length}件` : `「${first}」`;
+}
+
 export function preferenceRuleDeliveryLine(
   rule: Pick<PreferenceRule, "kind" | "instruction">,
   mode: "scene" | "activated"
 ): string {
-  const base = `マイルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
-  if (rule.kind === "daily" && /物語|お話|ストーリー/.test(rule.instruction)) return `${base}。${STORY_GUARD}`;
+  const instruction = rule.instruction.slice(0, PREFERENCE_RULE_LIMITS.instructionMax);
+  const base = `マイルール（本人が以前に明示した関わり方）：「${instruction}」`;
+  if (rule.kind === "daily" && /物語|お話|ストーリー/.test(instruction)) return `${base}。${STORY_GUARD}`;
   return mode === "activated"
     ? `${base}。本人がホームのボタンでこのルールを選んだので、この希望に沿って応答する。`
     : `${base}。今回の発言がその場面に当たるので、この希望に沿って応答する。`;
 }
 
-export function preferenceRuleCreatedLine(candidate: PreferenceRuleCandidate): string {
-  return `本人は今、継続的な希望を明示した：「${candidate.quote}」。マイルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のマイルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。長く説明しない。`;
+export function preferenceRuleCreatedLine(
+  candidate: PreferenceRuleCandidate,
+  replacedTitles: readonly string[] = []
+): string {
+  const title = candidate.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  const replaced =
+    replacedTitles.length > 0
+      ? `既存の${ruleTitlesLabel(replacedTitles)}のルールは置き換え済みになることも伝える。`
+      : "";
+  const essential =
+    `マイルールとして保存される見込み。応答の中で1行だけ「${title}のマイルールで覚えますね。` +
+    `一覧からいつでも止められます」のように言い直して確認する。${replaced}長く説明しない。`;
+  return boundedPreferenceRuleLine(essential, candidate.quote);
 }
 
 export function preferenceRuleAlreadyLine(candidate: PreferenceRuleCandidate): string {
-  return `本人は継続的な希望を明示したが、同じ内容のマイルール（「${candidate.title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのマイルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
+  const title = candidate.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  return `本人は継続的な希望を明示したが、同じ内容のマイルール（「${title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのマイルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
 }
 
 export function preferenceRuleUnresolvedLine(): string {
@@ -505,6 +578,89 @@ export function preferenceRuleUnresolvedLine(): string {
 
 export function preferenceRuleCapLine(): string {
   return `本人は継続的な希望を明示したが、マイルールが上限（${PREFERENCE_RULE_LIMITS.activeMax}件）に達しているため今回は保存されない。ホーム右上の丸いボタンから開く「マイルール」で整理すれば追加できることを1行で伝える。保存したとは言わない。`;
+}
+
+/**
+ * 二択確認への本人の答え。似たルールがあるとき保存前に「置き換える／併用する」を
+ * 聞き（2027-01-01 オーナー了承）、その答えをここで読む。どちらでもなければ null。
+ */
+export function detectPreferenceRuleChoice(rawText: string): "replace" | "coexist" | null {
+  const text = normalizeText(rawText);
+  if (!text || text.length > 60) return null;
+  // 質問・仮定・説明要求は確定回答として読まない。肯定語が含まれていても、
+  // 「置き換えるとどうなる？」「併用できる？」「両方の違いを教えて」は
+  // 本人がまだ選んでいない発言であり、保存の根拠にしない。
+  if (
+    /[？?]/.test(text) ||
+    /(?:どうなる|どういう|どうすれば|できるか|できますか|可能か|違い|意味|教えて|説明して|とは|場合|したら|すると|すれば|だったら|ならどう)/.test(
+      text
+    )
+  ) {
+    return null;
+  }
+  // 未決定・迷いの答えは保存しない（「置き換えるか併用するか迷ってる」等）。
+  if (/迷|決め(?:られない|かねる|てない|ていない)|どっちでも|どちらでも|わからない|分からない|考え中|保留/.test(text)) return null;
+  // 否定された側は肯定として読まない。「併用しないで、置き換えて」は置き換え、
+  // 「置き換えないで」だけなら未決定として保存しない。
+  const replaceNegated =
+    /置き換え(?:ないで|なくて|ない|はしない|はやめて)|訂正(?:しないで|しない)|前のを消さない/.test(text);
+  const coexistNegated =
+    /併用(?:しないで|しなくて|しない|はしない|はやめて)|両方(?:は)?(?:やめて|いらない|じゃなく)|別々(?:じゃなく|にしない)|追加(?:しないで|しない)/.test(text);
+  const replaceAffirmative =
+    !replaceNegated && /置き換えて|置き換えで|置き換える|訂正して|前のを消して|古い方を消して/.test(text);
+  const coexistAffirmative =
+    !coexistNegated && /併用して|併用で|併用する|両方|別々|そのまま追加|追加で/.test(text);
+  if (replaceAffirmative && coexistAffirmative) return null;
+  if (replaceAffirmative) return "replace";
+  if (coexistAffirmative) return "coexist";
+  return null;
+}
+
+/**
+ * 二択確認への答えが来たとき、保存待ちの希望を直近の本人発言から復元する。
+ * 確認・迷い・否定だけのターンが挟まっても、その間は希望を保持する。
+ * 無関係な発言や別の希望が挟まったら、古い希望を勝手に保存しないよう打ち切る。
+ */
+export function pendingPreferenceRuleChoiceCandidate(
+  state: PreferenceRulesState,
+  previousUserTexts: readonly string[]
+): PreferenceRuleCandidate | null {
+  const lookback = Math.min(previousUserTexts.length, 5);
+  for (let offset = 1; offset <= lookback; offset += 1) {
+    const index = previousUserTexts.length - offset;
+    const text = normalizeText(previousUserTexts[index]);
+    const candidate = detectPreferenceRuleCandidate(text, {
+      previousUserTexts: previousUserTexts.slice(0, index),
+    });
+    if (candidate) {
+      return !candidate.replacesExisting && preferenceRuleSimilarRules(state, candidate).length > 0
+        ? candidate
+        : null;
+    }
+    // 保持するのは二択そのものへの確認・迷いだけ。無関係な話題の
+    // 「迷ってる」「違いを教えて」で古い希望を復元しない。
+    const mentionsChoice = /併用|置き換え|両方|別々|追加/.test(text);
+    const bareUndecided =
+      /^(?:うーん、?|ちょっと、?)?(?:迷ってる|迷っています|決められない|決めかねる|まだ決めてない|まだ決めていない|考え中|保留|わからない|分からない|どっちがいいかな|どちらがいいかな)[。？?！!]*$/.test(
+        text
+      );
+    const isChoiceInterlude =
+      text.length <= 80 &&
+      detectPreferenceRuleChoice(text) === null &&
+      (mentionsChoice || bareUndecided);
+    if (!isChoiceInterlude) return null;
+  }
+  return null;
+}
+
+export function preferenceRuleChoiceLine(
+  candidate: PreferenceRuleCandidate,
+  similarTitles: readonly string[]
+): string {
+  const essential =
+    `似た既存ルール${ruleTitlesLabel(similarTitles)}があるため、まだ保存されない。` +
+    `応答の中で「置き換えますか、それとも併用しますか？」と二択で1行だけ聞く。保存したとは言わない。`;
+  return boundedPreferenceRuleLine(essential, candidate.quote);
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */
