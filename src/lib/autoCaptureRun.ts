@@ -80,8 +80,15 @@ export async function runAutoCapture(deps: AutoCaptureDeps, options: { manual?: 
         const before = await deps.readState();
         const stored = await deps.readConversation(candidate.id);
         const memoriesNow = await deps.conversationsWithMemory();
-        if (!stored || !selectAutoCaptureTargets([stored], memoriesNow, before, settings, deps.now(), provider, manual, keyKind).length) return "not-sent";
+        if (!stored) return "not-sent";
         if (!(await deps.vaultFileUnchanged(stored))) return "not-sent";
+        // Consent is decided again just before each request: the user may have turned the
+        // automatic run off, or withdrawn the other-AI permission, while earlier
+        // conversations in this batch were being sent. The manual press is its own consent
+        // to run, but never to send another AI's conversation without that permission.
+        const settingsNow = await deps.loadSettings();
+        if (!manual && !settingsNow.enabled) return "off";
+        if (!selectAutoCaptureTargets([stored], memoriesNow, before, settingsNow, deps.now(), provider, manual, keyKind).length) return "not-sent";
         await deps.writeState(beginAutoCaptureAttempt(before, stored.id, deps.now(), manual && isStopped(before, stored.id), keyKind));
 
         const controller = new AbortController();
@@ -108,6 +115,7 @@ export async function runAutoCapture(deps: AutoCaptureDeps, options: { manual?: 
         return !requested && result === "changed" ? "not-sent" : result;
       });
       if (!run.ran || run.value === "not-sent") continue;
+      if (run.value === "off") return requestedCount > 0 ? last : "off";
       last = run.value;
       if (STOP_RESULTS.has(run.value as AutoCaptureResult)) return last;
     }

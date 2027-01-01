@@ -651,9 +651,14 @@ test.describe("startup Memory creation: who decides", () => {
     for (const id of ["other-ai", "both-ai", "no-record"]) expect(await statusOf(page, id)).toBe("active");
     await allowOthers(page);
     await startApp(page);
-    await captureSeen(calls, 2);
-    expect(calls.capture[1], "with the permission, the oldest of them goes").toContain("other-ai");
-    await expect.poll(() => statusOf(page, "other-ai"), { timeout: 30_000 }).toBe("captured");
+    // own key, no limit: with the permission the whole backlog goes in this one start, oldest first
+    await captureSeen(calls, 4);
+    expect(calls.capture[1], "with the permission, the oldest of them goes first").toContain("other-ai");
+    expect(calls.capture[2]).toContain("both-ai");
+    expect(calls.capture[3]).toContain("no-record");
+    for (const id of ["other-ai", "both-ai", "no-record"]) {
+      await expect.poll(() => statusOf(page, id), { timeout: 30_000 }).toBe("captured");
+    }
   });
 
   test("a new conversation held with Gemini goes without the permission, also when it starts from a home question", async ({ page }) => {
@@ -1475,7 +1480,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     expect(reflection?.metadata?.aiProvider).toBe("openai");
     for (const api of ["chat", "capture", "connect", "reflect"]) expect(calls.ai.some((r) => r.api === api), `${api} was asked`).toBe(true);
     allTo(calls.ai, "openai");
-    expect(calls.ai.find((r) => r.api === "capture")?.only, "the startup run is marked: never a provided key").toBe("1");
+    expect(calls.ai.find((r) => r.api === "capture")?.only, "on the own key the startup run is marked own-key only").toBe("1");
     expect(await statusOf(page, "gm-old")).toBe("active");
   });
 
@@ -1498,7 +1503,7 @@ test.describe("the AI the user chose is where everything goes", () => {
     expect(calls.ai.find((r) => r.api === "capture")?.gemini).toBe("fictional-test-key");
   });
 
-  test("OpenAI chosen with no key on the device: the real server refuses, nothing reaches any AI and Gemini's provided key is not used; the run sends nothing", async ({ page }) => {
+  test("OpenAI chosen with no key on the device: the provided key serves the startup run, the real server refuses, and nothing reaches any AI or Gemini's key", async ({ page }) => {
     test.setTimeout(240_000);
     await seed(page, [{ id: "nk-1", ago: 120 * MIN, chatProviders: ["openai"] }], undefined, { key: false, chosen: "openai", allowOtherProviders: false });
     const statuses: { api: string; status: number }[] = [];
@@ -1506,8 +1511,10 @@ test.describe("the AI the user chose is where everything goes", () => {
     const requests: AiCall[] = [];
     page.on("request", (r) => { const m = r.url().match(/\/api\/(chat|capture|connect|prompt|reflect)\b/); if (m) { const h = r.headers(); requests.push({ api: m[1], ai: h["x-ai-provider"], gemini: h["x-gemini-api-key"], openai: h["x-openai-api-key"] }); } });
     await startApp(page);
+    // the provided key serves the startup run now: one Capture request, naming OpenAI, carrying no key
+    await expect.poll(() => requests.filter((r) => r.api === "capture").length, { timeout: 30_000 }).toBe(1);
     await page.waitForTimeout(SETTLE);
-    expect(requests.filter((r) => r.api === "capture"), "the startup run sends nothing without the chosen AI's key").toEqual([]);
+    expect(requests.filter((r) => r.api === "capture")).toEqual([{ api: "capture", ai: "openai", gemini: undefined, openai: undefined }]);
     await page.getByRole("button", { name: /^話す/ }).click();
     await page.locator("footer textarea").fill(said("キーなしOpenAI"));
     await page.locator("footer").getByRole("button", { name: "送る" }).click();

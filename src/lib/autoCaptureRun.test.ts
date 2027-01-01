@@ -215,3 +215,28 @@ test("the AI choice changed before the request: nothing sent, the attempt and th
   assert.equal(await runAutoCapture(deps), "key");
   assert.deepEqual(seen.state, emptyAutoCaptureState());
 });
+
+test("permission withdrawn during the batch: the rest is not sent, automatic or manual", async () => {
+  for (const manual of [false, true]) {
+    let allowed = true;
+    const other = (id: string, ago: number) => ({ ...conv(id, ago), chatProviders: ["openai"] }) as Conversation;
+    const { deps, seen } = setup([other("a", AUTO_CAPTURE_QUIET_MS * 2), other("b", AUTO_CAPTURE_QUIET_MS)], {
+      loadSettings: async () => ({ enabled: true, allowOtherProviders: allowed }),
+      capture: async (c, _s, onRequestSent) => { onRequestSent(); seen.captured.push(c.id); allowed = false; return "saved"; },
+    });
+    assert.equal(await runAutoCapture(deps, { manual }), "saved");
+    assert.deepEqual(seen.captured, ["a"], `manual=${manual}: b stays unsent after the permission is withdrawn`);
+    assert.equal(seen.state.recentRuns.length, 1);
+  }
+});
+
+test("automatic run turned off during the batch: the rest is not sent", async () => {
+  let enabled = true;
+  const { deps, seen } = setup([conv("a", AUTO_CAPTURE_QUIET_MS * 2), conv("b")], {
+    loadSettings: async () => ({ enabled, allowOtherProviders: false }),
+    capture: async (c, _s, onRequestSent) => { onRequestSent(); seen.captured.push(c.id); enabled = false; return "saved"; },
+  });
+  assert.equal(await runAutoCapture(deps), "saved");
+  assert.deepEqual(seen.captured, ["a"]);
+  assert.equal(seen.state.recentRuns.length, 1);
+});
