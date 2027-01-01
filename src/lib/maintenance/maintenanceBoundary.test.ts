@@ -447,6 +447,8 @@ test("normal operation is untouched: ChatScreen, startup, layout, API routes, PW
   // stance-evidence conversation counts, with the matching answer-rule wording. Rendering
   // only — aggregation lives in lib/overviewAggregation.ts / lib/broadRecall.ts, the
   // will final check in lib/willDelivery.ts; no storage format or will-control change.
+  // Proposal-from-memory (owner direction 2027-01-01) appends its exact chat-route lines:
+  // proposal mode renders candidate material and proposal answer rules. Rendering only.
   const broadRecallLines = new Set<string>(JSON.parse(fs.readFileSync(path.join(SRC, "lib", "maintenance", "reviewedBroadRecallLines.json"), "utf8")).lines);
   const broadRecall = (l: string) => broadRecallLines.has(l[0] + l.slice(1).trim());
   // Reviewed (recent notes, owner instruction 2026-12-20): turns right after writing in

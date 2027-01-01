@@ -184,6 +184,11 @@ test("継続：ルールボタンから入った会話ではトリガー語の�
   const activation = preferenceRuleActivationText(rule);
   // 発動文がある会話：後続ターン（「戻らない。咳が出る。」）でも継続する
   assert.equal(continuingRuleFromTurns([activation, "73.7キロ"], state.rules, [])?.id, rule.id);
+  // 表示名変更前に始めた会話の旧発動文でも継続する（PR #207 Codex P2）
+  const legacyActivation = `「${rule.title}」のルールでお願いします`;
+  assert.equal(continuingRuleFromTurns([legacyActivation, "73.7キロ"], state.rules, [])?.id, rule.id);
+  // 旧発動文も部分一致・引用では継続しない（完全一致のみ）
+  assert.equal(continuingRuleFromTurns([`${legacyActivation}と言った`, "73.7キロ"], state.rules, []), null);
   // 発動文が無い通常会話では継続しない（場面一致だけでルール会話化しない）
   assert.equal(continuingRuleFromTurns(["73.7キロ", "戻らない。咳が出る。"], state.rules, []), null);
   // 部分一致・引用では継続しない（完全一致のみ）
@@ -191,6 +196,7 @@ test("継続：ルールボタンから入った会話ではトリガー語の�
   // オフにしたルールは継続しない
   const off = setPreferenceRuleEnabled(state, rule.id, false, "2026-12-19T01:00:00.000Z");
   assert.equal(continuingRuleFromTurns([activation], off.rules, []), null);
+  assert.equal(continuingRuleFromTurns([legacyActivation], off.rules, []), null);
 });
 
 test("意思遮断：遮断対象語を含むルールは発火しない", () => {

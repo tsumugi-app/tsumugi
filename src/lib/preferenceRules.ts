@@ -448,8 +448,10 @@ export function selectSceneRule(
  * トリガー語の無い次ターン（「戻らない。咳が出る。」）ではルールも経緯も配信されず、
  * モデルが自分の前言を「今見えているやり取りでは確認できなかった」と取り消した。
  * ルールボタンから入ったら、その会話の中では一つの会話として成立させるため、
- * 発動文（preferenceRuleActivationText と完全一致する本人発言）がこの会話にある
+ * 発動文（preferenceRuleActivationText、または表示名変更前の旧発動文
+ * 「『…』のルールでお願いします」と完全一致する本人発言）がこの会話にある
  * 間は、後続ターンでも同じルールを発火させる。会話を終えれば終わる。
+ * 旧発動文も受けるのは、更新前に始めた会話を再開しても継続が切れないため。
  * - 場面一致だけで始まった会話には広げない（通常会話がルール会話化しないため）。
  * - 発動文が複数のルールに一致する（物語の定型文など）場合は特定できないので継続しない。
  * - オフ・置き換え済み・削除済み・意思遮断のルールは継続しない。
@@ -466,7 +468,7 @@ export function continuingRuleFromTurns(
       rule.status === "active" &&
       rule.enabled &&
       !ruleBlockedByWill(rule, willRecords) &&
-      texts.has(preferenceRuleActivationText(rule))
+      preferenceRuleActivationTexts(rule).some((text) => texts.has(text))
   );
   return matches.length === 1 ? matches[0] : null;
 }
@@ -509,6 +511,21 @@ export function preferenceRuleCapLine(): string {
 export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" | "title" | "instruction">): string {
   if (/物語|お話|ストーリー/.test(rule.instruction)) return "今日の物語を聞かせて";
   return `「${rule.title}」のマイルールでお願いします`;
+}
+
+/**
+ * 継続判定で発動文として認める文（新旧両方）。
+ * 表示名を「マイルール」に変える前の会話には旧発動文
+ * 「『…』のルールでお願いします」が保存されているため、再開時に
+ * ルール指示と履歴が切れないよう旧文も完全一致で受ける。
+ * 物語系の定型文は新旧で同じなので1件だけ返す。
+ */
+export function preferenceRuleActivationTexts(
+  rule: Pick<PreferenceRule, "kind" | "title" | "instruction">
+): string[] {
+  const current = preferenceRuleActivationText(rule);
+  if (/物語|お話|ストーリー/.test(rule.instruction)) return [current];
+  return [current, `「${rule.title}」のルールでお願いします`];
 }
 
 /** サーバー側の再検証：形・件数・長さだけ守る。不正なら空（従来プロンプトと同一）。 */
