@@ -85,18 +85,16 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await fakeApi(page);
   await page.goto(`${BASE}/?theme=wa`);
   await expect(page.locator(".wa-launch-name")).toBeVisible();
-  // about: big tagline, item rows, long text folded but beta limits visible
-  // (owner 2026-12-29: 強弱つけて見やすく)
+  // about: big tagline, confirmed copy shown in full (2027-01-01 rewrite)
   await page.getByRole("button", { name: "Tsumugiについて" }).click();
   const about = page.getByTestId("about-panel");
   await expect(about).toBeVisible();
   const tagline = about.locator(".wa-about-tagline");
   await expect(tagline).toHaveText("もう一人の自分と、話せる。");
   expect(await tagline.evaluate((el) => getComputedStyle(el).fontSize)).toBe("22px");
-  await expect(about.getByText("日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して返します。")).toBeVisible();
-  const talkFull = about.locator("p", { hasText: /区切らずに画面を閉じると/ }).first();
-  await expect(talkFull).toBeHidden();
-  await expect(about.getByText(/累計50ターン・14日間までです/).first()).toBeVisible();
+  await expect(about.getByText(/日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して、経緯や変化を踏まえて返します。/)).toBeVisible();
+  await expect(about.getByText("マイルール", { exact: true })).toBeVisible();
+  await expect(about.getByText("あなたについて", { exact: true })).toBeVisible();
   await expect(about.getByText("データはあなたのもの")).toBeVisible();
   await page.getByTestId("panel-close").click();
   await expect(page.locator(".wa-launch-name")).toBeVisible();
