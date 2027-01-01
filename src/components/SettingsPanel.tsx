@@ -271,7 +271,7 @@ export default function SettingsPanel({
 
           <div className="wa-settings-keys flex flex-col gap-2 text-xs text-stone-500 dark:text-stone-400">
             <div className="flex items-center justify-between gap-4">
-              <span>Gemini APIキー：{keyStatusByProvider.gemini ? "設定済み" : chatProvider === "gemini" ? "未設定（Tsumugi提供のキーを使用中）" : "未設定"}</span>
+              <span>Gemini APIキー：{keyStatusByProvider.gemini ? "設定済み" : "未設定"}</span>
               <div className="flex shrink-0 gap-3">
                 <button
                   onClick={() => onOpenApiKeySetup("gemini")}
@@ -296,17 +296,17 @@ export default function SettingsPanel({
                 <p className="wa-settings-desc">自分のAPIキーを使いたい場合のみ設定してください。</p>
                 <details className="wa-settings-details">
                   <summary>詳しく</summary>
-                  <p>Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。</p>
+                  <p>Geminiを使うには、自分のAPIキーの設定が必要です（Tsumugiが用意したキーはOpenAI側で使えます）。起動時の自動の処理は、自分のキーがあるときだけ動きます。</p>
                 </details>
               </div>
               <p className="wa-hide text-[11px] text-stone-400 dark:text-stone-500">
-                Geminiを選んでいるときは、APIキーを設定しなくてもTsumugiが用意したキーで利用できる場合があります（起動時の自動の処理は、自分のキーがあるときだけ動きます）。自分のAPIキーを使いたい場合のみ設定してください。
+                Geminiを使うには、自分のAPIキーの設定が必要です（Tsumugiが用意したキーはOpenAI側で使えます）。起動時の自動の処理は、自分のキーがあるときだけ動きます。
               </p>
               </>
             )}
 
             <div className="flex items-center justify-between gap-4">
-              <span>OpenAI APIキー：{keyStatusByProvider.openai ? "設定済み" : "未設定"}</span>
+              <span>OpenAI APIキー：{keyStatusByProvider.openai ? "設定済み" : chatProvider === "openai" ? "未設定（Tsumugi提供のキーを使用中）" : "未設定"}</span>
               <div className="flex shrink-0 gap-3">
                 <button
                   onClick={() => onOpenApiKeySetup("openai")}

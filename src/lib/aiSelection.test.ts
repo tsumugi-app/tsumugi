@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import Module from "node:module";
 import path from "node:path";
+import { chatProviderToPersistBeforeApiKeyDeletion, chatProviderToPersistOnApiKeySave, resolveChatProvider } from "./chatProviderDefault";
 
 const SERVER_GEMINI = "fictional-server-gemini-key";
 process.env.GOOGLE_API_KEY = SERVER_GEMINI;
@@ -319,8 +320,54 @@ test("in the app, the chosen model rides along only when chosen, trimmed, and he
 
 // the app side: the choice and the key are read just before sending; a run that began with another AI sends nothing
 const store: Record<string, string | undefined> = {};
+test("resolveChatProvider: a saved choice stands; unset defaults to the provided-key AI (OpenAI), keeping an own Gemini key on Gemini", () => {
+  assert.equal(resolveChatProvider("gemini", false), "gemini", "saved Gemini stands");
+  assert.equal(resolveChatProvider("openai", true), "openai", "saved OpenAI stands");
+  assert.equal(resolveChatProvider(undefined, false), "openai", "empty device: OpenAI, where the provided key works");
+  assert.equal(resolveChatProvider(undefined, true), "gemini", "unset but an own Gemini key is registered: stays on Gemini");
+  assert.equal(resolveChatProvider("claude", false), "openai", "an unusable saved value counts as unset");
+  assert.equal(resolveChatProvider("claude", true), "gemini");
+});
+test("deleting a key never changes the resolved AI: an unsaved choice is persisted first (PR #214)", () => {
+  for (const saved of [undefined, "claude", "gemini", "openai"] as const) {
+    for (const hasGeminiKey of [false, true]) {
+      for (const deleteTarget of ["gemini", "openai"] as const) {
+        const before = resolveChatProvider(saved, hasGeminiKey);
+        const persist = chatProviderToPersistBeforeApiKeyDeletion(saved, hasGeminiKey);
+        const savedAfter = persist ?? saved;
+        const hasGeminiAfter = hasGeminiKey && deleteTarget !== "gemini";
+        assert.equal(
+          resolveChatProvider(savedAfter, hasGeminiAfter),
+          before,
+          `saved=${String(saved)} geminiKey=${hasGeminiKey} delete=${deleteTarget}: stays on ${before}`,
+        );
+        if (saved === "gemini" || saved === "openai") assert.equal(persist, undefined, "a saved choice is not rewritten");
+      }
+    }
+  }
+  // the reported case, spelled out: legacy Gemini key, no saved choice, key deleted
+  assert.equal(chatProviderToPersistBeforeApiKeyDeletion(undefined, true), "gemini");
+});
+test("saving a key never silently changes the resolved AI either", () => {
+  for (const saved of [undefined, "claude", "gemini", "openai"] as const) {
+    for (const hasGeminiKey of [false, true]) {
+      for (const savedProvider of ["gemini", "openai"] as const) {
+        const before = resolveChatProvider(saved, hasGeminiKey);
+        const persist = chatProviderToPersistOnApiKeySave(saved, savedProvider, hasGeminiKey);
+        const savedAfter = persist ?? saved;
+        const hasGeminiAfter = hasGeminiKey || savedProvider === "gemini";
+        const after = resolveChatProvider(savedAfter, hasGeminiAfter);
+        // Saving a Gemini key on an unset device is itself choosing Gemini;
+        // every other combination keeps the AI resolved before the save.
+        const expected = before === "openai" && savedProvider === "gemini" && saved !== "openai" ? "gemini" : before;
+        assert.equal(after, expected, `saved=${String(saved)} geminiKey=${hasGeminiKey} save=${savedProvider}`);
+        if (saved === "gemini" || saved === "openai") assert.equal(persist, undefined, "a saved choice is not rewritten");
+      }
+    }
+  }
+});
 const dbStub = {
-  loadChatProvider: async () => (store.chatProvider === "openai" ? "openai" : "gemini"),
+  loadChatProvider: async () => resolveChatProvider(store.chatProvider, !!store["key:gemini"]),
   loadApiKey: async (p: string) => store[`key:${p}`],
   loadSelectedAi: async () => { const provider = await dbStub.loadChatProvider(); return { provider, key: store[`key:${provider}`], model: store[`model:${provider}`] }; },
 };
@@ -340,7 +387,9 @@ test("selectedAiHeaders: the chosen AI and its key; a changed choice stops an au
   await assert.rejects(selectedAiHeaders({ provider: "openai", requireUserKey: true }), { name: "NoUserKeyError" }, "no fallback to the Gemini key on the device");
   assert.deepEqual(await selectedAiHeaders(), { provider: "openai", headers: { [P]: "openai" } });
   store.chatProvider = undefined;
-  assert.deepEqual(await selectedAiHeaders(), { provider: "gemini", headers: { [P]: "gemini", [G]: USER_GEMINI } });
+  assert.deepEqual(await selectedAiHeaders(), { provider: "gemini", headers: { [P]: "gemini", [G]: USER_GEMINI } }, "unset with an own Gemini key stays on Gemini");
+  store["key:gemini"] = undefined;
+  assert.deepEqual(await selectedAiHeaders(), { provider: "openai", headers: { [P]: "openai" } }, "empty device defaults to OpenAI with no key header, so the provided key serves it");
 });
 
 test("selectedAiHeaders: the model chosen for the chosen AI rides along; the other AI's model never does", async () => {

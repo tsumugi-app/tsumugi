@@ -6,6 +6,7 @@
 "use client";
 
 import { keepsEveryTurn } from "./realtimeDiary";
+import { chatProviderToPersistBeforeApiKeyDeletion, chatProviderToPersistOnApiKeySave, resolveChatProvider } from "./chatProviderDefault";
 import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { hiddenFlag, logTimingEvent } from "./debugTimingLog";
 import { isWipePending, WipeInProgressError } from "./wipeState";
@@ -3593,9 +3594,26 @@ const API_KEY_STORAGE_KEY: Record<AIProviderName, string> = {
   claude: "claudeApiKey",
 };
 
+const CHAT_PROVIDER_KEY = "chatProvider";
+
 export async function saveApiKey(apiKey: string, provider: AIProviderName) {
   const db = await getDB();
-  await db.put("settings", apiKey, API_KEY_STORAGE_KEY[provider]);
+  // キーの追加で送り先が黙って変わらないよう、選択未保存の端末では
+  // 解決済みのAIを同じトランザクションで固定する（chatProviderDefault.ts）。
+  const tx = db.transaction(["settings"], "readwrite");
+  try {
+    const store = tx.objectStore("settings");
+    const [savedProvider, geminiKey] = await Promise.all([
+      store.get(CHAT_PROVIDER_KEY),
+      store.get(API_KEY_STORAGE_KEY.gemini),
+    ]);
+    const persist = chatProviderToPersistOnApiKeySave(savedProvider, provider, !!geminiKey);
+    if (persist) await store.put(persist, CHAT_PROVIDER_KEY);
+    await store.put(apiKey, API_KEY_STORAGE_KEY[provider]);
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
 }
 
 export async function loadApiKey(provider: AIProviderName): Promise<string | undefined> {
@@ -3605,7 +3623,23 @@ export async function loadApiKey(provider: AIProviderName): Promise<string | und
 
 export async function clearApiKey(provider: AIProviderName) {
   const db = await getDB();
-  await db.delete("settings", API_KEY_STORAGE_KEY[provider]);
+  // キーの削除で送り先が黙って変わらないよう、選択未保存の端末では
+  // 削除前に解決されているAIを同じトランザクションで固定してから消す
+  // （自分のGeminiキーを消してもOpenAIへ切り替わらない。PR #214指摘）。
+  const tx = db.transaction(["settings"], "readwrite");
+  try {
+    const store = tx.objectStore("settings");
+    const [savedProvider, geminiKey] = await Promise.all([
+      store.get(CHAT_PROVIDER_KEY),
+      store.get(API_KEY_STORAGE_KEY.gemini),
+    ]);
+    const persist = chatProviderToPersistBeforeApiKeyDeletion(savedProvider, !!geminiKey);
+    if (persist) await store.put(persist, CHAT_PROVIDER_KEY);
+    await store.delete(API_KEY_STORAGE_KEY[provider]);
+  } catch (error) {
+    await abortAndSettleTransaction(tx, error);
+  }
+  await tx.done;
 }
 
 /**
@@ -3666,10 +3700,9 @@ export async function saveAiModelListCacheRaw(provider: AIProviderName, json: st
 
 /**
  * 利用者が選んだAI。会話だけでなく、Capture・Connect・Reflection・問いかけ生成・Synthesis・起動時のMemory作成まで、
- * AIを使う全ての機能の送り先になる（`loadSelectedAi`）。未設定の端末では、これまでの既定のGemini。
+ * AIを使う全ての機能の送り先になる（`loadSelectedAi`）。未設定の端末の既定は、提供キーが効くOpenAI
+ * （自分のGeminiキーが登録済みの端末だけ、これまでどおりGemini。`chatProviderDefault.ts`）。
  */
-const CHAT_PROVIDER_KEY = "chatProvider";
-
 export async function saveChatProvider(provider: AIProviderName) {
   const db = await getDB();
   await db.put("settings", provider, CHAT_PROVIDER_KEY);
@@ -3864,7 +3897,8 @@ export async function saveRealtimeDiaryAutoStateRaw(json: string) {
 export async function loadChatProvider(): Promise<AIProviderName> {
   const db = await getDB();
   const value = await db.get("settings", CHAT_PROVIDER_KEY);
-  return value === "openai" || value === "claude" ? value : "gemini";
+  if (value === "gemini" || value === "openai") return value;
+  return resolveChatProvider(value, !!(await loadApiKey("gemini")));
 }
 
 /** 利用者が選んだAIと、そのAIのキーとモデルだけ（他のAIのものは読まない）。全ての機能の送り先・キー・モデルはここで決まる。 */

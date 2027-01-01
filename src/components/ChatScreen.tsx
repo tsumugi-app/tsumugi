@@ -885,10 +885,10 @@ export default function ChatScreen() {
   const [pendingRuleConfirmation, setPendingRuleConfirmation] = useState<{ conversationId: string; presented: PreferenceRulePresentedConfirmation } | null>(null);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
-   * 実際に使うprovider。既定はGemini（既存動作の完全維持のため）。Capture/Connect/
-   * Reflection/問いかけ生成はこの値を参照しない（今回のPhaseでは引き続きGemini固定）。
+   * 実際に使うprovider。読み込み前の仮の既定は、提供キーが効くOpenAI
+   * （保存済みの選択・自分のGeminiキーの有無は読み込み後に反映される）。
    */
-  const [chatProvider, setChatProvider] = useState<SupportedChatProvider>("gemini");
+  const [chatProvider, setChatProvider] = useState<SupportedChatProvider>("openai");
   const [keyStatusByProvider, setKeyStatusByProvider] = useState<Record<SupportedChatProvider, boolean>>({
     gemini: false,
     openai: false,
@@ -2227,9 +2227,9 @@ export default function ChatScreen() {
     Promise.all([loadChatProvider(), loadApiKey("gemini"), loadApiKey("openai")]).then(
       ([savedChatProvider, gemini, openai]) => {
         if (cancelled) return;
-        // chatProviderが"claude"で保存されている状況は現状発生し得ないが、
-        // UIが扱えるのはgemini/openaiだけなのでgeminiへ安全側にフォールバックする。
-        setChatProvider(savedChatProvider === "openai" ? "openai" : "gemini");
+        // loadChatProviderが保存済みの選択（なければ既定）を解決済み。
+        // UIが扱えるのはgemini/openaiだけなので、それ以外は既定のOpenAIへ倒す。
+        setChatProvider(savedChatProvider === "gemini" ? "gemini" : "openai");
         setKeyStatusByProvider({ gemini: !!gemini, openai: !!openai });
       }
     );
@@ -2271,7 +2271,7 @@ export default function ChatScreen() {
   }, [vaultStatus, vaultHandle, crossTabStale]);
 
   function handleSelectChatProvider(next: SupportedChatProvider) {
-    // どちらのAIも自分のキーが無くても選べる。運営提供キーが使えるかはサーバー側のenvで決まる（Geminiと同じ扱い）。
+    // どちらのAIも自分のキーが無くても選べる。運営提供キーはOpenAI側で効く（サーバー側のenvで決まる）。
     setChatProvider(next);
     void saveChatProvider(next);
   }
@@ -7769,7 +7769,7 @@ export default function ChatScreen() {
             onSaved={(savedProvider) => {
               setApiKeySetupProvider(null);
               refreshKeyStatus();
-              if (savedProvider === "openai") handleSelectChatProvider("openai");
+              handleSelectChatProvider(savedProvider);
             }}
           />
         </div>

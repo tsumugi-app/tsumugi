@@ -25,10 +25,10 @@ const PROVIDER_INFO: Record<
   gemini: {
     label: "Gemini",
     intro:
-      "Geminiを利用するAIに選んでいる間は、Tsumugiが用意したAPIキーで利用できる場合があり、その場合はあなた自身のAPIキーは必須ではありません。自分のキーを使いたい場合のみ、ここから設定できます。",
+      "Geminiを利用するAIに選んでいる間は、あなた自身のAPIキーが必要です（Tsumugiが用意したキーはOpenAI側で使えます）。ここから設定できます。会話・記憶の作成・振り返りなど、AIを使う全ての機能はGeminiへ送られます（OpenAIへは送りません）。",
     getKeyUrl: "https://aistudio.google.com/apikey",
     getKeyLabel: "Google AI StudioでAPIキーを取得する",
-    inputPlaceholder: "Gemini APIキーを入力（任意）",
+    inputPlaceholder: "Gemini APIキーを入力",
     accountNote: "自分のAPIキーは、あなた自身のGoogleアカウントで取得します",
   },
   openai: {
