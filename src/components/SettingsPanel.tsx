@@ -30,8 +30,8 @@ import type { VaultBackend, VaultHoldReason } from "@/lib/vault";
 import { listKeptVersions, type ConflictChoice, type ConflictOutcome, type ConflictRef, type ConflictSnapshot, type NoteDeletedChoice } from "@/lib/vaultConflictResolution";
 import { recoveryDoneMessage, recoveryHeadingText } from "@/lib/vaultRecoveryUiText";
 import {
-  RECOVERY_ATTENTION_TEXT, RECOVERY_CHECKING_TEXT, RECOVERY_DATA_KEPT_TEXT, RECOVERY_FAILED_TEXT, RECOVERY_INTERRUPTED_TEXT, RECOVERY_RECHECK_BUTTON,
-  RECOVERY_REPAIRING_TEXT, RECOVERY_REPAIR_BUTTON, RECOVERY_RESUME_BUTTON, RECOVERY_UNSETTLED_TEXT, recoverySavingText,
+  RECOVERY_ATTENTION_TEXT, RECOVERY_CHECKING_SLOW_MS, RECOVERY_CHECKING_SLOW_TEXT, RECOVERY_CHECKING_TEXT, RECOVERY_DATA_KEPT_TEXT, RECOVERY_FAILED_TEXT, RECOVERY_INTERRUPTED_TEXT, RECOVERY_RECHECK_BUTTON,
+  RECOVERY_RECHECK_QUEUED_TEXT, RECOVERY_REPAIRING_TEXT, RECOVERY_REPAIR_BUTTON, RECOVERY_RESUME_BUTTON, RECOVERY_UNSETTLED_TEXT, recoverySavingText,
   recoveryAllowsLatest, type RecoveryUserView,
 } from "@/lib/vaultRecoveryUserView";
 import type { VaultStatusView } from "@/lib/vaultStatus";
@@ -96,6 +96,7 @@ export default function SettingsPanel({
   autoRepairOutcomeAt = null,
   vaultStatusCheckedAt = null,
   onRecheckRecovery,
+  recoveryRecheckQueued = false,
   onAttentionFileDeleted,
   onRunRecoveryDryRun,
   onExecuteRecoveryApply,
@@ -186,6 +187,8 @@ export default function SettingsPanel({
   vaultStatusCheckedAt?: number | null;
   /** 「もう一度確認する」（READ ONLY）。 */
   onRecheckRecovery: () => void;
+  /** 確認実行中に押され、終わり次第もう一度確認する待ち状態。 */
+  recoveryRecheckQueued?: boolean;
   /** 読めないファイルを削除した後：整合性の再確認と、外部変更表示の測り直し。 */
   onAttentionFileDeleted?: () => void;
   onRunRecoveryDryRun: () => void;
@@ -217,6 +220,14 @@ export default function SettingsPanel({
   // 通常画面で見えるようにする（Issue #70）。確認は保管ファイルの一覧を読むだけで、
   // 書き込みはしない。入口行では件数の先読みはせず、ここでは有無（件数）の確認だけを行う。
   const [keptUnreadableCount, setKeptUnreadableCount] = useState(0);
+  // 確認表示の出口：一定時間を超えたら、待つ以外の選択肢（再確認）を出す。走査自体は打ち切らない。
+  const [checkingSlow, setCheckingSlow] = useState(false);
+  const recoveryCheckingNow = recoveryUserView.kind === "checking" || ("checking" in recoveryUserView && recoveryUserView.checking);
+  useEffect(() => {
+    if (!recoveryCheckingNow) { setCheckingSlow(false); return; }
+    const timer = setTimeout(() => setCheckingSlow(true), RECOVERY_CHECKING_SLOW_MS);
+    return () => clearTimeout(timer);
+  }, [recoveryCheckingNow]);
   useEffect(() => {
     if (vaultStatus !== "connected" || !vaultHandle) {
       setKeptUnreadableCount(0);
@@ -1213,7 +1224,7 @@ export default function SettingsPanel({
             <div data-testid="vault-consistency" className="flex flex-col gap-2 rounded-xl bg-amber-50/60 px-3 py-2 text-sm text-stone-700 dark:bg-amber-950/20 dark:text-stone-300">
               <span>
                 {recoveryUserView.kind === "repairing" ? RECOVERY_REPAIRING_TEXT
-                  : recoveryUserView.kind === "checking" ? RECOVERY_CHECKING_TEXT
+                  : recoveryUserView.kind === "checking" ? (checkingSlow ? RECOVERY_CHECKING_SLOW_TEXT : RECOVERY_CHECKING_TEXT)
                     : recoveryUserView.kind === "unknown" ? RECOVERY_FAILED_TEXT
                       : recoveryUserView.kind === "saving" ? recoverySavingText(recoveryUserView.count)
                         : recoveryUserView.kind === "unsettled" ? RECOVERY_UNSETTLED_TEXT
@@ -1244,7 +1255,7 @@ export default function SettingsPanel({
                 <span className="text-[11px] text-amber-700 dark:text-amber-400">{OPFS_REPAIR_NOTE}</span>
               )}
               {recoveryUserView.kind === "attention" && <span className="text-[11px] text-stone-500 dark:text-stone-400">{RECOVERY_DATA_KEPT_TEXT}</span>}
-              {(recoveryUserView.kind === "attention" || recoveryUserView.kind === "saving" || recoveryUserView.kind === "unsettled" || recoveryUserView.kind === "unknown" || recoveryUserView.kind === "interrupted") && (
+              {(recoveryUserView.kind === "attention" || recoveryUserView.kind === "saving" || recoveryUserView.kind === "unsettled" || recoveryUserView.kind === "unknown" || recoveryUserView.kind === "interrupted" || (recoveryUserView.kind === "checking" && checkingSlow)) && (
                 <div className="flex flex-wrap gap-2">
                   {recoveryUserView.kind === "attention" && recoveryUserView.canRepair && (
                     <button onClick={onUserRepair} disabled={vaultActionsDisabled || recoveryUserView.checking} className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-300">
@@ -1257,8 +1268,8 @@ export default function SettingsPanel({
                     </button>
                   )}
                   {recoveryUserView.kind !== "interrupted" && (
-                    <button onClick={onRecheckRecovery} disabled={vaultActionsDisabled || ("checking" in recoveryUserView && recoveryUserView.checking)} className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-300">
-                      {"checking" in recoveryUserView && recoveryUserView.checking ? RECOVERY_CHECKING_TEXT : RECOVERY_RECHECK_BUTTON}
+                    <button onClick={onRecheckRecovery} disabled={vaultActionsDisabled || recoveryRecheckQueued || (("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow)} className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-300">
+                      {recoveryRecheckQueued ? RECOVERY_RECHECK_QUEUED_TEXT : ("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow ? RECOVERY_CHECKING_TEXT : RECOVERY_RECHECK_BUTTON}
                     </button>
                   )}
                 </div>

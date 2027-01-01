@@ -6,7 +6,9 @@ import {
 } from "./autoCapturePolicy";
 import type { Conversation } from "./types";
 
-export type AutoCaptureRunOutcome = "off" | "blocked" | "no-key" | "offline" | "nothing" | "daily-limit" | AutoCaptureResult;
+/** Why a run cannot start, in words the settings screen can show as-is (owner report 2027-01-01: one vague message hid every reason). */
+export type AutoCaptureBlockedReason = "not-connected" | "switching" | "stale-tab" | "outdated" | "recovery" | "locks" | "running";
+export type AutoCaptureRunOutcome = "off" | "blocked" | `blocked-${AutoCaptureBlockedReason}` | "no-key" | "offline" | "nothing" | "daily-limit" | AutoCaptureResult;
 
 export interface AutoCaptureDeps {
   loadSettings(): Promise<AutoCaptureSettings>;
@@ -23,6 +25,13 @@ export interface AutoCaptureDeps {
   online(): boolean;
   /** Vault not connected, recovery pending, Vault switch running, stale tab */
   blocked(): boolean;
+  /**
+   * The specific reason, when known. A manual press is the user's own operation, so it may run
+   * without a connected Vault (Memory is committed on the device first; the Vault write follows
+   * when one is connected) and while a consistency check is still running. Recovery, a Vault
+   * switch, a stale tab and an outdated app still stop it: the record world itself is unsettled.
+   */
+  blockedReason?(manual: boolean): AutoCaptureBlockedReason | null;
   /** false when another tab is already running this */
   withRunLock(fn: () => Promise<AutoCaptureRunOutcome>): Promise<AutoCaptureRunOutcome | null>;
   readConversations(): Promise<Conversation[]>;
@@ -51,7 +60,8 @@ export async function runAutoCapture(deps: AutoCaptureDeps, options: { manual?: 
   const manual = options.manual === true;
   const settings = await deps.loadSettings();
   if (!manual && !settings.enabled) return "off";
-  if (deps.blocked()) return "blocked";
+  const reason = deps.blockedReason ? deps.blockedReason(manual) : deps.blocked() ? "recovery" as const : null;
+  if (reason) return `blocked-${reason}`;
   if (!deps.online()) return "offline";
   const provider = await deps.selectedProvider();
   const keyKind: AutoCaptureKeyKind = deps.keyKind
@@ -121,5 +131,5 @@ export async function runAutoCapture(deps: AutoCaptureDeps, options: { manual?: 
     }
     return last;
   });
-  return outcome ?? "blocked";
+  return outcome ?? "blocked-running";
 }

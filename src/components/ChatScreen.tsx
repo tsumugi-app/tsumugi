@@ -161,6 +161,7 @@ import { createProductionConflictEnv } from "@/lib/vaultConflictResolutionRun";
 import { resumeNarrowRepairForUser } from "@/lib/memoryNarrowRepair";
 import { APP_BUILD_ID, hasConfirmedCleanMarker, isAppOutdated, productionRecoveryBackgroundDeps, runBackgroundRecoveryCheck } from "@/lib/recoveryBackgroundCheck";
 import { checkVaultConsistency } from "@/lib/vaultConsistencyCheck";
+import { RecoveryRecheckQueue } from "@/lib/recoveryRecheckQueue";
 import { runProductionVaultAutoRepair } from "@/lib/vaultAutoRepairRun";
 import type { AutoRepairOutcome } from "@/lib/vaultAutoRepair";
 import type { ConsistencyReport } from "@/lib/vaultConsistency";
@@ -994,6 +995,9 @@ export default function ChatScreen() {
   const recoveryCheckInFlightRef = useRef<number | null>(null);
   /** 実行中の背景整合性確認そのもの。「確認する」は競合させず、この完了へ合流してから測る。 */
   const recoveryCheckPromiseRef = useRef<Promise<void> | null>(null);
+  /** 確認実行中に押された「もう一度確認する」の待ち。走査は重ねず、終わり次第1回だけ再確認する。 */
+  const recoveryRecheckQueueRef = useRef(new RecoveryRecheckQueue());
+  const [recoveryRecheckQueued, setRecoveryRecheckQueued] = useState(false);
   /** 起動時の保存先復元・flushと、その後のbootstrap。「確認する」はこれらが落ち着く前に測らない。 */
   const startupVaultWorkRef = useRef<Promise<unknown> | null>(null);
   const startupBootstrapRef = useRef<Promise<unknown> | null>(null);
@@ -2082,6 +2086,16 @@ export default function ChatScreen() {
       keyKind: async (provider) => (await userKeySaved(provider as AIProviderName)) ? "own" : provider === "claude" ? "none" : "provided",
       online: () => navigator.onLine !== false,
       blocked: () => vaultStatus !== "connected" || !vaultHandle || isVaultSwitchingRef.current || crossTabStale || appOutdated || !(recoveryStatus.kind === "idle" || recoveryStatus.kind === "clean" || recoveryStatus.kind === "done") || !conversationLocksSupported(),
+      blockedReason: (manual) => {
+        if (isVaultSwitchingRef.current) return "switching";
+        if (crossTabStale) return "stale-tab";
+        if (appOutdated) return "outdated";
+        if (!(recoveryStatus.kind === "idle" || recoveryStatus.kind === "clean" || recoveryStatus.kind === "done")) return "recovery";
+        if (!conversationLocksSupported()) return "locks";
+        // 手動は保存先未接続・確認中でも実行できる（端末に先に確定し、保存先への書き出しは後追い）。
+        if (!manual && (vaultStatus !== "connected" || !vaultHandle)) return "not-connected";
+        return null;
+      },
       withRunLock: async (fn) => {
         const run = await ifLockFree(AUTO_CAPTURE_RUN_LOCK, fn);
         return run.ran ? run.value : null;
@@ -4374,6 +4388,16 @@ export default function ChatScreen() {
     } finally {
       if (recoveryCheckInFlightRef.current === generation) recoveryCheckInFlightRef.current = null;
       if (recoveryCheckPromiseRef.current === run) recoveryCheckPromiseRef.current = null;
+      // 確認中に押された「もう一度確認する」は、ここで有効な再確認として1回だけ走らせる。
+      if (recoveryRecheckQueueRef.current.take(generation, vaultGenerationRef.current)) {
+        setRecoveryRecheckQueued(false);
+        recoveryDetectionRanRef.current = false;
+        recoveryRecheckCountRef.current = 0;
+        setRecoveryStatus((current) => (current.kind === "error" || current.kind === "done" ? { kind: "idle" } : current));
+        void startRecoveryBackgroundCheck(handle, true);
+      } else if (!recoveryRecheckQueueRef.current.queued) {
+        setRecoveryRecheckQueued(false);
+      }
     }
   }
 
@@ -4416,9 +4440,13 @@ export default function ChatScreen() {
     }
   }
 
-  /** 「もう一度確認する」（READ ONLY）。確認中は何もしない。自動の再確認の回数も数え直す。 */
+  /** 「もう一度確認する」（READ ONLY）。確認中は待ちに入れ、終わり次第もう一度確認する。自動の再確認の回数も数え直す。 */
   function handleRecheckRecovery() {
-    if (!vaultHandle || recoveryCheckInFlightRef.current === vaultGenerationRef.current) return;
+    if (!vaultHandle) return;
+    if (recoveryRecheckQueueRef.current.request(recoveryCheckInFlightRef.current, vaultGenerationRef.current) === "queued") {
+      setRecoveryRecheckQueued(true);
+      return;
+    }
     // 前回の確認が終わっていれば（要確認・保存待ち・未確定のどれでも）、もう一度確認できる。
     recoveryDetectionRanRef.current = false;
     recoveryRecheckCountRef.current = 0;
@@ -7627,6 +7655,7 @@ export default function ChatScreen() {
             autoRepairOutcomeAt={autoRepairOutcomeAt}
             vaultStatusCheckedAt={vaultStatusCheckedAt}
             onRecheckRecovery={handleRecheckRecovery}
+            recoveryRecheckQueued={recoveryRecheckQueued}
             onAttentionFileDeleted={handleAttentionFileDeleted}
             legacyHeldCleanupStatus={legacyHeldCleanupStatus}
             onRunLegacyHeldCleanup={() => void handleRunLegacyHeldCleanup()}
