@@ -70,9 +70,12 @@ import {
   preferenceRuleWouldExceedCap,
   preferenceRuleReplacementTargets,
   preferenceRuleSimilarRules,
-  preferenceRuleChoiceLine,
+  preferenceRuleConfirmationLine,
+  preferenceRuleConfirmationChoices,
+  preferenceRuleCancelledLine,
   detectPreferenceRuleChoice,
   pendingPreferenceRuleChoiceCandidate,
+  type PreferenceRuleConfirmationChoice,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -204,8 +207,10 @@ export interface AssembledChatContext {
   preferenceRuleActivated?: boolean;
   /** ルール発火ターンだけ：直近の同種報告（ruleHistory.ts。無ければキー自体が無い） */
   preferenceRuleHistory?: RuleHistoryContext;
-  /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
+  /** 本人が選択肢で保存を確定したターンだけ（端末内のみ。応答保存後に画面が保存する） */
   preferenceRuleCandidate?: PreferenceRuleCandidate;
+  /** ルール化候補の確認を提示したターンだけ（端末内のみ。画面が選択肢ボタンを出す） */
+  preferenceRuleConfirmation?: { choices: PreferenceRuleConfirmationChoice[] };
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
   /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
@@ -390,6 +395,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   if (!rulesState) return withHomeQuestion(assembled);
   const lines: string[] = [];
   let candidate: PreferenceRuleCandidate | undefined;
+  let confirmation: { choices: PreferenceRuleConfirmationChoice[] } | undefined;
   let activatedDailyId: string | undefined;
   let ruleActivated = false;
   const activated = input.activatedPreferenceRuleId
@@ -409,37 +415,54 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       .map((turn) => turn.content.trim())
       .filter(Boolean);
     if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
-    // 二択確認への答え：保存待ちの希望があり、今の発言が
-    // 「置き換えて／併用して」なら、その希望を答えどおりに保存する。
-    // 確認・迷いのターンが挟まっても希望は保持される。
+    // ルール化の確定は選択肢だけ：候補が検出されたターンは保存せず確認を提示し、
+    // 次ターンで本人が選択肢ラベル（ボタン送信）を選んだときだけ保存する。
+    // 自由文の答えは確定として読まない（否定・質問・説明要求の穴を構造で閉じる）。
     const choice = rulesState.persistenceAvailable === false ? null : detectPreferenceRuleChoice(input.text);
     const previousCandidate = choice
       ? pendingPreferenceRuleChoiceCandidate(rulesState, previousUserTexts)
       : null;
-    const choiceCandidate = choice && previousCandidate
-      ? { ...previousCandidate, replacesExisting: choice === "replace" }
-      : null;
+    const previousSimilar = previousCandidate
+      ? preferenceRuleSimilarRules(rulesState, previousCandidate)
+      : [];
+    // 提示した選択肢に無い答え（似たルールがあるのに「保存する」等）は確定にしない
+    const validChoice =
+      choice && previousCandidate &&
+      preferenceRuleConfirmationChoices(previousSimilar.length).includes(choice)
+        ? choice
+        : null;
+    const choiceCandidate =
+      validChoice && validChoice !== "cancel" && previousCandidate
+        ? { ...previousCandidate, replacesExisting: validChoice === "replace" }
+        : null;
     const detected =
       choiceCandidate ??
-      (rulesState.persistenceAvailable === false
+      (validChoice
         ? null
-        : detectPreferenceRuleCandidate(input.text, { previousUserTexts }));
-    if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
+        : rulesState.persistenceAvailable === false
+          ? null
+          : detectPreferenceRuleCandidate(input.text, { previousUserTexts }));
+    if (validChoice === "cancel") {
+      lines.push(preferenceRuleCancelledLine());
+    } else if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);
       const similar = preferenceRuleSimilarRules(rulesState, detected);
       if (duplicate) {
         lines.push(preferenceRuleAlreadyLine(detected));
-      } else if (!choiceCandidate && !detected.replacesExisting && similar.length > 0) {
-        // 似たルールがあり訂正の明示も無い：無言で置き換えず、二択を聞いてから保存する
-        lines.push(preferenceRuleChoiceLine(detected, similar.map((r) => r.title)));
+      } else if (!choiceCandidate && similar.length === 0 && preferenceRuleWouldExceedCap(rulesState, { ...detected, replacesExisting: false })) {
+        lines.push(preferenceRuleCapLine());
+      } else if (!choiceCandidate) {
+        // 候補の提示ターン：まだ保存せず、選択肢で確定してもらう
+        confirmation = { choices: preferenceRuleConfirmationChoices(similar.length) };
+        lines.push(preferenceRuleConfirmationLine(detected, similar.map((r) => r.title)));
       } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
       } else {
         candidate = detected;
         lines.push(preferenceRuleCreatedLine(detected, preferenceRuleReplacementTargets(rulesState, detected).map((r) => r.title)));
       }
-    } else if (!detected && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
+    } else if (!detected && !validChoice && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
       lines.push(preferenceRuleUnresolvedLine());
     }
     if (lines.length === 0) {
@@ -461,7 +484,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       }
     }
   }
-  if (lines.length === 0 && !candidate && !activatedDailyId) return withHomeQuestion(assembled);
+  if (lines.length === 0 && !candidate && !confirmation && !activatedDailyId) return withHomeQuestion(assembled);
   // ルール履歴：発火ターンだけ直近の同種報告を添える（昨日の報告と繋げるため）。
   // 読み込み失敗時は履歴なしで従来どおり（ルール本文の配信は止めない）。
   let preferenceRuleHistory: RuleHistoryContext | null = null;
@@ -499,6 +522,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     ...(preferenceRuleHistory ? { preferenceRuleHistory } : {}),
     ...(firedRule ? { preferenceRuleFiredId: firedRule.id } : {}),
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
+    ...(confirmation ? { preferenceRuleConfirmation: confirmation } : {}),
     ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
   });
 }

@@ -581,92 +581,87 @@ export function preferenceRuleCapLine(): string {
 }
 
 /**
- * 二択確認への本人の答え。似たルールがあるとき保存前に「置き換える／併用する」を
- * 聞き（2027-01-01 オーナー了承）、その答えをここで読む。どちらでもなければ null。
+ * ルール化の確定は、会話の中で誘導する選択肢だけで行う（2027-01-01 オーナー決定）。
+ * 入口は会話のまま（「次からこうして」）で、候補が検出されたらまず
+ * 「こういうマイルールとして保存しますか？」と確認し、本人が選択肢を選んだ
+ * ときだけ保存する。自由文の答え（「置き換えて」「置き換えてほしくない」
+ * 「置き換えるとどうなる？」等）を確定として読む判定は、否定・質問・説明要求の
+ * 穴が次々に出たため廃止した。選択肢ボタンはラベルそのものを本人の発言として
+ * 送るので、ここではラベルの完全一致だけを受ける。
  */
-export function detectPreferenceRuleChoice(rawText: string): "replace" | "coexist" | null {
-  const text = normalizeText(rawText);
-  if (!text || text.length > 60) return null;
-  // 質問・仮定・説明要求は確定回答として読まない。肯定語が含まれていても、
-  // 「置き換えるとどうなる？」「併用できる？」「両方の違いを教えて」は
-  // 本人がまだ選んでいない発言であり、保存の根拠にしない。
-  if (
-    /[？?]/.test(text) ||
-    /(?:どうなる|どういう|どうすれば|できるか|できますか|可能か|違い|意味|教えて|説明して|とは|場合|したら|すると|すれば|だったら|ならどう)/.test(
-      text
-    )
-  ) {
-    return null;
+export type PreferenceRuleConfirmationChoice = "create" | "coexist" | "replace" | "cancel";
+
+export const PREFERENCE_RULE_CHOICE_LABELS: Record<PreferenceRuleConfirmationChoice, string> = {
+  create: "保存する",
+  coexist: "新しく追加する",
+  replace: "既存を置き換える",
+  cancel: "やめる",
+};
+
+/** 似た既存ルールがあるときは追加／置き換え／やめる、無いときは保存／やめる。 */
+export function preferenceRuleConfirmationChoices(
+  similarCount: number
+): PreferenceRuleConfirmationChoice[] {
+  return similarCount > 0 ? ["coexist", "replace", "cancel"] : ["create", "cancel"];
+}
+
+/** 選択肢ラベルの完全一致だけを確定として読む（末尾の句点だけ許す）。 */
+export function detectPreferenceRuleChoice(
+  rawText: string
+): PreferenceRuleConfirmationChoice | null {
+  const text = normalizeText(rawText).replace(/。$/, "");
+  for (const [choice, label] of Object.entries(PREFERENCE_RULE_CHOICE_LABELS)) {
+    if (text === label) return choice as PreferenceRuleConfirmationChoice;
   }
-  // 未決定・迷いの答えは保存しない（「置き換えるか併用するか迷ってる」等）。
-  if (/迷|決め(?:られない|かねる|てない|ていない)|どっちでも|どちらでも|わからない|分からない|考え中|保留/.test(text)) return null;
-  // 否定された側は肯定として読まない。「併用しないで、置き換えて」は置き換え、
-  // 「置き換えないで」だけなら未決定として保存しない。否定は依頼形も含めて
-  // まとめて読む（「置き換えてほしくない」「置き換えるのはやめて」
-  // 「併用したくない」等を肯定語の部分一致で拾わないため）。
-  const negationSuffix =
-    "(?:てほしくない|て欲しくない|してほしくない|して欲しくない|たくない|したくない|るのはやめて|るのは止めて|するのはやめて|するのは止めて|のはやめて|のは止めて|る気はない|する気はない|るつもりはない|するつもりはない|ないで|なくて|ない|はしない|しないで|しない|はやめて|は止めて|やめて|止めて)";
-  const replaceNegated = new RegExp(
-    `(?:置き換え|訂正)${negationSuffix}|前のを消(?:さないで|さない|してほしくない|したくない)`
-  ).test(text);
-  const coexistNegated = new RegExp(
-    `(?:併用|両方に?|別々に?|追加)${negationSuffix}|両方(?:は)?(?:いらない|じゃなく)|別々じゃなく`
-  ).test(text);
-  const replaceAffirmative =
-    !replaceNegated && /置き換えて|置き換えで|置き換える|訂正して|前のを消して|古い方を消して/.test(text);
-  const coexistAffirmative =
-    !coexistNegated && /併用して|併用で|併用する|両方|別々|そのまま追加|追加で/.test(text);
-  if (replaceAffirmative && coexistAffirmative) return null;
-  if (replaceAffirmative) return "replace";
-  if (coexistAffirmative) return "coexist";
   return null;
 }
 
 /**
- * 二択確認への答えが来たとき、保存待ちの希望を直近の本人発言から復元する。
- * 確認・迷い・否定だけのターンが挟まっても、その間は希望を保持する。
- * 無関係な発言や別の希望が挟まったら、古い希望を勝手に保存しないよう打ち切る。
+ * 選択肢への答えが来たとき、保存待ちの希望を直前の本人発言から復元する。
+ * 確認が提示されたのは直前の本人発言が候補だった場合だけなので、別の発言が
+ * 挟まったら古い希望は復元しない（選択肢ボタンもその時点で消える）。
+ * 既に同じ内容が保存済み（重複案内だけ出した）場合や、似たルールが無く上限で
+ * 保存できない（上限案内だけ出した）場合は確認を提示していないので復元しない。
  */
 export function pendingPreferenceRuleChoiceCandidate(
   state: PreferenceRulesState,
   previousUserTexts: readonly string[]
 ): PreferenceRuleCandidate | null {
-  const lookback = Math.min(previousUserTexts.length, 5);
-  for (let offset = 1; offset <= lookback; offset += 1) {
-    const index = previousUserTexts.length - offset;
-    const text = normalizeText(previousUserTexts[index]);
-    const candidate = detectPreferenceRuleCandidate(text, {
-      previousUserTexts: previousUserTexts.slice(0, index),
-    });
-    if (candidate) {
-      return !candidate.replacesExisting && preferenceRuleSimilarRules(state, candidate).length > 0
-        ? candidate
-        : null;
-    }
-    // 保持するのは二択そのものへの確認・迷いだけ。無関係な話題の
-    // 「迷ってる」「違いを教えて」で古い希望を復元しない。
-    const mentionsChoice = /併用|置き換え|両方|別々|追加/.test(text);
-    const bareUndecided =
-      /^(?:うーん、?|ちょっと、?)?(?:迷ってる|迷っています|決められない|決めかねる|まだ決めてない|まだ決めていない|考え中|保留|わからない|分からない|どっちがいいかな|どちらがいいかな)[。？?！!]*$/.test(
-        text
-      );
-    const isChoiceInterlude =
-      text.length <= 80 &&
-      detectPreferenceRuleChoice(text) === null &&
-      (mentionsChoice || bareUndecided);
-    if (!isChoiceInterlude) return null;
+  const index = previousUserTexts.length - 1;
+  if (index < 0) return null;
+  const candidate = detectPreferenceRuleCandidate(normalizeText(previousUserTexts[index]), {
+    previousUserTexts: previousUserTexts.slice(0, index),
+  });
+  if (!candidate) return null;
+  const active = activeRules(state);
+  if (active.some((r) => r.instruction === candidate.instruction)) return null;
+  if (
+    preferenceRuleSimilarRules(state, candidate).length === 0 &&
+    preferenceRuleWouldExceedCap(state, { ...candidate, replacesExisting: false })
+  ) {
+    return null;
   }
-  return null;
+  return candidate;
 }
 
-export function preferenceRuleChoiceLine(
+export function preferenceRuleConfirmationLine(
   candidate: PreferenceRuleCandidate,
   similarTitles: readonly string[]
 ): string {
+  const title = candidate.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  const similar =
+    similarTitles.length > 0
+      ? `似た既存ルール${ruleTitlesLabel(similarTitles)}があることも伝える。`
+      : "";
   const essential =
-    `似た既存ルール${ruleTitlesLabel(similarTitles)}があるため、まだ保存されない。` +
-    `応答の中で「置き換えますか、それとも併用しますか？」と二択で1行だけ聞く。保存したとは言わない。`;
+    `マイルールの候補が検出されたが、まだ保存されない。応答の中で1行だけ` +
+    `「${title}のマイルールとして保存しますか？」と聞き、画面の選択肢から` +
+    `選んでもらう。${similar}保存したとは言わない。長く説明しない。`;
   return boundedPreferenceRuleLine(essential, candidate.quote);
+}
+
+export function preferenceRuleCancelledLine(): string {
+  return `本人はマイルールの保存を選ばなかったため、今回は保存されない。保存したとは言わず、1行だけ短く受け止める。長く説明しない。`;
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */
