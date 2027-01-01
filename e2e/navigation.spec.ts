@@ -205,18 +205,16 @@ test("launch screen: tapping anywhere proceeds, the about link still opens the a
   // the about link is a link, not a proceed tap
   await page.getByTestId("about-open-launch").click();
   await expect(page.getByTestId("about-panel")).toBeVisible();
-  // wa about: big tagline first, entries as rows, long text folded
+  // about: big tagline first, confirmed copy in full (2027-01-01 rewrite)
   const about = page.getByTestId("about-panel");
   await expect(about.locator(".wa-about-tagline")).toHaveText("もう一人の自分と、話せる。");
-  await expect(about.getByText("日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して返します。")).toBeVisible();
-  // the about panel is the beta page: beta form, API key, constraints, feedback placeholder
+  await expect(about.getByText(/日常の出来事や気持ち、相談を自由に話せます。過去の話から関係する記憶を取り出して、経緯や変化を踏まえて返します。/)).toBeVisible();
   await expect(about.getByText("ベータ版のご案内").first()).toBeVisible();
-  for (const heading of ["ベータ版の形", "自分のAPIキーについて", "データはあなたのもの", "既知の制約", "フィードバック"]) {
+  for (const heading of ["話す", "書き留める", "いまいま日記", "マイルール", "記憶と理解", "あなたについて", "見返す・探す", "調べる", "データはあなたのもの", "AIとキー", "まだできないこと"]) {
     await about.getByText(heading, { exact: true }).first().scrollIntoViewIfNeeded();
     await expect(about.getByText(heading, { exact: true }).first()).toBeVisible();
   }
-  await expect(about.getByText(/累計50ターン・14日間/).first()).toBeVisible();
-  await expect(about.getByText("窓口は準備中です").first()).toBeVisible();
+  await expect(about.getByText(/空の端末に戻すこともできます/).first()).toBeVisible();
   await page.getByTestId("panel-close").click();
   // tapping a corner of the launch screen (away from the logo) proceeds home
   await page.mouse.click(24, 60);

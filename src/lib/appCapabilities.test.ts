@@ -27,6 +27,12 @@ test("発火する: 機能・使い方・データ保存の質問", () => {
     "モデルを変えたら記憶は消える？",
     "検索はできるの？",
     "覚えないでって言ったらどうなるの？",
+    "控えから戻すことはできる？",
+    "控えって何？",
+    "ルール化してってどういうこと？",
+    "ルール化するとどうなるの？",
+    "過去のメモから提案できるの？",
+    "過去の会話から提案ってどういうこと？",
   ];
   for (const q of positives) {
     assert.equal(isAppSelfDescriptionQuestion(q), true, q);
@@ -44,6 +50,14 @@ test("発火しない: 通常会話（質量追加ゼロ）", () => {
     "彼女はなんであんなに笑ってくれたんだろう",
     "記憶力が落ちてきた気がする",
     "子供がゲームに課金しすぎて困っている",
+    "今週何やったらいいか提案して",
+    // 機能を使う依頼そのものは自己説明ではない（PR #210 P2）
+    "過去のメモから何か提案して",
+    "過去の会話から候補を提案してほしい",
+    "毎朝、松戸市で雨が降るか教えてほしい。ルール化して",
+    "体重を報告したらフィードバックして。ルール化して",
+    "控えから戻して",
+    "控えを取っておいて",
     "Netflixの料金を調べて",
     "Excelの使い方を教えて",
     "",
@@ -54,64 +68,38 @@ test("発火しない: 通常会話（質量追加ゼロ）", () => {
   }
 });
 
-test("自己説明資料: 未実装をできると書かない・要約と整合", () => {
-  // 未実装・標準OFFは「まだない／まだできない」としてのみ現れる
-  assert.ok(APP_SELF_DESCRIPTION.includes("記録がまだ無い端末にだけ戻せる"));
-  assert.ok(APP_SELF_DESCRIPTION.includes("自発的に検索して話題を持ち込む機能はない"));
-  const flatten = (sections: typeof CAPABILITIES_SUMMARY.sections): string =>
-    sections.map((s) => s.heading + s.body + (s.subsections ? flatten(s.subsections) : "")).join("");
-  const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
-  assert.ok(summaryText.includes("控えから戻す"));
-  // 入口3つが両方にある
-  for (const entry of ["話す", "書き留める", "いまいま日記"]) {
-    assert.ok(APP_SELF_DESCRIPTION.includes(entry), entry);
-    assert.ok(summaryText.includes(entry), entry);
-  }
-  // 入口3つは他の説明と並列ではなく「使い方」の小見出しとして区切られている
-  const usage = CAPABILITIES_SUMMARY.sections.find((s) => s.heading === "使い方");
-  assert.ok(usage, "使い方セクションがある");
+test("表示文面: 2027-01-01確定案の見出し・順序・核がそのままある", () => {
   assert.deepEqual(
-    usage.subsections?.map((s) => s.heading),
-    ["話す", "書き留める", "いまいま日記"],
+    CAPABILITIES_SUMMARY.sections.map((s) => s.heading),
+    ["話す", "書き留める", "いまいま日記", "マイルール", "記憶と理解", "あなたについて", "見返す・探す", "調べる", "データはあなたのもの", "AIとキー", "まだできないこと"],
   );
-  for (const entry of ["話す", "書き留める", "いまいま日記"]) {
-    assert.ok(
-      !CAPABILITIES_SUMMARY.sections.some((s) => s.heading === entry),
-      `${entry}が最上位見出しに並んでいない`,
-    );
-  }
-  assert.ok(APP_SELF_DESCRIPTION.includes("使い方（入口は3つです）："));
-  // データ所有の核が両方にある
-  assert.ok(APP_SELF_DESCRIPTION.includes("運営は保持しない"));
-  assert.ok(summaryText.includes("運営は保持しません"));
-});
-
-test("ベータ版ページ: ベータの形・APIキー・制約・窓口が要約と自己説明で整合", () => {
-  const headings = CAPABILITIES_SUMMARY.sections.map((s) => s.heading);
-  for (const heading of ["ベータ版の形", "自分のAPIキーについて", "データはあなたのもの", "既知の制約", "フィードバック"]) {
-    assert.ok(headings.includes(heading), heading);
-  }
   const flatten = (sections: typeof CAPABILITIES_SUMMARY.sections): string =>
     sections.map((s) => s.heading + s.body + (s.subsections ? flatten(s.subsections) : "")).join("");
   const summaryText = CAPABILITIES_SUMMARY.lead + flatten(CAPABILITIES_SUMMARY.sections);
-  // 無料体験の範囲と、その後の続け方
-  assert.ok(summaryText.includes("累計50ターン・14日間"));
-  assert.ok(APP_SELF_DESCRIPTION.includes("累計50ターン・14日間"));
-  assert.ok(summaryText.includes("自分のAPIキーを設定すれば"));
-  // キーの扱いは「サーバーを通らない」とは書かず、経由するが保持しないと書く
-  assert.ok(summaryText.includes("サーバーを経由してAI提供者へ送られますが、運営が保持することはありません"));
-  assert.ok(!summaryText.includes("サーバーには送信・保存されず"));
-  // モデル選択は自分のキーの場合だけ
-  assert.ok(summaryText.includes("選べるのは、自分のキーを使う場合だけ"));
+  assert.ok(CAPABILITIES_SUMMARY.lead.includes("会話型メモ帳です"));
+  // 本番実態の核：いまいま日記・マイルール・あなたについて・控え復元・過去からの提案
+  for (const phrase of ["いまいま日記", "マイルール", "あなたについて", "空の端末に戻すこともできます", "過去の会話やメモから候補を提案", "過去の会話やメモを材料に提案が返ります", "運営は保持しません"]) {
+    assert.ok(summaryText.includes(phrase), phrase);
+  }
+  // 旧名・古い文面を表示に残さない
+  for (const stale of ["リアルタイム日記", "希望ルール", "前提と意思", "書き出したデータを戻す機能はまだありません", "ベータ版の形", "既知の制約"]) {
+    assert.ok(!summaryText.includes(stale), stale);
+  }
   // 「提供者」単独では分からないため「AI提供者」に統一する（オーナー指摘 2026-12-21）
   assert.ok(!/(?<!AI)提供者/.test(summaryText));
   assert.ok(!/(?<!AI)提供者/.test(APP_SELF_DESCRIPTION));
-  // 復元は空の端末への取り込みのみ、フィードバック窓口は準備中
-  assert.ok(summaryText.includes("控えから戻す"));
-  assert.ok(summaryText.includes("窓口は準備中です"));
-  assert.ok(APP_SELF_DESCRIPTION.includes("フィードバック窓口は準備中"));
-  // Web検索は「必ず」ではない
-  assert.ok(summaryText.includes("必ず検索するわけではありません"));
+});
+
+test("自己説明資料: 表示文面と同じ事実範囲で、旧名の質問にも答えられる", () => {
+  for (const phrase of ["会話型メモ帳", "いまいま日記", "マイルール", "あなたについて", "過去の会話やメモを材料に提案が返る", "記録がまだ無い端末にだけ戻せる", "運営は保持しない", "累計50ターン・14日間", "フィードバック窓口は準備中", "サーバーを経由してAI提供者へ送られるが、運営が保持することはない"]) {
+    assert.ok(APP_SELF_DESCRIPTION.includes(phrase), phrase);
+  }
+  // 旧称の対応付けがある（旧名で聞かれても答えられる）
+  assert.ok(APP_SELF_DESCRIPTION.includes("「リアルタイム日記」は「いまいま日記」"));
+  assert.ok(APP_SELF_DESCRIPTION.includes("「前提と意思」は「あなたについて」"));
+  // 未実装は「まだできない」としてのみ現れる
+  assert.ok(APP_SELF_DESCRIPTION.includes("日常会話の中でAIが自分から検索して話題を持ち込むこと、体重のような数値の管理"));
+  assert.ok(APP_SELF_DESCRIPTION.includes("必ず検索するわけではない"));
 });
 
 test("場面ブロック: 歯止めの指示を含む", () => {
