@@ -533,6 +533,16 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
   assert.equal(detectPreferenceRuleChoice("置き換えたら前のルールは消えるの？"), null);
   assert.equal(detectPreferenceRuleChoice("併用でお願い"), "coexist");
   assert.equal(detectPreferenceRuleChoice("置き換えでお願い"), "replace");
+  // 否定の依頼形は肯定として読まない（明示拒否に反して保存しない）。
+  assert.equal(detectPreferenceRuleChoice("置き換えてほしくない"), null);
+  assert.equal(detectPreferenceRuleChoice("置き換えるのはやめて"), null);
+  assert.equal(detectPreferenceRuleChoice("置き換えたくない"), null);
+  assert.equal(detectPreferenceRuleChoice("併用してほしくない"), null);
+  assert.equal(detectPreferenceRuleChoice("併用するのはやめて"), null);
+  assert.equal(detectPreferenceRuleChoice("併用したくない"), null);
+  assert.equal(detectPreferenceRuleChoice("両方にしてほしくない"), null);
+  assert.equal(detectPreferenceRuleChoice("置き換えてほしくない。併用して"), "coexist");
+  assert.equal(detectPreferenceRuleChoice("併用してほしくない。置き換えて"), "replace");
   // 併用の答えでは既存は残り、置き換えの答えでは置き換え済みになる
   const coexist = addPreferenceRule(state, weekly, meta());
   assert.ok(coexist.ok && coexist.supersededIds.length === 0);
