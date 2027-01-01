@@ -6,6 +6,7 @@
 "use client";
 
 import { keepsEveryTurn } from "./realtimeDiary";
+import { resolveChatProvider } from "./chatProviderDefault";
 import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { hiddenFlag, logTimingEvent } from "./debugTimingLog";
 import { isWipePending, WipeInProgressError } from "./wipeState";
@@ -3666,7 +3667,8 @@ export async function saveAiModelListCacheRaw(provider: AIProviderName, json: st
 
 /**
  * 利用者が選んだAI。会話だけでなく、Capture・Connect・Reflection・問いかけ生成・Synthesis・起動時のMemory作成まで、
- * AIを使う全ての機能の送り先になる（`loadSelectedAi`）。未設定の端末では、これまでの既定のGemini。
+ * AIを使う全ての機能の送り先になる（`loadSelectedAi`）。未設定の端末の既定は、提供キーが効くOpenAI
+ * （自分のGeminiキーが登録済みの端末だけ、これまでどおりGemini。`chatProviderDefault.ts`）。
  */
 const CHAT_PROVIDER_KEY = "chatProvider";
 
@@ -3864,7 +3866,8 @@ export async function saveRealtimeDiaryAutoStateRaw(json: string) {
 export async function loadChatProvider(): Promise<AIProviderName> {
   const db = await getDB();
   const value = await db.get("settings", CHAT_PROVIDER_KEY);
-  return value === "openai" || value === "claude" ? value : "gemini";
+  if (value === "gemini" || value === "openai") return value;
+  return resolveChatProvider(value, !!(await loadApiKey("gemini")));
 }
 
 /** 利用者が選んだAIと、そのAIのキーとモデルだけ（他のAIのものは読まない）。全ての機能の送り先・キー・モデルはここで決まる。 */
