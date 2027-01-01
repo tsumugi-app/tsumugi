@@ -31,7 +31,7 @@ import { listKeptVersions, type ConflictChoice, type ConflictOutcome, type Confl
 import { recoveryDoneMessage, recoveryHeadingText } from "@/lib/vaultRecoveryUiText";
 import {
   RECOVERY_ATTENTION_TEXT, RECOVERY_CHECKING_SLOW_MS, RECOVERY_CHECKING_SLOW_TEXT, RECOVERY_CHECKING_TEXT, RECOVERY_DATA_KEPT_TEXT, RECOVERY_FAILED_TEXT, RECOVERY_INTERRUPTED_TEXT, RECOVERY_RECHECK_BUTTON,
-  RECOVERY_REPAIRING_TEXT, RECOVERY_REPAIR_BUTTON, RECOVERY_RESUME_BUTTON, RECOVERY_UNSETTLED_TEXT, recoverySavingText,
+  RECOVERY_RECHECK_QUEUED_TEXT, RECOVERY_REPAIRING_TEXT, RECOVERY_REPAIR_BUTTON, RECOVERY_RESUME_BUTTON, RECOVERY_UNSETTLED_TEXT, recoverySavingText,
   recoveryAllowsLatest, type RecoveryUserView,
 } from "@/lib/vaultRecoveryUserView";
 import type { VaultStatusView } from "@/lib/vaultStatus";
@@ -96,6 +96,7 @@ export default function SettingsPanel({
   autoRepairOutcomeAt = null,
   vaultStatusCheckedAt = null,
   onRecheckRecovery,
+  recoveryRecheckQueued = false,
   onAttentionFileDeleted,
   onRunRecoveryDryRun,
   onExecuteRecoveryApply,
@@ -186,6 +187,8 @@ export default function SettingsPanel({
   vaultStatusCheckedAt?: number | null;
   /** 「もう一度確認する」（READ ONLY）。 */
   onRecheckRecovery: () => void;
+  /** 確認実行中に押され、終わり次第もう一度確認する待ち状態。 */
+  recoveryRecheckQueued?: boolean;
   /** 読めないファイルを削除した後：整合性の再確認と、外部変更表示の測り直し。 */
   onAttentionFileDeleted?: () => void;
   onRunRecoveryDryRun: () => void;
@@ -1265,8 +1268,8 @@ export default function SettingsPanel({
                     </button>
                   )}
                   {recoveryUserView.kind !== "interrupted" && (
-                    <button onClick={onRecheckRecovery} disabled={vaultActionsDisabled || (("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow)} className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-300">
-                      {("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow ? RECOVERY_CHECKING_TEXT : RECOVERY_RECHECK_BUTTON}
+                    <button onClick={onRecheckRecovery} disabled={vaultActionsDisabled || recoveryRecheckQueued || (("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow)} className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-700 transition hover:bg-stone-900/5 disabled:opacity-50 dark:border-stone-500/60 dark:text-stone-300">
+                      {recoveryRecheckQueued ? RECOVERY_RECHECK_QUEUED_TEXT : ("checking" in recoveryUserView && recoveryUserView.checking) && !checkingSlow ? RECOVERY_CHECKING_TEXT : RECOVERY_RECHECK_BUTTON}
                     </button>
                   )}
                 </div>
