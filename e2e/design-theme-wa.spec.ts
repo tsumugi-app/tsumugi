@@ -156,7 +156,7 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   expect(questionBox.y).toBeLessThan(320); // top-aligned, no vertical centring (premise question above)
 
   // rules: heading shown, done rule greyed only (no label), still pressable
-  await expect(page.getByText("ルール", { exact: true })).toBeVisible();
+  await expect(page.getByText("マイルール", { exact: true })).toBeVisible();
   const ruleButtons = page.getByTestId("preference-rule-buttons").getByRole("button");
   await expect(ruleButtons).toHaveCount(2);
   await expect(ruleButtons.nth(0)).not.toContainText("今日済み");
@@ -263,13 +263,16 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   await page.getByTestId("home-menu-button").click();
   const drawer = page.locator(".wa-drawer");
   await expect(drawer).toBeVisible();
-  for (const label of ["前提と意思", "ルール", "予定", "カレンダー", "設定"]) {
+  for (const label of ["あなたについて", "マイルール", "予定"]) {
     await expect(drawer.getByRole("button", { name: new RegExp(label) })).toBeVisible();
   }
-  await expect(page.getByText("前提・ルール・予定")).toHaveCount(0);
+  await expect(page.getByText("あなたについて・マイルール・予定")).toHaveCount(0);
+  // settings / calendar live on the bottom bar, not in the drawer (owner 2027-01-01)
+  await expect(drawer.getByRole("button", { name: /カレンダー/ })).toHaveCount(0);
+  await expect(drawer.getByRole("button", { name: /設定/ })).toHaveCount(0);
   // premise page: short description, full text behind 詳しく, no pill button
-  await drawer.getByRole("button", { name: /前提と意思/ }).click();
-  await expect(page.locator(".wa-menu-page-title")).toHaveText("前提と意思");
+  await drawer.getByRole("button", { name: /あなたについて/ }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("あなたについて");
   await expect(page.locator(".wa-premise-desc > p")).toBeVisible();
   await expect(page.getByText("詳しく")).toBeVisible();
   await expect(page.getByRole("button", { name: "反映しない", exact: true })).toHaveCount(0);
@@ -284,8 +287,8 @@ test("wa theme: flag on restyles home (title, entries, rules, nav) even in dark 
   // home launch buttons, so stop / resume / delete must stay reachable here
   // (PR #197 review)
   await page.getByTestId("home-menu-button").click();
-  await page.locator(".wa-drawer").getByRole("button", { name: /ルール/ }).click();
-  await expect(page.locator(".wa-menu-page-title")).toHaveText("ルール");
+  await page.locator(".wa-drawer").getByRole("button", { name: /マイルール/ }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("マイルール");
   await expect(page.getByText("架空のルール3番目停止中")).toBeVisible();
   await expect(page.getByText("停止中")).toBeVisible();
   await expect(page.getByRole("button", { name: "再開する" })).toBeVisible();
@@ -403,7 +406,7 @@ test("wa theme: ?theme=old keeps the previous design (dark stays dark)", async (
   expect(bg).toBe("#1b1815");
   // with ?theme=old the home menu stays the stacked premise/rules/schedule
   await page.getByTestId("home-menu-button").click();
-  await expect(page.getByText("前提・ルール・予定").first()).toBeVisible();
+  await expect(page.getByText("あなたについて・マイルール・予定").first()).toBeVisible();
   await expect(page.locator(".wa-drawer")).toHaveCount(0);
   // with ?theme=old the calendar search keeps the four kind chips
   await page.getByTestId("panel-close").click();

@@ -44,18 +44,18 @@ for (const [name, size] of [["PC", { width: 1280, height: 800 }], ["Android", { 
 
     const nav = page.getByRole("navigation", { name: "メインナビゲーション" });
     await nav.getByRole("button", { name: "設定" }).click();
-    await expect(page.getByText("前提と記憶の意思", { exact: true })).toHaveCount(0);
-    await expect(page.getByText("希望ルール", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("あなたについて", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("マイルール", { exact: true })).toHaveCount(0);
     await page.getByTestId("panel-close").first().click();
     await expect(page.getByText("今日は、どうする？")).toBeVisible();
 
     await page.getByTestId("home-menu-button").click();
     // new standard: premise / rules / schedule are separate drawer pages
-    await expect(page.locator(".wa-drawer-row-label", { hasText: "前提と意思" })).toBeVisible();
-    await expect(page.locator(".wa-drawer-row-label", { hasText: "ルール" })).toBeVisible();
+    await expect(page.locator(".wa-drawer-row-label", { hasText: "あなたについて" })).toBeVisible();
+    await expect(page.locator(".wa-drawer-row-label", { hasText: "マイルール" })).toBeVisible();
     await expect(page.locator(".wa-drawer-row-label", { hasText: "予定" })).toBeVisible();
-    await page.locator(".wa-drawer-row", { hasText: "前提と意思" }).click();
-    await expect(page.locator(".wa-menu-page-title")).toHaveText("前提と意思");
+    await page.locator(".wa-drawer-row", { hasText: "あなたについて" }).click();
+    await expect(page.locator(".wa-menu-page-title")).toHaveText("あなたについて");
     await expect(page.getByText("現在の前提はありません。")).toBeVisible();
     await expect(page.locator(".wa-premise-desc > p")).toContainText("あなた自身が述べた事実です");
 
@@ -91,7 +91,7 @@ test("profile panel: wife, elder son and younger son premises stand side by side
   await openApp(page);
 
   await page.getByTestId("home-menu-button").click();
-  await page.locator(".wa-drawer-row", { hasText: "前提と意思" }).click();
+  await page.locator(".wa-drawer-row", { hasText: "あなたについて" }).click();
 
   await expect(page.getByText("妻がいる", { exact: true })).toBeVisible();
   await expect(page.getByText("長男がいる", { exact: true })).toBeVisible();
