@@ -516,12 +516,35 @@ export function continuingRuleFromTurns(
 const STORY_GUARD =
   "今日分として、渡された過去の文脈にある本人の出来事を少し混ぜた短い物語を創作する。創作であることを冒頭で明示し、実在の出来事として断定しない。渡されていない個人の事実を作らない。物語自体は事実の記録ではない。";
 
+/**
+ * 配信行はサーバー側で320文字に切り詰められる。必須の指示を先頭に置き、
+ * 根拠発言などの詳細は残りの文字数に収めることで、長い希望や似たルールの
+ * 多さで確認・二択の指示そのものが消えないようにする。
+ */
+function boundedPreferenceRuleLine(essential: string, detail: string): string {
+  const max = PREFERENCE_RULE_LIMITS.deliveryLineMax;
+  if (!detail) return essential.slice(0, max);
+  const prefix = `${essential} 本人の希望：「`;
+  const suffix = "」。";
+  const budget = max - prefix.length - suffix.length;
+  if (budget <= 0) return essential.slice(0, max);
+  const boundedDetail =
+    detail.length <= budget ? detail : `${detail.slice(0, Math.max(0, budget - 1))}…`;
+  return `${prefix}${boundedDetail}${suffix}`;
+}
+
+function ruleTitlesLabel(titles: readonly string[]): string {
+  const first = (titles[0] ?? "既存").slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  return titles.length > 1 ? `「${first}」など${titles.length}件` : `「${first}」`;
+}
+
 export function preferenceRuleDeliveryLine(
   rule: Pick<PreferenceRule, "kind" | "instruction">,
   mode: "scene" | "activated"
 ): string {
-  const base = `希望ルール（本人が以前に明示した関わり方）：「${rule.instruction}」`;
-  if (rule.kind === "daily" && /物語|お話|ストーリー/.test(rule.instruction)) return `${base}。${STORY_GUARD}`;
+  const instruction = rule.instruction.slice(0, PREFERENCE_RULE_LIMITS.instructionMax);
+  const base = `希望ルール（本人が以前に明示した関わり方）：「${instruction}」`;
+  if (rule.kind === "daily" && /物語|お話|ストーリー/.test(instruction)) return `${base}。${STORY_GUARD}`;
   return mode === "activated"
     ? `${base}。本人がホームのボタンでこのルールを選んだので、この希望に沿って応答する。`
     : `${base}。今回の発言がその場面に当たるので、この希望に沿って応答する。`;
@@ -531,15 +554,20 @@ export function preferenceRuleCreatedLine(
   candidate: PreferenceRuleCandidate,
   replacedTitles: readonly string[] = []
 ): string {
+  const title = candidate.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax);
   const replaced =
     replacedTitles.length > 0
-      ? `既存の「${replacedTitles.join("」「")}」のルールは置き換え済みになるので、そのことも1行の中で伝える（例：「${candidate.title}のルールに訂正しました。前の${replacedTitles[0]}のルールは置き換え済みです」）。`
+      ? `既存の${ruleTitlesLabel(replacedTitles)}のルールは置き換え済みになることも伝える。`
       : "";
-  return `本人は今、継続的な希望を明示した：「${candidate.quote}」。希望ルールとして保存される見込みなので、応答の中で1行だけ「${candidate.title}のルールで覚えますね。一覧からいつでも止められます」のように言い直して確認する。${replaced}長く説明しない。`;
+  const essential =
+    `希望ルールとして保存される見込み。応答の中で1行だけ「${title}のルールで覚えますね。` +
+    `一覧からいつでも止められます」のように言い直して確認する。${replaced}長く説明しない。`;
+  return boundedPreferenceRuleLine(essential, candidate.quote);
 }
 
 export function preferenceRuleAlreadyLine(candidate: PreferenceRuleCandidate): string {
-  return `本人は継続的な希望を明示したが、同じ内容の希望ルール（「${candidate.title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
+  const title = candidate.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax);
+  return `本人は継続的な希望を明示したが、同じ内容の希望ルール（「${title}」）は既に保存されている。新たに保存されるわけではないので、応答の中で1行だけ「そのルールはもう覚えています。一覧からいつでも止められます」のように伝える。長く説明しない。`;
 }
 
 export function preferenceRuleUnresolvedLine(): string {
@@ -627,7 +655,10 @@ export function preferenceRuleChoiceLine(
   candidate: PreferenceRuleCandidate,
   similarTitles: readonly string[]
 ): string {
-  return `本人は継続的な希望を明示した：「${candidate.quote}」。ただし似た既存ルール「${similarTitles.join("」「")}」があるため、まだ保存されない。応答の中で、既存ルールを置き換えるか、両方併用するかを二択で1行だけ聞く（例：「似た『${similarTitles[0]}』のルールがあります。置き換えますか、それとも併用しますか？」）。保存したとは言わない。`;
+  const essential =
+    `似た既存ルール${ruleTitlesLabel(similarTitles)}があるため、まだ保存されない。` +
+    `応答の中で「置き換えますか、それとも併用しますか？」と二択で1行だけ聞く。保存したとは言わない。`;
+  return boundedPreferenceRuleLine(essential, candidate.quote);
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */

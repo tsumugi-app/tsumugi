@@ -493,6 +493,22 @@ test("二択：似たルールがあるとき確認文を出し、答えを置�
   assert.ok(line.includes("置き換えますか"));
   assert.ok(line.includes("併用しますか"));
   assert.ok(line.includes("まだ保存されない"));
+  // 長い希望＋似たルールが複数でも、320文字の配信上限で二択確認が途切れない
+  const longCandidate = { ...weekly, quote: "あ".repeat(400) };
+  const manyTitles = Array.from({ length: 12 }, (_, i) => `似たルール${i}`.padEnd(24, "あ"));
+  const longChoiceLine = preferenceRuleChoiceLine(longCandidate, manyTitles);
+  assert.ok(longChoiceLine.length <= 320);
+  assert.ok(longChoiceLine.includes("置き換えますか、それとも併用しますか？"));
+  assert.ok(longChoiceLine.includes("まだ保存されない"));
+  assert.ok(longChoiceLine.includes("保存したとは言わない"));
+  assert.ok(longChoiceLine.includes("など12件"));
+  assert.deepEqual(sanitizePreferenceRuleLines([longChoiceLine]), [longChoiceLine]);
+  // 作成確認・置き換え通知も同じ上限で途切れない
+  const longCreatedLine = preferenceRuleCreatedLine(longCandidate, manyTitles);
+  assert.ok(longCreatedLine.length <= 320);
+  assert.ok(longCreatedLine.includes("ルールで覚えますね"));
+  assert.ok(longCreatedLine.includes("置き換え済みになることも伝える"));
+  assert.deepEqual(sanitizePreferenceRuleLines([longCreatedLine]), [longCreatedLine]);
   assert.equal(detectPreferenceRuleChoice("置き換えて"), "replace");
   assert.equal(detectPreferenceRuleChoice("併用して"), "coexist");
   assert.equal(detectPreferenceRuleChoice("両方でお願い"), "coexist");
