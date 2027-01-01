@@ -125,7 +125,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule } from "@/lib/preferenceRules";
+import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -877,6 +877,12 @@ export default function ChatScreen() {
   const [homeQuestionInput, setHomeQuestionInput] = useState("");
   /** ホームの入口の下に並べる希望ルールのボタン（有効・オン。頻度型の今日分実施済みは薄く残す）。 */
   const [homeRules, setHomeRules] = useState<HomeRuleButton[]>([]);
+  /**
+   * ルール化候補の確認（候補提示ターンの応答が正常に届いたときだけ保持する。
+   * 別の発言を送ったら消える）。選択の確定はこの提示済み状態に結び付ける：
+   * 確認が出なかった場合や再読み込み後にラベルを送っても保存されない。
+   */
+  const [pendingRuleConfirmation, setPendingRuleConfirmation] = useState<{ conversationId: string; presented: PreferenceRulePresentedConfirmation } | null>(null);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
    * 実際に使うprovider。既定はGemini（既存動作の完全維持のため）。Capture/Connect/
@@ -5613,6 +5619,26 @@ export default function ChatScreen() {
     setBusy(true);
     setStreamingText("");
     setSendStatus("idle");
+    // ルール化の確認は、次に何か送った時点で役目を終える（選んだ場合も含む）。
+    // 提示済み状態はこの送信の間だけ組み立てへ渡し、選択の確定に結び付ける。
+    // 選択ターンが失敗・中断して確認を戻した後の再試行（retryTurns）でも、
+    // 再送する発言がその確認の選択ラベルそのものなら提示済み状態を引き継ぐ
+    // （再試行が成功しても保存されない、という穴を閉じる）。確認が出ていない
+    // 場合や、別の発言の再試行では引き継がない。
+    const presentedRuleConfirmation =
+      pendingRuleConfirmation?.conversationId === latestConversationRef.current.id &&
+      (!retryTurns || pendingRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text))
+        ? pendingRuleConfirmation
+        : null;
+    if (!retryTurns || presentedRuleConfirmation) setPendingRuleConfirmation(null);
+    // 選択ターンが保存に至らなかった場合（失敗・中断・空返信・材料無効化破棄）は
+    // 確認を戻し、もう一度選べるようにする。保存済みの場合や、選択ラベル以外の
+    // 発言では戻さない。早期returnする経路も含め、ここに一本化する。
+    const restoreRuleConfirmationIfChoice = (conversationId: string) => {
+      if (presentedRuleConfirmation?.conversationId === conversationId && presentedRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text)) {
+        setPendingRuleConfirmation(presentedRuleConfirmation);
+      }
+    };
     startWaiting();
 
     // 終了済み（endedAt）のConversationへは追記しない。Capture済み
@@ -5731,7 +5757,7 @@ export default function ChatScreen() {
       let noteMaterialIds = await loadUsableNoteMemoryIds();
       const materialSelectionDelivery = materialSelectionEnabled();
       const assembleOnce = () => assembleChatContext(
-        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
+        { text, turns: assemblyTurns, conversationId: baseConversation.id, promptedMemoryId: baseConversation.promptedMemoryId, persona: activePersona, onProfileSelectionExplanation: (explanation) => { profileSelectionExplanation = explanation; }, now: Date.now, activatedPreferenceRuleId, homeQuestionId, presentedPreferenceRuleConfirmation: presentedRuleConfirmation?.conversationId === baseConversation.id ? presentedRuleConfirmation.presented : undefined, materialSelectionDelivery, materialSelectionWorkingSetIds: materialSelectionWorkingSetRef.current.get(baseConversation.id) },
         deviceChatContextSources,
         deviceChatContextFlags
       );
@@ -5978,6 +6004,7 @@ export default function ChatScreen() {
         latestConversationRef.current = updated;
         setStreamingText("");
         setSendStatus("emptyReply");
+        restoreRuleConfirmationIfChoice(updated.id);
         saveConversationFile(updated);
         return;
       }
@@ -5991,6 +6018,7 @@ export default function ChatScreen() {
         latestConversationRef.current = updated;
         setStreamingText("");
         setSendStatus("noteInvalidated");
+        restoreRuleConfirmationIfChoice(updated.id);
         saveConversationFile(updated);
       };
       if (
@@ -6057,13 +6085,21 @@ export default function ChatScreen() {
       // ままだとStaleVaultTabErrorが未処理のPromise rejectionになってしまう。.catch()で拾う。
       setBusy(false);
       saveConversationFile(updated);
-      if (interrupted) setSendStatus("interrupted");
+      if (interrupted) {
+        setSendStatus("interrupted");
+        // 選択ターンが中断したら確認を戻す（保存はされていないので、もう一度選べる）
+        restoreRuleConfirmationIfChoice(updated.id);
+      }
       // 希望ルール：応答が正常に保存されたら発動の保持を解く（中断時は再試行のため残す）
       if (!interrupted && pendingRuleActivationRef.current?.conversationId === updated.id) {
         pendingRuleActivationRef.current = null;
       }
       if (!interrupted && pendingHomeQuestionRef.current?.conversationId === updated.id) {
         pendingHomeQuestionRef.current = null;
+      }
+      // ルール化候補の確認：応答が正常に届いたときだけ選択肢を出す（中断時は出さない）
+      if (!interrupted && assembled.preferenceRuleConfirmation) {
+        setPendingRuleConfirmation({ conversationId: updated.id, presented: assembled.preferenceRuleConfirmation });
       }
       // 希望ルール：応答が正常に保存された後にだけ、形成候補の保存と頻度型の実施日記録を行う
       // （送信失敗・中断では作らない／実施済みにしない）。ホームのボタン表示も更新する。
@@ -6090,6 +6126,8 @@ export default function ChatScreen() {
       }
     } catch (error) {
       if (handleStaleVaultTabError(error)) return;
+      // 選択ターンが失敗したら確認を戻す（保存はされていないので、もう一度選べる）
+      restoreRuleConfirmationIfChoice(latestConversationRef.current.id);
       console.error("Failed to send message", error);
       setSendStatus(
         chatSendErrorStatus(
@@ -6493,7 +6531,7 @@ export default function ChatScreen() {
         <button
           type="button"
           onClick={() => setHomeMenuOpen(true)}
-          aria-label="あなたについて・マイルール・これからの予定を見る"
+          aria-label="前提・ルール・これからの予定を見る"
           data-testid="home-menu-button"
           className="wa-home-menu absolute top-[max(0.75rem,env(safe-area-inset-top))] right-4 z-30 flex h-11 w-11 items-center justify-center rounded-full text-stone-500/70 transition hover:text-stone-600 dark:text-stone-400/70 dark:hover:text-stone-300"
         >
@@ -6518,7 +6556,7 @@ export default function ChatScreen() {
       )}
       {willContextStopped && (
         <div role="status" className="shrink-0 bg-amber-100 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
-          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「あなたについて」で状態を確認できます。
+          意思の記録が読み取れないため、過去の記録はこの会話に使われていません。ホーム右上の丸いボタンから開く「前提と記憶の意思」で状態を確認できます。
         </div>
       )}
       {crossTabStale && (
@@ -6859,12 +6897,12 @@ export default function ChatScreen() {
                 disabled={isVaultSwitching || crossTabStale}
                 className="wa-entry-diary rounded-2xl border border-stone-300/70 px-7 py-5 text-center text-base text-stone-800 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-100 dark:hover:border-stone-400 dark:hover:bg-stone-900 disabled:opacity-50"
               >
-                {todayDiaryOpen ? "今日の続きを書く" : "いまいま日記を始める"}
+                {todayDiaryOpen ? "今日の続きを書く" : "リアルタイム日記を始める"}
               </button>
             </div>
             {homeRules.length > 0 && (
               <div className="wa-only wa-rules-head">
-                <span className="wa-rules-heading">マイルール</span>
+                <span className="wa-rules-heading">ルール</span>
                 <button type="button" onClick={() => setHistoryOpen(true)} className="wa-rules-calendar-link">カレンダーを見る</button>
               </div>
             )}
@@ -6898,7 +6936,7 @@ export default function ChatScreen() {
           </div>
         ) : (
           <>
-            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</p>
+            <p className="wa-only wa-chat-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</p>
             <div className="wa-hide flex flex-col gap-1 text-stone-500 dark:text-stone-400">
               <p className="text-lg">{greeting}</p>
               <p className="text-lg">
@@ -6927,6 +6965,22 @@ export default function ChatScreen() {
 
             {busy && !streamingText && waitingMessage && (
               <p className="text-sm text-stone-400 dark:text-stone-500">{waitingMessage}</p>
+            )}
+
+            {pendingRuleConfirmation && pendingRuleConfirmation.conversationId === conversation.id && !busy && (
+              <div className="flex flex-wrap gap-2" data-testid="preference-rule-confirmation">
+                {pendingRuleConfirmation.presented.choices.map((choice) => (
+                  <button
+                    key={choice}
+                    type="button"
+                    disabled={isVaultSwitching || crossTabStale}
+                    onClick={() => void handleSend(PREFERENCE_RULE_CHOICE_LABELS[choice])}
+                    className="rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900"
+                  >
+                    {PREFERENCE_RULE_CHOICE_LABELS[choice]}
+                  </button>
+                ))}
+              </div>
             )}
 
             {conversation.turns.length > 0 && !busy && (
@@ -7485,7 +7539,7 @@ export default function ChatScreen() {
             <span className="wa-nav-label hidden text-xs sm:inline">設定</span>
           </button>
           {!showEntryScreen && (
-            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "いまいま日記" : "話す"}</span>
+            <span aria-hidden="true" className="wa-only wa-subnav-title">{conversation.realtimeDiary ? "リアルタイム日記" : "話す"}</span>
           )}
           {!showEntryScreen && (
             <CircledBackButton
@@ -7728,6 +7782,10 @@ export default function ChatScreen() {
             }}
             onHome={goHomeFromPanels}
             onOpenCalendar={() => setHistoryOpen(true)}
+            onOpenSettings={() => {
+              setHomeMenuOpen(false);
+              setSettingsOpen(true);
+            }}
           />
         </div>
       )}

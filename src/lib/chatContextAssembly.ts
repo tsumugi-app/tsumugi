@@ -68,6 +68,13 @@ import {
   ruleBlockedByWill,
   selectSceneRule,
   preferenceRuleWouldExceedCap,
+  preferenceRuleReplacementTargets,
+  preferenceRuleSimilarRules,
+  preferenceRuleConfirmationLine,
+  preferenceRuleConfirmationChoices,
+  preferenceRuleCancelledLine,
+  resolvePreferenceRuleChoice,
+  type PreferenceRulePresentedConfirmation,
   type PreferenceRuleCandidate,
   type PreferenceRulesState,
 } from "./preferenceRules";
@@ -150,6 +157,12 @@ export interface ChatContextInput {
   activatedPreferenceRuleId?: string;
   /** ホームの前提質問への回答の初回ターンだけ：質問ID（場面行の配信用。2ターン目以降は渡さない） */
   homeQuestionId?: string;
+  /**
+   * ルール化確認が正常に提示され、画面が保持している状態（端末内のみ）。
+   * 選択肢ラベルはこの状態があるときだけ確定として受け付ける。確認が出なかった
+   * 場合・再読み込み後・別の発言で消えた場合は渡されず、ラベルでも保存されない。
+   */
+  presentedPreferenceRuleConfirmation?: PreferenceRulePresentedConfirmation;
 }
 
 /** /api/chat へ送る過去の文脈（値は、切り出す前の ChatScreen の同じ名前の変数と同じ） */
@@ -199,8 +212,10 @@ export interface AssembledChatContext {
   preferenceRuleActivated?: boolean;
   /** ルール発火ターンだけ：直近の同種報告（ruleHistory.ts。無ければキー自体が無い） */
   preferenceRuleHistory?: RuleHistoryContext;
-  /** このターンで形成候補が検出されたときだけ（端末内のみ。応答保存後に画面が保存する） */
+  /** 本人が選択肢で保存を確定したターンだけ（端末内のみ。応答保存後に画面が保存する） */
   preferenceRuleCandidate?: PreferenceRuleCandidate;
+  /** ルール化候補の確認を提示したターンだけ（端末内のみ。画面が選択肢ボタンを出す） */
+  preferenceRuleConfirmation?: PreferenceRulePresentedConfirmation;
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
   /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
@@ -385,6 +400,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   if (!rulesState) return withHomeQuestion(assembled);
   const lines: string[] = [];
   let candidate: PreferenceRuleCandidate | undefined;
+  let confirmation: PreferenceRulePresentedConfirmation | undefined;
   let activatedDailyId: string | undefined;
   let ruleActivated = false;
   const activated = input.activatedPreferenceRuleId
@@ -404,22 +420,49 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       .map((turn) => turn.content.trim())
       .filter(Boolean);
     if (previousUserTexts[previousUserTexts.length - 1] === input.text.trim()) previousUserTexts.pop();
-    const detected =
+    // ルール化の確定は選択肢だけ：候補が検出されたターンは保存せず確認を提示し、
+    // 次ターンで本人が選択肢ラベル（ボタン送信）を選んだときだけ保存する。
+    // 自由文の答えは確定として読まない（否定・質問・説明要求の穴を構造で閉じる）。
+    // ラベルだけでも確定にしない：確認が正常に提示された状態を画面が保持して
+    // 渡したときだけ受け付ける（失敗・空返信・中断で確認が出なかった場合や
+    // 再読み込み後にラベルを送っても、直前発言から候補を復元して保存しない）。
+    const resolvedChoice =
       rulesState.persistenceAvailable === false
         ? null
-        : detectPreferenceRuleCandidate(input.text, { previousUserTexts });
-    if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
+        : resolvePreferenceRuleChoice(input.presentedPreferenceRuleConfirmation, input.text);
+    const validChoice = resolvedChoice?.choice ?? null;
+    const choiceCandidate =
+      resolvedChoice && resolvedChoice.choice !== "cancel"
+        ? { ...resolvedChoice.candidate, replacesExisting: resolvedChoice.choice === "replace" }
+        : null;
+    const detected =
+      choiceCandidate ??
+      (validChoice
+        ? null
+        : rulesState.persistenceAvailable === false
+          ? null
+          : detectPreferenceRuleCandidate(input.text, { previousUserTexts }));
+    if (validChoice === "cancel") {
+      lines.push(preferenceRuleCancelledLine());
+    } else if (detected && !ruleBlockedByWill({ title: detected.title, instruction: detected.instruction, quote: detected.quote, triggerTerms: detected.triggerTerms }, records)) {
       const active = activeRules(rulesState);
       const duplicate = active.some((r) => r.instruction === detected.instruction);
+      const similar = preferenceRuleSimilarRules(rulesState, detected);
       if (duplicate) {
         lines.push(preferenceRuleAlreadyLine(detected));
+      } else if (!choiceCandidate && similar.length === 0 && preferenceRuleWouldExceedCap(rulesState, { ...detected, replacesExisting: false })) {
+        lines.push(preferenceRuleCapLine());
+      } else if (!choiceCandidate) {
+        // 候補の提示ターン：まだ保存せず、選択肢で確定してもらう
+        confirmation = { candidate: detected, choices: preferenceRuleConfirmationChoices(similar.length) };
+        lines.push(preferenceRuleConfirmationLine(detected, similar.map((r) => r.title)));
       } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
       } else {
         candidate = detected;
-        lines.push(preferenceRuleCreatedLine(detected));
+        lines.push(preferenceRuleCreatedLine(detected, preferenceRuleReplacementTargets(rulesState, detected).map((r) => r.title)));
       }
-    } else if (!detected && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
+    } else if (!detected && !validChoice && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
       lines.push(preferenceRuleUnresolvedLine());
     }
     if (lines.length === 0) {
@@ -441,7 +484,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       }
     }
   }
-  if (lines.length === 0 && !candidate && !activatedDailyId) return withHomeQuestion(assembled);
+  if (lines.length === 0 && !candidate && !confirmation && !activatedDailyId) return withHomeQuestion(assembled);
   // ルール履歴：発火ターンだけ直近の同種報告を添える（昨日の報告と繋げるため）。
   // 読み込み失敗時は履歴なしで従来どおり（ルール本文の配信は止めない）。
   let preferenceRuleHistory: RuleHistoryContext | null = null;
@@ -479,6 +522,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     ...(preferenceRuleHistory ? { preferenceRuleHistory } : {}),
     ...(firedRule ? { preferenceRuleFiredId: firedRule.id } : {}),
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
+    ...(confirmation ? { preferenceRuleConfirmation: confirmation } : {}),
     ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
   });
 }
