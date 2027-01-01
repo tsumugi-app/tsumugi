@@ -5621,11 +5621,16 @@ export default function ChatScreen() {
     setSendStatus("idle");
     // ルール化の確認は、次に何か送った時点で役目を終える（選んだ場合も含む）。
     // 提示済み状態はこの送信の間だけ組み立てへ渡し、選択の確定に結び付ける。
+    // 選択ターンが失敗・中断して確認を戻した後の再試行（retryTurns）でも、
+    // 再送する発言がその確認の選択ラベルそのものなら提示済み状態を引き継ぐ
+    // （再試行が成功しても保存されない、という穴を閉じる）。確認が出ていない
+    // 場合や、別の発言の再試行では引き継がない。
     const presentedRuleConfirmation =
-      !retryTurns && pendingRuleConfirmation?.conversationId === latestConversationRef.current.id
+      pendingRuleConfirmation?.conversationId === latestConversationRef.current.id &&
+      (!retryTurns || pendingRuleConfirmation.presented.choices.some((choice) => PREFERENCE_RULE_CHOICE_LABELS[choice] === text))
         ? pendingRuleConfirmation
         : null;
-    if (!retryTurns) setPendingRuleConfirmation(null);
+    if (!retryTurns || presentedRuleConfirmation) setPendingRuleConfirmation(null);
     startWaiting();
 
     // 終了済み（endedAt）のConversationへは追記しない。Capture済み
