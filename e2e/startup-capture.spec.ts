@@ -13,7 +13,7 @@ const MEMORY = { topicDecision: "newTopic", summary: "架空の要約", content:
 type Past = { id: string; ago: number; status?: "active" | "captured"; turns?: [string, string][]; chatProviders?: string[]; memoryIds?: string[] };
 type CaptureReply = { status?: number; hold?: Promise<void>; abort?: boolean; types?: string[] };
 /** on, with permission for conversations of any AI, and a fictional key; each test takes away what it is about */
-type Device = { enabled?: boolean; allowOtherProviders?: boolean; key?: boolean; recentRuns?: number; revisit?: string; fullStartDelay?: boolean; openaiKey?: boolean; chosen?: "gemini" | "openai" };
+type Device = { enabled?: boolean; allowOtherProviders?: boolean; key?: boolean; recentRuns?: number; providedRuns?: number; revisit?: string; fullStartDelay?: boolean; openaiKey?: boolean; chosen?: "gemini" | "openai" };
 
 /** a device in normal use: a real OPFS Vault with its Registry baseline, holding fictional past conversations */
 async function seed(page: Page, past: Past[] = [], memoryOf?: string | string[], device: Device = {}) {
@@ -49,7 +49,7 @@ async function seed(page: Page, past: Past[] = [], memoryOf?: string | string[],
     if (device.key ?? true) await dbm.saveApiKey("fictional-test-key", "gemini");
     if (device.openaiKey) await dbm.saveApiKey("fictional-openai-key", "openai");
     if (device.chosen) await dbm.saveChatProvider(device.chosen);
-    if (device.recentRuns) await dbm.saveAutoCaptureStateRaw(JSON.stringify({ conversations: {}, recentRuns: Array(device.recentRuns).fill(new Date(Date.now() - 3_600_000).toISOString()) }));
+    if (device.recentRuns || device.providedRuns) await dbm.saveAutoCaptureStateRaw(JSON.stringify({ conversations: {}, recentRuns: Array(device.recentRuns ?? 0).fill(new Date(Date.now() - 3_600_000).toISOString()), providedRuns: Array(device.providedRuns ?? 0).fill(new Date(Date.now() - 3_600_000).toISOString()) }));
     for (const c of past) {
       const T = new Date(Date.now() - c.ago).toISOString();
       const turns = (c.turns ?? [["user", `架空の話題${c.id}です`], ["ai", "架空の返答です。"]]).map(([role, content]) => ({ role, content, timestamp: T }));
@@ -399,20 +399,19 @@ test.describe("startup Memory creation", () => {
     await captureSeen(calls, 2);
   });
 
-  test("a large backlog goes one conversation per start, and 5 in 24 hours", async ({ page }) => {
+  test("a large backlog on the own key all goes in one start, oldest first", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page, [1, 2, 3, 4, 5, 6].map((n) => ({ id: `many-${n}`, ago: (120 + n) * MIN })));
     const calls = await fakeApi(page);
     await startApp(page);
-    await captureSeen(calls, 1);
-    await page.waitForTimeout(SETTLE);
-    expect(calls.capture.length).toBe(1);
+    await captureSeen(calls, 6);
     expect(calls.capture[0], "oldest first").toContain("many-6");
+    for (let n = 1; n <= 6; n++) await expect.poll(() => statusOf(page, `many-${n}`), { timeout: 30_000 }).toBe("captured");
   });
 
-  test("the limit of 5 in 24 hours holds across starts", async ({ page }) => {
+  test("the provided-key limit of 20 in 24 hours holds across starts", async ({ page }) => {
     test.setTimeout(120_000);
-    await seed(page, [{ id: "over-limit", ago: 120 * MIN }], undefined, { recentRuns: 5 });
+    await seed(page, [{ id: "over-limit", ago: 120 * MIN }], undefined, { key: false, providedRuns: 20 });
     const calls = await fakeApi(page);
     await startApp(page);
     await page.waitForTimeout(SETTLE);
@@ -472,32 +471,22 @@ test.describe("startup Memory creation: who decides", () => {
     await expect.poll(() => statusOf(page, "on-1"), { timeout: 30_000 }).toBe("captured");
   });
 
-  test("no user key: nothing is sent, so the server key is never used", async ({ page }) => {
-    test.setTimeout(120_000);
+  test("no user key: the provided key serves the run, with no user key and no own-key mark on the requests", async ({ page }) => {
+    test.setTimeout(180_000);
     await seed(page, [{ id: "nokey-1", ago: 120 * MIN }, { id: "nokey-o1", ago: 3000 * MIN, status: "captured" }, { id: "nokey-o2", ago: 4000 * MIN, status: "captured" }], ["nokey-o1", "nokey-o2"], { key: false, revisit: "架空の問いですか" });
     const calls = await fakeApi(page);
     await startApp(page);
-    await page.waitForTimeout(SETTLE);
-    expect(aiCalls(calls)).toBe(0);
-    expect(await statusOf(page, "nokey-1")).toBe("active");
-    // blank is no key: the server would see an empty header and use its own
+    await captureSeen(calls, 1);
+    await expect.poll(() => statusOf(page, "nokey-1"), { timeout: 30_000 }).toBe("captured");
+    expect(calls.sent.filter((r) => r.key || r.only), "no user key, no own-key mark: the server key serves it").toEqual([]);
+    expect(await usedToday(page)).toBe(1);
+    expect(await connectedCount(page), "the startup Connect catch-up stays own-key only, left for later").toBe(0);
+    // blank or unusable is still no own key: nothing more is sent, the work is done
     await setKey(page, "   ");
     await startApp(page);
     await page.waitForTimeout(SETTLE);
-    expect(aiCalls(calls), "a blank key is no key").toBe(0);
-    expect(await statusOf(page, "nokey-1")).toBe("active");
-    expect(await usedToday(page)).toBe(0);
-    // a key that cannot go in a header is no key either
-    await setKey(page, "架空のキー");
-    await startApp(page);
-    await page.waitForTimeout(SETTLE);
-    expect(aiCalls(calls), "an unusable key is no key").toBe(0);
-    expect(await statusOf(page, "nokey-1")).toBe("active");
-    expect(await usedToday(page)).toBe(0);
-    expect(JSON.parse((await settingsValue(page, "autoCapture:state")) ?? "{}").conversations?.["nokey-1"], "no attempt used").toBeUndefined();
-    expect(await connectedCount(page), "Connect is left for later, not marked done").toBe(0);
+    expect(calls.capture.length).toBe(1);
   });
-
   test("the key is removed after the run checked it: nothing is sent, nothing is counted, and with a key again one Memory", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page, [{ id: "gone-1", ago: 120 * MIN }]);
@@ -840,7 +829,7 @@ test.describe("the end of a conversation: Memory and status are saved together",
 });
 
 test.describe("what an AI request costs, and what it may not overwrite", () => {
-  test("the words change during the AI call: the result is thrown away, no other conversation is sent in this start, the request is counted, and the 5 in 24 hours hold", async ({ page }) => {
+  test("the words change during the AI call: the result is thrown away, the next conversation goes in the same start, and the new words go at the next start", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page, [{ id: "edited-now", ago: 300 * MIN }, { id: "next-one", ago: 120 * MIN }], undefined, { recentRuns: 3, fullStartDelay: true });
     let release = () => {}; const held = new Promise<void>((r) => { release = r; });
@@ -850,24 +839,21 @@ test.describe("what an AI request costs, and what it may not overwrite", () => {
     await captureSeen(calls, 1);
     await editStored(page, "edited-now", said("書き換え後"));
     release();
-    await page.waitForTimeout(SETTLE);
-    expect(calls.capture.length, "this start already used its one conversation").toBe(1);
-    expect((await rows(page, "memoryObjects")).length, "nothing from the old words").toBe(0);
-    expect(await statusOf(page, "edited-now")).toBe("active");
-    expect(await usedToday(page), "the request happened, so it counts").toBe(4);
-    await startApp(page);
     await captureSeen(calls, 2);
-    expect(calls.capture[1], "the new words, at the next start").toContain(said("書き換え後"));
+    await page.waitForTimeout(SETTLE);
+    expect((await memoriesOf(page, "edited-now")).length, "nothing from the old words").toBe(0);
+    expect(await statusOf(page, "edited-now")).toBe("active");
+    await expect.poll(() => statusOf(page, "next-one"), { timeout: 30_000 }).toBe("captured");
+    expect(await usedToday(page), "both requests happened, so both count").toBe(5);
+    await startApp(page);
+    await captureSeen(calls, 3);
+    expect(calls.capture[2], "the new words, at the next start").toContain(said("書き換え後"));
     await expect.poll(() => statusOf(page, "edited-now"), { timeout: 30_000 }).toBe("captured");
     expect((await memoriesOf(page, "edited-now")).length).toBe(1);
-    expect(await usedToday(page)).toBe(5);
-    await startApp(page);
-    await page.waitForTimeout(SETTLE);
-    expect(calls.capture.length, "5 in 24 hours").toBe(2);
-    expect(await statusOf(page, "next-one")).toBe("active");
+    expect(await usedToday(page)).toBe(6);
   });
 
-  test("a refused key counts as a request: it cannot go past the 5 in 24 hours", async ({ page }) => {
+  test("a refused own key counts as a request and stops the run, with no daily limit to hide behind", async ({ page }) => {
     test.setTimeout(120_000);
     await seed(page, [{ id: "refused-1", ago: 120 * MIN }], undefined, { recentRuns: 4 });
     const calls = await fakeApi(page, () => ({ status: 401 }));
@@ -876,8 +862,7 @@ test.describe("what an AI request costs, and what it may not overwrite", () => {
     await page.waitForTimeout(2_000);
     expect(await usedToday(page)).toBe(5);
     await startApp(page);
-    await page.waitForTimeout(SETTLE);
-    expect(calls.capture.length).toBe(1);
+    await captureSeen(calls, 2);
     expect(await statusOf(page, "refused-1")).toBe("active");
   });
 
@@ -1272,7 +1257,7 @@ test.describe("which AI held it, once a Vault version is taken in", () => {
 });
 
 test.describe("the folder permission is given back after the start", () => {
-  test("once given, the run goes, one conversation in this start, and nothing more", async ({ page }) => {
+  test("once given, the run goes and handles the backlog in this start", async ({ page }) => {
     test.setTimeout(180_000);
     await seed(page, [{ id: "first", ago: 180 * MIN }, { id: "second", ago: 120 * MIN }]);
     const calls = await fakeApi(page);
@@ -1282,13 +1267,11 @@ test.describe("the folder permission is given back after the start", () => {
     expect(aiCalls(calls), "nothing without the folder").toBe(0);
     await nav(page).getByRole("button", { name: "設定" }).click();
     await giveBackPermission(page);
-    await captureSeen(calls, 1);
+    await captureSeen(calls, 2);
     expect(calls.capture[0]).toContain(said("first"));
-    await page.waitForTimeout(SETTLE * 2);
-    expect(calls.capture.length, "one conversation per start").toBe(1);
     allWithUserKey(calls);
     await expect.poll(() => statusOf(page, "first"), { timeout: 30_000 }).toBe("captured");
-    expect(await statusOf(page, "second")).toBe("active");
+    await expect.poll(() => statusOf(page, "second"), { timeout: 30_000 }).toBe("captured");
   });
 
   test("with the setting off, or nothing to do, giving it back calls no AI", async ({ page }) => {

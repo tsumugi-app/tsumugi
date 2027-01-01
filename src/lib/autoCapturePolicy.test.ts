@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTO_CAPTURE_DAY_MS, AUTO_CAPTURE_QUIET_MS, AUTO_CAPTURE_WAIT_MS, beginAutoCaptureAttempt, classifyAutoCaptureFailure, emptyAutoCaptureState, finishAutoCaptureAttempt, heldOnlyWith, maySendConversationTo,
-  isStopped, parseAutoCaptureSettings, parseAutoCaptureState, selectAutoCaptureTargets, summarizeAutoCapture, withChatProvider, type AutoCaptureSettings,
+  isStopped, isThinConversation, parseAutoCaptureSettings, parseAutoCaptureState, planAutoCaptureBatch, selectAutoCaptureTargets, summarizeAutoCapture, withChatProvider, type AutoCaptureSettings,
 } from "./autoCapturePolicy";
 import { chatProvidersAfterAdopting } from "./chatProviderRecord";
 import type { Conversation } from "./types";
@@ -54,11 +54,29 @@ test("another AI, or no record of which AI, needs the permission", () => {
   assert.equal(heldOnlyWith(resumed, "gemini"), false);
 });
 
-test("5 attempts in 24 hours, older ones no longer count", () => {
-  let state = emptyAutoCaptureState();
-  for (let i = 0; i < 5; i++) state = beginAutoCaptureAttempt(state, `a${i}`, NOW - 1000);
-  assert.deepEqual(select([conv("next")], state), []);
-  assert.deepEqual(select([conv("next")], { ...state, recentRuns: state.recentRuns.map(() => new Date(NOW - AUTO_CAPTURE_DAY_MS).toISOString()) }), ["next"]);
+test("own key has no daily limit; provided key stops at 20 in 24 hours, older ones no longer count", () => {
+  let own = emptyAutoCaptureState();
+  for (let i = 0; i < 30; i++) own = beginAutoCaptureAttempt(own, `a${i}`, NOW - 1000);
+  assert.deepEqual(select([conv("next")], own), ["next"], "own key: unlimited");
+  let provided = emptyAutoCaptureState();
+  for (let i = 0; i < 20; i++) provided = beginAutoCaptureAttempt(provided, `p${i}`, NOW - 1000, false, "provided");
+  const selectProvided = (state = provided, manual = false) => ids(selectAutoCaptureTargets([conv("next")], new Set(), state, ON, NOW, "gemini", manual, "provided"));
+  assert.deepEqual(selectProvided(), []);
+  assert.deepEqual(selectProvided(provided, true), [], "the manual batch is held by the same cap");
+  assert.deepEqual(selectProvided({ ...provided, providedRuns: (provided.providedRuns ?? []).map(() => new Date(NOW - AUTO_CAPTURE_DAY_MS).toISOString()) }), ["next"]);
+  assert.deepEqual(ids(selectAutoCaptureTargets([conv("next")], new Set(), provided, ON, NOW, "gemini", false, "none")), [], "no key at all sends nothing");
+});
+
+test("thin conversations batch first (at most 5), a thick one waiting over a week goes before them", () => {
+  const thick = (id: string, ago: number) => conv(id, ago, { turns: [
+    { role: "user", content: "あ".repeat(600), timestamp: "t" }, { role: "ai", content: "返答", timestamp: "t" },
+  ] });
+  assert.equal(isThinConversation(conv("thin")), true);
+  assert.equal(isThinConversation(thick("thick", AUTO_CAPTURE_QUIET_MS)), false);
+  const list = [thick("thick", AUTO_CAPTURE_DAY_MS), ...Array.from({ length: 7 }, (_, i) => conv(`thin${i}`, AUTO_CAPTURE_QUIET_MS * (i + 1)))];
+  assert.deepEqual(ids(planAutoCaptureBatch(list, NOW, 5)), ["thin0", "thin1", "thin2", "thin3", "thin4"]);
+  const starved = [thick("thick", AUTO_CAPTURE_DAY_MS * 8), conv("thin")];
+  assert.deepEqual(ids(planAutoCaptureBatch(starved, NOW, 5)), ["thick", "thin"]);
 });
 
 test("never tried first and oldest first, so a failing conversation does not hold back the others", () => {
@@ -82,16 +100,16 @@ test("after an HTTP failure it waits; after a dropped connection or a closed app
   for (const r of ["saved", "empty", "deleted", "already"] as const) assert.equal(finishAutoCaptureAttempt(started, empty, "c", r).conversations.c, undefined);
 });
 
-test("3 attempts, then only the manual retry, which allows 3 more", () => {
+test("3 attempts, then only the manual batch, which allows 3 more and covers waiting ones too", () => {
   let state = emptyAutoCaptureState();
   for (let i = 0; i < 3; i++) state = finishAutoCaptureAttempt(beginAutoCaptureAttempt(state, "c", NOW), state, "c", "network");
   assert.ok(isStopped(state, "c"));
   assert.deepEqual(select([conv("c"), conv("other")], state), ["other"]);
-  assert.deepEqual(select([conv("c"), conv("other")], state, ON, true), ["c"]);
+  assert.deepEqual(select([conv("c"), conv("other")], state, ON, true), ["other", "c"], "manual covers waiting and stopped; never-tried first");
   const again = beginAutoCaptureAttempt(state, "c", NOW, true);
   assert.equal(again.conversations.c.attempts, 1);
-  const full = { ...state, recentRuns: Array(9).fill(new Date(NOW).toISOString()) };
-  assert.deepEqual(select([conv("c")], full, ON, true), ["c"], "an explicit press is not held by the daily limit");
+  const full = { ...state, recentRuns: Array(99).fill(new Date(NOW).toISOString()) };
+  assert.deepEqual(select([conv("c")], full, ON, true), ["c"], "on the own key an explicit press has no daily limit");
 });
 
 test("failures are told apart", () => {

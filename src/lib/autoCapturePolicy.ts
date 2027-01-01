@@ -8,7 +8,24 @@ import type { Conversation } from "./types";
  * The decisions only: what may be sent, in which order, and what a result means for the next try. No I/O.
  */
 export const AUTO_CAPTURE_QUIET_MS = 30 * 60_000;
-export const AUTO_CAPTURE_PER_DAY = 5;
+/**
+ * Owner decision 2027-01-01: with the user's own API key there is no daily or per-start limit.
+ * On the provided (operator) key the run is capped, because that cost is the operator's and sits
+ * outside the 50-turn trial count (background formation does not consume turns; the trial expiry
+ * and the server-side background daily cap in providedKeyQuota.ts still apply).
+ * 20 conversations per 24 hours, at most 5 per start / button press: a 33-conversation backlog
+ * clears in two days, and at the documented estimate (~USD 0.01 per conversation) the worst
+ * case is about USD 0.20 per user per day before the server-side request cap.
+ */
+export const AUTO_CAPTURE_PROVIDED_PER_DAY = 20;
+export const AUTO_CAPTURE_PROVIDED_PER_RUN = 5;
+/** @deprecated kept for older imports; the provided-key cap above replaces it */
+export const AUTO_CAPTURE_PER_DAY = AUTO_CAPTURE_PROVIDED_PER_DAY;
+export type AutoCaptureKeyKind = "own" | "provided" | "none";
+/** A thin conversation: at most 2 user turns and 500 user characters. Thin ones are handled as one batch (below). */
+export const AUTO_CAPTURE_THIN_MAX_USER_TURNS = 2;
+export const AUTO_CAPTURE_THIN_MAX_USER_CHARS = 500;
+export const AUTO_CAPTURE_THIN_BATCH = 5;
 export const AUTO_CAPTURE_DAY_MS = 24 * 60 * 60_000;
 export const AUTO_CAPTURE_MAX_ATTEMPTS = 3;
 export const AUTO_CAPTURE_WAIT_MS = 6 * 60 * 60_000;
@@ -29,8 +46,10 @@ export interface AutoCaptureState {
   conversations: Record<string, AutoCaptureAttempt>;
   /** when each AI request was started, within the last 24 hours, whatever became of its result */
   recentRuns: string[];
+  /** the subset of recentRuns that ran on the provided key; only these count toward the provided-key daily cap. Absent in states written before the cap. */
+  providedRuns?: string[];
 }
-export const emptyAutoCaptureState = (): AutoCaptureState => ({ conversations: {}, recentRuns: [] });
+export const emptyAutoCaptureState = (): AutoCaptureState => ({ conversations: {}, recentRuns: [], providedRuns: [] });
 
 export type AutoCaptureResult =
   | "saved" | "empty"                             // finished
@@ -50,7 +69,12 @@ export function parseAutoCaptureState(raw: string | undefined): AutoCaptureState
   try {
     const v = raw ? JSON.parse(raw) : null;
     if (!v || typeof v !== "object" || typeof v.conversations !== "object" || !v.conversations || !Array.isArray(v.recentRuns)) return emptyAutoCaptureState();
-    return { conversations: v.conversations, recentRuns: v.recentRuns.filter((t: unknown) => typeof t === "string") };
+    return {
+      conversations: v.conversations,
+      recentRuns: v.recentRuns.filter((t: unknown) => typeof t === "string"),
+      // states written before the provided-key cap have no providedRuns: those runs were own-key only
+      providedRuns: Array.isArray(v.providedRuns) ? v.providedRuns.filter((t: unknown) => typeof t === "string") : [],
+    };
   } catch { return emptyAutoCaptureState(); }
 }
 
@@ -94,6 +118,28 @@ const refersToMemories = (c: Conversation) => (c.memoryObjectIds?.length ?? 0) >
 
 const ms = (iso: string) => { const t = Date.parse(iso); return Number.isNaN(t) ? 0 : t; };
 export const recentRunCount = (state: AutoCaptureState, now: number) => state.recentRuns.filter((t) => now - ms(t) < AUTO_CAPTURE_DAY_MS).length;
+export const providedRunCount = (state: AutoCaptureState, now: number) => (state.providedRuns ?? []).filter((t) => now - ms(t) < AUTO_CAPTURE_DAY_MS).length;
+
+/** Thin: a short exchange. Each still gets its own Capture, so Memory provenance and evidence checks stay per conversation. */
+export function isThinConversation(c: Conversation): boolean {
+  const userTurns = c.turns.filter((t) => t.role === "user" && t.content.trim() !== "");
+  return userTurns.length <= AUTO_CAPTURE_THIN_MAX_USER_TURNS
+    && userTurns.reduce((sum, t) => sum + t.content.length, 0) <= AUTO_CAPTURE_THIN_MAX_USER_CHARS;
+}
+
+/**
+ * Order for one run. Thin conversations go first as one batch of at most AUTO_CAPTURE_THIN_BATCH,
+ * so a backlog of short exchanges clears in one operation instead of one start each; the rest
+ * follow oldest first. A thick conversation waiting over a week goes before the thin batch, so
+ * thin ones arriving later cannot starve it. `limit` is Infinity on the user's own key.
+ */
+export function planAutoCaptureBatch(targets: Conversation[], now: number, limit: number): Conversation[] {
+  const thickStarved = targets.some((c) => !isThinConversation(c) && now - ms(c.updatedAt) > 7 * AUTO_CAPTURE_DAY_MS);
+  if (thickStarved) return targets.slice(0, limit);
+  const thin = targets.filter(isThinConversation).slice(0, AUTO_CAPTURE_THIN_BATCH);
+  const thinIds = new Set(thin.map((c) => c.id));
+  return [...thin, ...targets.filter((c) => !thinIds.has(c.id))].slice(0, limit);
+}
 export const isStopped = (state: AutoCaptureState, id: string) => (state.conversations[id]?.attempts ?? 0) >= AUTO_CAPTURE_MAX_ATTEMPTS;
 const waiting = (state: AutoCaptureState, id: string, now: number) => {
   const a = state.conversations[id];
@@ -106,23 +152,30 @@ const waiting = (state: AutoCaptureState, id: string, now: number) => {
  */
 export function selectAutoCaptureTargets(
   conversations: Conversation[], withMemory: ReadonlySet<string>, state: AutoCaptureState, settings: AutoCaptureSettings, now: number, provider: string, manual = false,
+  keyKind: AutoCaptureKeyKind = "own",
 ): Conversation[] {
-  if (!manual && recentRunCount(state, now) >= AUTO_CAPTURE_PER_DAY) return [];
+  // The provided-key daily cap binds the automatic run and the manual batch alike: an explicit
+  // press is consent to send, not consent to spend the operator's key without limit.
+  if (keyKind === "provided" && providedRunCount(state, now) >= AUTO_CAPTURE_PROVIDED_PER_DAY) return [];
+  if (keyKind === "none") return [];
   const attempts = (c: Conversation) => state.conversations[c.id]?.attempts ?? 0;
   return conversations
     .filter((c) => isUnprocessedConversation(c) && !withMemory.has(c.id) && !refersToMemories(c))
     .filter((c) => now - ms(c.updatedAt) >= AUTO_CAPTURE_QUIET_MS)
     .filter((c) => maySendConversationTo(c, provider, settings))
-    .filter((c) => (manual ? isStopped(state, c.id) : !isStopped(state, c.id) && !waiting(state, c.id, now)))
+    // manual: the explicit batch press covers waiting and stopped alike, and overrides the failure wait
+    .filter((c) => (manual ? true : !isStopped(state, c.id) && !waiting(state, c.id, now)))
     .sort((a, b) => attempts(a) - attempts(b) || ms(a.updatedAt) - ms(b.updatedAt));
 }
 
 /** written before the AI call, so a stop during the call is still counted */
-export function beginAutoCaptureAttempt(state: AutoCaptureState, id: string, now: number, manual = false): AutoCaptureState {
+export function beginAutoCaptureAttempt(state: AutoCaptureState, id: string, now: number, manual = false, keyKind: AutoCaptureKeyKind = "own"): AutoCaptureState {
   const at = new Date(now).toISOString();
+  const providedRuns = (state.providedRuns ?? []).filter((t) => now - ms(t) < AUTO_CAPTURE_DAY_MS);
   return {
     conversations: { ...state.conversations, [id]: { attempts: (manual ? 0 : state.conversations[id]?.attempts ?? 0) + 1, lastAttemptAt: at, lastKind: "started" } },
     recentRuns: [...state.recentRuns.filter((t) => now - ms(t) < AUTO_CAPTURE_DAY_MS), at],
+    providedRuns: keyKind === "provided" ? [...providedRuns, at] : providedRuns,
   };
 }
 
@@ -133,21 +186,22 @@ export function beginAutoCaptureAttempt(state: AutoCaptureState, id: string, now
 export function finishAutoCaptureAttempt(state: AutoCaptureState, before: AutoCaptureState, id: string, result: AutoCaptureResult, requested = true): AutoCaptureState {
   const conversations = { ...state.conversations };
   const recentRuns = requested ? state.recentRuns : before.recentRuns;
+  const providedRuns = requested ? (state.providedRuns ?? []) : (before.providedRuns ?? []);
   const current = conversations[id];
   switch (result) {
     case "saved": case "empty": case "deleted": case "already":
       delete conversations[id];
-      return { conversations, recentRuns };
+      return { conversations, recentRuns, providedRuns };
     case "all-dropped": case "http": case "save-failed":
       if (current) conversations[id] = { ...current, lastKind: "wait" };
-      return { conversations, recentRuns };
+      return { conversations, recentRuns, providedRuns };
     case "network":
       if (current) conversations[id] = { ...current, lastKind: "next-start" };
-      return { conversations, recentRuns };
+      return { conversations, recentRuns, providedRuns };
     default:   // key, changed, cancelled
       if (before.conversations[id]) conversations[id] = before.conversations[id];
       else delete conversations[id];
-      return { conversations, recentRuns };
+      return { conversations, recentRuns, providedRuns };
   }
 }
 
