@@ -1,0 +1,8 @@
+{
+  "lines": [
+    "-aria-label=\"前提・ルール・これからの予定を見る\"",
+    "+aria-label=\"前提・マイルール・これからの予定を見る\"",
+    "-<span className=\"wa-rules-heading\">ルール</span>",
+    "+<span className=\"wa-rules-heading\">マイルール</span>"
+  ]
+}

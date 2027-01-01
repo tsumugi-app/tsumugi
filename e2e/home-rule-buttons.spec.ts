@@ -188,8 +188,8 @@ test("rule cards: a quote that only repeats the instruction is not shown again",
   await page.getByRole("button", { name: /タップして始める|tsumugiを開く/ }).click();
   await expect(page.getByText("今日は、どうする？")).toBeVisible();
   await page.getByTestId("home-menu-button").click();
-  await page.locator(".wa-drawer-row", { hasText: "ルール" }).click();
-  await expect(page.locator(".wa-menu-page-title")).toHaveText("ルール");
+  await page.locator(".wa-drawer-row", { hasText: "マイルール" }).click();
+  await expect(page.locator(".wa-menu-page-title")).toHaveText("マイルール");
   await expect(page.locator("p", { hasText: "架空のルール1番目の指示" })).toBeVisible();
   // the seeded quote is the instruction plus ルール化して: no second copy on the card
   await expect(page.getByText(/根拠：/)).toHaveCount(0);
