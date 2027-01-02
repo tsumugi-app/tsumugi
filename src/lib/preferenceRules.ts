@@ -332,6 +332,11 @@ export function preferenceRuleDisplayTitle(rule: Pick<PreferenceRule, "title" | 
  */
 export function renamePreferenceRule(state: PreferenceRulesState, id: string, displayTitle: string, now: string): PreferenceRulesState {
   const name = displayTitle.replace(/\s+/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.titleMax).trim();
+  // 他の有効ルールの名前（自動・表示・以前の表示）と重なる改名は、発動文が衝突して
+  // 継続判定がどちらのルールか決められなくなるため受け付けない（現状維持）。
+  if (name && state.rules.some((r) => r.id !== id && r.status === "active" && [r.title, r.displayTitle ?? "", ...(r.previousDisplayTitles ?? [])].includes(name))) {
+    return state;
+  }
   return {
     version: 1,
     rules: state.rules.map((r) => {

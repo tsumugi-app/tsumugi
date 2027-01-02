@@ -616,6 +616,11 @@ test("名前変更：表示名だけが変わり、内容・頻度・判定の�
   assert.equal(continuingRuleFromTurns([preferenceRuleActivationText(after)], cleared.rules, [])?.id, rule.id);
   const parsedAgain = parsePreferenceRulesStateStrict(serializePreferenceRulesState(renamedAgain));
   assert.deepEqual(parsedAgain?.rules[0].previousDisplayTitles, ["からだの記録"]);
+  // 他ルールの名前と重なる改名は受け付けない（発動文の衝突防止）
+  const other = stateWith("自分の出来事を少し混ぜて、毎日物語を作ってほしい");
+  const two = { version: 1 as const, rules: [after, { ...other.rules[0], id: "other-rule" }] };
+  assert.equal(renamePreferenceRule(two, "other-rule", "からだの記録", "2027-01-02T01:40:00.000Z").rules[1].displayTitle, undefined);
+  assert.equal(renamePreferenceRule(two, "other-rule", rule.title, "2027-01-02T01:40:00.000Z").rules[1].displayTitle, undefined);
   const long = renamePreferenceRule(state, rule.id, "あ".repeat(40), "2027-01-02T02:00:00.000Z");
   assert.equal(long.rules[0].displayTitle?.length, 24);
   // 置き換え済み・削除済みは変えない
