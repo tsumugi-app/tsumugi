@@ -14,6 +14,7 @@ import {
   parsePreferenceRulesStateDetailed,
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
+  preferenceRuleRepeatText,
   detectPreferenceRuleChoice,
   resolvePreferenceRuleChoice,
   preferenceRuleConfirmationLine,
@@ -564,4 +565,21 @@ test("選択肢確認：候補は保存前に確認し、確定は選択肢ラ�
   assert.ok(detectPreferenceRuleCandidate("体重のルールを変更する方法を教えて"));
   // やめるの案内は保存しないことを明示する
   assert.ok(preferenceRuleCancelledLine().includes("保存されない"));
+});
+
+test("頻度型の同日再実行：前回内容を再表示し、新規は明示選択後だけ", () => {
+  const state = stateWith("自分の出来事を少し混ぜて、毎日物語を作ってほしい");
+  const rule = state.rules[0];
+  const done = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z", "今日の物語本文");
+  const text = preferenceRuleRepeatText(done.rules[0], "2026-12-19");
+  assert.ok(text?.includes("今日はもうやったよ"));
+  assert.ok(text?.includes("今日の物語本文"));
+  assert.ok(text?.includes("それでも新しくやる？"));
+  assert.equal(preferenceRuleRepeatText(done.rules[0], "2026-12-20"), null);
+  // 保存形式を往復しても前回内容が残る
+  const parsed = parsePreferenceRulesStateDetailed(JSON.stringify(done));
+  assert.equal(parsed.state.rules[0].lastDoneReply, "今日の物語本文");
+  // 旧データ（前回内容なし）でも済んだ旨と確認は出す
+  const legacy = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
+  assert.equal(preferenceRuleRepeatText(legacy.rules[0], "2026-12-19"), "今日はもうやったよ。それでも新しくやる？");
 });

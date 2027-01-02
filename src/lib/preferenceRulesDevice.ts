@@ -129,11 +129,11 @@ export async function saveRuleHistoryMemoOnDevice(id: string, memo: RuleHistoryM
   }));
 }
 
-export async function markPreferenceRuleDoneOnDevice(id: string, date: string): Promise<void> {
+export async function markPreferenceRuleDoneOnDevice(id: string, date: string, reply?: string): Promise<void> {
   const vaultId = await currentVaultId();
   if (!vaultId) return;
   await devicePreferenceRulesStore(vaultId).updateState((state) => ({
-    state: markPreferenceRuleDone(state, id, date, new Date().toISOString()),
+    state: markPreferenceRuleDone(state, id, date, new Date().toISOString(), reply),
     result: undefined,
   }));
 }
