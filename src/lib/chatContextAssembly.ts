@@ -218,6 +218,8 @@ export interface AssembledChatContext {
   preferenceRuleConfirmation?: PreferenceRulePresentedConfirmation;
   /** ボタン発動した頻度型ルール（端末内のみ。応答保存後に画面が実施日を記録する） */
   preferenceRuleActivatedDailyId?: string;
+  /** ボタン押下による実際の実施ターンだけ（後続ターンでは立たない） */
+  preferenceRuleExecutedDailyId?: string;
   /** 発火したルール（端末内のみ。応答保存後に経緯メモを更新する） */
   preferenceRuleFiredId?: string;
   /** 前提質問への回答の初回ターンだけ：/api/chat へ渡す質問ID（無ければキー自体が無い） */
@@ -402,6 +404,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
   let candidate: PreferenceRuleCandidate | undefined;
   let confirmation: PreferenceRulePresentedConfirmation | undefined;
   let activatedDailyId: string | undefined;
+  let executedDailyId: string | undefined;
   let ruleActivated = false;
   const activated = input.activatedPreferenceRuleId
     ? rulesState.rules.find(
@@ -413,7 +416,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     firedRule = activated;
     ruleActivated = true;
     lines.push(preferenceRuleDeliveryLine(activated, "activated"));
-    if (activated.kind === "daily") activatedDailyId = activated.id;
+    if (activated.kind === "daily") { activatedDailyId = activated.id; executedDailyId = activated.id; }
   } else {
     const previousUserTexts = input.turns
       .filter((turn) => turn.role === "user")
@@ -524,6 +527,7 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
     ...(candidate ? { preferenceRuleCandidate: candidate } : {}),
     ...(confirmation ? { preferenceRuleConfirmation: confirmation } : {}),
     ...(activatedDailyId ? { preferenceRuleActivatedDailyId: activatedDailyId } : {}),
+    ...(executedDailyId ? { preferenceRuleExecutedDailyId: executedDailyId } : {}),
   });
 }
 

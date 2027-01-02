@@ -125,7 +125,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, preferenceRuleRepeatText, PREFERENCE_RULE_REPEAT_LABELS, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
+import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, preferenceRuleRepeatText, PREFERENCE_RULE_REPEAT_LABELS, ruleBlockedByWill, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -6143,7 +6143,7 @@ export default function ChatScreen() {
               await addPreferenceRuleFromCandidate(assembled.preferenceRuleCandidate, updated.id).catch(() => undefined);
             }
             if (assembled.preferenceRuleActivatedDailyId) {
-              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date()), replyText).catch(() => undefined);
+              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date()), assembled.preferenceRuleExecutedDailyId === assembled.preferenceRuleActivatedDailyId ? replyText : undefined).catch(() => undefined);
             }
             // 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）
             if (assembled.preferenceRuleFiredId) {
@@ -6450,9 +6450,13 @@ export default function ChatScreen() {
    * ホームの希望ルールボタン。新しい「話す」会話を開始し、発動用の一言を本人の発言として
    * 送る（既存の会話開始・送信経路のまま）。ルール文脈は組み立て側が配信する。
    */
-  function handlePreferenceRuleButton(rule: PreferenceRule) {
+  async function handlePreferenceRuleButton(rule: PreferenceRule) {
     if (busy || isVaultSwitchingRef.current || crossTabStale) return;
-    const repeatText = preferenceRuleRepeatText(rule, diaryDateOf(new Date()));
+    // 再表示も現在の意思制限を通す（読めない・遮断対象なら再表示しない）
+    const willRecords = await loadProfileWillRecordsStrict().catch(() => null);
+    const repeatText = willRecords !== null && !ruleBlockedByWill(rule, willRecords)
+      ? preferenceRuleRepeatText(rule, diaryDateOf(new Date()))
+      : null;
     if (repeatText) {
       const now = new Date().toISOString();
       let fresh = createConversation("analyst", "conversation");
