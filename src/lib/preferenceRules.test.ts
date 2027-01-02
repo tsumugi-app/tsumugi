@@ -14,6 +14,8 @@ import {
   parsePreferenceRulesStateDetailed,
   parsePreferenceRulesStateStrict,
   preferenceRuleActivationText,
+  preferenceRuleDisplayTitle,
+  renamePreferenceRule,
   preferenceRuleRepeatText,
   detectPreferenceRuleChoice,
   resolvePreferenceRuleChoice,
@@ -582,4 +584,41 @@ test("頻度型の同日再実行：前回内容を再表示し、新規は明�
   // 旧データ（前回内容なし）でも済んだ旨と確認は出す
   const legacy = markPreferenceRuleDone(state, rule.id, "2026-12-19", "2026-12-19T00:00:00.000Z");
   assert.equal(preferenceRuleRepeatText(legacy.rules[0], "2026-12-19"), "今日はもうやったよ。それでも新しくやる？");
+});
+
+test("名前変更：表示名だけが変わり、内容・頻度・判定の土台は変わらない", () => {
+  const state = stateWith("体重を報告したら、次から前回と比較してフィードバックして");
+  const rule = state.rules[0];
+  const renamed = renamePreferenceRule(state, rule.id, "  からだの記録  ", "2027-01-02T00:00:00.000Z");
+  const after = renamed.rules[0];
+  assert.equal(preferenceRuleDisplayTitle(after), "からだの記録");
+  assert.equal(after.title, rule.title);
+  assert.equal(after.instruction, rule.instruction);
+  assert.equal(after.kind, rule.kind);
+  assert.deepEqual(after.triggerTerms, rule.triggerTerms);
+  assert.equal(after.enabled, rule.enabled);
+  assert.equal(after.status, rule.status);
+  // 発動文は新しい名前、名前を変える前の発動文でも継続判定は切れない
+  assert.equal(preferenceRuleActivationText(after), "「からだの記録」のマイルールでお願いします");
+  assert.equal(continuingRuleFromTurns([preferenceRuleActivationText(rule)], renamed.rules, [])?.id, rule.id);
+  assert.equal(continuingRuleFromTurns([preferenceRuleActivationText(after)], renamed.rules, [])?.id, rule.id);
+  // 保存形式を往復しても表示名が残る。旧データ（表示名なし）は自動の名前
+  const parsed = parsePreferenceRulesStateStrict(serializePreferenceRulesState(renamed));
+  assert.equal(parsed?.rules[0].displayTitle, "からだの記録");
+  assert.equal(preferenceRuleDisplayTitle(rule), rule.title);
+  // 空にすると自動の名前へ戻る。長すぎる名前は上限で切る
+  const cleared = renamePreferenceRule(renamed, rule.id, "  ", "2027-01-02T01:00:00.000Z");
+  assert.equal(cleared.rules[0].displayTitle, undefined);
+  assert.equal(preferenceRuleDisplayTitle(cleared.rules[0]), rule.title);
+  const long = renamePreferenceRule(state, rule.id, "あ".repeat(40), "2027-01-02T02:00:00.000Z");
+  assert.equal(long.rules[0].displayTitle?.length, 24);
+  // 置き換え済み・削除済みは変えない
+  const removed = removePreferenceRule(state, rule.id, "2027-01-02T03:00:00.000Z");
+  assert.equal(renamePreferenceRule(removed, rule.id, "新しい名前", "2027-01-02T04:00:00.000Z").rules[0].displayTitle, undefined);
+  // 表示名が意思遮断の対象語を含む場合も発火しない側に倒れる
+  const will: ProfileWillRecord = {
+    id: "w1", kind: "refuse-delivery", status: "active", anchorTerms: [], targetTerms: ["からだ"],
+    createdAt: "2027-01-02T00:00:00.000Z", updatedAt: "2027-01-02T00:00:00.000Z",
+  };
+  assert.equal(ruleBlockedByWill(after, [will]), true);
 });

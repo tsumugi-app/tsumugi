@@ -73,6 +73,7 @@ import {
   preferenceRuleConfirmationLine,
   preferenceRuleConfirmationChoices,
   preferenceRuleCancelledLine,
+  preferenceRuleDisplayTitle,
   resolvePreferenceRuleChoice,
   type PreferenceRulePresentedConfirmation,
   type PreferenceRuleCandidate,
@@ -458,12 +459,12 @@ export async function assembleChatContext(input: ChatContextInput, sources: Chat
       } else if (!choiceCandidate) {
         // 候補の提示ターン：まだ保存せず、選択肢で確定してもらう
         confirmation = { candidate: detected, choices: preferenceRuleConfirmationChoices(similar.length) };
-        lines.push(preferenceRuleConfirmationLine(detected, similar.map((r) => r.title)));
+        lines.push(preferenceRuleConfirmationLine(detected, similar.map((r) => preferenceRuleDisplayTitle(r))));
       } else if (preferenceRuleWouldExceedCap(rulesState, detected)) {
         lines.push(preferenceRuleCapLine());
       } else {
         candidate = detected;
-        lines.push(preferenceRuleCreatedLine(detected, preferenceRuleReplacementTargets(rulesState, detected).map((r) => r.title)));
+        lines.push(preferenceRuleCreatedLine(detected, preferenceRuleReplacementTargets(rulesState, detected).map((r) => preferenceRuleDisplayTitle(r))));
       }
     } else if (!detected && !validChoice && rulesState.persistenceAvailable !== false && isReferentialRuleizeRequest(input.text)) {
       lines.push(preferenceRuleUnresolvedLine());
