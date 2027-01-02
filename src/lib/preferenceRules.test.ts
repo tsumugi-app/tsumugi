@@ -610,6 +610,12 @@ test("名前変更：表示名だけが変わり、内容・頻度・判定の�
   const cleared = renamePreferenceRule(renamed, rule.id, "  ", "2027-01-02T01:00:00.000Z");
   assert.equal(cleared.rules[0].displayTitle, undefined);
   assert.equal(preferenceRuleDisplayTitle(cleared.rules[0]), rule.title);
+  // 改名後・名前を消した後でも、改名前の表示名で始めた会話の継続は切れない
+  const renamedAgain = renamePreferenceRule(renamed, rule.id, "健康記録", "2027-01-02T01:30:00.000Z");
+  assert.equal(continuingRuleFromTurns([preferenceRuleActivationText(after)], renamedAgain.rules, [])?.id, rule.id);
+  assert.equal(continuingRuleFromTurns([preferenceRuleActivationText(after)], cleared.rules, [])?.id, rule.id);
+  const parsedAgain = parsePreferenceRulesStateStrict(serializePreferenceRulesState(renamedAgain));
+  assert.deepEqual(parsedAgain?.rules[0].previousDisplayTitles, ["からだの記録"]);
   const long = renamePreferenceRule(state, rule.id, "あ".repeat(40), "2027-01-02T02:00:00.000Z");
   assert.equal(long.rules[0].displayTitle?.length, 24);
   // 置き換え済み・削除済みは変えない

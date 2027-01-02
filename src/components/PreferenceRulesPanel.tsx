@@ -94,6 +94,8 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
                       maxLength={24}
                       onChange={(e) => setDraftName(e.target.value)}
                       onKeyDown={(e) => {
+                        // IME変換確定のEnter/Escapeで保存・取消しない（keyCode 229は変換中）
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === "Enter") void saveRename(rule);
                         if (e.key === "Escape") setEditingId(null);
                       }}
