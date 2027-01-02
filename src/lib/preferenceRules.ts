@@ -50,6 +50,8 @@ export interface PreferenceRule {
   status: PreferenceRuleStatus;
   /** 頻度型の最終実施日（YYYY-MM-DD、午前4時区切り）。同日は再表示しない */
   lastDoneDate?: string;
+  /** 頻度型の直近実施時のAI応答（同日再実行時に同じ内容を再表示するため） */
+  lastDoneReply?: string;
   /** 加算フィールド。旧版は未知フィールドとして無視する（Markdown形式は変えない） */
   historyMemo?: RuleHistoryMemo;
   schemaVersion: 1;
@@ -72,6 +74,7 @@ export const PREFERENCE_RULE_LIMITS = {
   /** 配信する1行の上限（サーバー側でも再検証する） */
   deliveryLineMax: 320,
   historyMemoMax: 600,
+  lastDoneReplyMax: 4000,
 } as const;
 
 export function emptyPreferenceRulesState(): PreferenceRulesState {
@@ -330,12 +333,22 @@ export function setRuleHistoryMemo(state: PreferenceRulesState, id: string, memo
   };
 }
 
-export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, date: string, now: string): PreferenceRulesState {
+export function markPreferenceRuleDone(state: PreferenceRulesState, id: string, date: string, now: string, reply?: string): PreferenceRulesState {
   return {
     version: 1,
-    rules: state.rules.map((r) => (r.id === id && r.kind === "daily" ? { ...r, lastDoneDate: date, updatedAt: now } : r)),
+    rules: state.rules.map((r) => (r.id === id && r.kind === "daily" ? { ...r, lastDoneDate: date, ...(reply?.trim() ? { lastDoneReply: reply.slice(0, PREFERENCE_RULE_LIMITS.lastDoneReplyMax) } : {}), updatedAt: now } : r)),
   };
 }
+
+/** 同日に実施済みの頻度型を再度押したときの再表示文。新規生成は本人の明示選択後だけ。 */
+export function preferenceRuleRepeatText(rule: Pick<PreferenceRule, "kind" | "lastDoneDate" | "lastDoneReply">, today: string): string | null {
+  if (rule.kind !== "daily" || rule.lastDoneDate !== today) return null;
+  const previous = rule.lastDoneReply?.trim();
+  return previous
+    ? `今日はもうやったよ。前回のはこれだね。\n\n${previous}\n\nそれでも新しくやる？`
+    : "今日はもうやったよ。それでも新しくやる？";
+}
+export const PREFERENCE_RULE_REPEAT_LABELS = { again: "新しくやる", cancel: "やめる" } as const;
 
 /** ホームのルールボタン1件。頻度型で今日分を実施済みなら doneToday（薄く表示）。 */
 export interface HomeRuleButton {
@@ -720,6 +733,7 @@ function parseRule(raw: unknown): PreferenceRule | null {
   if (typeof r.enabled !== "boolean") return null;
   if (r.status !== "active" && r.status !== "superseded" && r.status !== "removed") return null;
   if (r.lastDoneDate !== undefined && (typeof r.lastDoneDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(r.lastDoneDate))) return null;
+  if (r.lastDoneReply !== undefined && typeof r.lastDoneReply !== "string") return null;
   if (r.sourceConversationId !== undefined && typeof r.sourceConversationId !== "string") return null;
   let historyMemo: RuleHistoryMemo | undefined;
   if (r.historyMemo !== undefined) {
@@ -755,6 +769,7 @@ function parseRule(raw: unknown): PreferenceRule | null {
     enabled: r.enabled,
     status: r.status,
     ...(typeof r.lastDoneDate === "string" ? { lastDoneDate: r.lastDoneDate } : {}),
+    ...(typeof r.lastDoneReply === "string" && r.lastDoneReply ? { lastDoneReply: r.lastDoneReply.slice(0, PREFERENCE_RULE_LIMITS.lastDoneReplyMax) } : {}),
     ...(historyMemo ? { historyMemo } : {}),
     schemaVersion: 1,
   };

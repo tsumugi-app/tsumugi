@@ -125,7 +125,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
+import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, preferenceRuleRepeatText, PREFERENCE_RULE_REPEAT_LABELS, ruleBlockedByWill, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -884,6 +884,7 @@ export default function ChatScreen() {
    * 確認が出なかった場合や再読み込み後にラベルを送っても保存されない。
    */
   const [pendingRuleConfirmation, setPendingRuleConfirmation] = useState<{ conversationId: string; presented: PreferenceRulePresentedConfirmation } | null>(null);
+  const [pendingRuleRepeat, setPendingRuleRepeat] = useState<{ conversationId: string; rule: PreferenceRule } | null>(null);
   /**
    * 「APIキーを登録するprovider」とは別の概念：chatの送信（companion/coach/analyst）に
    * 実際に使うprovider。読み込み前の仮の既定は、提供キーが効くOpenAI
@@ -6142,7 +6143,7 @@ export default function ChatScreen() {
               await addPreferenceRuleFromCandidate(assembled.preferenceRuleCandidate, updated.id).catch(() => undefined);
             }
             if (assembled.preferenceRuleActivatedDailyId) {
-              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date())).catch(() => undefined);
+              await markPreferenceRuleDoneOnDevice(assembled.preferenceRuleActivatedDailyId, diaryDateOf(new Date()), assembled.preferenceRuleExecutedDailyId === assembled.preferenceRuleActivatedDailyId ? replyText : undefined).catch(() => undefined);
             }
             // 経緯メモ更新（背景・失敗しても会話は止まらない。同じ会話では1回だけ）
             if (assembled.preferenceRuleFiredId) {
@@ -6449,8 +6450,26 @@ export default function ChatScreen() {
    * ホームの希望ルールボタン。新しい「話す」会話を開始し、発動用の一言を本人の発言として
    * 送る（既存の会話開始・送信経路のまま）。ルール文脈は組み立て側が配信する。
    */
-  function handlePreferenceRuleButton(rule: PreferenceRule) {
+  async function handlePreferenceRuleButton(rule: PreferenceRule) {
     if (busy || isVaultSwitchingRef.current || crossTabStale) return;
+    // 再表示も現在の意思制限を通す（読めない・遮断対象なら再表示しない）
+    const willRecords = await loadProfileWillRecordsStrict().catch(() => null);
+    const repeatText = willRecords !== null && !ruleBlockedByWill(rule, willRecords)
+      ? preferenceRuleRepeatText(rule, diaryDateOf(new Date()))
+      : null;
+    if (repeatText) {
+      const now = new Date().toISOString();
+      let fresh = createConversation("analyst", "conversation");
+      fresh = appendTurn(fresh, { role: "user", content: preferenceRuleActivationText(rule), timestamp: now });
+      fresh = appendTurn(fresh, { role: "ai", content: repeatText, timestamp: now });
+      setConversation(fresh);
+      latestConversationRef.current = fresh;
+      setEntryConfirmed(true);
+      setPersona("analyst");
+      setEntryType("conversation");
+      setPendingRuleRepeat({ conversationId: fresh.id, rule });
+      return;
+    }
     const fresh = createConversation("analyst", "conversation");
     setConversation(fresh);
     latestConversationRef.current = fresh;
@@ -7010,6 +7029,13 @@ export default function ChatScreen() {
                     {PREFERENCE_RULE_CHOICE_LABELS[choice]}
                   </button>
                 ))}
+              </div>
+            )}
+
+            {pendingRuleRepeat && pendingRuleRepeat.conversationId === conversation.id && !busy && (
+              <div className="flex flex-wrap gap-2" data-testid="preference-rule-repeat">
+                <button type="button" disabled={isVaultSwitching || crossTabStale} onClick={() => { const rule = pendingRuleRepeat.rule; setPendingRuleRepeat(null); void handleSend(preferenceRuleActivationText(rule), "analyst", "conversation", undefined, rule.id); }} className="rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900">{PREFERENCE_RULE_REPEAT_LABELS.again}</button>
+                <button type="button" onClick={() => setPendingRuleRepeat(null)} className="rounded-full border border-stone-300/70 px-4 py-2 text-sm text-stone-700 transition hover:border-stone-500 hover:bg-stone-100 dark:border-stone-700/70 dark:text-stone-200 dark:hover:border-stone-400 dark:hover:bg-stone-900">{PREFERENCE_RULE_REPEAT_LABELS.cancel}</button>
               </div>
             )}
 
