@@ -85,9 +85,9 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
           )}
           {rules.map((rule) => (
             <div key={rule.id} className="flex flex-col gap-1 rounded-xl border border-stone-300/60 px-3 py-2 dark:border-stone-700/60">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 {editingId === rule.id ? (
-                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                  <span className="flex w-full min-w-0 flex-col gap-2">
                     <input
                       autoFocus
                       value={draftName}
@@ -101,8 +101,9 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
                       }}
                       aria-label="マイルールの名前"
                       placeholder={rule.title}
-                      className="min-w-0 flex-1 rounded-lg border border-stone-400/60 bg-transparent px-2 py-1 text-base text-stone-700 dark:text-stone-200"
+                      className="w-full min-w-0 rounded-lg border border-stone-400/60 bg-transparent px-2 py-1 text-base text-stone-700 dark:text-stone-200"
                     />
+                    <span className="flex gap-2">
                     <button
                       className="shrink-0 rounded-full border border-stone-400/60 px-3 py-1 text-xs text-stone-600 dark:text-stone-300"
                       onClick={() => void saveRename(rule)}
@@ -115,6 +116,7 @@ export function PreferenceRulesPanel({ onClose, onHome, embedded = false }: { on
                     >
                       やめる
                     </button>
+                    </span>
                   </span>
                 ) : (
                   <span className="text-sm text-stone-700 dark:text-stone-200">
