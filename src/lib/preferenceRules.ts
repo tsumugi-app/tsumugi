@@ -35,8 +35,12 @@ export interface RuleHistoryMemo {
 export interface PreferenceRule {
   id: string;
   kind: PreferenceRuleKind;
-  /** ホームのボタン・一覧の見出し（決定的に作る短い名前） */
+  /** 決定的に作る短い名前。似たルール判定など内部の同一性に使う */
   title: string;
+  /** 本人が付けた表示名（ホームのボタン・一覧の見出し）。内容・頻度・判定は変えない */
+  displayTitle?: string;
+  /** 以前の表示名（改名前に始めた会話の発動文で継続判定が切れないため） */
+  previousDisplayTitles?: string[];
   /** 本人の指示文（トリガー表現を除いた本人の文そのまま） */
   instruction: string;
   /** 場面型の発火条件（発言に含まれれば発火）。空ならボタン発動のみ */
@@ -75,6 +79,7 @@ export const PREFERENCE_RULE_LIMITS = {
   deliveryLineMax: 320,
   historyMemoMax: 600,
   lastDoneReplyMax: 4000,
+  previousDisplayTitlesMax: 8,
 } as const;
 
 export function emptyPreferenceRulesState(): PreferenceRulesState {
@@ -314,6 +319,43 @@ export function setPreferenceRuleEnabled(state: PreferenceRulesState, id: string
   };
 }
 
+/** 表示名（本人が変えた名前があればそれ、無ければ自動の名前）。 */
+export function preferenceRuleDisplayTitle(rule: Pick<PreferenceRule, "title" | "displayTitle">): string {
+  return rule.displayTitle?.trim() || rule.title;
+}
+
+/**
+ * 表示名だけを変える（2027-01-02 オーナー希望）。
+ * 内容・頻度・場面・実施記録・内部の名前（title）は変えないので、似たルール
+ * 判定や継続判定の土台は動かない。空にすると自動の名前へ戻る。
+ * 有効なルールだけが対象（置き換え済み・削除済みは変えない）。
+ */
+export function renamePreferenceRule(state: PreferenceRulesState, id: string, displayTitle: string, now: string): PreferenceRulesState {
+  const name = displayTitle.replace(/\s+/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.titleMax).trim();
+  // 他の有効ルールの名前（自動・表示・以前の表示）と重なる改名は、発動文が衝突して
+  // 継続判定がどちらのルールか決められなくなるため受け付けない（現状維持）。
+  if (name && state.rules.some((r) => r.id !== id && r.status === "active" && [r.title, r.displayTitle ?? "", ...(r.previousDisplayTitles ?? [])].includes(name))) {
+    return state;
+  }
+  return {
+    version: 1,
+    rules: state.rules.map((r) => {
+      if (r.id !== id || r.status !== "active") return r;
+      const previous = [...new Set([...(r.previousDisplayTitles ?? []), ...(r.displayTitle && r.displayTitle !== name ? [r.displayTitle] : [])])]
+        .filter((t) => t !== name && t !== r.title)
+        .slice(-PREFERENCE_RULE_LIMITS.previousDisplayTitlesMax);
+      const aliases = previous.length ? { previousDisplayTitles: previous } : {};
+      if (!name || name === r.title) {
+        const rest = { ...r };
+        delete rest.displayTitle;
+        delete rest.previousDisplayTitles;
+        return { ...rest, ...aliases, updatedAt: now };
+      }
+      return { ...r, displayTitle: name, ...aliases, updatedAt: now };
+    }),
+  };
+}
+
 /** 削除は tombstone として残す（同期・復元で復活させない。意思記録と同じ）。 */
 export function removePreferenceRule(state: PreferenceRulesState, id: string, now: string): PreferenceRulesState {
   return {
@@ -426,10 +468,10 @@ export function preferenceRuleQuoteAddsInfo(
 /** 遮断対象語（話題範囲の targetTerms／明示拒否・撤回の anchorTerms）を含むルールは発火・形成しない。
  * 前提パネルの反映スイッチ（refuse-use）は前提のみに効くため、ルールには連動しない。 */
 export function ruleBlockedByWill(
-  rule: Pick<PreferenceRule, "title" | "instruction" | "quote" | "triggerTerms">,
+  rule: Pick<PreferenceRule, "title" | "instruction" | "quote" | "triggerTerms"> & { displayTitle?: string; previousDisplayTitles?: string[] },
   willRecords: readonly ProfileWillRecord[]
 ): boolean {
-  const haystack = normalizeKey([rule.title, rule.instruction, rule.quote, ...rule.triggerTerms].join(" "));
+  const haystack = normalizeKey([rule.title, rule.displayTitle ?? "", ...(rule.previousDisplayTitles ?? []), rule.instruction, rule.quote, ...rule.triggerTerms].join(" "));
   if (!haystack) return false;
   for (const record of willRecords) {
     if (record.status !== "active" || record.kind === "refuse-use") continue;
@@ -675,9 +717,9 @@ export function preferenceRuleCancelledLine(): string {
 }
 
 /** ルールボタンで送る本人の一言（既存の会話開始経路に乗せる）。 */
-export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" | "title" | "instruction">): string {
+export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" | "title" | "instruction"> & { displayTitle?: string }): string {
   if (/物語|お話|ストーリー/.test(rule.instruction)) return "今日の物語を聞かせて";
-  return `「${rule.title}」のマイルールでお願いします`;
+  return `「${preferenceRuleDisplayTitle(rule)}」のマイルールでお願いします`;
 }
 
 /**
@@ -688,11 +730,13 @@ export function preferenceRuleActivationText(rule: Pick<PreferenceRule, "kind" |
  * 物語系の定型文は新旧で同じなので1件だけ返す。
  */
 export function preferenceRuleActivationTexts(
-  rule: Pick<PreferenceRule, "kind" | "title" | "instruction">
+  rule: Pick<PreferenceRule, "kind" | "title" | "instruction"> & { displayTitle?: string; previousDisplayTitles?: string[] }
 ): string[] {
   const current = preferenceRuleActivationText(rule);
   if (/物語|お話|ストーリー/.test(rule.instruction)) return [current];
-  return [current, `「${rule.title}」のルールでお願いします`];
+  // 名前を変える前・表示名変更前の発動文でも継続が切れないよう、自動の名前の文も受ける
+  const names = [preferenceRuleDisplayTitle(rule), rule.title, ...(rule.previousDisplayTitles ?? [])];
+  return [...new Set([current, ...names.flatMap((n) => [`「${n}」のマイルールでお願いします`, `「${n}」のルールでお願いします`])])];
 }
 
 /** サーバー側の再検証：形・件数・長さだけ守る。不正なら空（従来プロンプトと同一）。 */
@@ -726,6 +770,8 @@ function parseRule(raw: unknown): PreferenceRule | null {
   if (typeof r.id !== "string" || !r.id) return null;
   if (r.kind !== "scene" && r.kind !== "daily") return null;
   if (typeof r.title !== "string" || !r.title) return null;
+  if (r.displayTitle !== undefined && typeof r.displayTitle !== "string") return null;
+  if (r.previousDisplayTitles !== undefined && (!Array.isArray(r.previousDisplayTitles) || !r.previousDisplayTitles.every((t) => typeof t === "string"))) return null;
   if (typeof r.instruction !== "string" || !r.instruction) return null;
   if (typeof r.quote !== "string" || !r.quote) return null;
   if (!Array.isArray(r.triggerTerms) || !r.triggerTerms.every((t) => typeof t === "string")) return null;
@@ -760,6 +806,12 @@ function parseRule(raw: unknown): PreferenceRule | null {
     id: r.id,
     kind: r.kind,
     title: r.title.slice(0, PREFERENCE_RULE_LIMITS.titleMax),
+    ...(typeof r.displayTitle === "string" && r.displayTitle.trim()
+      ? { displayTitle: r.displayTitle.replace(/\s+/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.titleMax).trim() }
+      : {}),
+    ...(Array.isArray(r.previousDisplayTitles) && r.previousDisplayTitles.length
+      ? { previousDisplayTitles: [...new Set((r.previousDisplayTitles as string[]).map((t) => t.replace(/\s+/g, " ").trim().slice(0, PREFERENCE_RULE_LIMITS.titleMax).trim()).filter(Boolean))].slice(-PREFERENCE_RULE_LIMITS.previousDisplayTitlesMax) }
+      : {}),
     instruction: r.instruction.slice(0, PREFERENCE_RULE_LIMITS.instructionMax),
     triggerTerms: (r.triggerTerms as string[]).slice(0, PREFERENCE_RULE_LIMITS.triggerTermsMax),
     quote: r.quote.slice(0, PREFERENCE_RULE_LIMITS.quoteMax),

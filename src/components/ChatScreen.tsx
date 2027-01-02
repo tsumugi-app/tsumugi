@@ -125,7 +125,7 @@ import {
 } from "@/lib/vaultWorldLock";
 import { AI_MODEL_HEADER, AI_PROVIDER_HEADER, ANON_DEVICE_HEADER, API_KEY_HEADER_BY_PROVIDER, INVITE_CODE_HEADER, anonDeviceId, isSafeApiKeyHeaderValue, storedInviteCode } from "@/lib/apiKeyHeader";
 import { generateRevisitPrompt } from "@/lib/topPrompt";
-import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, preferenceRuleRepeatText, PREFERENCE_RULE_REPEAT_LABELS, ruleBlockedByWill, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
+import { PREFERENCE_RULE_CHOICE_LABELS, homeRuleButtons, homeRulesDateChanged, preferenceRuleActivationText, preferenceRuleDisplayTitle, preferenceRuleRepeatText, PREFERENCE_RULE_REPEAT_LABELS, ruleBlockedByWill, retryActivatedPreferenceRuleId, type HomeRuleButton, type PendingPreferenceRuleActivation, type PreferenceRule, type PreferenceRulePresentedConfirmation } from "@/lib/preferenceRules";
 import {
   addPreferenceRuleFromCandidate,
   loadHomeQuestionState,
@@ -6963,7 +6963,7 @@ export default function ChatScreen() {
                     onClick={() => handlePreferenceRuleButton(rule)}
                     disabled={busy || isVaultSwitching || crossTabStale}
                     data-done-today={doneToday || undefined}
-                    aria-label={doneToday ? `${rule.title}（今日済み）` : undefined}
+                    aria-label={doneToday ? `${preferenceRuleDisplayTitle(rule)}（今日済み）` : undefined}
                     className={
                       doneToday
                         ? "wa-rule-button rounded-full border border-stone-200/70 px-4 py-2 text-sm text-stone-400 transition hover:border-stone-400 hover:bg-stone-100 hover:text-stone-600 disabled:opacity-50 dark:border-stone-800/70 dark:text-stone-500 dark:hover:border-stone-500 dark:hover:bg-stone-900 dark:hover:text-stone-300"
@@ -6972,8 +6972,8 @@ export default function ChatScreen() {
                   >
                     <span aria-hidden="true" className="wa-only wa-rule-dot" />
                     <span className="wa-rule-text">
-                      <span className="wa-rule-title">{rule.title}</span>
-                      {rule.instruction && rule.instruction !== rule.title && (
+                      <span className="wa-rule-title">{preferenceRuleDisplayTitle(rule)}</span>
+                      {rule.instruction && rule.instruction !== preferenceRuleDisplayTitle(rule) && (
                         <span className="wa-only wa-rule-sub">{rule.instruction}</span>
                       )}
                     </span>

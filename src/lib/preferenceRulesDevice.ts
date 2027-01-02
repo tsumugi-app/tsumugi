@@ -24,6 +24,7 @@ import {
   mergePreferenceRulesStates,
   parsePreferenceRulesStateStrict,
   removePreferenceRule,
+  renamePreferenceRule,
   serializePreferenceRulesState,
   setPreferenceRuleEnabled,
   setRuleHistoryMemo,
@@ -116,6 +117,15 @@ export async function removePreferenceRuleOnDevice(id: string): Promise<void> {
   if (!vaultId) return;
   await devicePreferenceRulesStore(vaultId).updateState((state) => ({
     state: removePreferenceRule(state, id, new Date().toISOString()),
+    result: undefined,
+  }));
+}
+
+export async function renamePreferenceRuleOnDevice(id: string, displayTitle: string): Promise<void> {
+  const vaultId = await currentVaultId();
+  if (!vaultId) return;
+  await devicePreferenceRulesStore(vaultId).updateState((state) => ({
+    state: renamePreferenceRule(state, id, displayTitle, new Date().toISOString()),
     result: undefined,
   }));
 }
