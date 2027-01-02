@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="washi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbf8f2"/>
+      <stop offset="1" stop-color="#f3ecdd"/>
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" fill="url(#washi)"/>
+  <path d="M43 44 L57 44 L54 47 L54 77 L59 77 L59 80 L41 80 L41 77 L46 77 L46 47 Z" fill="#6b6b6b"/>
+  <g transform="translate(36.5 13) scale(0.29)">
+    <path d="M20 80 C20 40 45 15 85 15 C85 55 60 80 20 80 Z" fill="#2e7d32"/>
+  </g>
+</svg>
